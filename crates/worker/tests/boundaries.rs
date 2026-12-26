@@ -239,6 +239,31 @@ async fn code_mode_stops_screen_sequence_when_focus_is_refused() -> Result<()> {
 }
 
 #[tokio::test]
+async fn code_mode_can_wait_between_observations_and_still_stop() -> Result<()> {
+    let f = Fixture::new()?;
+    let token = CancellationToken::new();
+    let log = f.dir.path().join("log");
+    let script = r#"
+        print(Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1));
+        bash('echo ready > ready');
+        sleep(60000);
+        print("unexpected resume");
+    "#;
+    let args = json!({"op":"code","script":script});
+    let job = f.worker.execute("code", &f.root, &log, args, token.clone());
+    tokio::pin!(job);
+    tokio::select! {
+        done = &mut job => anyhow::bail!("Script exited early: {done:?}"),
+        ready = f.wait_for("ready") => ready?,
+    }
+    token.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(2), job).await??;
+    assert_eq!(result["stop_reason"], "cancelled", "{result}");
+    assert_eq!(result["preview"], "timed-out\n", "{result}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn code_mode_prints_text_cut_inside_a_character() -> Result<()> {
     let f = Fixture::new()?;
     let script = "print('x\u{1f600}y'.slice(0, 2)); print('after')";

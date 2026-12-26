@@ -1299,6 +1299,7 @@ async fn screen_advertises_the_fields_required_by_the_mac_broker() -> Result<()>
     let fields = &screen["parameters"]["properties"];
     assert_eq!(fields["surface"]["type"], "string");
     assert_eq!(fields["action"]["type"], "string");
+    assert_eq!(fields["element"]["type"], "string");
 
     let chrome = tools::execute(
         &app,
@@ -1319,7 +1320,7 @@ async fn screen_advertises_the_fields_required_by_the_mac_broker() -> Result<()>
 #[tokio::test]
 async fn screen_intent_starts_at_dispatch_and_an_explicit_refusal_is_retryable() -> Result<()> {
     let (_tmp, app, r) = setup().await?;
-    app.broker.arrived(&app)?;
+    app.broker.arrived(&app, &uuid())?;
     let id = uuid();
     let cancel = CancellationToken::new();
     let action = tools::execute(
@@ -1327,7 +1328,7 @@ async fn screen_intent_starts_at_dispatch_and_an_explicit_refusal_is_retryable()
         &r,
         &id,
         "screen",
-        json!({"surface":"browser","action":"click","ref":"previous"}),
+        json!({"surface":"browser","action":"click","id":"previous"}),
         &cancel,
     );
     tokio::pin!(action);
@@ -1338,6 +1339,8 @@ async fn screen_intent_starts_at_dispatch_and_an_explicit_refusal_is_retryable()
     }
     assert!(find(&app.db.lock(), "SELECT status FROM effects", [])?.is_none());
     let dispatch = commands::handle(&app, "broker.next", &json!({}), &uuid()).await?;
+    assert_eq!(dispatch["request"]["element"], "previous");
+    assert!(dispatch["request"].get("id").is_none());
     // An action that arrived before the poll must not wake the next idle poll.
     tokio::select! {
         biased;
@@ -1359,6 +1362,250 @@ async fn screen_intent_starts_at_dispatch_and_an_explicit_refusal_is_retryable()
     assert_eq!(
         find(&app.db.lock(), "SELECT status FROM effects", [])?.as_deref(),
         Some("rejected")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_changed_form_field_stops_the_batch_and_keeps_the_first_receipt() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    app.broker.arrived(&app, &uuid())?;
+    let id = uuid();
+    let cancel = CancellationToken::new();
+    let input = tools::execute(
+        &app,
+        &r,
+        &id,
+        "screen",
+        json!({"surface":"browser","action":"fill","tab":"form","observe":"read","fields":[
+            {"element":"city","text":"Leeds"},{"element":"date","text":"2027-01-10"},
+            {"element":"guests","text":"2"}
+        ]}),
+        &cancel,
+    );
+    let interface = async {
+        for (field, result) in [
+            ("city", json!({"ok":true,"matches":true})),
+            ("date", json!({"ok":false,"error":"The control changed."})),
+        ] {
+            let edit = app.broker.next(&app, Some(1000)).await;
+            assert_eq!(edit["request"]["action"], "type");
+            assert_eq!(edit["request"]["element"], field);
+            app.broker.reply(json!({"id":edit["id"],"result":result}))?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::try_join!(input, interface)
+    })
+    .await??;
+    assert_eq!(result["ok"], false);
+    assert_eq!(result["partial"], true);
+    assert_eq!(result["filled"], 1);
+    assert_eq!(
+        rows(
+            &app.db.lock(),
+            "SELECT json_quote(status) FROM effects ORDER BY rowid",
+            []
+        )?,
+        vec![json!("confirmed"), json!("rejected")]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_mac_edit_reads_its_own_app_without_replaying_the_input() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    app.broker.arrived(&app, &uuid())?;
+    let id = uuid();
+    let cancel = CancellationToken::new();
+    let input = tools::execute(
+        &app,
+        &r,
+        &id,
+        "screen",
+        json!({"surface":"mac","action":"set_value","bundle":"org.helix.fixture.form",
+               "element":"field","value":"Exhibit","observe":"read"}),
+        &cancel,
+    );
+    let interface = async {
+        let edit = app.broker.next(&app, Some(1000)).await;
+        assert_eq!(edit["request"]["action"], "type");
+        assert_eq!(edit["request"]["element"], "field");
+        assert_eq!(edit["request"]["text"], "Exhibit");
+        app.broker
+            .reply(json!({"id":edit["id"],"result":{"ok":true,"matches":true}}))?;
+        let view = app.broker.next(&app, Some(1000)).await;
+        assert_eq!(
+            view["request"],
+            json!({"surface":"mac","action":"read","bundle":"org.helix.fixture.form","owner":r.id})
+        );
+        let elements = json!([{"id":"new","value":"Exhibit"}]);
+        app.broker
+            .reply(json!({"id":view["id"],"result":{"ok":true,"elements":elements}}))?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, ()) = tokio::try_join!(input, interface)?;
+    assert_eq!(result["matches"], true);
+    assert_eq!(result["elements"][0]["id"], "new");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_followup_read_preserves_the_confirmed_browser_click() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    app.broker.arrived(&app, &uuid())?;
+    let id = uuid();
+    let cancel = CancellationToken::new();
+    let input = tools::execute(
+        &app,
+        &r,
+        &id,
+        "screen",
+        json!({"surface":"browser","action":"click","tab":"form","element":"submit","observe":"read"}),
+        &cancel,
+    );
+    let interface = async {
+        let click = app.broker.next(&app, Some(1000)).await;
+        assert_eq!(click["request"]["action"], "click");
+        app.broker
+            .reply(json!({"id":click["id"],"result":{"ok":true,"clicked":true}}))?;
+        let read = app.broker.next(&app, Some(1000)).await;
+        assert_eq!(
+            read["request"],
+            json!({"surface":"browser","action":"read","tab":"form","owner":r.id})
+        );
+        assert_eq!(
+            find(
+                &app.db.lock(),
+                "SELECT status FROM effects WHERE id=?",
+                [&id]
+            )?
+            .as_deref(),
+            Some("confirmed")
+        );
+        app.broker
+            .reply(json!({"id":read["id"],"result":{"ok":false,"error":"Page changed"}}))?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, ()) = tokio::try_join!(input, interface)?;
+    assert_eq!(
+        result,
+        json!({"ok":true,"clicked":true,"observation_error":"Page changed"})
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn replacing_a_mac_value_never_types_at_the_cursor() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let error = tools::execute(
+        &app,
+        &r,
+        &uuid(),
+        "screen",
+        json!({"surface":"mac","action":"set_value","bundle":"org.helix.fixture.form","value":"Exhibit"}),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("element ID"));
+    assert!(find(&app.db.lock(), "SELECT status FROM effects", [])?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn conflicting_screen_handles_never_reach_input() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let error = tools::execute(
+        &app,
+        &r,
+        &uuid(),
+        "screen",
+        json!({"surface":"mac","action":"type","id":"one","element":"two","text":"demo"}),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("Conflicting element"));
+    assert!(find(&app.db.lock(), "SELECT status FROM effects", [])?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn releasing_screen_control_cancels_undispatched_input_without_a_reply() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    app.broker.arrived(&app, &uuid())?;
+    let id = uuid();
+    let cancel = CancellationToken::new();
+    let input = tools::execute(
+        &app,
+        &r,
+        &id,
+        "screen",
+        json!({"surface":"browser","action":"click"}),
+        &cancel,
+    );
+    tokio::pin!(input);
+    tokio::select! {
+        biased;
+        _ = &mut input => bail!("Input finished before dispatch"),
+        _ = std::future::ready(()) => {}
+    }
+    // Turning on Protected Mode releases control without cancelling this run.
+    app.active.lock().insert(r.id.clone(), cancel.clone());
+    commands::handle(&app, "protected.set", &json!({"enabled":true}), &uuid()).await?;
+    assert!(!cancel.is_cancelled());
+    tokio::select! {
+        biased;
+        result = input => assert!(result.is_err()),
+        _ = std::future::ready(()) => bail!("Released input still holds the controls"),
+    }
+    assert!(find(&app.db.lock(), "SELECT status FROM effects", [])?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn losing_the_interface_during_screen_input_leaves_an_unknown_outcome() -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let (_tmp, app, r) = setup().await?;
+    app.broker.arrived(&app, &uuid())?;
+    let id = uuid();
+    let cancel = CancellationToken::new();
+    let input = tools::execute(
+        &app,
+        &r,
+        &id,
+        "screen",
+        json!({"surface":"browser","action":"click"}),
+        &cancel,
+    );
+    tokio::pin!(input);
+    let dispatch = tokio::select! {
+        biased;
+        _ = &mut input => bail!("Input finished before dispatch"),
+        request = app.broker.next(&app, None) => request,
+    };
+    assert!(dispatch["id"].is_string());
+    // The interface keeps a poll open for cancellation while a click is pending.
+    let (mut client, server) = tokio::net::UnixStream::pair()?;
+    let request = json!({"cmd":"broker.next","args":{"hold_ms":15_000},"id":uuid()});
+    client.write_all(format!("{request}\n").as_bytes()).await?;
+    drop(client);
+    ipc::serve(app.clone(), server).await?;
+    tokio::select! {
+        biased;
+        result = input => assert!(result.unwrap_err().to_string().contains("Outcome unknown")),
+        _ = std::future::ready(()) => bail!("The closed interface still holds the controls"),
+    }
+    assert!(!app.broker.available());
+    let next = commands::handle(&app, "broker.next", &json!({}), &uuid()).await?;
+    assert_eq!(next, json!({"cancel":r.id}));
+    app.broker
+        .reply(json!({"id":dispatch["id"],"result":{"ok":true}}))?;
+    assert_eq!(
+        find(&app.db.lock(), "SELECT status FROM effects", [])?.as_deref(),
+        Some("unknown")
     );
     Ok(())
 }

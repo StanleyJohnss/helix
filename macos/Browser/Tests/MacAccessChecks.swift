@@ -77,6 +77,10 @@ struct MacAccessChecks {
         control.reset()
         let resumed = try await control.run("snapshot", request: repeatRequest, active: { true })
         try require(resumed["image_base64"] is HelixSnapshotPayload, "A comparison crossed control sessions")
+        let sample: [String: Any] = ["bundle": bundle, "points": [["x": 5, "y": 36], ["x": 44, "y": 7]]]
+        let colors = try await control.run("sample", request: sample, active: { true })
+        try require(colors["rgb"] as? [[Int]] == [[255, 255, 255], [0, 0, 0]],
+                    "Screen samples used the wrong window origin")
         changeWindow = true
         let stale = try? await control.run("snapshot", request: request, active: { true })
         try require(stale == nil, "The window changed during the capture")
@@ -109,6 +113,10 @@ struct MacAccessChecks {
     }
 
     private static func input() throws {
+        // JSON false bridges to NSNumber zero. It must not produce an edge click.
+        let invalid: [String: Any] = ["x": NSNumber(value: false), "y": 20]
+        try require((try? invalid.screenPoint()) == nil, "A boolean produced a click coordinate")
+
         func layout(_ id: String) throws -> Data {
             let filter = [kTISPropertyInputSourceID as String: "com.apple.keylayout." + id] as CFDictionary
             guard let sources = TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource],
@@ -145,7 +153,15 @@ struct MacAccessChecks {
         print("Verified locally — keyboard layouts, scroll distance and covered controls")
     }
 
-    static func main() async throws {
+    static func main() async {
+        do { try await run() }
+        catch {
+            print("Mac access check failed — \(error)")
+            exit(1)
+        }
+    }
+
+    private static func run() async throws {
         try await screenOnly()
         try input()
         let settings = Probe()

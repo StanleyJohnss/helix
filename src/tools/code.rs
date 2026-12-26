@@ -131,19 +131,19 @@ impl<'a> Job<'a> {
             current.check(db)?;
             // A callback has its own durable identity. It never becomes a
             // provider call or a pending operation that recovery could replay.
-            db.execute(
+            db.prepare_cached(
                 "INSERT INTO calls(id,run,turn,call_id,name,args,revision,status,started)
                  VALUES(?1,?2,'code:'||?3,'code:'||?1,?4,json_object('op',?5),?6,'executing',?7)",
-                params![
-                    id,
-                    current.id,
-                    self.id,
-                    name,
-                    args["op"].as_str(),
-                    current.revision,
-                    chrono::Utc::now().timestamp_millis()
-                ],
-            )?;
+            )?
+            .execute(params![
+                id,
+                current.id,
+                self.id,
+                name,
+                args["op"].as_str(),
+                current.revision,
+                chrono::Utc::now().timestamp_millis()
+            ])?;
             runtime::tool_started(db, &current, &app.root, id, &name, &args)?;
             Ok(current)
         })?;
@@ -174,10 +174,8 @@ impl<'a> Job<'a> {
             } else {
                 "done"
             };
-            db.execute(
-                "UPDATE calls SET status=?,args='{}' WHERE id=?",
-                params![status, id],
-            )?;
+            db.prepare_cached("UPDATE calls SET status=?,args='{}' WHERE id=?")?
+                .execute(params![status, id])?;
             runtime::tool_finished(
                 db,
                 &run,

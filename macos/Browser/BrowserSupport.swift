@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import CryptoKit
 import Foundation
 import ImageIO
 import Network
@@ -16,13 +17,147 @@ extension Dictionary where Key == String, Value == Any {
         guard let value = self[key], !(value is NSNull) else { return nil }
         return value
     }
+
+    func screenPoint() throws -> CGPoint {
+        guard let x = self["x"] as? NSNumber, let y = self["y"] as? NSNumber,
+              CFGetTypeID(x) != CFBooleanGetTypeID(), CFGetTypeID(y) != CFBooleanGetTypeID(),
+              x.doubleValue.isFinite, y.doubleValue.isFinite else {
+            throw HelixBrowserError("Specify numbers for x and y.")
+        }
+        return CGPoint(x: x.doubleValue, y: y.doubleValue)
+    }
 }
 
 // Only locally encoded bytes can go directly between JSON string quotes.
 struct HelixSnapshotPayload {
     let base64: Data
 
-    init(png: NSData) { base64 = png.base64EncodedData() }
+    init(encoded: NSData) { base64 = encoded.base64EncodedData() }
+}
+
+enum HelixSnapshotFormat: String, Sendable {
+    case png, jpeg
+
+    init(_ request: [String: Any]) throws {
+        guard let option = request.screenOption("format") else { self = .png; return }
+        guard let name = option as? String, let format = Self(rawValue: name) else {
+            throw HelixBrowserError("Use png or jpeg for the snapshot format.")
+        }
+        self = format
+    }
+
+    var options: CFDictionary {
+        switch self {
+        case .png:
+            // Sub and Up predict horizontal and vertical runs in UI pixels.
+            let filters = IMAGEIO_PNG_FILTER_SUB | IMAGEIO_PNG_FILTER_UP
+            return [kCGImagePropertyPNGDictionary: [kCGImagePropertyPNGCompressionFilter: filters]] as CFDictionary
+        case .jpeg:
+            return [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary
+        }
+    }
+}
+
+/// Read several visible colors at the same instant. Capture just the bounding
+/// box in view points, then map each point into the actual bitmap (including Retina).
+struct HelixColorSample: Sendable {
+    let rect: CGRect
+    private let points: [CGPoint]
+
+    init(_ request: [String: Any], bounds: CGRect) throws {
+        guard let entries = request["points"] as? [[String: Any]], !entries.isEmpty,
+              request.screenOption("rect") == nil, request.screenOption("compare") == nil else {
+            throw HelixBrowserError("Pass points as an array of {x, y} pairs without rect or compare.")
+        }
+        var area = CGRect.null
+        points = try entries.map { entry in
+            let point = try entry.screenPoint()
+            guard bounds.contains(point) else { throw HelixBrowserError("Choose points inside the view.") }
+            area = area.union(CGRect(x: floor(point.x), y: floor(point.y), width: 1, height: 1))
+            return point
+        }
+        rect = area.intersection(bounds)
+    }
+
+    @concurrent func colors(in image: CGImage) async throws -> [[Int]] {
+        let bitmap = NSBitmapImageRep(cgImage: image)
+        let sx = CGFloat(image.width) / rect.width, sy = CGFloat(image.height) / rect.height
+        return try points.map { point in
+            try Task.checkCancellation()
+            // A fractional edge can round up to the bitmap size.
+            let x = min(image.width - 1, Int((point.x - rect.minX) * sx))
+            let y = min(image.height - 1, Int((point.y - rect.minY) * sy))
+            guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else {
+                throw HelixBrowserError("The captured color could not be read.")
+            }
+            return [color.redComponent, color.greenComponent, color.blueComponent].map {
+                Int((min(1, max(0, $0)) * 255).rounded())
+            }
+        }
+    }
+}
+
+/// Retain only the geometry and a digest. WebKit can return several pixels
+/// per point on a Retina screen. Check both the point and pixel dimensions.
+struct HelixSnapshotComparison<Source: Equatable & Sendable> {
+    private let id = UUID().uuidString
+    private let source: Source
+    private let rect: CGRect
+    private let format: HelixSnapshotFormat
+    private let frame: Frame
+
+    private struct Frame: Equatable {
+        let width: Int
+        let height: Int
+        let format: CGBitmapInfo
+        let space: CGColorSpace
+        let pixels: SHA256.Digest
+
+        @concurrent static func make(_ image: CGImage) async -> Self? {
+            guard !Task.isCancelled, image.bitsPerPixel == 32, image.bitsPerComponent == 8,
+                  image.decode == nil, let space = image.colorSpace, space.model == .rgb,
+                  let bytes = image.dataProvider?.data, CFDataGetLength(bytes) >= image.height * image.bytesPerRow
+                else { return nil }
+            // ScreenCaptureKit pads both the rows and the end of an IOSurface.
+            // Only visible pixels should affect this comparison.
+            let width = image.width * 4
+            let data = Data(referencing: bytes as NSData)
+            var hash = SHA256()
+            if width == image.bytesPerRow {
+                hash.update(data: data.prefix(width * image.height))
+            } else {
+                for y in 0..<image.height {
+                    let offset = y * image.bytesPerRow
+                    hash.update(data: data[offset..<(offset + width)])
+                }
+            }
+            return Self(width: image.width, height: image.height, format: image.bitmapInfo,
+                        space: space, pixels: hash.finalize())
+        }
+    }
+
+    /// Commit the new comparison only after rechecking the target on return.
+    @MainActor static func capture(_ image: CGImage, rect: CGRect, source: Source, token: String?,
+                                   previous: Self?, format: HelixSnapshotFormat, sample: HelixColorSample?,
+                                   active: () -> Bool) async throws
+        -> (result: [String: Any], comparison: Self?) {
+        if let sample {
+            let rgb = try await sample.colors(in: image)
+            guard active() else { throw CancellationError() }
+            return (["ok": true, "rgb": rgb], previous)
+        }
+        let frame = token == nil ? nil : await Frame.make(image)
+        guard active() else { throw CancellationError() }
+        if let frame, let previous, previous.id == token, previous.source == source,
+           previous.rect == rect, previous.format == format, previous.frame == frame {
+            return (["ok": true, "unchanged": true, "snapshot_id": previous.id], previous)
+        }
+        var result = try await HelixBrowserSafety.snapshot(image, rect: rect, format: format)
+        guard let frame else { return (result, previous) }
+        let comparison = Self(source: source, rect: rect, format: format, frame: frame)
+        result["snapshot_id"] = comparison.id
+        return (result, comparison)
+    }
 }
 
 enum HelixBrowserSafety {
@@ -101,33 +236,33 @@ enum HelixBrowserSafety {
         return result
     }
 
-    @MainActor static func png(_ image: CGImage, rect: CGRect) async throws -> [String: Any] {
-        let (width, height, payload) = try await encode(image)
-        return ["ok": true, "mime_type": "image/png", "image_base64": payload,
+    @MainActor static func snapshot(_ image: CGImage, rect: CGRect, format: HelixSnapshotFormat) async throws -> [String: Any] {
+        let (width, height, payload) = try await encode(image, format: format)
+        return ["ok": true, "mime_type": "image/\(format.rawValue)", "image_base64": payload,
                 "width": width, "height": height,
                 "scale_x": CGFloat(width) / rect.width, "scale_y": CGFloat(height) / rect.height,
                 "rect": ["x": rect.minX, "y": rect.minY, "width": rect.width, "height": rect.height]]
     }
 
     // Run ImageIO off the main actor while inheriting cancellation from the broker.
-    @concurrent private static func encode(_ original: CGImage) async throws -> (Int, Int, HelixSnapshotPayload) {
+    @concurrent private static func encode(_ original: CGImage, format: HelixSnapshotFormat) async throws
+        -> (Int, Int, HelixSnapshotPayload) {
         // Transport sends base64 without escaping slashes.
         let available = payloadBytes / 4 * 3
         let failure = HelixBrowserError("The snapshot couldn’t be encoded. Try a smaller area.")
-        // Sub and Up predict horizontal and vertical runs in UI pixels.
-        let filters = IMAGEIO_PNG_FILTER_SUB | IMAGEIO_PNG_FILTER_UP
-        let options = [kCGImagePropertyPNGDictionary: [kCGImagePropertyPNGCompressionFilter: filters]] as CFDictionary
+        let type = "public.\(format.rawValue)" as CFString
+        let options = format.options
         var image = original
         while true {
             try Task.checkCancellation()
-            // Release the writer and oversized PNG before allocating the resize buffer.
+            // Release the writer and oversized image before allocating the resize buffer.
             let (size, payload) = try autoreleasepool { () throws -> (Int, HelixSnapshotPayload?) in
                 let data = NSMutableData()
-                guard let writer = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil) else { throw failure }
+                guard let writer = CGImageDestinationCreateWithData(data, type, 1, nil) else { throw failure }
                 CGImageDestinationAddImage(writer, image, options)
                 guard CGImageDestinationFinalize(writer) else { throw failure }
                 try Task.checkCancellation()
-                return (data.length, data.length <= available ? HelixSnapshotPayload(png: data) : nil)
+                return (data.length, data.length <= available ? HelixSnapshotPayload(encoded: data) : nil)
             }
             if let payload { return (image.width, image.height, payload) }
             let scale = sqrt(Double(available) / Double(size)) * 0.95
