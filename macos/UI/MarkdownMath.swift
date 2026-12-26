@@ -527,7 +527,11 @@ private struct MathView: View {
 
     private var small: CGFloat { max(9, (size * 0.72).rounded()) }
 
-    var body: some View {
+    // On macOS 15 SwiftUI follows the recursive view type while counting
+    // children, before it sees the finite expression. Stop at each node.
+    var body: AnyView { AnyView(content) }
+
+    @ViewBuilder private var content: some View {
         switch node {
         case .text(let text, let italic):
             let large = ["∑", "∏", "∫", "∬", "∭", "∮", "⋃", "⋂"].contains(text)
