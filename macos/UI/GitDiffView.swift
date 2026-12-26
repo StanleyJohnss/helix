@@ -18,6 +18,7 @@ import SwiftUI
     @EnvironmentObject private var notes: HelixDiffNotes
     @AppStorage("HelixSplitDiff") private var wantColumns = false
     @State private var folded = false
+    @State private var showHeaders = false
     @State private var expanded = false
     @State private var selected = Set<Int>()
     @State private var confirming: Int?
@@ -52,7 +53,7 @@ import SwiftUI
                 Divider()
                 ScrollView(.vertical) {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(file.rows(split: split, folded: folded)) { row in
+                        ForEach(file.rows(split: split, folded: folded, headers: showHeaders)) { row in
                             VStack(alignment: .leading, spacing: 0) {
                                 content(row, split: split)
                                 if let editing, (row.left.map { file.lines[$0].offset == editing.key.offset } == true ||
@@ -81,6 +82,10 @@ import SwiftUI
             if fits {
                 Text("+\(file.additions)").foregroundStyle(HelixStyle.current.colors.syntaxString)
                 Text("−\(file.removals)").foregroundStyle(HelixStyle.current.colors.syntaxRemoved)
+            }
+            if !file.hunks.isEmpty {
+                HelixIconButton("info.circle", showHeaders ? "Hide patch headers" : "Show patch headers",
+                                size: 24, selected: showHeaders) { showHeaders.toggle() }
             }
             HelixIconButton("arrow.up.and.down.text.horizontal", folded ? "Show unchanged lines" : "Hide unchanged lines",
                             size: 24, selected: folded) {
@@ -152,7 +157,9 @@ import SwiftUI
         .background(Color.helixTint)
         if let actions, !actions.staged, confirming == number {
             VStack(alignment: .leading, spacing: 6) {
-                Text("Discard this hunk? These unstaged changes will be lost.")
+                let newFile = file.hunks.count == 1 && file.lines.prefix(while: { $0.kind == .meta }).contains { $0.text == "--- /dev/null" }
+                Text(newFile ? "Delete this untracked file? The hunk contains the entire file."
+                             : "Discard this hunk? These unstaged changes will be lost.")
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Button("Cancel") { confirming = nil }.buttonStyle(.helixSoft)
