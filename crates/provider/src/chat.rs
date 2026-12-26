@@ -398,6 +398,7 @@ struct Failure {
     shape: &'static str,
     rejects_native: bool,
     rejected_media: Option<&'static str>,
+    rejected_working_note: bool,
     request_id: Option<String>,
     reason: Option<String>,
     reset: Option<i64>,
@@ -477,6 +478,7 @@ impl Failure {
             code,
             rejects_native,
             rejected_media: None,
+            rejected_working_note: false,
             param: identifier(error["param"].as_str())
                 .filter(|s| safe(s))
                 .map(String::from),
@@ -561,6 +563,46 @@ impl Failure {
             return modality(&detail);
         }
         None
+    }
+
+    // Admit recovery only for a specific new note, never a user quoting
+    // one, an older fragment, or an error naming the input in general.
+    fn note_refusal(&self, body: &Value) -> bool {
+        if !self.before_work
+            || self.rejected_media.is_some()
+            || !matches!(self.status, 400 | 422)
+            || !matches!(
+                self.code.as_str(),
+                "invalid_request_error" | "invalid_value"
+            )
+        {
+            return false;
+        }
+        let Some(index) = self.indexed_field("input") else {
+            return false;
+        };
+        let field = self.param.as_deref().unwrap_or_default();
+        let item = field.strip_suffix(".content").unwrap_or(field);
+        if item != format!("input[{index}]") && item != format!("input.{index}") {
+            return false;
+        }
+        let Some(items) = body["input"].as_array() else {
+            return false;
+        };
+        let note = |item: &Value| {
+            let Some((label, payload)) = item["content"].as_str().and_then(|s| s.split_once('\n'))
+            else {
+                return false;
+            };
+            item["role"] == "assistant"
+                && matches!(
+                    label,
+                    "[Helix Working memory]" | "[Helix Working memory continued]"
+                )
+                && serde_json::from_str::<Value>(payload)
+                    .is_ok_and(|data| data["note"].as_str().is_some_and(|note| !note.is_empty()))
+        };
+        items.iter().rposition(note) == Some(index)
     }
 
     fn optional_refusal(&self, body: &Value) -> Option<OptionalFeature> {
@@ -743,6 +785,13 @@ impl std::error::Error for Failure {}
 /// admission refusal before work. Soundtracks are part of a video read.
 pub fn rejected_media(error: &anyhow::Error) -> Option<&'static str> {
     error.downcast_ref::<Failure>()?.rejected_media
+}
+
+/// A pre-work invalid input error naming the last working note in the exact request.
+pub fn rejected_working_note(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<Failure>()
+        .is_some_and(|e| e.rejected_working_note)
 }
 
 /// The request was refused because it does not fit into the model's window.
@@ -1203,6 +1252,7 @@ impl Provider {
             attempts.settle(&terminal.usage);
             if let Some(error) = &mut terminal.failure {
                 error.rejected_media = error.media_refusal(&body);
+                error.rejected_working_note = error.note_refusal(&body);
             }
             let mode_error = check_mode(&body, &terminal, prior);
             let rejected = terminal

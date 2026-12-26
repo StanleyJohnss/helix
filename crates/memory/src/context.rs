@@ -28,6 +28,30 @@ pub(super) struct State {
     pub note: String,
     pub hidden: BTreeSet<String>,
     pub evidence: Vec<Excerpt>,
+    // Pairs of (history block seq, cumulative UTF-8 byte count).
+    // Keep placement private, including in the model's history and checkout.
+    #[serde(skip)]
+    anchors: Vec<(i64, usize)>,
+}
+
+impl State {
+    pub(super) fn fragments(&self) -> Result<Vec<(i64, Value)>> {
+        let mut parts = Vec::with_capacity(self.anchors.len());
+        let mut start = 0;
+        for &(seq, end) in &self.anchors {
+            let label = if start == 0 {
+                "Working memory"
+            } else {
+                "Working memory continued"
+            };
+            parts.push((
+                seq,
+                evidence(label, &json!({"note": &self.note[start..end]}))?,
+            ));
+            start = end;
+        }
+        Ok(parts)
+    }
 }
 
 #[derive(Default)]
@@ -126,14 +150,14 @@ impl Memory<'_> {
         self.version(None)
     }
 
-    fn version(&self, revision: Option<i64>) -> Result<Revision> {
+    pub(super) fn version(&self, revision: Option<i64>) -> Result<Revision> {
         if revision == Some(0) {
             return Ok(Revision::default());
         }
         let row = self
             .db
             .query_row(
-                "SELECT revision,parent,state,coalesce(through_revision,0)
+                "SELECT revision,parent,state,coalesce(through_revision,0),note_anchors
                  FROM memory_revisions LEFT JOIN memory_scope_limits USING(project,thread)
                  WHERE project=?1 AND thread=?2 AND (?3 IS NULL OR revision=?3)
                  ORDER BY revision DESC LIMIT 1",
@@ -144,15 +168,19 @@ impl Memory<'_> {
                         row.get(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, i64>(3)?,
+                        row.get::<_, Option<String>>(4)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((number, parent, state, boundary)) = row else {
+        let Some((number, parent, state, boundary, anchors)) = row else {
             ensure!(revision.is_none(), "Unknown revision.");
             return Ok(Revision::default());
         };
         let mut state: State = serde_json::from_str(&state)?;
+        if let Some(raw) = anchors {
+            state.anchors = self.note_anchors(&raw, &state.note)?;
+        }
         let mut unavailable = vec![];
         if !state.evidence.is_empty() {
             // Keep historical pointers visible without auto-selecting a source
@@ -186,6 +214,35 @@ impl Memory<'_> {
         })
     }
 
+    // A rewind can move individual blocks to a different chat. When boundaries
+    // are missing, preserve the whole note at the end rather than guessing.
+    fn note_anchors(&self, raw: &str, note: &str) -> Result<Vec<(i64, usize)>> {
+        let Ok(anchors) = serde_json::from_str::<Vec<(i64, usize)>>(raw) else {
+            return Ok(vec![]);
+        };
+        let mut previous = (0, 0);
+        for &(seq, end) in &anchors {
+            if seq <= previous.0 || end <= previous.1 || !note.is_char_boundary(end) {
+                return Ok(vec![]);
+            }
+            previous = (seq, end);
+        }
+        if previous.1 != note.len() {
+            return Ok(vec![]);
+        }
+        let count: usize = self.db.query_row(
+            "SELECT count(*) FROM memory_blocks WHERE project=? AND thread=? AND kind<>'file'
+             AND seq IN (SELECT json_extract(value,'$[0]') FROM json_each(?))",
+            params![self.project, self.thread, raw],
+            |row| row.get(0),
+        )?;
+        Ok(if count == anchors.len() {
+            anchors
+        } else {
+            vec![]
+        })
+    }
+
     /// Changing a version always requires live, valid references. If a previously
     /// selected source was later deleted, replay marks that excerpt unavailable.
     fn material(&self, state: &State, editing: bool) -> Result<Vec<Value>> {
@@ -211,9 +268,38 @@ impl Memory<'_> {
     /// Return the Responses input, preserving protocol ordering and opaque items.
     /// Editing a block changes the next input. No policy silently drops old work.
     pub fn input(&self) -> Result<Vec<Value>> {
-        let rev = self.current()?;
-        let mut items = self.replay(&rev.state.hidden)?;
-        if !rev.state.note.is_empty()
+        self.input_with_anchors(true)
+    }
+
+    /// Compare anchored notes with the previous single trailing snapshot.
+    pub fn input_with_anchors(&self, anchored: bool) -> Result<Vec<Value>> {
+        self.project_input(self.current()?, anchored)
+    }
+
+    /// Apply a saved selection to the current history without writing a revision.
+    pub fn input_at_revision(&self, revision: i64) -> Result<Vec<Value>> {
+        self.project_input(self.version(Some(revision))?, true)
+    }
+
+    fn project_input(&self, rev: Revision, anchored: bool) -> Result<Vec<Value>> {
+        let mut items = vec![];
+        let anchored = anchored && !rev.state.anchors.is_empty();
+        let parts = if anchored {
+            rev.state.fragments()?
+        } else {
+            vec![]
+        };
+        let mut parts = parts.into_iter().peekable();
+        // Hidden exchanges leave gaps in seq. Insert after the original
+        // boundary even if that exchange is not part of this replay.
+        self.each_block(&rev.state.hidden, |seq, _, mut block| {
+            while let Some((_, message)) = parts.next_if(|(after, _)| *after < seq) {
+                items.push(message);
+            }
+            items.append(&mut block);
+        })?;
+        items.extend(parts.map(|(_, message)| message));
+        if (!anchored && !rev.state.note.is_empty())
             || !rev.state.evidence.is_empty()
             || !rev.unavailable.is_empty()
         {
@@ -223,12 +309,11 @@ impl Memory<'_> {
                     .iter()
                     .map(|item| json!({"id":item.id,"unavailable":true})),
             );
-            items.push(evidence(
-                "Working memory",
-                &json!({
-                    "revision":rev.number,"note":rev.state.note,"sources":sources
-                }),
-            )?);
+            let mut data = json!({"revision":rev.number,"sources":sources});
+            if !anchored {
+                data["note"] = Value::String(rev.state.note);
+            }
+            items.push(evidence("Working memory", &data)?);
         }
         Ok(items)
     }
@@ -366,14 +451,14 @@ impl Memory<'_> {
         }
         let mut hidden = base.state.hidden.clone();
         let mut blocks = Vec::new();
-        self.each_block(&hidden, |id, items| {
+        self.each_block(&hidden, |_, id, items| {
             if removable.contains_key(id) {
                 blocks.push((id.to_owned(), size(&items)));
             }
         })?;
         hidden.extend(removable.values().flatten().cloned());
         let mut reduced = BTreeMap::new();
-        self.each_block(&hidden, |id, items| {
+        self.each_block(&hidden, |_, id, items| {
             if removable.contains_key(id) {
                 reduced.insert(id.to_owned(), size(&items));
             }
@@ -423,7 +508,7 @@ impl Memory<'_> {
         operation: &str,
         parent: i64,
         restored_from: Option<i64>,
-        state: State,
+        mut state: State,
     ) -> Result<Value> {
         ensure!(state.note.len() <= NOTE_BYTES, "Notes must fit in 64 KiB.");
         // After a rewind, saved revisions may hide outputs that stayed in the
@@ -436,6 +521,27 @@ impl Memory<'_> {
             "Only exchanges, tool results, job output and upload bodies in this thread can be hidden."
         );
         self.material(&state, true)?;
+        if restored_from.is_none() && state.note != base.state.note {
+            // Rewrites replace the old fragments. A strict append preserves
+            // all earlier boundaries, folding edits at the same step together.
+            if !state.note.starts_with(&base.state.note) {
+                state.anchors.clear();
+            }
+            if !state.note.is_empty() {
+                let tail: Option<i64> = self.db.query_row(
+                    "SELECT max(seq) FROM memory_blocks WHERE project=? AND thread=? AND kind<>'file'",
+                    [self.project, self.thread], |row| row.get(0),
+                )?;
+                if let Some(seq) = tail {
+                    if state.anchors.last().is_some_and(|a| a.0 == seq)
+                        || state.anchors.len() >= 128
+                    {
+                        state.anchors.pop();
+                    }
+                    state.anchors.push((seq, state.note.len()));
+                }
+            }
+        }
         self.save_revision(base, operation, parent, restored_from, &state)
     }
 
@@ -451,8 +557,8 @@ impl Memory<'_> {
         self.db
             .execute(
                 "INSERT INTO memory_revisions
-             (project,thread,revision,run,operation,parent,restored_from,state)
-             VALUES (?,?,?,?,?,?,?,?)",
+             (project,thread,revision,run,operation,parent,restored_from,state,note_anchors)
+             VALUES (?,?,?,?,?,?,?,?,?)",
                 params![
                     self.project,
                     self.thread,
@@ -461,7 +567,10 @@ impl Memory<'_> {
                     operation,
                     parent,
                     restored_from,
-                    serde_json::to_string(state)?
+                    serde_json::to_string(state)?,
+                    (!state.anchors.is_empty())
+                        .then(|| serde_json::to_string(&state.anchors))
+                        .transpose()?
                 ],
             )
             .context("Could not save this revision. Refresh the memory index.")?;
@@ -692,6 +801,7 @@ impl Memory<'_> {
             note: read("memory.md", NOTE_BYTES)?,
             hidden,
             evidence: selection.evidence,
+            anchors: checkout.original.state.anchors.clone(),
         };
         if state == checkout.original.state {
             return Ok(json!({"changed":false}));

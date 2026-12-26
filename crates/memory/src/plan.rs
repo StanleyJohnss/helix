@@ -59,7 +59,35 @@ impl Batch {
 impl Memory<'_> {
     /// The service supplies measured counters separately from tool arguments.
     pub fn plan(&self, args: &Value, last: &Value, growth: Option<u64>) -> Result<Value> {
-        let rev = self.current()?;
+        self.plan_for(self.current()?, args, last, growth)
+    }
+
+    /// Replay the planner for the batch that actually disappeared. Both
+    /// selections see the same history, including the edit receipt itself.
+    pub fn selection_estimate(&self, prior: i64, input: Option<u64>) -> Result<Value> {
+        let before = self.version(Some(prior))?;
+        let after = self.current()?;
+        let hidden = &after.state.hidden;
+        if !before.state.hidden.is_subset(hidden) || before.state.hidden == *hidden {
+            return Ok(Value::Null);
+        }
+        let hide: Vec<_> = hidden.difference(&before.state.hidden).cloned().collect();
+        let plan = self.plan_for(
+            before,
+            &json!({"hide":hide}),
+            &json!({"input_tokens":input}),
+            None,
+        )?;
+        Ok(plan["preview"].clone())
+    }
+
+    fn plan_for(
+        &self,
+        rev: super::context::Revision,
+        args: &Value,
+        last: &Value,
+        growth: Option<u64>,
+    ) -> Result<Value> {
         let hidden = &rev.state.hidden;
         let mut chosen = ids(args, "hide")?;
         let explicit = !args["hide"].is_null();
@@ -81,7 +109,7 @@ impl Memory<'_> {
         );
         let mut q = self.db.prepare(
             "SELECT b.id,coalesce(v.original_bytes,length(cast(b.items AS blob))),v.slots,
-                    CASE WHEN b.kind='signal' THEN json_extract(v.compact,'$[0].content') END
+                    CASE WHEN b.kind='signal' THEN json_extract(v.compact,'$[0].content') END, b.seq
              FROM memory_blocks b LEFT JOIN memory_views v ON v.owner=b.id
              WHERE b.project=? AND b.thread=? AND b.kind<>'file' ORDER BY b.seq DESC",
         )?;
@@ -89,8 +117,18 @@ impl Memory<'_> {
         let mut page = Vec::new();
         let mut more = false;
         let mut batch = Batch::default();
-        let mut suffix = rev.state.note.len() as u64;
+        let parts = rev.state.fragments()?;
+        let mut suffix = if parts.is_empty() {
+            rev.state.note.len() as u64
+        } else {
+            0
+        };
+        let mut parts = parts.into_iter().rev().peekable();
         while let Some(row) = rows.next()? {
+            let seq: i64 = row.get(4)?;
+            while let Some((_, part)) = parts.next_if(|(after, _)| *after >= seq) {
+                suffix += serde_json::to_vec(&part)?.len() as u64;
+            }
             let owner = row.get_ref(0)?.as_str()?;
             let job = row.get_ref(3)?.as_str_or_null()?;
             if job.is_none() && hidden.contains(owner) {

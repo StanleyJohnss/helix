@@ -458,6 +458,11 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
                 if app.transaction(|db| fit::make_room(app, db, &r, &turn, &error))? {
                     continue;
                 }
+                if helix_provider::rejected_working_note(&error)
+                    && app.transaction(|db| fit::recover_note(app, db, &r, &turn))?
+                {
+                    continue;
+                }
                 let Some(kind) = helix_provider::interruption(&error) else {
                     return Err(error);
                 };
@@ -690,7 +695,12 @@ async fn execute_turn(
         let output = one(db, "SELECT output FROM turns WHERE id=?", [turn])?;
         let TurnResults { results, observed, wait_note } = turn_results(db, turn)?;
         let output = output.as_array().context("Invalid output")?;
-        r.history(db, &app.root).exchange(turn, output, &results)?;
+        let meter = if results.is_empty() {
+            None
+        } else {
+            context_samples::meter(db, r, turn, &app.root)?
+        };
+        r.history(db, &app.root).exchange_with_meter(turn, output, &results, meter.as_deref())?;
         db.execute("DELETE FROM turns WHERE id=?", [turn])?;
         // The versioned archive now owns the payload. Keep only call identity and outcome.
         db.execute("UPDATE calls SET result=NULL,args='{}' WHERE turn=?", [turn])?;

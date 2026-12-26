@@ -75,6 +75,7 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     find::init(&tx)?;
     folders::init(&tx)?;
     fit::init(&tx)?;
+    context_samples::init(&tx)?;
     uploads::init(&tx)?;
     scratch::init(&tx)?;
     titles::init(&tx)?;

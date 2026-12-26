@@ -66,7 +66,7 @@ def edits(pairs, gaps):
     for _, row in pairs:
         # Never echo arbitrary database strings in an aggregate report.
         op = row["operation"]
-        if op not in ("edit", "files", "user", "undo", "restore", "compact", "auto"):
+        if op not in ("edit", "files", "user", "undo", "restore", "compact", "auto", "multiple"):
             op = "other"
         operations[op] += 1
     views = [b for _, b in pairs if all(b[key] is not None for key in

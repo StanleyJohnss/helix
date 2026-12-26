@@ -3185,7 +3185,7 @@ async fn automatic_recall_quotes_only_missing_evidence_from_visible_commands() -
         Ok(source)
     })?;
     let cancel = CancellationToken::new();
-    let (mut body, recall) = app.transaction(|db| inference::prepare_request(db, &run, &app))?;
+    let (mut body, recall, _) = app.transaction(|db| inference::prepare_request(db, &run, &app))?;
     sources::auto_recall(&app, &run, recall.unwrap(), &mut body, &cancel).await?;
     let hint = body["input"].as_array_mut().unwrap().pop().unwrap();
     assert_eq!(hint["role"], "assistant");
@@ -3200,7 +3200,8 @@ async fn automatic_recall_quotes_only_missing_evidence_from_visible_commands() -
         m.command(json!({"op":"edit","hide":[page["outputs"][0]["id"]]}))?;
         Ok(pending)
     })?;
-    let (mut hidden, recall) = app.transaction(|db| inference::prepare_request(db, &run, &app))?;
+    let (mut hidden, recall, _) =
+        app.transaction(|db| inference::prepare_request(db, &run, &app))?;
     assert!(recall.is_none());
     sources::auto_recall(&app, &run, pending, &mut hidden, &cancel).await?;
     assert!(!hidden.to_string().contains("retryDelay=17"));
