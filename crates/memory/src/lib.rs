@@ -30,6 +30,13 @@ const FAMILY_BLOCK: &str = "(b.thread IN (SELECT key FROM json_each(?3))
 
 pub fn init(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("schema.sql"))?;
+    // Keep placement outside state so older readers still understand every revision.
+    if !db.column_exists(None, "memory_revisions", "note_anchors")? {
+        db.execute(
+            "ALTER TABLE memory_revisions ADD COLUMN note_anchors TEXT",
+            [],
+        )?;
+    }
     replay::backfill(db)
 }
 
@@ -160,6 +167,18 @@ impl<'a> Memory<'a> {
     /// Store all provider output in order, followed by all local call results.
     /// An incomplete pair is a service recovery obligation and cannot be hidden.
     pub fn exchange(&self, key: &str, output: &[Value], results: &[Value]) -> Result<String> {
+        self.exchange_with_meter(key, output, results, None)
+    }
+
+    /// A measured step ends with one stable, service-authored observation.
+    /// It is hidden and restored with the exchange, never with a single result.
+    pub fn exchange_with_meter(
+        &self,
+        key: &str,
+        output: &[Value],
+        results: &[Value],
+        meter: Option<&str>,
+    ) -> Result<String> {
         let mut open = std::collections::HashMap::new();
         for item in output {
             ensure!(
@@ -203,7 +222,12 @@ impl<'a> Memory<'a> {
             );
         }
         ensure!(open.is_empty(), "A tool call still needs a result.");
-        let items: Vec<_> = output.iter().chain(results).collect();
+        let observation = meter.map(|text| json!({"role":"assistant","content":text}));
+        let items: Vec<_> = output
+            .iter()
+            .chain(results)
+            .chain(observation.iter())
+            .collect();
         self.record(key, "exchange", &items)
     }
 
@@ -244,7 +268,7 @@ pub fn help() -> Value {
         "plan":"{op:'plan',before?:cursor,hide?:[output IDs],steps?:positive integer} lists this chat's removable outputs, newest first. Pass next as before. Preview a batch with hide and estimated remaining requests with steps. No edits. Use id for edit, source_id for recall. Rows with image_source_ids hide just the screenshots. Reopen one with op:'image' and its source ID. An early change can invalidate the cached suffix and reasoning. Batch related edits.",
         "recall":"{op:'recall',id,query?,offset?:0,limit?:2048} reads up to 32768 UTF-8 bytes around the first literal match at or after offset, or forward from offset. Continue with next as offset without query. A miss returns empty text.",
         "image":"{op:'image',id} opens an archived image or screenshot for visual inspection. Use the source_id returned by a tool or a subagent as id.",
-        "stats":"{op:'stats'} reports archive bytes, history_bytes_before_edits and active history_bytes, hidden payloads, revision, last model token counts and cache share, elapsed seconds, active jobs and agents.",
+        "stats":"{op:'stats'} reports archive bytes, history_bytes_before_edits and active history_bytes, hidden payloads, revision, last model token counts and cache share, last_edit replay prefix and estimates, elapsed seconds, active jobs and agents.",
         "read":"{op:'read',id,start?,end?} exact inclusive lines starting at 1. Defaults to 40 lines. A page stops at EOF or 500 lines. Pass next as start to continue.",
         "bytes":"{op:'bytes',id,offset?:0,limit?:16384} base64 byte range from an archived file.",
         "search":"{op:'search',query,regex?:boolean,before?:cursor} searches archived text including project chats and research. Literal by default. Set regex:true for ripgrep regular expressions. Pass next as before to continue.",

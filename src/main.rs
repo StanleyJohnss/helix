@@ -29,6 +29,7 @@ mod chats;
 mod commands;
 mod config;
 mod connections;
+mod context_samples;
 mod copies;
 mod documents;
 mod export;

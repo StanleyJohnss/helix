@@ -1,6 +1,6 @@
 # Evaluation tasks
 
-Thirteen small tasks with a deterministic checker each. Use them to see whether a change to Helix makes Astra's work better, worse or more expensive.
+Fourteen small tasks with a deterministic checker each. Use them to see whether a change to Helix makes Astra's work better, worse or more expensive.
 
 | Task | What it tests |
 | --- | --- |
@@ -8,6 +8,7 @@ Thirteen small tasks with a deterministic checker each. Use them to see whether 
 | `long-trail`, `long-desk` | Long work with an early rule. `long-desk` also gets a new rule halfway |
 | `wrong-comment`, `loud-suspect`, `stale-readme` | Misleading evidence |
 | `field-rename`, `currency-field`, `owner-edits` | Edits across files, with exceptions or beside the owner's unfinished work |
+| `memory-handoff` | A one-shot capture, an appended calibration correction and a verification label in the archived log |
 | `contract-terms` | A Word document |
 | `half-migration`, `stuck-build` | Recovery after a failed command |
 
@@ -57,6 +58,6 @@ Folder names and checkers are never shown to the model. Keep hints out of `files
 ## Limits
 
 - These tasks are small and synthetic. The [live browser checks](../../macos/Browser/README.md#live-astra-checks) use the installed app and its ChatGPT sign-in separately. This suite doesn't cover Mac control, mail, media or work over days.
-- The prompts and the live mode have not been run against Astra. Only the runner and the checkers are tested.
+- The [live context comparison](../../docs/context-benchmark.md#live-measurements-on-26-december-2026) covers `memory-handoff` and `long-trail` on Astra. The other tasks have only been checked with scripted answers here.
 - Earlier attempts stay beside the current one, so a model that looks outside its project folder can find them.
 - A live run needs the fixture bundle too, for the document reader, `rg` and the command worker.
