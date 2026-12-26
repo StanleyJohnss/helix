@@ -171,7 +171,10 @@ pub async fn spool(
     data: &mut Value,
     selection: Option<(String, &mut String)>,
 ) -> Result<helix_memory::PreparedFile> {
-    let slot = run.history(&app.db.lock(), &app.root).reserve_file()?;
+    let slot = run
+        .history(&app.db.lock(), &app.root)
+        .reserve_file()?
+        .on_discard(crate::store::discard_copy);
     let prompt = if let Some((command, _)) = &selection
         && data["ok"] == true
         && data["bytes"]
@@ -233,7 +236,10 @@ pub async fn screen(app: &App, run: &Run, id: &str, data: &mut Value) -> Result<
     if !data["image_base64"].is_string() {
         return Ok(());
     }
-    let slot = run.history(&app.db.lock(), &app.root).reserve_file()?;
+    let slot = run
+        .history(&app.db.lock(), &app.root)
+        .reserve_file()?
+        .on_discard(crate::store::discard_copy);
     let encoded = data["image_base64"].take();
     let (image, encoded) = tokio::task::spawn_blocking(move || -> Result<_> {
         let bytes = STANDARD.decode(s(&encoded))?;

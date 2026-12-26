@@ -740,7 +740,9 @@ async fn execute_turn(
         r.check(&db)?;
         let output = one(&db, "SELECT output FROM turns WHERE id=?", [turn])?;
         (
-            r.history(&db, &app.root).reserve_file()?,
+            r.history(&db, &app.root)
+                .reserve_file()?
+                .on_discard(crate::store::discard_copy),
             output,
             turn_results(&db, turn)?,
         )
@@ -811,7 +813,10 @@ async fn execute_turn(
 }
 
 async fn prepare_text(app: &App, r: &Run, text: String) -> Result<PreparedFile> {
-    let slot = r.history(&app.db.lock(), &app.root).reserve_file()?;
+    let slot = r
+        .history(&app.db.lock(), &app.root)
+        .reserve_file()?
+        .on_discard(crate::store::discard_copy);
     tokio::task::spawn_blocking(move || slot.bytes(text.as_bytes(), false)).await?
 }
 

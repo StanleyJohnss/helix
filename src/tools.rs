@@ -504,7 +504,10 @@ pub async fn execute_with_preview(
                 if path.metadata()?.len() == 0 {
                     return Ok(None);
                 }
-                let slot = r.history(&app.db.lock(), &app.root).reserve_file()?;
+                let slot = r
+                    .history(&app.db.lock(), &app.root)
+                    .reserve_file()?
+                    .on_discard(crate::store::discard_copy);
                 let stderr = path.clone();
                 let copy = tokio::task::spawn_blocking(move || slot.copy(&stderr)).await??;
                 app.transaction(|db| {

@@ -144,7 +144,10 @@ pub async fn prepare(app: &App, args: &Value) -> Result<Vec<Loaded>> {
         };
         // A longer list is refused below.
         let slots = (0..count.min(8))
-            .map(|_| FileSlot::unowned(&db, &app.root))
+            .map(|_| {
+                FileSlot::unowned(&db, &app.root)
+                    .map(|slot| slot.on_discard(crate::store::discard_copy))
+            })
             .collect::<Result<Vec<_>>>()?;
         (slots, workspace)
     };
@@ -561,7 +564,8 @@ pub async fn prepare_legacy(app: &App, run: &str, cancel: &CancellationToken) ->
         let Some((source, position, path, bytes, needs_excerpt)) = pending else {
             break;
         };
-        let slot = FileSlot::unowned(&app.db.lock(), &app.root)?;
+        let slot =
+            FileSlot::unowned(&app.db.lock(), &app.root)?.on_discard(crate::store::discard_copy);
         let (prepared, preview) = tokio::task::spawn_blocking(move || -> Result<_> {
             let path = Path::new(&path);
             let doc = document(path, &bytes).is_some();

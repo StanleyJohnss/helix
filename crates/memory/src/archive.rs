@@ -680,6 +680,7 @@ pub struct FileSlot {
     owner: Option<Owner>,
     root: PathBuf,
     staging: String,
+    discard: fn(TempPath, TempPath),
 }
 
 // The service holds a single-writer process lease. Register before creating
@@ -718,15 +719,33 @@ impl Writing {
 
 struct Staged {
     owner: Option<Owner>,
-    temp: TempPath,
+    paths: Option<(TempPath, TempPath)>,
+    discard: fn(TempPath, TempPath),
     identity: (u64, u64),
-    ticket: TempPath,
     active: Writing,
 }
 
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if let Some((file, ticket)) = self.paths.take() {
+            (self.discard)(file, ticket);
+        }
+    }
+}
+
 impl Staged {
+    fn publish(mut self, transactional: bool) -> Result<()> {
+        let (file, ticket) = self.paths.take().expect("unpublished copy");
+        // On Unix keep() disarms cleanup without touching the filesystem.
+        file.keep()?;
+        if transactional {
+            ticket.keep()?;
+        }
+        Ok(())
+    }
+
     fn reopen(&self) -> Result<File> {
-        let file = private_file(&self.temp)?;
+        let file = private_file(&self.paths.as_ref().expect("unpublished copy").0)?;
         let metadata = file.metadata()?;
         ensure!(
             (metadata.dev(), metadata.ino()) == self.identity,
@@ -767,7 +786,15 @@ impl FileSlot {
             owner,
             root: root.to_owned(),
             staging: staging_name(db)?,
+            discard: |_, _| {},
         })
+    }
+
+    /// A rejected or replayed request can drop a copy inside the writer.
+    /// Let the service schedule both unlinks on its blocking pool.
+    pub fn on_discard(mut self, discard: fn(TempPath, TempPath)) -> Self {
+        self.discard = discard;
+        self
     }
 
     /// Reserve a name for a file whose run does not exist yet. The run that
@@ -832,8 +859,8 @@ impl FileSlot {
             slot: Staged {
                 identity: (metadata.dev(), metadata.ino()),
                 owner: self.owner,
-                temp: temp.into_temp_path(),
-                ticket: ticket.into_temp_path(),
+                paths: Some((temp.into_temp_path(), ticket.into_temp_path())),
+                discard: self.discard,
                 active,
             },
             size,
@@ -874,17 +901,8 @@ impl PreparedFile {
             binary,
             digest,
         } = self;
-        let Staged {
-            active,
-            ticket,
-            temp,
-            ..
-        } = slot;
-        let id = active.0.clone();
-        // TempPath::keep only disarms cleanup on Unix. Both descriptors
-        // were closed by the blocking worker before this transaction.
-        temp.keep()?;
-        ticket.keep()?;
+        let id = slot.active.0.clone();
+        slot.publish(true)?;
         db.execute("INSERT INTO memory_held(id) VALUES(?)", [&id])?;
         Ok(Held {
             id,
@@ -953,24 +971,17 @@ impl PreparedFile {
             binary,
             digest,
         } = self;
-        let Staged {
-            active,
-            ticket,
-            temp,
-            ..
-        } = slot;
         let held = Held {
-            id: active.0.clone(),
+            id: slot.active.0.clone(),
             size,
             digest,
             binary,
         };
         if memory.db.is_autocommit() {
             memory.register_file(&held, key, &blob)?;
-            temp.keep()?;
+            slot.publish(false)?;
         } else {
-            temp.keep()?;
-            ticket.keep()?;
+            slot.publish(true)?;
             memory.register_file(&held, key, &blob)?;
         }
         Ok(held.id)
@@ -2035,7 +2046,7 @@ mod tests {
         fs::write(&spool, b"snapshot\n")?;
         let staged = memory.reserve_file()?.copy(&spool)?;
         // A process started at this moment holds the same open file until exec.
-        let inherited = File::open(&staged.slot.ticket)?;
+        let inherited = File::open(&staged.slot.paths.as_ref().unwrap().1)?;
         db.execute_batch("BEGIN")?;
         staged.finish(&memory, "attach", "demo.txt", false)?;
         db.execute_batch("ROLLBACK")?;

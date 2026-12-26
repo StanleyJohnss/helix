@@ -770,6 +770,13 @@ pub fn answer(db: &Connection, a: &Value) -> Result<()> {
     Ok(())
 }
 
+pub fn discard_copy(file: tempfile::TempPath, ticket: tempfile::TempPath) {
+    // If shutdown interrupts removal, the ticket also covers startup cleanup.
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn_blocking(move || drop((file, ticket)));
+    }
+}
+
 /// Serialize deletion with copying pending records. Both take archive_io
 /// before inspecting current ownership and release the DB before disk I/O.
 pub fn collect_archive(app: &App) -> Result<()> {
