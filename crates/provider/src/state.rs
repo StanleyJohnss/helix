@@ -449,6 +449,7 @@ pub(crate) struct State {
     path: PathBuf,
     pub host: String,
     registry: Mutex<Registry>,
+    writer: Mutex<()>,
 }
 
 impl State {
@@ -513,6 +514,7 @@ impl State {
             path,
             host: registry.host_id.clone(),
             registry: Mutex::new(registry),
+            writer: Mutex::new(()),
         })
     }
 
@@ -525,13 +527,24 @@ impl State {
     }
 
     fn transaction(&self, change: impl FnOnce(&mut Registry) -> Result<()>) -> Result<()> {
-        let mut registry = self.registry.lock().expect("ChatGPT state");
-        let mut next = registry.clone();
-        next.expire_usage_pauses(chrono::Utc::now().timestamp());
-        change(&mut next)?;
-        Self::persist(&self.path, &next)?;
-        *registry = next;
-        Ok(())
+        // Readers keep seeing the last durable registry through the rename.
+        // Only writers serialize. Hand the runtime worker back during fsync.
+        let commit = || {
+            let _writer = self.writer.lock().expect("ChatGPT writer");
+            let mut next = self.registry.lock().expect("ChatGPT state").clone();
+            next.expire_usage_pauses(chrono::Utc::now().timestamp());
+            change(&mut next)?;
+            Self::persist(&self.path, &next)?;
+            *self.registry.lock().expect("ChatGPT state") = next;
+            Ok(())
+        };
+        if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+            handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        }) {
+            tokio::task::block_in_place(commit)
+        } else {
+            commit()
+        }
     }
 
     pub fn get(&self, id: &str) -> Result<Account> {

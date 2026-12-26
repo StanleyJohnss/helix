@@ -39,7 +39,7 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
         if app.updates.draining() {
             app.updates.command(app, "poll").await?;
         }
-        return snapshot(app, a);
+        return snapshot::read(app, args).await;
     }
     if cmd == "snapshot.wait" {
         return wait_for_change(app, a).await;
@@ -120,6 +120,7 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
     };
     let mut cancel = vec![];
     let mut retired = vec![];
+    let mut cleanup = maintenance::Retired::default();
     let files = if matches!(cmd, "send" | "chat.start" | "steer" | "followup.queue") {
         uploads::prepare(app, a).await
     } else {
@@ -169,7 +170,11 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
             "thread.assign" => chats::assign(app, db, a)?,
             "thread.pin" => chats::pin(db, a)?,
             "thread.rename" => chats::rename(db, a)?,
-            "project.delete" | "thread.delete" => remove(app, db, a, cmd == "project.delete", &mut retired)?,
+            "project.delete" | "thread.delete" => {
+                let project=cmd=="project.delete";
+                cleanup.capture(db,required(a,if project {"project"} else {"thread"})?,project)?;
+                remove(app, db, a, project, &mut retired)?
+            },
             "send" => send(app, db, a, files, false)?,
             "context.compact" => compact_context(app, db, a)?,
             "memory.edit" | "memory.undo" => notes::command(app, db, cmd, a)?,
@@ -209,6 +214,10 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
                     let project = required(a, "project")?;
                     ensure!(project == calendar::TASK_FOLDER || find(db, "SELECT id FROM projects WHERE id=?", [project])?.is_some(), "Choose a current project or a task folder");
                     calendar::check_mode(app, db, op, a)?;
+                }
+                if op=="delete" && let Some(task)=a["id"].as_str()
+                    && find(db,"SELECT id FROM calendar_tasks WHERE id=?",[task])?.is_some() {
+                    cleanup.schedule(task);
                 }
                 let mut data = if op == "run_now" {
                     calendar::run_now(app, db, a)?
@@ -305,6 +314,7 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
             closed.await;
         }
     }
+    cleanup.clean(app).await;
     // Withdrawn and cancelled messages leave their copies to remove.
     if matches!(cmd, "followup.retract" | "cancel" | "steer") {
         let db = app.db.lock();
@@ -958,168 +968,4 @@ async fn wait_for_change(app: &App, a: &Value) -> Result<Value> {
         }
     }
     Ok(json!({}))
-}
-
-fn snapshot(app: &App, a: &Value) -> Result<Value> {
-    let db = app.db.lock();
-    let cursor = app.cursor.load(Ordering::Acquire);
-    if a["cursor"] == cursor {
-        return Ok(json!({"cursor":cursor,"unchanged":true}));
-    }
-    // The interface already has both lists as of `lists_after`, whichever chat
-    // it shows. Send the rows that changed and the IDs that are gone.
-    let lists_after = a["lists_after"]
-        .as_i64()
-        .filter(|after| (app.instance..=cursor).contains(after));
-    let mut projects = rows(
-        &db,
-        "SELECT json_object('id',id,'seq',rowid,'name',name,'path',path,'created',created,
-                'folders',json((SELECT json_group_array(path ORDER BY rowid) FROM project_folders WHERE project=projects.id)))
-         FROM projects WHERE ?1 IS NULL OR id IN (SELECT id FROM list_edits WHERE kind='project' AND cursor>?1)
-         ORDER BY created,rowid",
-        [lists_after],
-    )?;
-    for project in &mut projects {
-        copies::describe(app, project);
-    }
-    let threads = match lists_after {
-        Some(previous) => chats::changed(&db, previous)?,
-        None => chats::list(&db, None)?,
-    };
-    let mut thread = match a["thread"].as_str() {
-        Some(id) => find(&db, "SELECT id FROM threads WHERE id=?", [id])?,
-        None => None,
-    };
-    if thread.is_none() && a["draft"] != true {
-        thread = find(
-            &db,
-            "SELECT id FROM threads ORDER BY updated DESC,rowid DESC LIMIT 1",
-            [],
-        )?;
-    }
-    let thread = thread.as_deref();
-    let previous = a["cursor"].as_i64().unwrap_or_default();
-    // Rewinding removes rows, which a delta cannot express.
-    let mut after = a["after_event"].as_i64().filter(|n| {
-        *n > 0
-            && thread == a["thread"].as_str()
-            && (app.instance..cursor).contains(&previous)
-            && previous >= app.rewound.load(Ordering::Acquire)
-    });
-    let page = history::snapshot(&db, thread, &mut after, previous, a["windowed"] == true)?;
-    // Only the native window opts in. A page reset or a service restart
-    // always sends the complete run list along with the fresh history.
-    let runs_after = (after.is_some() && a["run_deltas"] == true).then_some(previous);
-    let selection = if runs_after.is_some() {
-        // Stages of live runs also depend on calls, jobs and open questions.
-        "rowid IN (
-            SELECT rowid FROM runs WHERE thread=?1 AND status IN ('ready','running','paused','waiting')
-            UNION ALL
-            SELECT r.rowid FROM run_edits d CROSS JOIN runs r ON r.id=d.run
-            WHERE d.cursor>?2 AND r.thread=?1
-        )"
-    } else {
-        "thread=?1"
-    };
-    let query = format!(
-        "SELECT json_object('id',id,'thread',thread,'parent',parent,'root_run',root_run,'status',status,'revision',revision,
-        'model',model,'context_window',context_window,
-        'started',started,'ended',ended,'mode',mode,'effort',effort,
-        'speed',(SELECT coalesce(json_extract(e.data,'$.speed'),if(json_extract(e.data,'$.fast'),'priority')) FROM events e
-            WHERE e.run=runs.root_run AND e.kind='user' ORDER BY e.id LIMIT 1),'account',account,'gmail',gmail,'cwd',cwd,
-        'wait_for',CASE WHEN status='waiting' THEN wait_for END,'wake_at',CASE WHEN status='waiting' THEN wake_at END,
-        'wait_id',CASE WHEN status='waiting' THEN (SELECT max(e.id) FROM events e WHERE e.run=runs.id
-            AND e.revision=runs.revision AND e.kind='status' AND json_extract(e.data,'$.phase')='waiting') END,
-        'wait_note',CASE WHEN status='waiting' THEN (
-            SELECT json_extract(e.data,'$.wait_note') FROM events e WHERE e.run=runs.id AND e.revision=runs.revision
-            AND e.kind='status' AND json_extract(e.data,'$.phase')='waiting' ORDER BY e.id DESC LIMIT 1
-        ) END,
-        'error',error,'deadline',deadline,'usage',json_object('input',input,'output',output,'cached',cached,'missing',missing))
-        FROM runs WHERE {selection} ORDER BY rowid"
-    );
-    let mut runs = if let Some(previous) = runs_after {
-        rows(&db, &query, params![thread, previous])?
-    } else {
-        rows(&db, &query, [thread])?
-    };
-    usage::measure(&db, &mut runs)?;
-    for run in &mut runs {
-        if let Some(stage) = activity::stage(&db, run)? {
-            run["stage"] = json!(stage);
-        }
-    }
-    // The most recent measured model can belong to an older, unchanged
-    // root. Do not derive the context ring from a partial run list.
-    let root = find(
-        &db,
-        "SELECT id FROM runs WHERE thread=? AND parent IS NULL ORDER BY rowid DESC LIMIT 1",
-        [thread],
-    )?;
-    let context = if let Some(root) = root {
-        let (id, model, window): (String, Option<String>, Option<u64>) = db.prepare_cached(
-            "SELECT id,model,context_window FROM runs WHERE id=coalesce((
-                 SELECT id FROM runs r WHERE thread=?1 AND parent IS NULL
-                 AND EXISTS(SELECT 1 FROM requests WHERE run=r.id AND kind='model' AND status='completed' AND attempts=1 AND input IS NOT NULL)
-                 ORDER BY rowid DESC LIMIT 1
-             ),?2)"
-        )?.query_row(params![thread, root], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        let last = inference::last_request(&db, &id, model.as_deref(), window, &app.root)?;
-        let revision: i64 = db.query_row(
-            "SELECT coalesce(max(revision),0) FROM memory_revisions
-             WHERE thread=?1 AND project=(SELECT coalesce(project,'chat:'||id) FROM threads WHERE id=?1)",
-            [thread], |row| row.get(0))?;
-        json!({"run":root,"revision":revision,"last_request":last})
-    } else {
-        Value::Null
-    };
-    let subagents = activity::subagents(&db, thread)?;
-    let followups = followups::list(&db, thread)?;
-    let pending_pastes = rows(
-        &db,
-        "SELECT DISTINCT json_quote(path) FROM pending_uploads WHERE path LIKE '%/draft-images/%/Pasted image.png'",
-        [],
-    )?;
-    let background_commands = activity::commands(&db, thread)?;
-    let questions = rows(
-        &db,
-        "SELECT json_object('id',q.id,'run',q.run,'thread',r.thread,'status',q.status,'items',json(items),
-        'answers',json(answers))
-        FROM questions q JOIN runs r ON r.id=q.run WHERE r.thread=? OR q.status='open' ORDER BY q.rowid",
-        [thread],
-    )?;
-    let schedules = helix_calendar::command(&db, "list", json!({}), now())?;
-    let approvals = approvals::pending(&db)?;
-    let bytes: i64 = db.query_row("SELECT bytes FROM archive_size", [], |r| r.get(0))?;
-    let bytes = bytes
-        + ["history.sqlite3", "history.sqlite3-wal"]
-            .iter()
-            .filter_map(|file| app.root.join(file).metadata().ok())
-            .map(|m| m.len() as i64)
-            .sum::<i64>();
-    let profiles = app.profiles.lock();
-    let mut reply = json!({"cursor":cursor,"update":app.updates.state(),"events_after":after,
-        "runs_after":runs_after,"lists_after":lists_after,"page_events":history::MAX_EVENTS,"has_earlier":after.is_none().then_some(page.earlier),
-        "thread":thread,"wake":*app.wake.lock(),"provider":profiles["provider"],
-        "gmail":profiles["gmail"],"bytes":bytes,"fixture":app.fixture});
-    // Move large arrays into the reply. json! on an existing Value tree
-    // serializes every string and map into a second allocation.
-    if let Some(previous) = lists_after {
-        reply["projects_removed"] = Value::Array(history::removed(&db, "project", previous)?);
-        reply["threads_removed"] = Value::Array(history::removed(&db, "thread", previous)?);
-    }
-    reply["projects"] = Value::Array(projects);
-    reply["rewind"] = thread.map_or(Value::Null, |id| rewind::latest(app, id));
-    reply["threads"] = Value::Array(threads);
-    reply["runs"] = Value::Array(runs);
-    reply["events"] = Value::Array(page.events);
-    reply["context_state"] = context;
-    reply["subagents"] = Value::Array(subagents);
-    reply["background_commands"] = Value::Array(background_commands);
-    reply["followups"] = Value::Array(followups);
-    reply["pending_pastes"] = Value::Array(pending_pastes);
-    reply["questions"] = Value::Array(questions);
-    reply["approvals"] = Value::Array(approvals);
-    reply["artifacts"] = Value::Array(page.artifacts);
-    reply["schedules"] = schedules;
-    Ok(reply)
 }

@@ -45,6 +45,7 @@ mod history;
 mod hooks;
 mod inference;
 mod ipc;
+mod maintenance;
 mod media;
 mod notes;
 mod policy;
@@ -57,6 +58,7 @@ mod rewind;
 mod rewind_tests;
 mod runtime;
 mod scratch;
+mod snapshot;
 mod sources;
 mod store;
 mod tips;
@@ -135,6 +137,7 @@ struct Service {
     unconfined: Mutex<HashMap<String, CancellationToken>>,
     tips: tips::Tips,
     documents: documents::Documents,
+    snapshots: Mutex<snapshot::Reader>,
     searches: find::Searches,
     schedule: Notify,
     triggers: triggers::Changes,
@@ -226,6 +229,7 @@ impl Service {
             unconfined: Mutex::default(),
             tips: tips::Tips::default(),
             documents: documents::Documents::default(),
+            snapshots: Default::default(),
             searches: find::Searches::default(),
             schedule: Notify::new(),
             triggers: triggers::Changes::default(),

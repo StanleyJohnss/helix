@@ -267,14 +267,12 @@ fn page(
         "SELECT json_object('id',e.id,'run',e.run,'at',e.at,'kind',e.kind,'text',e.text,'data',json(e.data)),
           CASE WHEN a.id IS NOT NULL THEN json_object(
               'artifact_id',a.id,'run',a.run,'revision',a.revision,'manifest',json(a.manifest),'state',json(a.state)) END
-        FROM live_events e
-        LEFT JOIN artifacts a ON e.kind='artifact' AND a.id=json_extract(e.data,'$.artifact_id') AND a.run=e.run
-        WHERE e.id=?1",
+        FROM json_each(?1) AS ids CROSS JOIN live_events e ON e.id=ids.value
+        LEFT JOIN artifacts a ON e.kind='artifact' AND a.id=json_extract(e.data,'$.artifact_id') AND a.run=e.run",
     )?;
     let mut bytes = 0;
-    for id in ids {
-        let mut rows = record.query([id])?;
-        let row = rows.next()?.context("Missing event")?;
+    let mut rows = record.query([serde_json::to_string(&ids)?])?;
+    while let Some(row) = rows.next()? {
         let event = row.get_ref(0)?.as_str()?;
         let artifact = row.get_ref(1)?.as_str_or_null()?;
         bytes += event.len() + artifact.map_or(0, str::len) + 2;

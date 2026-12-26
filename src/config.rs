@@ -3,7 +3,7 @@ use crate::*;
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Write};
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub context_window: u64,
@@ -41,7 +41,56 @@ pub fn init(root: &Path) -> Result<()> {
     Ok(())
 }
 
+// One installation per service. Never cache failed reads or parse errors.
+// Atomic replacement changes the inode even for equally sized edits.
+#[derive(PartialEq)]
+struct Stamp(u64, u64, u64, i64, i64, i64, i64);
+
+impl Stamp {
+    fn read(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(path).ok()?;
+        Some(Self(
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        ))
+    }
+}
+
+pub(crate) struct Cached<T>(Mutex<Option<(PathBuf, Stamp, T)>>);
+impl<T: Clone> Cached<T> {
+    pub const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+    pub fn read(&self, path: PathBuf, load: impl FnOnce() -> Result<T>) -> Result<T> {
+        let Some(stamp) = Stamp::read(&path) else {
+            return load();
+        };
+        if let Some((key, old, value)) = &*self.0.lock()
+            && key == &path
+            && old == &stamp
+        {
+            return Ok(value.clone());
+        }
+        let value = load()?;
+        if Stamp::read(&path).as_ref() == Some(&stamp) {
+            *self.0.lock() = Some((path, stamp, value.clone()));
+        }
+        Ok(value)
+    }
+}
+
 pub fn load(root: &Path) -> Result<Config> {
+    static CACHE: Cached<Config> = Cached::new();
+    CACHE.read(root.join(FILE), || read(root))
+}
+
+fn read(root: &Path) -> Result<Config> {
     let bytes = match fs::read(root.join(FILE)) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),

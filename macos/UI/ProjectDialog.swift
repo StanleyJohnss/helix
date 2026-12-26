@@ -159,8 +159,8 @@ import SwiftUI
         let title = item.string(isProject ? "name" : "title")
         let type = isProject ? "project" : "thread"
         let message = isProject
-            ? "Helix will permanently delete this project’s schedules, chats and saved records. Files in the project’s folders will stay on this Mac."
-            : "Helix will permanently delete this chat and its saved records. Workspace files will stay on this Mac."
+            ? "Helix will permanently delete the project, its schedules, chats, saved records and local copies, including unapplied changes. Files in linked folders will stay on this Mac."
+            : "Helix will permanently delete this chat, its saved records and files in its private folder. Shared project and task folders will stay on this Mac."
         return Group {
             Text("Delete “\(title)”?").font(.title3.weight(.semibold)).lineLimit(3)
             Text(message)

@@ -104,6 +104,9 @@ pub async fn monitor(app: App) {
                             .any(|key| key.split_once(':').is_some_and(|(run, _)| run == id))
                 })?;
                 workspace?;
+                if let Err(error) = crate::maintenance::daily(&service) {
+                    service.diagnostics.error("disk.maintenance", &error);
+                }
             }
             Ok(())
         })

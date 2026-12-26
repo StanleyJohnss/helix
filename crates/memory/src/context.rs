@@ -99,6 +99,7 @@ pub enum Fit {
 
 /// Dedicated, disposable work area. Neither the database nor archive is mounted.
 pub struct Checkout {
+    _lease: std::fs::File,
     temp: TempDir,
     project: String,
     thread: String,
@@ -641,7 +642,10 @@ impl Memory<'_> {
                 .open(temp.path().join(name))?
                 .write_all(bytes)?;
         }
+        let lease = std::fs::File::open(temp.path())?;
+        lease.try_lock()?;
         Ok(Checkout {
+            _lease: lease,
             temp,
             project: self.project.into(),
             thread: self.thread.into(),

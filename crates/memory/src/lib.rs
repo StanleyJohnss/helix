@@ -14,8 +14,8 @@ use std::{cell::OnceCell, path::Path};
 
 use anyhow::{Result, bail, ensure};
 pub use archive::{
-    CopyPlan, FileSlot, Held, PreparedFile, ReadPlan, ReadResult, VideoPlan, collect,
-    delete_project, delete_thread, reassign_thread, ripgrep,
+    CopyPlan, FileSlot, Held, PreparedExchange, PreparedFile, ReadPlan, ReadResult, VideoPlan,
+    collect, delete_project, delete_thread, reassign_thread, ripgrep,
 };
 pub use context::{Checkout, Fit, Oversize, request_budget};
 use rusqlite::Connection;
@@ -160,6 +160,16 @@ impl<'a> Memory<'a> {
     /// Store all provider output in order, followed by all local call results.
     /// An incomplete pair is a service recovery obligation and cannot be hidden.
     pub fn exchange(&self, key: &str, output: &[Value], results: &[Value]) -> Result<String> {
+        self.commit_exchange(key, output, results, None)
+    }
+
+    pub fn commit_exchange(
+        &self,
+        key: &str,
+        output: &[Value],
+        results: &[Value],
+        prepared: Option<PreparedExchange>,
+    ) -> Result<String> {
         let mut open = std::collections::HashMap::new();
         for item in output {
             ensure!(
@@ -204,7 +214,7 @@ impl<'a> Memory<'a> {
         }
         ensure!(open.is_empty(), "A tool call still needs a result.");
         let items: Vec<_> = output.iter().chain(results).collect();
-        self.record(key, "exchange", &items)
+        self.record_prepared(key, "exchange", &items, prepared.map(|file| file.0))
     }
 
     /// Model-facing interface. The authenticated service decides the scope.

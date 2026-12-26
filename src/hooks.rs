@@ -32,7 +32,7 @@ pub fn init(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Hooks {
     before_tool: Vec<Hook>,
@@ -52,6 +52,11 @@ pub struct Hook {
 }
 
 fn load(home: &Path) -> Result<Option<Hooks>> {
+    static CACHE: config::Cached<Option<Hooks>> = config::Cached::new();
+    CACHE.read(home.join("hooks.json"), || read_hooks(home))
+}
+
+fn read_hooks(home: &Path) -> Result<Option<Hooks>> {
     let bytes = match fs::read(home.join("hooks.json")) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),

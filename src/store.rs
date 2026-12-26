@@ -27,10 +27,17 @@ impl Startup {
 }
 
 pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
-    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-32000; PRAGMA secure_delete=ON; PRAGMA busy_timeout=4000;")?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(version <= 10, "This database needs a newer Helix version");
+    if version == 0 {
+        db.execute_batch("PRAGMA auto_vacuum=INCREMENTAL")?;
+    }
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-32000; PRAGMA secure_delete=ON; PRAGMA busy_timeout=4000;")?;
     let mut tx = db.transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS disk_maintenance(day INTEGER NOT NULL);
+        INSERT INTO disk_maintenance SELECT -1 WHERE NOT EXISTS (SELECT 1 FROM disk_maintenance)",
+    )?;
     if version == 0 {
         tx.execute_batch(include_str!("schema.sql"))?;
     }
@@ -85,7 +92,9 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
             "Invalid history reference"
         );
     }
+    tx.execute_batch(include_str!("reader.sql"))?;
     tx.execute_batch(include_str!("stream.sql"))?;
+    snapshot::track(&tx)?;
     find::init(&tx)?;
     folders::init(&tx)?;
     fit::init(&tx)?;

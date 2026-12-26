@@ -428,6 +428,16 @@ impl Write for Writer<'_> {
 
 impl Memory<'_> {
     pub(super) fn record(&self, key: &str, kind: &str, items: &[&Value]) -> Result<String> {
+        self.record_prepared(key, kind, items, None)
+    }
+
+    pub(super) fn record_prepared(
+        &self,
+        key: &str,
+        kind: &str,
+        items: &[&Value],
+        prepared: Option<PreparedFile>,
+    ) -> Result<String> {
         let encoded = serde_json::to_string(items)?;
         let size = encoded.len();
         let blob = Blob {
@@ -438,10 +448,22 @@ impl Memory<'_> {
             shared: !self.project.starts_with("chat:") && self.thread != self.run,
             items: Some(encoded),
         };
-        let id = self.save(key, blob, |file| {
-            file.write_all(&searchable(items.iter().copied()))?;
-            Ok(())
-        })?;
+        let id = if let Some(file) = prepared {
+            ensure!(
+                file.slot.owner.as_ref() == Some(&self.owner()),
+                "Exchange owner changed"
+            );
+            if let Some(id) = self.existing(key, &blob)? {
+                id
+            } else {
+                file.insert(self, key, blob)?
+            }
+        } else {
+            self.save(key, blob, |file| {
+                file.write_all(&searchable(items.iter().copied()))?;
+                Ok(())
+            })?
+        };
         if kind == "exchange" {
             super::replay::exchange_view(self.db, &id, items, size)?;
         } else {
@@ -606,6 +628,8 @@ pub struct FileSlot {
     temp: NamedTempFile,
 }
 
+pub struct PreparedExchange(pub(super) PreparedFile);
+
 pub struct PreparedFile {
     slot: FileSlot,
     size: u64,
@@ -614,6 +638,12 @@ pub struct PreparedFile {
 }
 
 impl FileSlot {
+    /// Serialize the same evidence as record(), without retaining a database lock.
+    pub fn prepare_exchange(self, output: &[Value], results: &[Value]) -> Result<PreparedExchange> {
+        let bytes = searchable(output.iter().chain(results));
+        Ok(PreparedExchange(self.bytes(&bytes, false)?))
+    }
+
     fn new(db: &Connection, root: &Path, owner: Option<Owner>) -> Result<Self> {
         let id = Uuid::new_v4().to_string();
         let mut files = Builder::new();

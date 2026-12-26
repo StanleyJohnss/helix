@@ -694,13 +694,32 @@ async fn execute_turn(
     if cancel.is_cancelled() {
         return Ok(false);
     }
+    // This run has a single driver. After its last tool has settled, only
+    // cancellation or a revision change can invalidate the completed pair.
+    let (slot, output, turn_data) = {
+        let db = app.db.lock();
+        r.check(&db)?;
+        let output = one(&db, "SELECT output FROM turns WHERE id=?", [turn])?;
+        (
+            r.history(&db, &app.root).reserve_file()?,
+            output,
+            turn_results(&db, turn)?,
+        )
+    };
+    let (prepared, output, turn_data) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let file = slot.prepare_exchange(
+            output.as_array().context("Invalid output")?,
+            &turn_data.results,
+        )?;
+        Ok((file, output, turn_data))
+    })
+    .await??;
     app.transaction(|db| {
         r.check(db)?;
-        let output = one(db, "SELECT output FROM turns WHERE id=?", [turn])?;
-        let TurnResults { results, observed, wait_note } = turn_results(db, turn)?;
+        let TurnResults { results, observed, wait_note }=turn_data;
         let output = output.as_array().context("Invalid output")?;
-        r.history(db, &app.root).exchange(turn, output, &results)?;
-        db.execute("DELETE FROM turns WHERE id=?", [turn])?;
+        ensure!(db.execute("DELETE FROM turns WHERE id=? AND run=?",params![turn,r.id])? == 1,"Turn changed");
+        r.history(db, &app.root).commit_exchange(turn,output,&results,Some(prepared))?;
         // The versioned archive now owns the payload. Keep only call identity and outcome.
         db.execute("UPDATE calls SET result=NULL,args='{}' WHERE turn=?", [turn])?;
         let waiting = find(db, "SELECT wait_for FROM runs WHERE id=? AND wait_for IS NOT NULL", [&r.id])?.is_some();

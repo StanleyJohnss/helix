@@ -1068,7 +1068,7 @@ async fn standalone_chat_keeps_its_folder_after_detach_and_project_deletion() ->
         )?
         .is_none()
     );
-    assert!(workspace.is_dir());
+    assert!(!workspace.exists());
     Ok(())
 }
 
@@ -1959,10 +1959,8 @@ async fn replacing_a_reviewed_copy_cannot_reuse_its_old_mcp_process() -> Result<
         current
     );
     commands::handle(&app, "project.delete", &args, &uuid()).await?;
-    assert_eq!(
-        std::fs::read_to_string(copy.join("closed.txt"))?.trim(),
-        current
-    );
+    assert!(!copy.exists());
+    assert!(original.is_dir());
     assert!(!original.join("calls.txt").exists());
     Ok(())
 }

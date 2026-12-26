@@ -58,6 +58,16 @@ A fork keeps the command’s protection mode. With Protected Mode off, absolute 
 
 Once per UTC day, at the first opportunity, the service checks data from runs that ended more than 30 days ago. It skips projects with open work, including paused and waiting runs. Cleanup preserves pinned snapshots, forks with a pinned snapshot or base, and the bases of remaining forks. Reported fork sizes include shared APFS blocks, so their sum can exceed actual disk usage.
 
+### Managed files and maintenance
+
+Deleting a project removes its internal workspace, bases and working copies, including unapplied changes. Linked original folders stay in place. Deleting a chat removes its private workspace. Schedule workspaces remain until the schedule and every chat using the folder are gone. The service checks ownership again after committing the deletion and detaches managed folders before removing their contents. Cleanup can leave files behind after a crash or an I/O error.
+
+Daily maintenance enables incremental vacuum, reclaims up to 2,048 free pages and requests a truncating WAL checkpoint. Older databases need a one-time SQLite rebuild with temporary disk space when no runs are ready or running. Missing documents retain versions, edits and comments. Their derived text and media caches expire after 30 days or when 64 more recently viewed missing files precede them. Old unowned command spools and unused temporary working-memory directories expire after 30 days.
+
+### Snapshot reads
+
+A blocking worker pins a read-only WAL snapshot while it copies the service’s temporary cursors and live text tails. The writer is then free while the worker builds the response. Only an update waiting for its first healthy window reads uncommitted history on the writer. A single cached selection reuses unchanged question, approval, follow-up, agent, command and schedule lists. Schedule views also expire when the clock advances because daily counts can change without a write.
+
 ## Downloads
 
 Run a regular Bash command such as `curl -fL -o report.csv 'https://example.org/report.csv?year=2026'`. For a long transfer, set `background: true`, then wait for `job:ID`. As with any command, **Activity** shows progress, output and exit status and lets you stop the command. The command determines the URL, query parameters, redirects, destination and handling of name collisions. There is no additional confirmation per file.
