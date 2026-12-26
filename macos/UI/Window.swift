@@ -383,13 +383,7 @@ struct HelixWindow: View {
             case .chat(let id):
                 // One view for every chat. Building the page and the composer again
                 // costs more than showing another chat in them.
-                if !HelixPerf.swiftUIList {
-                    HelixChat(session: session, threadID: id, draft: session.draft(id))
-                } else if session.current {
-                    HelixChat(session: session, threadID: id, draft: session.draft(id)).id(id)
-                } else {
-                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
+                HelixChat(session: session, threadID: id, draft: session.draft(id))
             case .scheduled:
                 ScheduledTasksView(
                     state: session.scheduleState, transport: session.transport, service: session.settings.service,

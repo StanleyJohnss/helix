@@ -14,10 +14,10 @@ import smoothness
 VIEW = {"cmd": "inspect"}
 
 
-def interface(home, *steps):
+def interface(home, *steps, **extra):
     script = home / "smoke.json"
     script.write_text(json.dumps([*steps, {"cmd": "quit"}]))
-    ui = launch(home, "Helix", HELIX_UI_SMOKE=str(script))
+    ui = launch(home, "Helix", HELIX_UI_SMOKE=str(script), **extra)
     try:
         status = ui.wait(timeout=150)
     finally:
@@ -99,6 +99,67 @@ def steps(home):
     assert held["following"] and closed["following"] and ended["following"] and abs(ended["gap"]) < 1, ended["gap"]
 
 
+def views(home):
+    """Views older than the loaded page stand above the turn's steps, and stay in order when one changes."""
+    thread = keyboard.chat(home, "Views")
+
+    def drawing(title):
+        return {"name": "artifact", "args": {"type": "html", "title": title, "description": "A sample.",
+                                             "data": {"html": f"<p>{title}</p>"}}}
+
+    notes = {"type": "message", "role": "assistant", "phase": "commentary", "repeat": 400,
+             "content": [{"type": "output_text", "text": "Sample.", "annotations": []}]}
+    command = smoothness.tool("workspace", op="bash", command="true")
+    call(home, "send", thread=thread, text=smoothness.scripted(
+        [drawing("First")], [drawing("Second")], [notes, command], [notes, command], ["Done."]))
+    wait_for(lambda: call(home, "snapshot", thread=thread)["runs"][-1]["status"] == "completed", "No reply", 90)
+    events = call(home, "snapshot", thread=thread)["events"]
+    assert sum(event["kind"] == "artifact" for event in events) == 2, "The views were not made"
+    order = ["artifact-" + event["data"]["artifact_id"] for event in events if event["kind"] == "artifact"]
+    distances = list(range(400, 12001, 400))
+    climb = [step for distance in distances for step in (away(distance), VIEW)]
+    report = run(home, show(thread), WIDE, {"cmd": "clickTurn"}, away(0), VIEW, *climb, away(10 ** 6), VIEW,
+                 {"cmd": "passage", "change": {"version": 1, "value": {"chosen": 1}}}, VIEW)
+    seen = [row for row in report if "list" in row]
+    assert seen[0]["earlier"] and seen[0]["kept"], "The views should be older than the page"
+    lists = [row["list"] for row in seen]
+    for view in lists:
+        rows = view["rows"]
+        places = [rows.index(key) for key in order]
+        # Only the earlier button, the message and the turn's line come before them.
+        assert places == [3, 4] and rows[1].startswith("prompt-") and rows[2].startswith("run-"), (places, rows[:6])
+        assert len(set(rows)) > 300, len(set(rows))
+    # Scrolling up from the end arrives where it was sent and never snaps back.
+    for distance, view in zip(distances, lists[1:]):
+        assert abs(view["gap"] - distance) < 1, (distance, view["gap"])
+    top = [part for part, *_ in lists[-2]["shown"]]
+    assert any(part.startswith(order[0]) for part in top), top
+    still(lists[-2], lists[-1])
+
+
+def paging(home):
+    """An earlier page comes in above the reader and moves nothing."""
+    thread = keyboard.chat(home, "Paging")
+    notes = {"type": "message", "role": "assistant", "phase": "commentary", "repeat": 400,
+             "content": [{"type": "output_text", "text": "Sample.", "annotations": []}]}
+    command = smoothness.tool("workspace", op="bash", command="true")
+    call(home, "send", thread=thread, text=smoothness.scripted([notes, command], [notes, command], [smoothness.reply(3)]))
+    wait_for(lambda: call(home, "snapshot", thread=thread)["runs"][-1]["status"] == "completed", "No reply", 90)
+    before, after = interface(home, show(thread), WIDE, {"cmd": "clickTurn"}, away(3000), VIEW, {"cmd": "earlier"}, VIEW)
+    assert len(after["rows"]) > len(before["rows"]) + 100, (len(before["rows"]), len(after["rows"]))
+    still(before, after)
+
+
+def voiceover(home):
+    """With VoiceOver every part has its view, in the order of the chat."""
+    thread = smoothness.chat(home, "Spoken", 6)
+    plain, = interface(home, show(thread), WIDE, VIEW)
+    spoken, = interface(home, show(thread), WIDE, VIEW, HELIX_UI_VOICEOVER="1")
+    assert plain["mounted"] < plain["parts"], "The chat is too short to tell"
+    assert spoken["mounted"] == spoken["parts"], (spoken["mounted"], spoken["parts"])
+    assert list(dict.fromkeys(spoken["rows"])) == list(dict.fromkeys(plain["rows"]))
+
+
 def composer(home):
     """One composer serves all chats. Text, files, focus and undo stay with their chat."""
     first, other = keyboard.chat(home, "First"), keyboard.chat(home, "Other")
@@ -128,7 +189,7 @@ def run(home, *commands):
     return report
 
 
-CHECKS = {item.__name__: item for item in (returning, growing, resizing, steps, composer)}
+CHECKS = {item.__name__: item for item in (returning, growing, resizing, steps, views, paging, voiceover, composer)}
 
 if __name__ == "__main__":
     failed = []

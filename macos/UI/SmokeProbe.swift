@@ -40,10 +40,7 @@ import SwiftUI
     private func transcript() -> NSScrollView? {
         if let scroll, scroll.window === window { return scroll }
         guard let content = window.contentView else { return nil }
-        // The transcript monitor is private to the chat and to agent details.
-        let views = Self.views(content)
-        scroll = views.lazy.compactMap { $0 as? TranscriptView }.first
-            ?? views.lazy.compactMap { $0 as? HelixScrollMonitor.Monitor }.first { $0.expectedHeight != nil }?.enclosingScrollView
+        scroll = Self.views(content).lazy.compactMap { $0 as? TranscriptView }.first
         return scroll
     }
 

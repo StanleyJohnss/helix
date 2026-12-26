@@ -138,6 +138,7 @@ private struct TranscriptHost: NSViewRepresentable {
                       let row = self.rows.last(where: { $0.id.hasPrefix("run-") }) else { return }
                 click.place = { [weak self] in self?.view.position(of: row.id) }
                 click.before = click.place()
+                click.open = self.draft?.expanded[row.owner] == true
                 self.toggle(row)
             }
         }
@@ -158,7 +159,7 @@ private struct TranscriptHost: NSViewRepresentable {
         self.session = session
         self.state = state
         type = environment.helixType
-        voiceOver = environment.accessibilityVoiceOverEnabled
+        voiceOver = environment.accessibilityVoiceOverEnabled || HelixPerf.voiceOver
         native = environment.helixNativeText
         var hasher = Hasher()
         hasher.combine(Look(type: type, style: HelixStyle.current.id, voiceOver: voiceOver, native: native))
@@ -250,11 +251,25 @@ private struct TranscriptHost: NSViewRepresentable {
 
     // MARK: Going to a row
 
+    private static func target(_ target: String, in rows: [HelixRow]) -> String? {
+        if rows.contains(where: { $0.id == target }) { return target }
+        if target.hasPrefix("message-"), let event = Int64(target.dropFirst(8)) {
+            // The first message of a task is a row of its own kind.
+            return (rows.first { $0.record.number("id") == event }
+                ?? rows.last { (1..<event).contains($0.record.number("id")) })?.id
+        }
+        // A plain answer has no disclosure. A scheduled-task link can still
+        // land on its prompt without requesting every earlier page.
+        guard target.hasPrefix("run-") else { return nil }
+        let owner = String(target.dropFirst(4))
+        return rows.first(where: { $0.owner == owner })?.id
+    }
+
     private func locate(_ row: String) {
         guard let session, let draft else { return }
         let saved = draft.visibleRow == row && draft.place?.row == row ? draft.place : nil
         draft.pinned = false
-        if let target = HelixChat.targetRow(row, in: rows) {
+        if let target = Self.target(row, in: rows) {
             seeking?.cancel()
             seeking = nil
             let place = target == row ? saved : nil
@@ -284,7 +299,7 @@ private struct TranscriptHost: NSViewRepresentable {
                   session.showsEarlier, await session.loadEarlier() {
                 guard !Task.isCancelled, session.threadID == self.thread, self.draft?.pinned == false else { return }
                 self.refresh()
-                if HelixChat.targetRow(row, in: self.rows) != nil { return self.locate(row) }
+                if Self.target(row, in: self.rows) != nil { return self.locate(row) }
             }
         }
     }
@@ -352,8 +367,8 @@ private struct TranscriptHost: NSViewRepresentable {
         switch row.kind {
         case .user:
             tag += "user \(HelixRewindAction.handler(session: session, row: row) != nil)"
-            estimate = HelixShelves.height(row.record.string("text")) + 60
-        case .said: tag += "said"; estimate = HelixShelves.height(row.record.string("text")) + 45
+            estimate = MarkdownBlock.height(row.record.string("text")) + 60
+        case .said: tag += "said"; estimate = MarkdownBlock.height(row.record.string("text")) + 45
         case .step: tag += "step"
         case .asked: tag += "asked"; estimate = 60
         case .note, .answer: tag += "answer"
@@ -413,7 +428,7 @@ private struct TranscriptHost: NSViewRepresentable {
                     made?.parts = cut(nil)
                 }
                 let entry = TranscriptEntry(id: row.id, row: row.id, gap: commentary ? 13 : 17, content: Self.next(),
-                                            estimate: HelixShelves.height(item.string("text")) + (commentary ? 0 : 28), folded: true)
+                                            estimate: MarkdownBlock.height(item.string("text")) + (commentary ? 0 : 28), folded: true)
                 made.parts = [TranscriptPart(entry: entry, inset: row.inset, at: at, content: .folded { [weak made] in
                     made?.read?()
                     return made?.parts ?? []
@@ -488,3 +503,12 @@ struct HelixPageButton: View {
         .frame(maxWidth: .infinity)
     }
 }
+
+#if HELIX_UI_TESTING
+extension Notification.Name { static let helixClickTurn = Notification.Name("helixClickTurn") }
+@MainActor final class HelixTurnClick {
+    var before: CGFloat?
+    var open = false
+    var place: () -> CGFloat? = { nil }
+}
+#endif

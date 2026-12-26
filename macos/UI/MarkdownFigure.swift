@@ -6,7 +6,6 @@ struct MarkdownFigure: View {
     let diagram: MarkdownDiagram
     let source: String
     let commentary: Bool
-    @Environment(\.helixShelfPart) private var part
     @State private var code = false
 
     /// Parsed once per source. A reply is laid out again on every resize.
@@ -45,7 +44,6 @@ struct MarkdownFigure: View {
 
     private var toggle: some View {
         HelixIconButton(code ? "chart.xyaxis.line" : "chevron.left.forwardslash.chevron.right", code ? "Show drawing" : "Show source", size: 24) {
-            part?.kept = true
             code.toggle()
         }
             .foregroundStyle(Color.helixOutput)

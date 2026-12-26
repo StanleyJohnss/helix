@@ -84,12 +84,8 @@ enum HelixDialog: Identifiable {
     @Published var questionID: String?
     @Published var questionFocus: UUID?
     var expanded: [String: Bool] = [:]
-    let shelves = HelixShelves()
-    var visibleRow: String? {
-        didSet { if visibleRow != oldValue { visibleSpot = nil } }
-    }
-    /// The place inside that row.
-    var visibleSpot: HelixRowSpot?
+    var visibleRow: String?
+    /// The place inside that row, if the reader has been there.
     var place: TranscriptPlace?
     var pinned = true
 
@@ -104,19 +100,11 @@ extension Transport: HelixDocumentService {}
 
 /// A streamed reply changes only the events of the open chat. Such a snapshot
 /// reaches the views that observe this and leaves the rest of the window alone.
-/// A view that reads events has to observe it, or be inside `HelixStreamed`.
+/// A view that reads events has to observe it.
 @MainActor final class HelixStream: ObservableObject {
     static let shared = HelixStream()
     /// After such a snapshot was taken in. The chat's list draws it without SwiftUI.
     let changed = PassthroughSubject<Void, Never>()
-}
-
-/// Builds its content again on every streamed update.
-struct HelixStreamed<Content: View>: View {
-    @ObservedObject private var stream = HelixStream.shared
-    @ViewBuilder let content: () -> Content
-
-    var body: some View { content() }
 }
 
 /// The service remains authoritative for all run state. Only navigation,

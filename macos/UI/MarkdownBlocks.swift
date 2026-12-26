@@ -98,13 +98,22 @@ struct MarkdownBlock: Equatable {
     /// Roughly, before anything is laid out.
     var height: CGFloat {
         switch kind {
-        case .paragraph: HelixShelves.height(text) + 10
+        case .paragraph: Self.height(text) + 10
         case .heading: 52
         case .code: CGFloat(text.utf8.count { $0 == 10 }) * 19 + 80
         case .table(let table): CGFloat(table.rows.count) * 38 + 16
         case .formula: 60
         case .divider: 24
         }
+    }
+
+    /// About how tall a text is.
+    static func height(_ text: String) -> CGFloat {
+        var lines = 0, length = 0
+        for byte in text.utf8 {
+            if byte == 10 { lines += 1 + length / 96; length = 0 } else { length += 1 }
+        }
+        return CGFloat(lines + 1 + length / 96) * 21
     }
 
     func sum(into hasher: inout Hasher) {

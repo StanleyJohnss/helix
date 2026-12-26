@@ -34,7 +34,6 @@ private struct MarkdownAnswer: View, Equatable {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Environment(\.helixWindowVisible) private var visible
-    @Environment(\.helixShelf) private var shelf
     @State private var hover = MarkdownHover()
     let text: String
     let sources: [MarkdownSource]
@@ -56,22 +55,9 @@ private struct MarkdownAnswer: View, Equatable {
             stream.blocks(text, sources: sources, streaming: true)
         }
         let groups = groups(blocks, parsed: parsed)
-        let after = shelf == nil ? [] : groups.reversed().reduce(into: [CGFloat(0)]) { $0.append($0.last! + $1.height) }
         VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
-                if let shelf {
-                    let part = shelf.shelves.part(.init(row: shelf.row, part: group.id), content: group.content,
-                                                  estimate: group.height, after: after[groups.count - 1 - index])
-                    HelixShelfPart(shelves: shelf.shelves, part: part) {
-                        if let native = group.native {
-                            MarkdownSegmentText(segment: native)
-                        } else {
-                            VStack(alignment: .leading, spacing: 0) {
-                                ForEach(group.sections.indices, id: \.self) { group.sections[$0].equatable() }
-                            }
-                        }
-                    }
-                } else if let native = group.native {
+            ForEach(groups) { group in
+                if let native = group.native {
                     MarkdownSegmentText(segment: native)
                 } else if group.hosted {
                     MarkdownTextGroup(sections: group.sections)
@@ -97,16 +83,6 @@ private struct MarkdownAnswer: View, Equatable {
         let hosted: Bool
         var sections: [MarkdownSection]
         var native: MarkdownSegment?
-
-        var height: CGFloat { native?.height ?? sections.reduce(0) { $0 + $1.block.height } }
-        /// The same text in the same type takes the same room.
-        var content: Int {
-            if let native { return native.content }
-            var hasher = Hasher()
-            for section in sections { section.block.sum(into: &hasher) }
-            hasher.combine(sections.first?.type)
-            return hasher.finalize()
-        }
     }
 
     // A long list can create hundreds of native text-selection responders.
@@ -141,10 +117,7 @@ private struct MarkdownAnswer: View, Equatable {
             case .code, .table, .formula: hosted = false
             default: hosted = index >= 24
             }
-            if shelf != nil {
-                if let last = groups.indices.last, groups[last].sections.count < 6 { groups[last].sections.append(section) }
-                else { groups.append(SectionGroup(id: index, hosted: false, sections: [section])) }
-            } else if hosted, let last = groups.indices.last, groups[last].hosted, groups[last].sections.count < 48 {
+            if hosted, let last = groups.indices.last, groups[last].hosted, groups[last].sections.count < 48 {
                 groups[last].sections.append(section)
             } else {
                 groups.append(SectionGroup(id: index, hosted: hosted, sections: [section]))
@@ -453,7 +426,6 @@ private struct MarkdownActions: View {
 struct HelixCodeBlock: View {
     @Environment(\.helixType) private var type
     @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.helixShelfPart) private var part
     @Environment(\.helixNativeText) private var nativeText
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @State private var wrap = false
@@ -521,7 +493,6 @@ struct HelixCodeBlock: View {
                 if overflow {
                     HelixIconButton(wrap ? "arrow.left.and.right" : "return",
                                     wrap ? "Scroll long lines" : "Wrap long lines", size: 24) {
-                        part?.kept = true
                         wrap.toggle()
                     }
                 }
