@@ -220,18 +220,21 @@ private struct Failure: LocalizedError {
         model.renderer!.camera.distance *= 0.5
         model.renderer!.camera.target.x += 3
         let camera = model.renderer!.camera
-        weak var view = stage.view
-        weak var kept = stage.model
+        struct ViewerLifetime {
+            weak var view: HelixSolidView?
+            weak var model: HelixSolidModel?
+        }
+        let tracked = ViewerLifetime(view: stage.view, model: stage.model)
         stage.window.contentView = nil
-        try await wait("the drawing outlives its place") { view == nil }
+        try await wait("the drawing outlives its place") { tracked.view == nil }
         stage.window.contentView = NSHostingView(rootView: HelixDocumentView(tab: tab, workspace: stage.workspace, openLink: { _ in }))
-        try await wait("no viewer again") { kept?.view != nil }
-        kept?.view?.draw()
-        try require(kept?.renderer?.camera == camera, "the camera was lost")
+        try await wait("no viewer again") { tracked.model?.view != nil }
+        tracked.model?.view?.draw()
+        try require(tracked.model?.renderer?.camera == camera, "the camera was lost")
         stage.window.contentView = nil
-        try await wait("the second drawing outlives its place") { kept?.view == nil }
+        try await wait("the second drawing outlives its place") { tracked.model?.view == nil }
         stage.close()
-        try require(kept?.renderer == nil || kept == nil, "the model outlives its tab")
+        try require(tracked.model?.renderer == nil, "the model outlives its tab")
     }
 
     static func moves(_ service: HelixDocumentService, _ folder: URL) async throws {
