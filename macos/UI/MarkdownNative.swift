@@ -583,19 +583,6 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
         super.keyDown(with: event)
     }
 
-    /// AppKit's own layer draws again in every pass that moves or scrolls the list.
-    override func makeBackingLayer() -> CALayer { CALayer() }
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        sharpen()
-    }
-
-    override func viewDidChangeBackingProperties() {
-        super.viewDidChangeBackingProperties()
-        sharpen()
-    }
-
     override func menu(for event: NSEvent) -> NSMenu? {
         guard let extras else { return super.menu(for: event) }
         let menu = NSMenu()
