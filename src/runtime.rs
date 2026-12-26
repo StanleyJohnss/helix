@@ -947,19 +947,36 @@ fn card_details(value: &Value, input: bool) -> Value {
                         .collect(),
                 ))
             }
+            Value::String(text) => {
+                // Charge bytes as they appear inside a JSON string. Make room
+                // for the closing quote and mark any omission inside the value.
+                let mut bytes = 3; // quotes and a separator
+                let mut end = 0;
+                for c in text.chars() {
+                    let escaped = match c {
+                        '"' | '\\' | '\n' | '\r' | '\t' | '\u{08}' | '\u{0c}' => 2,
+                        '\0'..='\u{1f}' => 6,
+                        _ => c.len_utf8(),
+                    };
+                    if end + c.len_utf8() > limit || bytes + escaped + '…'.len_utf8() >= *left {
+                        charge(left, bytes + '…'.len_utf8())?;
+                        return Some(Value::String(format!("{}…", &text[..end])));
+                    }
+                    bytes += escaped;
+                    end += c.len_utf8();
+                }
+                charge(left, bytes)?;
+                Some(value.clone())
+            }
             _ => {
-                let item = match value {
-                    Value::String(text) => Value::String(clip(text, limit)),
-                    _ => value.clone(),
-                };
-                charge(left, item.to_string().len() + 1)?;
-                Some(item)
+                charge(left, value.to_string().len() + 1)?;
+                Some(value.clone())
             }
         }
     }
 
-    // Leave room for the omission marker. Results are clipped as text below.
-    let mut left = if input { 8192 - 16 } else { 32768 };
+    // Reserve space for the omission marker in the outer object.
+    let mut left = if input { 8192 } else { 16384 } - 16;
     let mut detail =
         copy(value, &mut left, if input { 2048 } else { 16384 }, input).unwrap_or_default();
     if left == 0 && detail.is_object() {
@@ -1036,14 +1053,17 @@ pub(crate) fn tool_finished(
         "success"
     };
     let preview = if (topic.is_some() || name == "extensions") && !failed {
-        Some(clip(
-            &serde_json::to_string_pretty(&card_details(data, false))?,
-            16384,
-        ))
+        let detail = card_details(data, false);
+        let pretty = serde_json::to_string_pretty(&detail)?;
+        Some(if pretty.len() <= 16384 {
+            pretty
+        } else {
+            detail.to_string()
+        })
     } else if let Some(text) = data["preview"].as_str().or(data["error"].as_str()) {
         Some(clip(text, 16384))
     } else if outcome == "success" {
-        Some(clip(&card_details(data, false).to_string(), 16384))
+        Some(card_details(data, false).to_string())
     } else {
         None
     };
@@ -1143,7 +1163,7 @@ mod tests {
     async fn tool_card_bounds_details_and_skips_encoded_media() -> Result<()> {
         let args = json!({"attachments":[{"data_base64":"AQ==","filename":"a.txt"}],
             "body":"🦀".repeat(5000), "items":vec!["a".repeat(1000); 30], "op":"send"});
-        let result = json!({"image_base64":"Ag==","source_id":"image","text":"a".repeat(20000),
+        let result = json!({"image_base64":"Ag==","source_id":"image","text":"Ж\\\"\n".repeat(5000),
             "frames":[{"video_url":"data:video/mp4;base64,AQ==","timestamp_seconds":0}]});
         let (start, finish) = tool_card("gmail", args, result).await?;
         let args = &start["args"];
@@ -1154,7 +1174,9 @@ mod tests {
         let output = s(&finish["output"]);
         assert!(!output.contains("image_base64") && output.contains("source_id"));
         assert!(!output.contains("video_url") && output.contains("timestamp_seconds"));
-        assert!(output.ends_with('…') && output.len() <= 16384 + '…'.len_utf8());
+        assert!(output.len() <= 16384);
+        let preview: Value = serde_json::from_str(output)?;
+        assert!(s(&preview["text"]).ends_with('…'));
         Ok(())
     }
 
