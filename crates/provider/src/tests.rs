@@ -1385,6 +1385,9 @@ async fn a_real_continuation_preserves_the_native_deadline_and_usage() -> Result
     server.complete(json!([{"type":"message","phase":"final_answer","content":[{"type":"output_text","text":"OK"}]}]),
         json!({"input_tokens":200,"output_tokens":5,"input_tokens_details":{"cached_tokens":150}}));
     let mut request = persistent_request();
+    request["tools"].as_array_mut().unwrap().push(json!({
+        "type":"video_read","execution":"client"
+    }));
     let response = run(&provider, &account, request.clone()).await?;
     let input = request["input"].as_array_mut().unwrap();
     input.extend(response["output"].as_array().unwrap().iter().cloned());
@@ -1410,6 +1413,7 @@ async fn a_real_continuation_preserves_the_native_deadline_and_usage() -> Result
     assert_eq!(body["tools"], calls[1].json()["tools"]);
     assert_eq!(body["tools"][0]["type"], "namespace");
     assert_eq!(body["tools"][1]["type"], "clock");
+    assert_eq!(body["tools"][2]["type"], "video_read");
     assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
     assert!(body["store"] == false && body["stream"] == true && body.get("background").is_none());
     assert_eq!(

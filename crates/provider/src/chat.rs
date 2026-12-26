@@ -220,8 +220,8 @@ fn prepare(mut body: Value, model: &Model) -> Result<Value> {
         hosted.sort_by_key(|tool| match tool["type"].as_str() {
             Some("namespace") if tool["name"] == "helix" => 0,
             Some("web_search") => 1,
-            Some("video_read") => 3,
-            Some("clock") => 4,
+            Some("clock") => 3,
+            Some("video_read") => 4,
             _ => 2,
         });
         body["tools"] = Value::Array(hosted);
