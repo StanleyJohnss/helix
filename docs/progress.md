@@ -34,6 +34,8 @@ A signed local update preserved the ChatGPT sign-in, development signer and upda
 
 On the same unlocked Mac, the model edited a disposable AppKit form and reported its preview code. A variant hid the app after a click. The service recorded the click once and returned an observation error without reading the app that took focus. The personal Chrome profile was not attached. The extension had separate isolated tests. See the [measurements](load.md#browser-and-mac-controls-26-december-2026) and [live checks](../macos/Browser/README.md#live-astra-checks).
 
+[Follow-up runs](load.md#follow-up-runs-on-the-installed-app) used the installed app with the same model and plan. Astra read an image returned from Code Mode, held two keys together, filled three native fields and completed a two-tab order after availability changed. The receiving fixtures checked each submission and receipt. A separate playback fixture confirmed that pausing task media stopped both the page and its embedded player.
+
 ### Tool guidance, 22 December 2026
 
 Six independent Astra requests used low effort, synthetic user messages and the Helix plan adapter. The two comparisons used identical prompts on `189c98f` and the revised [instructions](../src/inference.rs) and [tool definitions](../src/tools.rs). The client inspected local calls without dispatching them. Counts cover each entire request, including the user message. Cached tokens are included in input.
