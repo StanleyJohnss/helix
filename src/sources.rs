@@ -90,6 +90,26 @@ pub async fn tool(app: &App, r: &Run, args: &Value, cancel: &CancellationToken) 
     result.finish(&r.context(&db, &app.root)?)
 }
 
+/// Resolve the sent file, never the live path on the timeline.
+pub async fn attachment_image(app: &App, args: &Value) -> Result<Value> {
+    let run = required(args, "run")?;
+    let event = args["event"].as_i64().context("Missing message.")?;
+    let index = args["index"].as_u64().context("Missing file index.")? as usize;
+    let plan = {
+        let db = app.db.lock();
+        let r = Run::get(&db, run)?;
+        let id = export::attachment(&db, &r, event, index)?;
+        r.history(&db, &app.root)
+            .prepare_read(&json!({"op":"image","id":id}))?
+    };
+    let result = read(plan, &app.shutdown).await?;
+    let db = app.db.lock();
+    let mut image = result.finish(&Run::get(&db, run)?.history(&db, &app.root))?;
+    let mut response = json!({});
+    response["data"] = image["image_base64"].take();
+    Ok(response)
+}
+
 /// Read-only UI projection, never a general memory tool dispatch.
 pub fn memory_history(app: &App, args: &Value) -> Result<Value> {
     let db = app.db.lock();

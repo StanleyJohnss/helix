@@ -428,6 +428,7 @@ pub fn record(
     } else if !files.is_empty() {
         parts.push(json!({"type":"input_text","text":"Attachments"}));
     }
+    let mut screen = 0;
     // Keep upload labels next to their bodies. Replay uses the source ID to
     // compact and restore an individual body without losing user instructions.
     for (index, item) in files.iter_mut().enumerate() {
@@ -478,9 +479,12 @@ pub fn record(
             parts.push(json!({"type":"input_text","text":text}));
         } else if let Some(mime) = media {
             let kind = media::label(mime);
-            parts.push(
-                json!({"type":"input_text","text":format!("{kind} {name}, source {source}")}),
-            );
+            let mut label = format!("{kind} {name}, source {source}");
+            if kind == "Image" {
+                screen += 1;
+                label = format!("[Screen {screen}] {label}");
+            }
+            parts.push(json!({"type":"input_text","text":label}));
             parts.push(media::part(mime, bytes, &source)?);
         } else {
             let content = preview(std::str::from_utf8(bytes)?, &source);

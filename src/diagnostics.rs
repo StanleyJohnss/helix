@@ -259,6 +259,7 @@ fn command(cmd: &str) -> &'static str {
         "chat.start",
         "chat.search",
         "chat.export",
+        "attachment.image",
         "history.before",
         "history.after",
         "history.around",

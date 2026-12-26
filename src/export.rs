@@ -224,12 +224,27 @@ fn read(
     ))
 }
 
+/// Look up a single timeline attachment by its position among all files.
+pub fn attachment(db: &Connection, run: &Run, event: i64, index: usize) -> Result<String> {
+    let data = one(
+        db,
+        "SELECT data FROM events WHERE run=? AND id=? AND kind='user'",
+        params![run.id, event],
+    )?;
+    let name = data["files"][index]
+        .as_str()
+        .context("Unknown attachment.")?;
+    find_copy(db, &archived(db, run)?, &data, index, name)?
+        .context("No archived copy of this attachment.")
+}
+
 /// Files as they were sent, oldest first. Folders have no copy.
 fn archived(db: &Connection, run: &Run) -> Result<Vec<Upload>> {
     Ok(db
         .prepare_cached(
             "SELECT id,event_key,label FROM memory_blocks
-             WHERE project=? AND thread=? AND run=? AND kind='file' AND event_key LIKE 'upload:%'
+             WHERE project=? AND thread=? AND run=? AND kind='file'
+               AND (event_key LIKE 'upload:%' OR event_key GLOB 'file:[0-9]*')
              ORDER BY seq",
         )?
         .query_map([&run.project, &run.thread, &run.id], |row| {
@@ -266,10 +281,13 @@ fn find_copy(
     } else {
         None
     };
-    let key = owner.map(|owner| format!("upload:{owner}:{index}"));
+    let Some(owner) = owner else { return Ok(None) };
+    let key = format!("upload:{owner}:{index}");
+    // Runs created before follow-ups used file:N for the initial message.
+    let legacy = format!("file:{index}");
     Ok(uploads
         .iter()
-        .find(|upload| Some(&upload.key) == key.as_ref())
+        .find(|upload| upload.key == key || (owner == "initial" && upload.key == legacy))
         .map(|upload| upload.id.clone()))
 }
 
