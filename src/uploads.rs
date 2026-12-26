@@ -784,6 +784,8 @@ async fn attachments_are_read_and_parsed_before_the_database_is_locked() -> Resu
     std::fs::write(&path, &body)?;
     let before = evidence()?;
     drop(prepare(&app, &args).await?);
+    // A rejected command waits for its sweep, not the scheduling of Drop.
+    store::sweep_archive(&app).await?;
     assert_eq!(evidence()?, before);
     let loaded = prepare(&app, &args).await;
     app.transaction(|db| {
