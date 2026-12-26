@@ -529,3 +529,28 @@ fn counting_and_summarising_work_without_network_drivers() -> Result<()> {
         Ok(())
     })
 }
+
+#[tokio::test]
+async fn past_review_runs_are_kept_in_a_stable_order() -> Result<()> {
+    let (_dir, app) = service().await?;
+    let thread = review_chat(&app, "completed").await?;
+    app.db.lock().execute(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1100)
+         INSERT INTO runs(id,thread,parent,root_run,cwd,account,mode,grants,status,started,budget,instructions)
+         SELECT printf('extra%04d',i),thread,id,root_run,cwd,account,mode,grants,status,started,budget,instructions
+         FROM n,runs WHERE thread=?1 AND parent IS NULL",
+        [&thread],
+    )?;
+    get(&app).await?;
+    let first = std::fs::read(app.root.join(FILE))?;
+    assert!(load(&app)["review_runs"].as_array().unwrap().len() <= REVIEW_RUNS);
+    let modified = std::fs::metadata(app.root.join(FILE))?.modified()?;
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    get(&app).await?;
+    assert_eq!(std::fs::read(app.root.join(FILE))?, first);
+    assert_eq!(
+        std::fs::metadata(app.root.join(FILE))?.modified()?,
+        modified
+    );
+    Ok(())
+}

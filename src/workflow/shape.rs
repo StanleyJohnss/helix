@@ -107,11 +107,16 @@ const VERBS: &[(&str, &str, &str)] = &[
         "build check dev format lint start test typecheck",
     ),
 ];
-/// Options ahead of the subcommand that take the next word, as in `git -C dir log`.
+/// Options ahead of a subcommand that take the next word, as in `git -C dir log`.
+/// They are keyed by what has been read so far.
 const VALUE_FIRST: &[(&str, &[&str])] = &[
+    ("docker compose", &["-f", "--file", "-p", "--project-name"]),
     ("git", &["-C", "-c"]),
     ("kubectl", &["-n", "--namespace", "--context"]),
     ("make", &["-C"]),
+    ("npm", &["--prefix"]),
+    ("pnpm", &["--filter", "-F", "-C", "--dir"]),
+    ("yarn", &["--cwd"]),
 ];
 /// Options ahead of the subcommand that stand alone.
 const QUIET: [&str; 5] = ["-q", "-v", "--locked", "--no-pager", "--offline"];
@@ -133,8 +138,36 @@ const WRAPPERS: &[(&str, &[&str], &str)] = &[
 ];
 /// A flag with one of these in its name keeps the next word to itself.
 const PRIVATE: [&str; 7] = ["auth", "cred", "key", "otp", "pass", "secret", "token"];
-const INTERPRETERS: [&str; 9] = [
-    "bash", "bun", "deno", "node", "python", "python3", "ruby", "sh", "zsh",
+/// An interpreter with its one-letter and long options that take no value.
+/// The script name after them is kept.
+const INTERPRETERS: &[(&str, &str, &[&str])] = &[
+    ("bash", "efilnuvx", &["--norc", "--noprofile", "--posix"]),
+    ("bun", "", &["--bun", "--hot", "--watch"]),
+    ("deno", "q", &["--quiet"]),
+    (
+        "node",
+        "",
+        &[
+            "--enable-source-maps",
+            "--no-warnings",
+            "--trace-warnings",
+            "--watch",
+        ],
+    ),
+    ("python", "BbdEhIiOPqsSuvx", &[]),
+    ("python3", "BbdEhIiOPqsSuvx", &[]),
+    ("ruby", "vw", &["--verbose"]),
+    ("sh", "efilnuvx", &[]),
+    ("zsh", "efilnuvx", &[]),
+];
+/// Modules that `python -m` may name.
+const MODULES: [&str; 6] = [
+    "http.server",
+    "json.tool",
+    "pip",
+    "pytest",
+    "unittest",
+    "venv",
 ];
 /// Only this much of a command shapes its group.
 const READ: usize = 4_000;
@@ -146,7 +179,8 @@ enum Token {
     /// Quoted, substituted or grouped text.
     Text,
     Join(&'static str),
-    Heredoc,
+    /// A script body, by its place in the order they appear.
+    Heredoc(usize),
 }
 
 /// One pass over a whole command, so quotes, brackets and script bodies that
@@ -268,11 +302,11 @@ impl Scan {
                 '`' => self.backtick(),
                 '$' if self.peek(0) == Some('(') => {
                     self.at += 1;
-                    self.group(')', 0);
+                    self.parenthesis(0);
                 }
                 '$' if self.peek(0) == Some('{') => {
                     self.at += 1;
-                    self.group('}', 0);
+                    self.group('}', 0, true);
                 }
                 _ => {}
             }
@@ -295,8 +329,38 @@ impl Scan {
         }
     }
 
+    /// Skips `((…))` on one line, where `<<` shifts instead of starting a
+    /// script. Anything that could be a command inside is left to `group`.
+    fn arithmetic(&mut self) -> bool {
+        let mut depth = 1;
+        for (offset, &c) in self.chars[self.at..].iter().enumerate() {
+            match c {
+                '(' => depth += 1,
+                ')' if depth == 2 => {
+                    let closed = self.peek(offset + 1) == Some(')');
+                    if closed {
+                        self.at += offset + 2;
+                    }
+                    return closed;
+                }
+                ')' => depth -= 1,
+                c if c.is_ascii_alphanumeric() || " \t_+-*/%<>=&|^!~?:,.${}[]#".contains(c) => {}
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// What follows an opening `(`.
+    fn parenthesis(&mut self, depth: usize) {
+        if self.peek(0) != Some('(') || !self.arithmetic() {
+            self.group(')', depth, false);
+        }
+    }
+
     /// Skips to the bracket that closes a group, or to the end of the command.
-    fn group(&mut self, close: char, depth: usize) {
+    /// `quoted` is for `${…}` inside double quotes.
+    fn group(&mut self, close: char, depth: usize, quoted: bool) {
         if depth > 32 {
             self.at = self.chars.len();
             return;
@@ -313,8 +377,11 @@ impl Scan {
             }
             match c {
                 c if c == close => return,
-                '(' => self.group(')', depth + 1),
-                '{' => self.group('}', depth + 1),
+                '(' => self.parenthesis(depth + 1),
+                '{' => self.group('}', depth + 1, quoted),
+                // Bash may read this quote as a plain character, so where the
+                // string ends is not certain. Nothing after it is read.
+                '\'' if quoted => self.at = self.chars.len(),
                 '\'' => self.single(false),
                 '"' => self.double(),
                 '`' => self.backtick(),
@@ -341,6 +408,8 @@ impl Scan {
     }
 
     fn run(&mut self) {
+        // Where each open subshell began. Its commands are read like the rest.
+        let mut shells: Vec<usize> = vec![];
         while let Some(c) = self.next() {
             match c {
                 '\n' => {
@@ -373,12 +442,26 @@ impl Scan {
                 }
                 '$' if matches!(self.peek(0), Some('(' | '{')) => {
                     self.hidden = true;
-                    let close = if self.next() == Some('(') { ')' } else { '}' };
-                    self.group(close, 0);
+                    if self.next() == Some('(') {
+                        self.parenthesis(0);
+                    } else {
+                        self.group('}', 0, false);
+                    }
                 }
-                '(' | '{' => {
+                '(' if self.peek(0) != Some('(') && self.starts_command() => {
+                    shells.push(self.tokens.len());
+                }
+                ')' if !shells.is_empty() => {
+                    self.join(";");
+                    shells.pop();
+                }
+                '(' => {
                     self.hidden = true;
-                    self.group(if c == '(' { ')' } else { '}' }, 0);
+                    self.parenthesis(0);
+                }
+                '{' => {
+                    self.hidden = true;
+                    self.group('}', 0, false);
                 }
                 // A bracket nothing opened: the rest cannot be read safely.
                 ')' | '}' => {
@@ -413,14 +496,28 @@ impl Scan {
                 '<' if self.peek(0) == Some('<') && self.peek(1) != Some('<') => {
                     self.at += 1;
                     self.end();
+                    let body = self.bodies.len() + self.pending.len();
                     self.heredoc();
-                    self.tokens.push(Token::Heredoc);
+                    self.tokens.push(Token::Heredoc(body));
                 }
                 '<' | '>' => self.redirect(),
                 _ => self.word.push(c),
             }
         }
         self.end();
+        // A subshell that never closes hides what it holds.
+        if let Some(&start) = shells.first() {
+            self.tokens.truncate(start);
+            self.tokens.push(Token::Text);
+        }
+    }
+
+    /// Whether nothing of a command has been read yet.
+    fn starts_command(&self) -> bool {
+        self.word.is_empty()
+            && !self.hidden
+            && !self.drop_next
+            && matches!(self.tokens.last(), None | Some(Token::Join(_)))
     }
 
     /// Drops a redirection with its file name.
@@ -464,6 +561,14 @@ fn flag(word: &str) -> Option<String> {
         word.len()
     };
     Some(word[..end].to_owned())
+}
+
+/// Whether the interpreter option takes no value.
+fn alone(word: &str, (_, letters, long): &(&str, &str, &[&str])) -> bool {
+    long.contains(&word)
+        || word
+            .strip_prefix('-')
+            .is_some_and(|short| !short.is_empty() && short.chars().all(|c| letters.contains(c)))
 }
 
 fn keeps_next(flag: &str) -> bool {
@@ -511,82 +616,147 @@ fn unwrap<'a>(
     Some(())
 }
 
+/// One simple command as it appears in the shape.
+struct Part {
+    text: String,
+    /// It is Python that reads its code from the script body.
+    python: bool,
+}
+
+impl From<String> for Part {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            python: false,
+        }
+    }
+}
+
 /// The program and the parts of one simple command that describe it.
-fn segment(words: &[&Token]) -> Option<String> {
+fn segment(words: &[&Token]) -> Option<Part> {
     let mut rest = words.iter().peekable();
-    let mut wrapper = None;
+    let mut wrapper: Option<String> = None;
     let program = loop {
         let Some(token) = rest.next() else {
-            return wrapper;
+            return wrapper.map(Part::from);
         };
         let Token::Word(word) = token else {
-            return Some("…".into());
+            return Some(Part::from("…".to_owned()));
         };
         let assignment = word
             .split_once('=')
             .is_some_and(|(name, _)| plain(name.trim_end_matches('+'), "_", 64));
-        if assignment || word == "!" {
+        // What follows these words is a command of its own.
+        if assignment
+            || matches!(
+                word.as_str(),
+                "!" | "if" | "then" | "elif" | "else" | "while" | "until" | "do"
+            )
+        {
             continue;
         }
         if let Some(known) = WRAPPERS.iter().find(|w| w.0 == word) {
             wrapper = Some(word.clone());
             if unwrap(known, &mut rest).is_none() {
-                return Some(format!("{word} …"));
+                return Some(Part::from(format!("{word} …")));
             }
             continue;
         }
         break word.rsplit('/').next().unwrap_or_default();
     };
-    // Changing folders and printing markers say nothing about the work.
+    // Changing folders and printing markers say nothing about the work, and a
+    // loop header holds only values.
     if matches!(
         program,
-        "cd" | "export" | "set" | "echo" | "printf" | "true"
+        "cd" | "export" | "set" | "echo" | "printf" | "true" | "for" | "done" | "fi" | "esac"
     ) {
         return None;
     }
-    if matches!(
-        program,
-        "case" | "for" | "while" | "if" | "then" | "do" | "else" | "elif"
-    ) {
-        return Some(format!("{program} …"));
-    }
-    if matches!(program, "done" | "fi" | "esac") {
-        return None;
+    if program == "case" {
+        return Some(Part::from("case …".to_owned()));
     }
     if !plain(program, "._+-[", 32) {
-        return Some("…".into());
+        return Some(Part::from("…".to_owned()));
     }
     let mut out = program.to_owned();
-    let verbs = VERBS.iter().find(|v| v.0 == program);
-    let value_first = VALUE_FIRST
-        .iter()
-        .find(|v| v.0 == program)
-        .map_or(&[][..], |v| v.1);
+    let mut verbs = VERBS.iter().find(|v| v.0 == program);
     // How many subcommands were taken, and whether another may follow.
     let (mut taken, mut open) = (0, verbs.is_some());
-    let mut script = INTERPRETERS.contains(&program);
+    let interpreter = INTERPRETERS.iter().find(|i| i.0 == program);
+    let mut script = interpreter.is_some();
+    let python = matches!(program, "python" | "python3");
+    let mut stdin = python;
     let (mut flags, mut more) = (0, false);
     while let Some(token) = rest.next() {
         let Token::Word(word) = token else {
-            (open, script, more) = (false, false, true);
+            (open, script, stdin, more) = (false, false, false, true);
             continue;
         };
         if word == "--" {
             (open, script) = (false, false);
             continue;
         }
+        if word == "-" && script {
+            // The code comes from standard input, and what follows is for it.
+            (script, more) = (false, true);
+            continue;
+        }
         if word.starts_with('-') {
-            if open && taken == 0 {
-                if value_first.contains(&word.as_str()) {
+            if script && python && word == "-m" {
+                stdin = false;
+                script = false;
+                let module = rest.peek().and_then(|next| match next {
+                    Token::Word(name) => MODULES.iter().find(|known| *known == name),
+                    _ => None,
+                });
+                out.push_str(" -m");
+                if let Some(module) = module {
                     rest.next();
+                    out = out + " " + module;
+                    if *module == "pip" {
+                        verbs = VERBS.iter().find(|v| v.0 == "pip");
+                        (open, taken) = (true, 0);
+                    }
+                }
+                continue;
+            }
+            if open {
+                let key = if taken == 0 { program } else { &out };
+                let values = VALUE_FIRST
+                    .iter()
+                    .find(|v| v.0 == key)
+                    .map_or(&[][..], |v| v.1);
+                let name = word.split_once('=').map_or(word.as_str(), |(name, _)| name);
+                if values.contains(&name) {
+                    if name == word {
+                        rest.next();
+                    }
                     continue;
                 }
-                if QUIET.contains(&word.as_str()) {
+                if taken == 0 && QUIET.contains(&word.as_str()) {
+                    continue;
+                }
+                if program == "make"
+                    && word
+                        .strip_prefix("-j")
+                        .is_some_and(|jobs| jobs.chars().all(|c| c.is_ascii_digit()))
+                {
+                    let count = |token: &&&Token| match token {
+                        Token::Word(next) => next.chars().all(|c| c.is_ascii_digit()),
+                        _ => false,
+                    };
+                    if word == "-j" {
+                        rest.next_if(count);
+                    }
                     continue;
                 }
             }
-            // After any option a word may be its value, not a subcommand.
-            (open, script) = (false, false);
+            let boolean = script && interpreter.is_some_and(|known| alone(word, known));
+            // After any other option a word may be its value.
+            open = false;
+            if !boolean {
+                (script, stdin) = (false, stdin && !script);
+            }
             match flag(word) {
                 Some(name) if flags < 4 => {
                     flags += 1;
@@ -594,11 +764,13 @@ fn segment(words: &[&Token]) -> Option<String> {
                 }
                 _ => more = true,
             }
-            if keeps_next(word) && rest.next().is_some() {
+            if !boolean && keeps_next(word) && rest.next().is_some() {
                 more = true;
             }
             continue;
         }
+        // The first plain word after `python` is its script.
+        stdin &= !script;
         let known = verbs.is_some_and(|(_, first, second)| {
             let list = if taken == 0 { first } else { second };
             open && taken < 2 && list.split(' ').any(|verb| verb == word)
@@ -622,24 +794,64 @@ fn segment(words: &[&Token]) -> Option<String> {
     if more {
         out.push_str(" …");
     }
-    Some(out)
+    Some(Part {
+        text: out,
+        python: stdin,
+    })
 }
 
-/// Module names a Python body imports, which tell one-off scripts apart.
+/// A dotted module name, as Python spells one.
+fn module(name: &str) -> bool {
+    plain(name, "._", 32) && !name.starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// `name` or `name as other`.
+fn alias(item: &str) -> Option<&str> {
+    let mut words = item.split_whitespace();
+    let name = words.next().filter(|name| module(name))?;
+    match (words.next(), words.next(), words.next()) {
+        (None, ..) => Some(name),
+        (Some("as"), Some(other), None) if module(other) => Some(name),
+        _ => None,
+    }
+}
+
+/// The modules one line imports, or `None` when it is something else.
+fn imported(line: &str) -> Option<Vec<&str>> {
+    if let Some(list) = line.strip_prefix("import ") {
+        return list.split(',').map(alias).collect();
+    }
+    let (name, list) = line.strip_prefix("from ")?.split_once(" import ")?;
+    let list = list
+        .trim()
+        .trim_start_matches('(')
+        .trim_end_matches([')', ',']);
+    let named = list.is_empty() || list == "*" || list.split(',').all(|n| alias(n).is_some());
+    (named && module(name.trim())).then(|| vec![name.trim()])
+}
+
+/// Module names at the top of a Python script, which tell one-off scripts apart.
+/// Reading stops at the first other line, so no string or data is mistaken for one.
 fn imports(body: &str) -> String {
     let mut found = BTreeSet::new();
-    for line in body.lines().take(60) {
-        let line = line.trim_start();
-        let names = match (line.strip_prefix("import "), line.strip_prefix("from ")) {
-            (Some(list), _) => list.split(&[',', ';'][..]).collect(),
-            (_, Some(from)) => vec![from],
-            _ => continue,
-        };
-        for name in names {
-            let name = name.split_whitespace().next().unwrap_or_default();
-            if plain(name, "._", 32) && found.len() < 6 {
-                found.insert(name);
+    'lines: for line in body.lines().take(60) {
+        let line = line.split('#').next().unwrap_or_default();
+        for statement in line.split(';').map(str::trim) {
+            if statement.is_empty() {
+                continue;
             }
+            // An indented or unfinished statement ends the block too.
+            let Some(names) = imported(statement) else {
+                break 'lines;
+            };
+            for name in names {
+                if found.len() < 6 {
+                    found.insert(name);
+                }
+            }
+        }
+        if line.trim_end().ends_with(['(', '\\']) {
+            break;
         }
     }
     found.into_iter().collect::<Vec<_>>().join(",")
@@ -657,7 +869,8 @@ fn clipped(mut text: String) -> String {
 
 pub fn bash(command: &str) -> String {
     let mut scan = Scan {
-        chars: command.chars().take(READ).collect(),
+        // A carriage return must not stop a backslash from continuing a line.
+        chars: command.replace("\r\n", "\n").chars().take(READ).collect(),
         at: 0,
         pending: vec![],
         bodies: vec![],
@@ -668,19 +881,27 @@ pub fn bash(command: &str) -> String {
     };
     scan.run();
     let mut parts: Vec<(&str, String)> = vec![];
-    let (mut words, mut join, mut script) = (vec![], ";", false);
+    let (mut words, mut join, mut body) = (vec![], ";", None);
+    let (mut script, mut names) = (false, String::new());
     for token in scan.tokens.iter().chain([&Token::Join(";")]) {
         match token {
             Token::Join(next) => {
                 if let Some(part) = segment(&words) {
-                    parts.push((join, part));
+                    if part.python
+                        && names.is_empty()
+                        && let Some(text) = body.and_then(|at: usize| scan.bodies.get(at))
+                    {
+                        names = imports(text);
+                    }
+                    parts.push((join, part.text));
                     join = next;
                 } else if *next != ";" {
                     join = next;
                 }
                 words.clear();
+                body = None;
             }
-            Token::Heredoc => script = true,
+            Token::Heredoc(at) => (script, body) = (true, Some(*at)),
             other => words.push(other),
         }
     }
@@ -697,11 +918,8 @@ pub fn bash(command: &str) -> String {
     }
     if script {
         out.push_str(" <<script");
-        if out.starts_with("python") || out.contains(" python") {
-            let names = scan.bodies.first().map_or_else(String::new, |b| imports(b));
-            if !names.is_empty() {
-                out = out + " (imports " + &names + ")";
-            }
+        if !names.is_empty() {
+            out = out + " (imports " + &names + ")";
         }
     }
     if more {
@@ -886,7 +1104,7 @@ mod tests {
     const MARKER: &str = "zzmarker";
 
     /// Where a value can sit. `M` stands for it.
-    const PLACES: [&str; 57] = [
+    const PLACES: [&str; 80] = [
         "{p} M",
         "{p} a b M",
         "{p} -x M",
@@ -944,6 +1162,29 @@ mod tests {
         "if {p} M; then {p} M; fi",
         "{p} $(case x in a) M;; esac) M",
         "f() { {p} M; }; f M",
+        "{p} \\\r\nM",
+        "{p} \\\r\n -p \\\r\n M",
+        "{p} \"${X:-it's}\" \"M'\"",
+        "{p} \"${X:-it's}\nM\"",
+        "({p} M)",
+        "(cd a && {p} M)",
+        "({p} 'M')",
+        "(\n{p} $(\nM\n))",
+        "{p} $((1<<2)) M",
+        "{p} $((cat <<E) )\nM\nE",
+        "for a in M; do ({p} M); done",
+        "while {p} M; do {p} M; done",
+        "python3 {p} <<EOF\nimport os\nfrom M with love\nimport M now\nEOF",
+        "cat <<EOF\nimport M\nEOF\n{p}; python3 x.py",
+        "python3 -m M {p}",
+        "python3 -u M",
+        "bash -x M",
+        "docker compose -f M up; {p}",
+        "npm --prefix M run M",
+        "pnpm --filter=M test M",
+        "make -j M build",
+        "then {p} M",
+        "python3 <<EOF\nx = '''\nimport M\n'''\nEOF\n{p}",
     ];
 
     const PROGRAMS: [&str; 24] = [
@@ -1056,6 +1297,112 @@ mod tests {
     }
 
     #[test]
+    fn interpreter_options_keep_the_script_apart() {
+        for (command, shape) in [
+            ("python3 -B tools/a.py", "python3 -B a.py"),
+            ("python3 -u a.py --x", "python3 -u a.py --x"),
+            ("python3 -uB a.py", "python3 -u a.py"),
+            ("bash -x build.sh", "bash -x build.sh"),
+            ("bash -eux build.sh", "bash build.sh …"),
+            ("sh -e -u run.sh", "sh -e -u run.sh"),
+            ("node --no-warnings x.mjs", "node --no-warnings x.mjs"),
+            ("python3 -c x.py", "python3 -c …"),
+            ("python3 -W x.py", "python3 -W …"),
+            ("python3 a.py -u bob", "python3 a.py -u …"),
+        ] {
+            assert_eq!(bash(command), shape, "{command}");
+        }
+    }
+
+    #[test]
+    fn only_python_code_names_its_imports() {
+        for (command, shape) in [
+            (
+                "cat > mail.txt <<EOF\nDear Bob\nfrom hunter2 with love\nimport hunter3 now\nEOF\npython3 send.py",
+                "cat ; python3 send.py <<script",
+            ),
+            (
+                "python3 send.py <<EOF\nimport hunter2\nEOF",
+                "python3 send.py <<script",
+            ),
+            (
+                "python3 <<EOF\n\"\"\"\nimport hunter2\n\"\"\"\nEOF",
+                "python3 <<script",
+            ),
+            (
+                "python3 <<EOF\nx = \'\'\'\nimport hunter2\n\'\'\'\nEOF",
+                "python3 <<script",
+            ),
+            (
+                "python3 - <<EOF\n# tidy\n\nimport os, sys as s\nfrom a.b import (c)\nfrom hunter2 with love\nimport hunter3\nEOF",
+                "python3 … <<script (imports a.b,os,sys)",
+            ),
+            (
+                "python3 <<EOF\nimport hunter2 now\nimport hunter3\nEOF",
+                "python3 <<script",
+            ),
+        ] {
+            assert_eq!(bash(command), shape, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn line_ends_quotes_and_arithmetic_neither_leak_nor_hide() {
+        for command in [
+            "docker login \\\r\n -p \\\r\n zzmarker",
+            "cat <<EOF\r\nzzmarker\r\nEOF\r\nls",
+            "echo \"${X:-it\'s}\" \"zzmarker\'\"",
+            "git commit -m \"${X:-it\'s}\" \"\nzzmarker \'\"",
+            "x=\"${X:-{it\'s}}\"\n\"\nzzmarker\n\'",
+            "x=$((cat <<EOF) )\nzzmarker\nEOF",
+            "x=$((cat <<EOF\nzzmarker\nEOF\n))",
+            "(\nzzmarker",
+            "(cd a && zzmarker",
+            "f () ( x )\ny=(\nzzmarker\n)",
+        ] {
+            let shape = bash(command);
+            assert!(!shape.contains("zzmarker"), "{command:?} => {shape}");
+        }
+        for command in [
+            "echo $((1<<2)); cargo test",
+            "((x<<=1))\ncargo test",
+            "echo \"$((1<<2))\"\ncargo test",
+            "x=$(( (1<<2) + 1 ))\ncargo test",
+        ] {
+            let shape = bash(command);
+            assert!(shape.ends_with("cargo test"), "{command:?} => {shape}");
+        }
+    }
+
+    #[test]
+    fn inner_commands_and_subcommands_show() {
+        for (command, shape) in [
+            ("(cd web && npm test)", "npm test"),
+            ("(cargo build) && cargo test", "cargo build && cargo test"),
+            ("for f in a b; do wc -l \"$f\"; done", "wc -l …"),
+            ("while read x; do git log; done", "read … ; git log"),
+            (
+                "if cargo check; then cargo test; else make build; fi",
+                "cargo check ; cargo test ; make build",
+            ),
+            ("python3 -m pytest -q tests", "python3 -m pytest -q …"),
+            ("python3 -m json.tool x.json", "python3 -m json.tool …"),
+            ("python3 -m http.server 80", "python3 -m http.server …"),
+            ("python3 -m venv .venv", "python3 -m venv …"),
+            ("python -m pip install requests", "python -m pip install …"),
+            ("python3 -m unittest", "python3 -m unittest"),
+            ("python3 -m acme.secret", "python3 -m …"),
+            ("docker compose -f x.yml up", "docker compose up"),
+            ("npm --prefix web run build", "npm run build"),
+            ("pnpm --filter web test", "pnpm test"),
+            ("make -j8 build", "make build"),
+            ("make -j 8 build", "make build"),
+        ] {
+            assert_eq!(bash(command), shape, "{command}");
+        }
+    }
+
+    #[test]
     fn wrappers_and_options_keep_the_command() {
         for (command, shape) in [
             ("sudo -u x psql -c \"x\"", "psql -c …"),
@@ -1066,7 +1413,6 @@ mod tests {
             ("kubectl -n prod get pods", "kubectl get pods"),
             ("npm run build", "npm run build"),
             ("git stash pop", "git stash pop"),
-            ("(cd web && npm test)", "…"),
             ("cargo test 2>&1 > log.txt", "cargo test"),
             ("make build", "make build"),
             ("git checkout acme-merger-secret", "git checkout …"),

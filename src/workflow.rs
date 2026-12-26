@@ -32,7 +32,7 @@ const SUMMARY: usize = 6_000;
 const NOISY: u64 = 8_000;
 const REVIEWS: usize = 40;
 /// Runs of past reviews, kept because a rewind can move them to another chat.
-const REVIEW_RUNS: usize = 200;
+const REVIEW_RUNS: usize = 1_000;
 /// Chats the summary lists by number.
 const LISTED: usize = 14;
 
@@ -162,21 +162,21 @@ fn refresh(app: &Service, state: &mut Value, now: i64) -> Result<Option<String>>
             }
         }
     }
-    // Note the runs of each review while they are still in its chat.
+    // Note the runs of each review while they are still in its chat. The list
+    // is read back in one order, so an unchanged history leaves it unchanged.
     if state["reviews"].is_array() {
-        let mut runs: Vec<String> = ids(&state["review_runs"]).map(str::to_owned).collect();
-        let found = rows(
+        let known = state["review_runs"].as_array().cloned().unwrap_or_default();
+        let mut runs = rows(
             &db,
-            "SELECT json_quote(id) FROM runs WHERE thread IN (SELECT value FROM json_each(?))
-             ORDER BY rowid",
-            [state["reviews"].to_string()],
+            "SELECT json_quote(id) FROM runs WHERE thread IN (SELECT value FROM json_each(?1))
+             OR id IN (SELECT value FROM json_each(?2)) ORDER BY rowid DESC LIMIT ?3",
+            params![
+                state["reviews"].to_string(),
+                json!(known).to_string(),
+                REVIEW_RUNS as i64
+            ],
         )?;
-        for run in found.iter().map(s) {
-            if !runs.iter().any(|known| known == run) {
-                runs.push(run.to_owned());
-            }
-        }
-        runs.drain(..runs.len().saturating_sub(REVIEW_RUNS));
+        runs.reverse();
         if !runs.is_empty() {
             state["review_runs"] = json!(runs);
         }
