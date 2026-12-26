@@ -113,7 +113,7 @@ const points = [{x: 60, y: 90}, {x: 160, y: 90}];
 return screen({surface: "browser", action: "sample", tab, points}).rgb;
 ```
 
-The result contains one `[red, green, blue]` triple per point in the same order. Components are sRGB integers from 0 to 255. Helix captures the bounding rectangle and returns only the colors. It skips PNG encoding and leaves the comparison ID intact. Use a fresh snapshot to locate the points again after a layout change.
+The result contains one `[red, green, blue]` triple per point in the same order. Components are sRGB integers from 0 to 255. Helix captures the bounding rectangle and returns only the colors. It skips PNG encoding and leaves the comparison ID intact. In a polling loop, use `sleep(ms)` between checks when the target stays the same. Use a fresh snapshot to locate the points again after a layout change.
 
 To watch a known area, add `"compare":"start"` to a Mac or built-in browser snapshot. Send the returned `snapshot_id` as `compare` on the next snapshot of that area. Helix still captures each frame. If the same target, area, pixel format and pixels match, the response contains `unchanged: true` and the same ID. Otherwise it contains a new PNG. Use the most recent ID, or omit `compare` for an unconditional PNG. Unsupported formats always return the image. Helix retains a digest and geometry for the most recent comparison on each task tab and one for the Mac. A handoff invalidates the baseline. Comparisons save encoding and transfer work on static screens and add a pixel scan on changing ones.
 
