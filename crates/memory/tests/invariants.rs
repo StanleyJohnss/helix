@@ -307,6 +307,33 @@ fn a_parent_can_reopen_descendant_files_without_replaying_child_context() -> Res
 }
 
 #[test]
+fn detached_selection_rechecks_revision_and_access() -> Result<()> {
+    let (dir, db) = setup()?;
+    let history = || Memory::new(&db, dir.path(), "p", "chat", "run");
+    let parent = || history().with_descendants(vec!["agent".into()]);
+    let child = Memory::new(&db, dir.path(), "p", "agent", "agent");
+    let id = child.archive_bytes("log", b"first\nsecond", "log", false)?;
+    let edit = |line| json!({"op":"edit","evidence":[{"id":id,"start":line,"end":line}]});
+    parent().command(edit(1))?;
+    let reads = helix_memory::Excerpts::default();
+    let defer = || -> Result<bool> { panic!("consumed mail before reading current selection") };
+    assert!(parent().with_excerpts(&reads).input_after(defer)?.is_none());
+    let reads = reads.read(|| false)?;
+    parent().command(edit(2))?;
+    assert!(parent().with_excerpts(&reads).input_after(defer)?.is_none());
+    let reads = reads.read(|| false)?;
+    assert_eq!(parent().with_excerpts(&reads).input()?, parent().input()?);
+
+    let reads = helix_memory::Excerpts::default();
+    assert!(parent().with_excerpts(&reads).command(edit(1)).is_err());
+    assert!(reads.pending());
+    let reads = reads.read(|| false)?;
+    assert!(history().with_excerpts(&reads).command(edit(1)).is_err());
+    assert_eq!(history().revision()?, 2);
+    Ok(())
+}
+
+#[test]
 fn stale_or_forged_checkout_cannot_replace_the_current_view() -> Result<()> {
     let (dir, db) = setup()?;
     let m = Memory::new(&db, dir.path(), "alpha", "a", "run");

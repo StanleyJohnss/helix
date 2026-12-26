@@ -145,7 +145,7 @@ fn change(app: &Service, r: &Run, mut args: Value, stopped: &CancellationToken) 
     next.as_object_mut().unwrap().append(fields);
     let config: Config = serde_json::from_value(next)?;
     ensure!(config.context_window > 0, "context_window must be positive");
-    let temp = stage(&app.root, &config)?;
+    let temp = stage(&app.root, &config)?.into_temp_path();
     let _publication = PUBLICATION.write();
     ensure!(
         Stamp::read(&path) == before,
@@ -153,13 +153,18 @@ fn change(app: &Service, r: &Run, mut args: Value, stopped: &CancellationToken) 
     );
     // Keep only the atomic rename ordered with cancellation. No stat, file
     // contents, sync or cleanup of a rejected edit under the database lock.
-    {
+    let result = {
         let db = app.db.lock();
         r.check(&db)?;
         ensure!(!stopped.is_cancelled(), "Cancelled");
-        temp.persist(path)?;
-        app.changed();
-    }
+        let result = temp.persist(path);
+        if result.is_ok() {
+            app.changed();
+        }
+        result
+    };
+    // An error owns the rejected path. Drop it after releasing the writer.
+    result?;
     Ok(json!(config))
 }
 

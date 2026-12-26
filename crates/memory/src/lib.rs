@@ -17,7 +17,7 @@ pub use archive::{
     Collection, CopyPlan, FileSlot, Held, PreparedExchange, PreparedFile, ReadPlan, ReadResult,
     RecordSync, VideoPlan, collect, delete_project, delete_thread, reassign_thread, ripgrep,
 };
-pub use context::{Checkout, CheckoutEdit, CheckoutPlan, Fit, Oversize, request_budget};
+pub use context::{Checkout, CheckoutEdit, CheckoutPlan, Excerpts, Fit, Oversize, request_budget};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
@@ -63,6 +63,7 @@ pub struct Memory<'a> {
     thread: &'a str,
     run: &'a str,
     defer_sync: bool,
+    excerpts: Option<&'a Excerpts>,
     family: OnceCell<Option<String>>,
     resolve: Option<&'a dyn FamilyLookup>,
 }
@@ -82,9 +83,18 @@ impl<'a> Memory<'a> {
             thread,
             run,
             defer_sync: false,
+            excerpts: None,
             family: OnceCell::new(),
             resolve: None,
         }
+    }
+
+    /// Require detached source reads for this operation. Reopen Memory after
+    /// each blocking read to get a fresh family and revision.
+    #[must_use]
+    pub fn with_excerpts(mut self, excerpts: &'a Excerpts) -> Self {
+        self.excerpts = Some(excerpts);
+        self
     }
 
     /// The service drains RecordSync after commit and recovers it on startup.

@@ -396,7 +396,7 @@ mod tests {
         }
         let mut intake = uploads::Intake::default();
         assert!(!intake.ready(&app.db.lock(), &run.id)?);
-        let mut intake = intake.read(&app.root);
+        let mut intake = intake.read(&app.root, &CancellationToken::new())?;
         app.transaction(|db| {
             let source: String = db.query_row(
                 "SELECT json_extract(data,'$.source') FROM events WHERE run=? AND kind='user' ORDER BY id DESC LIMIT 1",

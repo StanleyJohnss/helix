@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fs::OpenOptions,
     io::{Read, Write},
@@ -13,7 +14,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::{
-    FAMILY_BLOCK, Memory,
+    FAMILY_BLOCK, Memory, ReadPlan, ReadResult,
     archive::{Excerpt, directory, private_file},
     evidence,
 };
@@ -36,6 +37,59 @@ pub(super) struct Revision {
     parent: i64,
     pub state: State,
     pub unavailable: Vec<Excerpt>,
+}
+
+/// One operation's selection. A revision may be reused after rewind, so
+/// compare the ordered ranges as well as the revision before using the bytes.
+#[derive(Default)]
+pub struct Excerpts {
+    pending: RefCell<Option<SelectionRead<ReadPlan>>>,
+    ready: RefCell<Option<SelectionRead<PreparedExcerpt>>>,
+}
+
+struct PreparedExcerpt {
+    read: ReadResult,
+    bytes: usize,
+}
+
+struct SelectionRead<T> {
+    revision: i64,
+    evidence: Vec<Excerpt>,
+    reads: Vec<Result<T>>,
+}
+
+impl Excerpts {
+    pub fn pending(&self) -> bool {
+        self.pending.borrow().is_some()
+    }
+
+    pub fn read(mut self, cancelled: impl Fn() -> bool) -> Result<Self> {
+        if let Some(plan) = self.pending.take() {
+            let mut reads = Vec::with_capacity(plan.reads.len());
+            let mut total = 0;
+            for read in plan.reads {
+                ensure!(!cancelled(), "Cancelled");
+                reads.push(read.and_then(|plan| {
+                    let read = plan.execute(&cancelled)?;
+                    let bytes = read.encoded_len()?;
+                    total += bytes;
+                    Ok(PreparedExcerpt { read, bytes })
+                }));
+                // Keep the first overflowing item so the committing pass
+                // still checks access and reports the original size error.
+                if total > MATERIAL_BYTES {
+                    break;
+                }
+            }
+            ensure!(!cancelled(), "Cancelled");
+            *self.ready.get_mut() = Some(SelectionRead {
+                revision: plan.revision,
+                evidence: plan.evidence,
+                reads,
+            });
+        }
+        Ok(self)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -120,6 +174,10 @@ pub struct CheckoutEdit {
 }
 
 impl CheckoutEdit {
+    pub fn needs_excerpts(&self) -> bool {
+        !self.state.evidence.is_empty() && self.state != self.plan.original.state
+    }
+
     pub fn edits_note(&self) -> bool {
         self.state.note != self.plan.original.state.note
     }
@@ -204,19 +262,76 @@ impl Memory<'_> {
         })
     }
 
+    fn selection_ready(&self, revision: i64, state: &State) -> Result<bool> {
+        ensure!(state.evidence.len() <= 64, "Select up to 64 excerpts.");
+        let Some(excerpts) = self.excerpts else {
+            return Ok(true);
+        };
+        if state.evidence.is_empty() {
+            return Ok(true);
+        }
+        if excerpts
+            .ready
+            .borrow()
+            .as_ref()
+            .is_some_and(|ready| ready.revision == revision && ready.evidence == state.evidence)
+        {
+            return Ok(true);
+        }
+        excerpts.ready.take();
+        excerpts.pending.replace(Some(SelectionRead {
+            revision,
+            evidence: state.evidence.clone(),
+            reads: self.prepare_excerpts(&state.evidence),
+        }));
+        Ok(false)
+    }
+
+    pub fn prepare_checkout_excerpts(&self, edit: &CheckoutEdit) -> Result<()> {
+        self.selection_ready(edit.plan.original.number, &edit.state)?;
+        Ok(())
+    }
+
+    /// Manual saves and compaction retain the current selection. Undo
+    /// restores the parent, but the edit still compares against the current revision.
+    pub fn prepare_note_excerpts(&self, undo: bool) -> Result<()> {
+        let current = self.current()?;
+        let state = if undo {
+            self.version(Some(current.parent))?.state
+        } else {
+            current.state
+        };
+        self.selection_ready(current.number, &state)?;
+        Ok(())
+    }
+
     /// Changing a version always requires live, valid references. If a previously
     /// selected source was later deleted, replay marks that excerpt unavailable.
     fn material(&self, state: &State, editing: bool) -> Result<Vec<Value>> {
         let mut selected = Vec::new();
         let mut total = 0;
-        ensure!(state.evidence.len() <= 64, "Select up to 64 excerpts.");
+        let mut reads = self
+            .excerpts
+            .and_then(|batch| batch.ready.take())
+            .map(|batch| batch.reads.into_iter());
+        let measure = |value: Value| -> Result<_> {
+            let bytes = serde_json::to_vec(&value)?.len();
+            Ok((value, bytes))
+        };
         for excerpt in &state.evidence {
-            let value = match self.read_excerpt(excerpt) {
+            let result = match &mut reads {
+                Some(reads) => reads
+                    .next()
+                    .context("Missing excerpt.")?
+                    .and_then(|item| Ok((item.read.finish(self)?, item.bytes))),
+                None => self.read_excerpt(excerpt).and_then(measure),
+            };
+            let (value, bytes) = match result {
                 Ok(value) => value,
                 Err(error) if editing => return Err(error),
-                Err(_) => json!({"id":excerpt.id,"unavailable":true}),
+                Err(_) => measure(json!({"id":excerpt.id,"unavailable":true}))?,
             };
-            total += serde_json::to_vec(&value)?.len();
+            total += bytes;
             ensure!(
                 total <= MATERIAL_BYTES,
                 "Selected material exceeds 128 KiB."
@@ -226,10 +341,29 @@ impl Memory<'_> {
         Ok(selected)
     }
 
+    /// Attachment recovery only inspects the replayed user messages. Selected
+    /// excerpts are assistant text and cannot contain native attachments.
+    pub fn replay_items(&self) -> Result<Vec<Value>> {
+        self.replay(&self.current()?.state.hidden)
+    }
+
     /// Return the Responses input, preserving protocol ordering and opaque items.
     /// Editing a block changes the next input. No policy silently drops old work.
     pub fn input(&self) -> Result<Vec<Value>> {
+        self.input_after(|| Ok(true))?
+            .context("Read selected excerpts before replay.")
+    }
+
+    /// Admit new inbox items only when we can finish replay in this transaction.
+    /// Intake appends blocks and never edits the selected memory revision.
+    pub fn input_after(
+        &self,
+        receive: impl FnOnce() -> Result<bool>,
+    ) -> Result<Option<Vec<Value>>> {
         let rev = self.current()?;
+        if !self.selection_ready(rev.number, &rev.state)? || !receive()? {
+            return Ok(None);
+        }
         let mut items = self.replay(&rev.state.hidden)?;
         if !rev.state.note.is_empty()
             || !rev.state.evidence.is_empty()
@@ -248,7 +382,7 @@ impl Memory<'_> {
                 }),
             )?);
         }
-        Ok(items)
+        Ok(Some(items))
     }
 
     pub(super) fn change(&self, args: &Value) -> Result<Value> {
@@ -444,6 +578,10 @@ impl Memory<'_> {
         state: State,
     ) -> Result<Value> {
         ensure!(state.note.len() <= NOTE_BYTES, "Notes must fit in 64 KiB.");
+        ensure!(
+            self.selection_ready(base.number, &state)?,
+            "Memory changed. Reopen the index first."
+        );
         // After a rewind, saved revisions may hide outputs that stayed in the
         // other chat. Keep those IDs, so that undoing the rewind hides them again.
         let eligible = self.hideable()?;
