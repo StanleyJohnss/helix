@@ -184,6 +184,20 @@ def model_turns(service, thread):
         """, (thread,))]
 
 
+def tool_counts(events):
+    """Count each service call once. Background tools finish in a separate job event."""
+    started, done = {}, set()
+    for event in events:
+        kind, data = event["kind"], event["data"]
+        if kind == "tool":
+            name, op = data["tool"], data.get("op")
+            started[data["operation_id"]] = f"{name}.{op}" if op else name
+        elif kind in ("result", "job") and data.get("status") == "success":
+            done.add(data.get("operation_id" if kind == "result" else "job"))
+    return dict(Counter(started.values())), dict(Counter(name for key, name in started.items()
+                                                        if key in done))
+
+
 def attempt(service, task, project, options, solution=None):
     """Send the task's messages and wait for the work to end."""
     folder = service.call("project.create", name="Project", path=str(project))
@@ -250,19 +264,14 @@ def attempt(service, task, project, options, solution=None):
                if event["run"] == root and event["kind"] == "assistant"]
     usage = {key: sum(run["usage"][key] or 0 for run in runs.values()) for key in COUNTS}
     turns = model_turns(service, thread)
-    calls = Counter()
-    for event in state["events"]:
-        if event["kind"] == "tool":
-            data = event["data"]
-            name, op = data["tool"], data.get("op")
-            calls[f"{name}.{op}" if op else name] += 1
+    calls, completed = tool_counts(state["events"])
     model = next((entry for entry in state["provider"].get("models", [])
                   if entry["slug"] == runs[root]["model"]), {})
     return dict(usage, seconds=round(seconds, 1), questions=len(skipped),
                 cache_key_status=model.get("capabilities", {}).get("prompt_cache_key"),
                 cache_share=cache_share(usage),
                 tool_rounds=sum(turn["tools"] > 0 for turn in turns),
-                tool_calls=dict(calls), model_turns=turns,
+                tool_calls=calls, completed_calls=completed, model_turns=turns,
                 agents=sum(run["parent"] is not None for run in runs.values())), \
         answers[-1] if answers else "", problem
 
@@ -278,6 +287,13 @@ def judge(service, task, work, options, solution=None):
             result, answer, problem = attempt(service, task, project, options, solution)
             prepare(task, original)
             problems = check(task, project, original, answer)
+            # Require a particular tool only when it is part of the user's task.
+            for tool, minimum in task.get("min_calls", {}).items():
+                if result["completed_calls"].get(tool, 0) < minimum:
+                    problems.append(f"Expected at least {minimum} successful calls to {tool}")
+            for tool in task.get("forbidden_calls", []):
+                if tool in result["tool_calls"]:
+                    problems.append(f"The task rules out {tool}")
             if problem:
                 problems.insert(0, problem)
             return dict(passed=not problems, **result, problems=problems, answer=answer[:2000]), saved

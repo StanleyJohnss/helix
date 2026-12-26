@@ -4,6 +4,7 @@
     "dispatch",
     "code"
   ],
+  "min_calls": {"workspace.code": 1},
   "timeout": 900,
   "messages": [
     {

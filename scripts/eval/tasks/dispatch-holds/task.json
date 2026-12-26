@@ -4,6 +4,7 @@
     "mcp",
     "pagination"
   ],
+  "min_calls": {"extensions.call": 4},
   "timeout": 900,
   "messages": [
     {

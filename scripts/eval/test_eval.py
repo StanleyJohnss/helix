@@ -83,6 +83,18 @@ class Numbers(unittest.TestCase):
         self.assertEqual(found["after"]["failures"], {})
         self.assertIn("missing file", runner.table(found))
 
+    def test_a_failed_call_cannot_satisfy_an_explicit_tool_requirement(self):
+        events = [
+            dict(kind="tool", data=dict(operation_id="a", tool="memory", op="recall")),
+            dict(kind="result", data=dict(operation_id="a", status="failed")),
+            dict(kind="tool", data=dict(operation_id="b", tool="workspace", op="code")),
+            dict(kind="result", data=dict(operation_id="b", status="running")),
+            dict(kind="job", data=dict(job="b", status="success")),
+        ]
+        calls, completed = runner.tool_counts(events)
+        self.assertEqual(calls, {"memory.recall": 1, "workspace.code": 1})
+        self.assertEqual(completed, {"workspace.code": 1})
+
     def test_only_what_affects_the_outcome_changes_the_version(self):
         with tempfile.TemporaryDirectory() as path:
             task = dict(folder=Path(path))

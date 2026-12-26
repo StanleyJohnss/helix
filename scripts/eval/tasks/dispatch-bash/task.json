@@ -4,6 +4,8 @@
     "dispatch",
     "bash"
   ],
+  "min_calls": {"workspace.bash": 9},
+  "forbidden_calls": ["workspace.code"],
   "timeout": 900,
   "messages": [
     {

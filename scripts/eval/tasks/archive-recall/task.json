@@ -1,6 +1,7 @@
 {
   "title": "Recover launch timings from six drained feeds after compaction",
   "tags": ["long", "memory", "compaction"],
+  "min_calls": {"workspace.bash": 6, "memory.compact": 1, "memory.search": 1, "memory.recall": 1},
   "timeout": 1800,
   "messages": [
     {
