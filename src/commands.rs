@@ -168,6 +168,14 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
         Ok(project) => (project, None),
         Err(error) => (None, Some(error)),
     };
+    // Even a project chat may later be detached. Wait for retirement of a
+    // former local workspace at the same client-generated ID. Local launches
+    // already own this lease. Acquire project before chat, as deletion does.
+    let chat_lease = if cmd == "chat.start" && a["project"].is_string() && prepared.is_some() {
+        Some(copies::lease(&format!("chats:{}", required(a, "thread")?)).await)
+    } else {
+        None
+    };
     let committed = app.transaction(|db| {
         let key = digest(format!("{cmd}:{a}"));
         if let Some(v) = find(db, "SELECT response FROM receipts WHERE id=? AND command=?", params![id, key])? {
@@ -296,6 +304,7 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
         }
         Ok(result)
     });
+    drop(chat_lease);
     drop(prepared);
     // A transaction that failed may have left an archive copy that no row owns.
     // The collector skips active copies and rechecks each settled ticket.
