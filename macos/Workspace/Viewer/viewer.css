@@ -3,7 +3,7 @@
   color-scheme: light;
   --canvas: #fff; --sidebar: #f5f6f8; --surface: #fff; --ink: #17191d; --output: #4a4e57; --muted: #656a74; --faint: #a3a8b1;
   --line: rgb(20 26 40 / .1); --hover: rgb(20 26 40 / .04); --selection: rgb(20 26 40 / .085); --tint: rgb(20 26 40 / .05);
-  --mint: #00846a; --azure: #1f6fd6; --rose: #bf3a82; --moss: #527d12; --amber: #b97800; --bad: #c23a32; --iris: #6552dc; --accentText: #006b56;
+  --mint: #007b63; --azure: #1e6acd; --rose: #bb3980; --moss: #4e7811; --amber: #b97800; --bad: #c23a32; --iris: #6552dc; --accentText: #006b56;
   --syntaxString: #527d12; --syntaxLiteral: #b97800; --syntaxKeyword: #6552dc; --syntaxName: #1f6fd6;
   --size: 14px; --pt: 1.3333px;
   --well: #eef0f3; --frame: var(--line); --syntaxRemoved: #aa2b38;
@@ -174,6 +174,7 @@ html:not(.dark) .paper:not(.flow) { background: #fff; color: #17191d }
 .contrast [class^=k-] { color: inherit }
 
 /* Markdown */
+.markdown::selection, .markdown *::selection { color: var(--ink) }
 .markdown { max-width: 760px; margin: 0 auto; padding: 26px 40px 64px; line-height: 1.62; overflow-wrap: anywhere }
 .markdown > :first-child { margin-top: 0 }
 .markdown p, .markdown ul, .markdown ol, .markdown blockquote, .markdown .fence, .markdown .table { margin: 0 0 .95em }

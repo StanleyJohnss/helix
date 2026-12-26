@@ -128,6 +128,9 @@ struct HelixShape: InsettableShape {
         guard texture != .none else { return nil }
         let side: CGFloat = switch texture {
         case .grain: 180
+        case .fiber: 216
+        case .fineGrain: 128
+        case .dots: 18
         case .grid: 24
         case .halftone: 6
         default: 3
@@ -139,17 +142,44 @@ struct HelixShape: InsettableShape {
         else { return nil }
         context.scaleBy(x: scale, y: scale)
         func fill(_ hex: Int, _ alpha: CGFloat) { context.setFillColor(HelixTone.srgb(hex, alpha: alpha).cgColor) }
+        // A fixed generator, so every launch and every capture is the same paper.
+        var seed: UInt64 = 0x48454C49
+        func next(_ limit: CGFloat) -> CGFloat {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return CGFloat(seed >> 40) / CGFloat(1 << 24) * limit
+        }
         switch texture {
         case .grain:
-            // A fixed generator, so every launch and every capture is the same paper.
-            var seed: UInt64 = 0x48454C49
-            func next(_ limit: CGFloat) -> CGFloat {
-                seed = seed &* 6364136223846793005 &+ 1442695040888963407
-                return CGFloat(seed >> 40) / CGFloat(1 << 24) * limit
-            }
             for _ in 0..<5200 {
                 fill(dark ? 0xFFF4DC : 0x6E5432, 0.02 + next(dark ? 0.035 : 0.085))
                 context.fill(CGRect(x: next(side - 1), y: next(side - 1), width: 0.5 + next(1), height: 0.5 + next(1)))
+            }
+        case .dots:
+            fill(dark ? 0xB9D0F1 : 0x273E6A, dark ? 0.22 : 0.19)
+            context.fillEllipse(in: CGRect(x: 8.25, y: 8.25, width: 1.5, height: 1.5))
+        case .fiber:
+            // Short, gently tilted fibers wrap at the edge of the sheet.
+            context.setStrokeColor(HelixTone.srgb(dark ? 0xF6E7D0 : 0x735332).cgColor)
+            context.setLineCap(.round)
+            for _ in 0..<950 {
+                let x = next(side), y = next(side)
+                let length = 2 + next(20), drift = next(1.5) - 0.75
+                context.setAlpha(0.018 + next(dark ? 0.044 : 0.07))
+                context.setLineWidth(0.4 + next(0.45))
+                func fiber(from start: CGFloat) {
+                    context.move(to: CGPoint(x: start, y: y))
+                    context.addLine(to: CGPoint(x: start + length, y: y + drift))
+                    context.strokePath()
+                }
+                fiber(from: x)
+                if x + length > side { fiber(from: x - side) }
+            }
+        case .fineGrain:
+            fill(dark ? 0xD8E6D5 : 0x274535, 1)
+            for _ in 0..<14_000 {
+                context.setAlpha(0.012 + next(dark ? 0.035 : 0.055))
+                context.fill(CGRect(x: floor(next(side * scale)) / scale, y: floor(next(side * scale)) / scale,
+                                    width: 1 / scale, height: 1 / scale))
             }
         case .grid:
             fill(dark ? 0xBEDCFF : 0x1450A0, 0.09)
@@ -176,12 +206,12 @@ struct HelixBackdrop: View {
     let color: Color
     var decor = false
     var textured = true
+    var style: HelixStyle = .current
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceTransparency) private var opaque
 
     var body: some View {
-        let style = HelixStyle.current
         let plain = contrast == .increased || opaque
         color.overlay {
             if !plain, textured, let tile = HelixTile.image(style.texture, dark: scheme == .dark) {
@@ -211,6 +241,11 @@ private struct HelixDecor: View {
     var body: some View {
         switch kind {
         case .none: EmptyView()
+        case .vignette:
+            let edge = Color(nsColor: HelixTone.srgb(dark ? 0x050208 : 0x3B2732, alpha: dark ? 0.4 : 0.07))
+            EllipticalGradient(colors: [edge.opacity(0), edge], center: .center,
+                               startRadiusFraction: 0.29, endRadiusFraction: 0.68)
+                .allowsHitTesting(false)
         case .swatches:
             // Loose strokes of paint in the gutters beside the reading column,
             // never under it. A narrow pane has no room, so they go.
@@ -243,16 +278,23 @@ private struct HelixDecor: View {
     }
 }
 
-/// The frame of the composer and code blocks: a hazard strip or drafting ticks.
+/// Marks on the composer and code blocks, also drawn to scale in Settings.
 struct HelixFrameMark: View {
+    var style: HelixStyle = .current
+    var scale: CGFloat = 1
+
     var body: some View {
-        let style = HelixStyle.current
+        mark.allowsHitTesting(false).accessibilityHidden(true)
+    }
+
+    @ViewBuilder private var mark: some View {
         switch style.mark {
         case .none: EmptyView()
         case .stripe:
             Canvas { context, size in
+                context.scaleBy(x: scale, y: scale)
                 var x: CGFloat = 0
-                while x < size.width {
+                while x * scale < size.width {
                     var path = Path()
                     path.addLines([CGPoint(x: x, y: 3), CGPoint(x: x + 3, y: 0), CGPoint(x: x + 10, y: 0),
                                    CGPoint(x: x + 7, y: 3)])
@@ -261,12 +303,13 @@ struct HelixFrameMark: View {
                     x += 14
                 }
             }
-            .frame(height: 3)
-            .padding(.horizontal, 14)
+            .frame(height: 3 * scale)
+            .padding(.horizontal, 14 * scale)
             .frame(maxHeight: .infinity, alignment: .top)
-            .allowsHitTesting(false)
         case .ticks:
             Canvas { context, size in
+                context.scaleBy(x: scale, y: scale)
+                let size = CGSize(width: size.width / scale, height: size.height / scale)
                 var path = Path()
                 path.addLines([CGPoint(x: 0.5, y: 10), CGPoint(x: 0.5, y: 0.5), CGPoint(x: 10, y: 0.5)])
                 path.move(to: CGPoint(x: size.width - 10, y: size.height - 0.5))
@@ -275,8 +318,31 @@ struct HelixFrameMark: View {
                                CGPoint(x: size.width - 0.5, y: size.height - 10)])
                 context.stroke(path, with: .color(style.colors.ink), lineWidth: 1)
             }
-            .padding(-3)
-            .allowsHitTesting(false)
+            .padding(-3 * scale)
+        case .brackets:
+            Canvas { context, size in
+                let width = 1.5 * scale
+                let reach = min(12 * scale, size.height / 3, size.width / 3)
+                var path = Path()
+                for dx: CGFloat in [1, -1] {
+                    for dy: CGFloat in [1, -1] {
+                        let x = dx > 0 ? width / 2 : size.width - width / 2
+                        let y = dy > 0 ? width / 2 : size.height - width / 2
+                        path.move(to: CGPoint(x: x + dx * reach, y: y))
+                        path.addLine(to: CGPoint(x: x, y: y))
+                        path.addLine(to: CGPoint(x: x, y: y + dy * reach))
+                    }
+                }
+                context.stroke(path, with: .color(style.colors.send), lineWidth: width)
+            }
+        case .doubleRule:
+            let border = HelixShape(16 * scale, .continuous, theme: style)
+            border.inset(by: 3 * scale).strokeBorder(style.colors.frame, lineWidth: 0.75 * scale)
+            border.inset(by: 5 * scale).strokeBorder(style.colors.frame, lineWidth: 0.5 * scale)
+        case .bar:
+            Rectangle().fill(style.colors.send)
+                .frame(width: 4 * scale)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 }
@@ -284,20 +350,23 @@ struct HelixFrameMark: View {
 /// The name of a page or a chat, set in the theme's heading face.
 struct HelixTitle: ViewModifier {
     let size: CGFloat
+    var style: HelixStyle = .current
+    var scale: CGFloat = 1
     @Environment(\.colorSchemeContrast) private var contrast
 
     func body(content: Content) -> some View {
-        let style = HelixStyle.current
         let echo = contrast == .increased ? [] : style.echo
         content
             .modifier(HelixHead(face: style.headFace, size: size * style.headScale))
             .textCase(style.capitals ? .uppercase : nil)
-            .shadow(color: echo.first?.color ?? .clear, radius: 0, x: echo.first?.x ?? 0, y: echo.first?.y ?? 0)
+            .shadow(color: echo.first?.color ?? .clear, radius: 0,
+                    x: (echo.first?.x ?? 0) * scale, y: (echo.first?.y ?? 0) * scale)
             .shadow(color: echo.dropFirst().first?.color ?? .clear, radius: 0,
-                    x: echo.dropFirst().first?.x ?? 0, y: echo.dropFirst().first?.y ?? 0)
+                    x: (echo.dropFirst().first?.x ?? 0) * scale, y: (echo.dropFirst().first?.y ?? 0) * scale)
             .overlay(alignment: .bottom) {
                 if style.underline {
-                    HelixShape(3).fill(style.colors.send).frame(height: 3).offset(y: 4).allowsHitTesting(false)
+                    HelixShape(3 * scale, theme: style).fill(style.colors.send)
+                        .frame(height: 3 * scale).offset(y: 4 * scale).allowsHitTesting(false)
                 }
             }
     }

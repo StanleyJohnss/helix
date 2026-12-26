@@ -16,13 +16,15 @@ A theme answers one question differently: what is this work written on? The stra
 ## How it maps to SwiftUI
 
 - One `HelixStyle` value per theme: colors per mode, fonts, radii, stroke widths, strand stroke and dash, surface shape (round, painted, cut, square), texture and shadow. `instrument` holds today's numbers. Views read tokens and never test a theme by name.
-- Textures are drawn once into a tile and repeated: grain, halftone, grid and scanlines. Painted and cut corners are `Shape`s with a fixed seed, so nothing redraws while idle.
+- The renderer caches a deterministic 2× tile for each texture and mode. It supports grain, halftone, grid, scanlines, an 18 pt dot grid, paper fibers and fine grain. The Appearance thumbnails reuse the tiles, title effects, frame marks and composer shadows.
+- Each `HelixSwatch` can supply a `HelixSyntaxPalette` for the code well. Without one, strings, literals, keywords, names and removed lines take the moss, amber, iris, azure and error colors. Changes and the document viewer use the same code colors and monospaced face.
+- Quick Entry follows the main composer's type, shape, marks and offset shadow. The shadow belongs to the backing shape so native text stays on its own layer. Fixed-layout Office pages keep their original font metrics.
 - Glow and offset shadows are static layer shadows. The strand keeps its Core Animation loop and stops with Reduce Motion.
-- Increase Contrast drops textures and swatches and uses solid lines. Reduce Transparency drops swatches and corner light.
+- Increase Contrast and Reduce Transparency turn off textures and canvas effects, including the edge vignette. Increase Contrast also strengthens lines and removes title echoes.
 - A theme with one mode sets the window appearance itself. The picker says `dark only` or `light only` and keeps the stored System, Light or Dark choice for the other themes.
 - Chat font keeps two choices. The first is the theme's face, or Inter where a theme names none. System overrides it.
 
-The code is in `macos/UI`: `Theme.swift` (values, `HelixStyle.instrument` and `HelixColors.instrument` are the default), `Surfaces.swift` (shapes, textures, title and frame marks) and `Appearance.swift` (choice and persistence). `Tests/check-theme.sh` checks contrast and persistence.
+The code is in `macos/UI`. `Theme.swift` defines values, `Surfaces.swift` draws shapes, textures, titles and frame marks, and `Appearance.swift` stores the choice. `Tests/check-theme.sh` checks contrast, agent color separation, persistence and the full Russian alphabet in each named font family. It checks the font's own glyphs so system fallback cannot hide a missing letter.
 
 ## Where the app differs from the mockup
 
@@ -34,7 +36,7 @@ The code is in `macos/UI`: `Theme.swift` (values, `HelixStyle.instrument` and `H
 
 ## Contrast
 
-Body and secondary text in the new themes is at least 4.5:1 on canvas, sidebar and code well. The default is left as it is: its light mint, azure, rose and moss sit between 4.08 and 4.44 on the sidebar or well, where they mostly draw marks. `check-theme.sh` checks them, including Increase Contrast.
+`check-theme.sh` checks all built-in themes, including Instrument, in each supported mode with and without Increase Contrast. The 4.5:1 minimum covers 11 foreground colors on the canvas, sidebar, composer and code well, five syntax colors on the well, message bubbles, selected rows and their icons, and the send button. In Workspace, selected Markdown uses the theme’s main text color so links stay legible against the selection.
 
 ## Sources and licenses
 

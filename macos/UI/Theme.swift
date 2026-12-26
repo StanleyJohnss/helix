@@ -8,11 +8,11 @@ import SwiftUI
 struct HelixStyle: Identifiable, Equatable {
     enum Modes { case both, light, dark }
     enum Corner { case round, painted, cut }
-    enum Texture { case none, grain, scanlines, grid, halftone }
+    enum Texture { case none, grain, scanlines, grid, halftone, dots, fiber, fineGrain }
     /// What marks the composer and code blocks.
-    enum Mark { case none, stripe, ticks }
+    enum Mark { case none, stripe, ticks, brackets, doubleRule, bar }
     /// Paint or light laid over the canvas, away from text.
-    enum Decor { case none, swatches, glow }
+    enum Decor { case none, swatches, glow, vignette }
 
     var id: String
     var name: String
@@ -132,6 +132,11 @@ enum HelixTone {
     }
 }
 
+/// Syntax colors can be tuned for the code well independently of agent colors.
+struct HelixSyntaxPalette {
+    var string, literal, keyword, name, removed: Int
+}
+
 /// One mode of a custom theme.
 struct HelixSwatch {
     var canvas, side, surface, well: Int
@@ -139,6 +144,11 @@ struct HelixSwatch {
     var row, rowInk, bubble, send, sendInk: Int
     var mint, azure, iris, rose, moss: Int
     var bad, amber: Int
+    var syntax: HelixSyntaxPalette?
+
+    var code: HelixSyntaxPalette {
+        syntax ?? HelixSyntaxPalette(string: moss, literal: amber, keyword: iris, name: azure, removed: bad)
+    }
 }
 
 extension HelixColors {
@@ -163,7 +173,12 @@ extension HelixColors {
         send = c(\.send); sendInk = c(\.sendInk); knob = c(\.surface)
         mint = c(\.mint); azure = c(\.azure); iris = c(\.iris); rose = c(\.rose); moss = c(\.moss)
         machine = c(\.muted); bad = c(\.bad); amber = c(\.amber); accentText = c(\.mint); toggle = c(\.azure)
-        syntaxString = moss; syntaxLiteral = amber; syntaxKeyword = iris; syntaxName = azure; syntaxRemoved = bad
+        let day = l.code, night = d.code
+        syntaxString = HelixTone.tone(day.string, night.string)
+        syntaxLiteral = HelixTone.tone(day.literal, night.literal)
+        syntaxKeyword = HelixTone.tone(day.keyword, night.keyword)
+        syntaxName = HelixTone.tone(day.name, night.name)
+        syntaxRemoved = HelixTone.tone(day.removed, night.removed)
     }
 
     static let instrument: HelixColors = {
@@ -183,7 +198,7 @@ extension HelixColors {
         let selection = t(0x141A28, 0xFFFFFF, 0.085, 0.11)
         let tint = t(0x141A28, 0xFFFFFF, 0.05, 0.06)
         // Color says who is working: Astra is mint, each agent takes the next hue.
-        let mint = t(0x00846A, 0x4FE0BF)
+        let mint = t(0x007B63, 0x4FE0BF)
         let iris = t(0x6552DC, 0xAA9DFF)
         func ink2(_ light: Int, _ dark: Int) -> Color { t(light, dark) }
         return HelixColors(
@@ -193,10 +208,11 @@ extension HelixColors {
             line: line, frame: line, composerLine: t(0x141A28, 0xFFFFFF, 0.14, 0.12, contrast: 0x8A8E98),
             hover: t(0x141A28, 0xFFFFFF, 0.04, 0.045), press: t(0x141A28, 0xFFFFFF, 0.08, 0.09),
             selection: selection, tint: tint,
-            rowSelection: selection, rowSelectionInk: ink, rowSelectionMark: muted, bubble: tint, send: ink, sendInk: canvas,
+            rowSelection: selection, rowSelectionInk: ink, rowSelectionMark: t(0x60656E, 0x9B9FA9, contrast: 0xC4C7D0),
+            bubble: tint, send: ink, sendInk: canvas,
             knob: t(0xFFFFFF, 0xFFFFFF),
-            mint: mint, azure: t(0x1F6FD6, 0x6DB3FF), iris: iris, rose: t(0xBF3A82, 0xFF8FC6),
-            moss: t(0x527D12, 0xB6D968), machine: t(0x6D727C, 0x9A9EAA),
+            mint: mint, azure: t(0x1E6ACD, 0x6DB3FF), iris: iris, rose: t(0xBB3980, 0xFF8FC6),
+            moss: t(0x4E7811, 0xB6D968), machine: t(0x6D727C, 0x9A9EAA),
             bad: t(0xC23A32, 0xFF837A), amber: t(0x855600, 0xF2B632), accentText: t(0x006B56, 0x6CE8CB),
             toggle: t(0x6F63F0, 0x6F63F0),
             syntaxString: ink2(0x187143, 0xADDCA4), syntaxLiteral: ink2(0x924111, 0xF7B786),

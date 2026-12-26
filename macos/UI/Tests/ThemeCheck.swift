@@ -2,8 +2,7 @@ import AppKit
 import CoreText
 import SwiftUI
 
-/// Readability and persistence of the themes. The default keeps its established
-/// colors, so the 4.5:1 floor applies to the custom themes.
+/// Readability and persistence of the built-in themes.
 @main
 struct ThemeCheck {
     static var failures: [String] = []
@@ -57,7 +56,7 @@ struct ThemeCheck {
         expect(type.styled(snippet, at: 14).font == type.code(14 * 0.9), "inline code lost the theme's mono face")
 
         var checked = 0
-        for style in HelixStyle.all where style.id != HelixStyle.instrument.id {
+        for style in HelixStyle.all {
             let names: [NSAppearance.Name] = switch style.modes {
             case .both: [.aqua, .darkAqua, .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua]
             case .light: [.aqua, .accessibilityHighContrastAqua]
