@@ -1,0 +1,94 @@
+name: CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_BUILD_JOBS: 4
+  CARGO_TERM_COLOR: always
+  DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+  RUSTUP_TOOLCHAIN: 1.98.0
+
+jobs:
+  rust:
+    name: Rust and seeded smoke tests
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - &toolchain
+        name: Select the Apple silicon toolchain
+        run: |
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+      - &cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Provide ripgrep for the service tests
+        run: command -v rg || brew install ripgrep
+      - name: Check formatting, Clippy and all workspace tests
+        run: scripts/check.sh --rust
+      - name: Exercise every seeded target
+        env:
+          HELIX_FUZZ_SEEDS: 200
+          # Reuse the workspace test profile for this short run.
+          CARGO_PROFILE_TEST_OPT_LEVEL: 0
+        run: scripts/fuzz.sh
+
+  supply-chain:
+    name: RustSec, licenses, sources and duplicate versions
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *toolchain
+      - *cache
+      - name: Verify and unpack cargo-deny
+        working-directory: ${{ runner.temp }}
+        run: |
+          package=cargo-deny-0.22.3-aarch64-apple-darwin
+          curl -fsSL --retry 3 "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/$package.tar.gz" -o deny.tar.gz
+          echo "be9bf38764d7b87998a27cd1897e507161bd6ac18fca12609cb292b6853ba4c9  deny.tar.gz" | shasum -a 256 -c -
+          tar xzf deny.tar.gz "$package/cargo-deny"
+          echo "$RUNNER_TEMP/$package" >> "$GITHUB_PATH"
+      - name: Check the locked workspace
+        run: cargo deny --workspace --locked check -W unmaintained --hide-inclusion-graph --show-stats
+
+  native:
+    name: Swift, Node, Python and documentation
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - *checkout
+      - run: scripts/check.sh --native
+
+  fixture:
+    name: Headless release fixture and build report
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - *checkout
+      - *toolchain
+      - *cache
+      - name: Build the fixture, report sizes and exercise isolated scenarios
+        run: scripts/check.sh --fixture
+      - name: Save Cargo timings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cargo-timings
+          path: target/fixture/cargo-timings/cargo-timing.html
+          if-no-files-found: error
+          retention-days: 14

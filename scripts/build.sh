@@ -21,6 +21,9 @@ for arg in "$@"; do
             fixture=true
             cargo_args+=(--features "helix/fixture helix-desktop/fixture")
             ;;
+        --timings)
+            cargo_args+=(--timings)
+            ;;
         --update)
             update=true
             ;;
@@ -28,7 +31,7 @@ for arg in "$@"; do
             migrate=true
             ;;
         *)
-            echo 'Usage: scripts/build.sh [--release] [--fixture] [--update] | --migrate-signing' >&2
+            echo 'Usage: scripts/build.sh [--release] [--fixture] [--update] [--timings] | --migrate-signing' >&2
             exit 2
             ;;
     esac
