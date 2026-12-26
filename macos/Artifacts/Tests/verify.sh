@@ -1,4 +1,7 @@
 #!/bin/sh
+# verify.sh [--headless] [export directory]
+# A headless run reports when WebKit cannot demonstrate loopback UDP.
+# Both modes require a working WebRTC control and reject any preview traffic.
 set -eu
 cd "$(dirname "$0")/.."
 work="$(mktemp -d "${TMPDIR:-/tmp}/helix-render.XXXXXXXX")"
