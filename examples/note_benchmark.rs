@@ -18,7 +18,11 @@ fn reading(station: u32) -> u32 {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
-    let live = match args.as_slice() {
+    let (stations, args) = match args.split_first() {
+        Some((flag, rest)) if flag == "--large" => (1024, rest),
+        _ => (256, args.as_slice()),
+    };
+    let live = match args {
         [] => None,
         [flag, path] if flag == "--live" => {
             let root = PathBuf::from(path);
@@ -33,7 +37,7 @@ async fn main() -> Result<()> {
                 .context("Sign in with eval.py first.")?;
             Some((provider, account.to_owned()))
         }
-        _ => anyhow::bail!("Usage: note_benchmark [--live EVAL_FOLDER]"),
+        _ => anyhow::bail!("Usage: note_benchmark [--large] [--live EVAL_FOLDER]"),
     };
     let mut passed = true;
     for (arm, anchored) in [false, true, true, false].into_iter().enumerate() {
@@ -42,8 +46,16 @@ async fn main() -> Result<()> {
         init(&db)?;
         let memory = Memory::new(&db, dir.path(), "synthetic", "chat", "run");
         // Separate the four prefixes while keeping the task and data identical.
-        memory.user("case",&format!("Trial {arm}. Use the working note as the measurement sheet. Reply to each question with one bare integer."))?;
-        let mut note: String = (1..=256)
+        let label = if stations == 256 {
+            format!("Trial {arm}")
+        } else {
+            format!("Trial {arm} of {stations} stations")
+        };
+        memory.user(
+            "case",
+            &format!("{label}. Use the working note as the measurement sheet. Reply to each question with one bare integer."),
+        )?;
+        let mut note: String = (1..=stations)
             .map(|n| format!("station {n:03} measured {} units\n", reading(n)))
             .collect();
         memory.command(json!({"op":"edit","note":note}))?;
@@ -68,7 +80,7 @@ async fn main() -> Result<()> {
             if anchored && step > 0 {
                 ensure!(common + 1 == previous.len(), "Lost anchored prefix");
             }
-            let mut row = json!({"arm":arm,"anchored":anchored,"step":step,"input_bytes":encoded.len(),
+            let mut row = json!({"stations":stations,"arm":arm,"anchored":anchored,"step":step,"input_bytes":encoded.len(),
                 "common_bytes":common,"prior_bytes":previous.len(),"live":live.is_some()});
             previous = encoded;
             let output = if let Some((provider, account)) = &live {

@@ -28,7 +28,7 @@ Compare `correct` and `recall_calls` before comparing `usage` and `elapsed_ms`. 
 
 ## Position of a working note
 
-The [note experiment](../examples/note_benchmark.rs) compares a single trailing note with [anchored fragments](../crates/memory/README.md#stable-working-notes). Each trial starts with the same synthetic sheet of 256 station readings. The third question tests a correction to an earlier reading. The fourth asks about an unchanged station. The order is trailing, anchored, anchored, trailing. Each trial has its own label to separate prefixes.
+The [note experiment](../examples/note_benchmark.rs) compares a single trailing note with [anchored fragments](../crates/memory/README.md#stable-working-notes). Each trial starts with the same synthetic sheet of 256 station readings. The third question tests a correction to an earlier reading. The fourth asks about an unchanged station. The order is trailing, anchored, anchored, trailing. Each trial has its own label to separate prefixes. Pass `--large` before `--live` to use 1,024 readings and test a longer prefix. Each size is a separate run.
 
 ```sh
 cargo run --locked --offline -p helix --example note_benchmark
