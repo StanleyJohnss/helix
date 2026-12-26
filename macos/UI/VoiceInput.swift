@@ -62,12 +62,13 @@ enum HelixVoiceIssue: Error, Equatable {
 
 /// Track only the text owned by recognition. Edits before or after it are
 /// preserved. If the user edits the provisional words, they take precedence.
-struct HelixDictationEdit {
-    private var previous: NSString
+@MainActor final class HelixDictationEdit {
+    var inserting = false
+    private var edited = false
     private var span: NSRange
 
     init(text: String, selection: NSRange) {
-        previous = text as NSString
+        let previous = text as NSString
         // Never remove a user's selection to make space for a transcription.
         let end = selection.location == NSNotFound ? previous.length : min(NSMaxRange(selection), previous.length)
         span = NSRange(location: end, length: 0)
@@ -79,21 +80,23 @@ struct HelixDictationEdit {
         let selection: NSRange
     }
 
-    mutating func receive(_ phrase: String, in draft: String, selection: NSRange) throws -> Replacement? {
+    // Use the edit range, since typed text can share a prefix with speech.
+    func changed(_ storage: NSTextStorage) {
+        guard !inserting, storage.editedMask.contains(.editedCharacters) else { return }
+        let range = storage.editedRange
+        let oldEnd = NSMaxRange(range) - storage.changeInLength
+        if oldEnd <= span.location {
+            span.location += storage.changeInLength
+        } else if range.location < NSMaxRange(span) {
+            edited = true
+        }
+    }
+
+    func receive(_ phrase: String, in draft: String, selection: NSRange) throws -> Replacement? {
         let spoken = phrase.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !spoken.isEmpty else { return nil }
         let current = draft as NSString
-        if !draft.utf16.elementsEqual((previous as String).utf16) {
-            let prefix = previous.substring(to: NSMaxRange(span))
-            let suffix = previous.substring(from: span.location)
-            if draft.utf16.starts(with: prefix.utf16) {
-                // Typing beyond the dictated passage leaves its position alone.
-            } else if draft.utf16.suffix(suffix.utf16.count).elementsEqual(suffix.utf16) {
-                span.location += current.length - previous.length
-            } else {
-                throw HelixVoiceIssue.edited
-            }
-        }
+        guard !edited else { throw HelixVoiceIssue.edited }
         guard let typed = Range(span, in: draft) else { throw HelixVoiceIssue.edited }
         let left = draft[..<typed.lowerBound].last, right = draft[typed.upperBound...].first
         var insert = spoken
@@ -101,7 +104,6 @@ struct HelixDictationEdit {
            let first = spoken.first, !",.!?:;)]}»”".contains(first) { insert = " " + insert }
         if let right, !right.isWhitespace, !",.!?:;)]}»”".contains(right) { insert.append(" ") }
         let range = span
-        previous = current.replacingCharacters(in: range, with: insert) as NSString
         span.length = insert.utf16.count
         if current.substring(with: range) == insert { return nil }
         var cursor = selection
@@ -118,7 +120,7 @@ struct HelixDictationEdit {
 
 @MainActor protocol HelixVoiceDriver: AnyObject {
     typealias Response = @MainActor (Result<String, HelixVoiceIssue>, Bool) -> Void
-    func start(_ request: HelixVoiceRequest, response: @escaping Response) async throws
+    func start(_ request: HelixVoiceRequest, eligible: @MainActor () -> Bool, response: @escaping Response) async throws
     func finish()
     func cancel()
 }
@@ -160,7 +162,16 @@ struct HelixDictationEdit {
         cancel()
         owner = draft
         guard !editor.hasMarkedText(), editor.isEditable, valid() else { phase = .failed(.edited); return }
-        var edit = HelixDictationEdit(text: editor.string, selection: editor.selectedRange())
+        let edit = HelixDictationEdit(text: editor.string, selection: editor.selectedRange())
+        if let storage = editor.textStorage {
+            observers.append(NotificationCenter.default.addObserver(
+                forName: NSTextStorage.willProcessEditingNotification, object: storage, queue: .main
+            ) { note in
+                MainActor.assumeIsolated {
+                    if let storage = note.object as? NSTextStorage { edit.changed(storage) }
+                }
+            })
+        }
         let active = ticket
         let driver = make()
         recorder = driver
@@ -191,7 +202,10 @@ struct HelixDictationEdit {
         permission = Task { [weak self, weak editor] in
             do {
                 try Task.checkCancellation()
-                try await driver.start(request) { [weak self, weak editor] result, final in
+                try await driver.start(request, eligible: { [weak self, weak editor] in
+                    guard let self, self.ticket == active, self.owner != nil, let editor else { return false }
+                    return valid() && editor.window?.isKeyWindow != false
+                }) { [weak self, weak editor] result, final in
                     guard let self, self.ticket == active else { return }
                     guard let editor, self.owner != nil, valid() else { self.cancel(); return }
                     do {
@@ -199,6 +213,8 @@ struct HelixDictationEdit {
                         guard editor.isEditable, !editor.hasMarkedText() else { throw HelixVoiceIssue.edited }
                         if let update = try edit.receive(phrase, in: editor.string, selection: editor.selectedRange()) {
                             // Use AppKit's edit path to keep selection, undo, slash commands and draft state in sync.
+                            edit.inserting = true
+                            defer { edit.inserting = false }
                             editor.insertText(update.text, replacementRange: update.range)
                             editor.setSelectedRange(update.selection)
                         }
@@ -214,7 +230,8 @@ struct HelixDictationEdit {
                 self.phase = .listening
             } catch {
                 guard let self, self.ticket == active else { return }
-                self.end(.failed(error as? HelixVoiceIssue ?? .interrupted))
+                if error is CancellationError { self.cancel() }
+                else { self.end(.failed(error as? HelixVoiceIssue ?? .interrupted)) }
             }
         }
     }
@@ -300,7 +317,7 @@ struct HelixVoiceAccess {
     private var speech: SFSpeechAudioBufferRecognitionRequest?
     private var whisper: HelixWhisper?
 
-    func start(_ request: HelixVoiceRequest, response: @escaping Response) async throws {
+    func start(_ request: HelixVoiceRequest, eligible: @MainActor () -> Bool, response: @escaping Response) async throws {
         #if HELIX_UI_TESTING
         // Fixture clicks must never prompt for a device permission.
         if ProcessInfo.processInfo.environment["HELIX_UI_SMOKE"] != nil { throw HelixVoiceIssue.microphone }
@@ -314,6 +331,7 @@ struct HelixVoiceAccess {
 
         let phrases = settings.engine == .apple ? await request.localPhrases() : []
         try Task.checkCancellation()
+        guard eligible() else { throw CancellationError() }
         let capture = AVAudioEngine()
         let input = capture.inputNode
         let format = input.outputFormat(forBus: 0)
