@@ -85,6 +85,9 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         }
         _ => {}
     }
+    if let Some(op) = cmd.strip_prefix("remote.") {
+        return remote::command(app, op, a).await;
+    }
     if let Some(op) = cmd.strip_prefix("git.") {
         return git::command(app, op, a).await;
     }
@@ -135,6 +138,9 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
             return Ok(receipt);
         }
         ensure!(find(db, "SELECT id FROM receipts WHERE id=?", [id])?.is_none(), "Command was already used for another action.");
+        if id.starts_with("remote:") {
+            remote::check_target(db, cmd, a)?;
+        }
         let result = match cmd {
             "instructions.set" => guidance::settings(&app.home, Some(a))?,
             "claude.set" => {
