@@ -85,6 +85,7 @@ enum HelixRestartError: LocalizedError {
 
         #if !HELIX_UI_TESTING
         let defaults = UserDefaults.standard
+        HelixBrowserBroker.shared.agentMediaPaused = defaults.bool(forKey: "PauseAgentBrowserMedia")
         let points = defaults.integer(forKey: "ChatTextSize")
         if HelixTypography.sizes.contains(points) { session.typography.size = CGFloat(points) }
         session.typography.system = defaults.bool(forKey: "SystemChatFont")
@@ -441,6 +442,8 @@ enum HelixRestartError: LocalizedError {
         view.addItem(withTitle: "Toggle Browser", action: #selector(browser), keyEquivalent: "b")
             .keyEquivalentModifierMask = [.command, .shift]
         view.addItem(withTitle: "Watch Browser", action: #selector(watchBrowser), keyEquivalent: "").target = self
+        view.addItem(withTitle: "Pause Media in Astra’s Browser", action: #selector(toggleBrowserMedia),
+                     keyEquivalent: "").target = self
         view.addItem(withTitle: "Usage Details…", action: #selector(showUsage), keyEquivalent: "u")
             .keyEquivalentModifierMask = [.command, .shift]
         view.addItem(withTitle: "Working Memory", action: #selector(showMemory), keyEquivalent: "").target = self
@@ -578,6 +581,11 @@ enum HelixRestartError: LocalizedError {
     @objc private func nextPendingChat() { session.showNextPendingChat() }
     @objc private func browser() { HelixBrowserBroker.shared.toggle() }
     @objc private func watchBrowser() { HelixBrowserBroker.shared.watchBrowser() }
+    @objc private func toggleBrowserMedia() {
+        let broker = HelixBrowserBroker.shared
+        broker.agentMediaPaused.toggle()
+        UserDefaults.standard.set(broker.agentMediaPaused, forKey: "PauseAgentBrowserMedia")
+    }
     @objc private func showUsage() {
         guard session.current else { return }
         showMain()
@@ -607,6 +615,9 @@ enum HelixRestartError: LocalizedError {
         case #selector(stopTask): return session.connected && session.active != nil
         case #selector(takeControl): return HelixBrowserBroker.shared.hasControl
         case #selector(watchBrowser): return !HelixBrowserBroker.shared.clearing
+        case #selector(toggleBrowserMedia):
+            item.state = HelixBrowserBroker.shared.agentMediaPaused ? .on : .off
+            return true
         case #selector(toggleDailyCard):
             item.state = HelixDaily.shared.shown ? .on : .off
             return true

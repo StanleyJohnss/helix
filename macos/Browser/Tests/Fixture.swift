@@ -550,6 +550,7 @@ struct BrowserChecks {
         try require(parked.isVisible && parked.contentView != nil && broker.agentTab == nil,
                     "Closing the last page removed the viewer from its desktop")
         parked.performClose(nil)
+        broker.agentMediaPaused = true
         let first = await run("open", ["url": root + "/redirect"])
         try require(!broker.isPresented && window.firstResponder === draftResponder,
                     "Opening a task page displaced the draft or opened the panel")
@@ -569,6 +570,41 @@ struct BrowserChecks {
             }
             return result
         }
+        // A silent graph exercises Web Audio without making a sound during the check.
+        _ = try await scriptResult("""
+            const context = window.silentContext = new AudioContext();
+            const gain = context.createGain(), source = context.createOscillator();
+            gain.gain.value = 0;
+            source.connect(gain).connect(context.destination);
+            source.start();
+            context.resume();
+            """)
+        func mediaTime() async throws -> Double {
+            guard let value = try await scriptResult("return silentContext.currentTime") as? Double else {
+                throw HelixBrowserError("Missing the silent audio clock")
+            }
+            return value
+        }
+        try await Task.sleep(for: .milliseconds(320))
+        let quiet = try await mediaTime()
+        try await Task.sleep(for: .milliseconds(220))
+        try require(try await mediaTime() == quiet, "A task page played audio with media paused")
+        broker.agentMediaPaused = false
+        // Resume the existing page and wait for WebKit to start its audio clock.
+        _ = try await scriptResult("silentContext.resume()")
+        for _ in 0..<60 {
+            if try await mediaTime() > quiet { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        try require(try await mediaTime() > quiet, "Astra’s browser could not resume media")
+        broker.agentMediaPaused = true
+        _ = try await scriptResult("silentContext.resume()")
+        try await Task.sleep(for: .milliseconds(250))
+        let paused = try await mediaTime()
+        try await Task.sleep(for: .milliseconds(180))
+        try require(try await mediaTime() == paused, "An open tab resumed playback while paused")
+        broker.agentMediaPaused = false
+        _ = try await scriptResult("silentContext.close()")
         // Background WebKit can defer the first frame of a canvas indefinitely.
         _ = try await scriptResult("""
             const frame = document.createElement("canvas");

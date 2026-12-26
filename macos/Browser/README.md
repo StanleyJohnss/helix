@@ -16,6 +16,8 @@ Sign in directly on the site if needed. WebKit keeps cookies and website data in
 
 Choose **View → Watch Browser** to open **Astra’s Browser** before or during a task. While a task has tabs you can also click the eye in the chat. Move the window to another desktop in Mission Control and switch Spaces whenever you want to watch. The window stays in place between tasks.
 
+To keep tasks quiet, turn on **View → Pause Media in Astra’s Browser**. This pauses audio and video in all of Astra’s tabs, including new tabs and popups. Helix remembers the setting across restarts. Turn it off to allow playback again. A site may need another click on Play. Your own browser panel and other apps keep their sound.
+
 The first task tab starts out of sight unless you opened that window. Helix can work while it is covered, minimized or hidden. Close the window or press ⌘W to hide it. The × on a tab closes just that page. Quitting the interface ends browser input.
 
 The mint pointer marks where Astra clicks or focuses a field. A ring marks a click. This overlay takes no input and stays out of browser snapshots. Your mouse stays free. Typing in chat, opening a document or using your own browser panel leaves Astra’s page alone. Interacting with the task page yourself pauses control. Use **Resume Control** when you’re done.

@@ -118,6 +118,17 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         hideBrowser()
     }
 
+    private let media = HelixWebMedia()
+    var agentMediaPaused: Bool {
+        get { media.paused }
+        set {
+            // WebKit counts suspension requests. Match every pause with one resume.
+            guard media.paused != newValue else { return }
+            media.paused = newValue
+            for tab in agentTabs { media.apply(to: tab.web) }
+        }
+    }
+
     private func taskWindow() -> HelixAgentWindow {
         if let agentWindow { return agentWindow }
         let window = HelixAgentWindow()
@@ -278,6 +289,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             }
         }
         if owner != nil || inViewer {
+            if agentMediaPaused { media.apply(to: tab.web) }
             agentTabs.append(tab)
             selectAgentTab(tab)
         } else {
@@ -535,6 +547,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             if finished || (!tab.loading && (tab.origin != nil || tab.failure != nil || tab.downloaded)) { break }
         }
         var result: [String: Any] = ["tab": tab.id, "origin": tab.origin ?? origin ?? "", "loading": tab.loading, "ok": true]
+        if agentMediaPaused { result["media_paused"] = true }
         if tab.downloaded { result["download"] = true }
         if let failure = tab.failure {
             result["ok"] = false
@@ -581,7 +594,8 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         }
         if action == "close" { close(tab); return ["ok": true] }
         if action == "status" {
-            return ["ok": true, "loading": tab.loading, "selected": agentTab === tab,
+            return ["ok": true, "media_paused": agentMediaPaused,
+                    "loading": tab.loading, "selected": agentTab === tab,
                     "visible": visible(tab) && tab.web.window?.isOnActiveSpace == true,
                     "file_status": tab.transfer, "origin": tab.origin ?? ""]
         }
