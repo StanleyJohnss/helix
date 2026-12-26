@@ -12,3 +12,7 @@ mod install;
 mod updater;
 pub use install::apply;
 pub use updater::Updater;
+
+#[cfg(test)]
+#[path = "../../../scripts/fuzz.rs"]
+mod fuzz;

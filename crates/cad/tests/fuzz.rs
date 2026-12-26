@@ -2,6 +2,10 @@
 //! holds together or an error. `cargo test -p helix-cad --test fuzz -- --ignored`
 //! runs the long form.
 mod common;
+// Keep the original CAD random generator so old importer cases replay.
+#[allow(dead_code)]
+#[path = "../../../scripts/fuzz.rs"]
+mod fuzz;
 
 use common::*;
 use helix_cad::{
@@ -10,7 +14,6 @@ use helix_cad::{
     mesh::Pose,
 };
 use std::io::{Cursor, Read, Write};
-use std::time::{Duration, Instant};
 
 struct Random(u64);
 impl Random {
@@ -138,56 +141,70 @@ fn samples() -> Vec<(Format, Vec<u8>)> {
     out
 }
 
-fn run(rounds: usize) {
+fn run(rounds: Option<usize>) {
     let limits = Limits {
         triangles: 100_000,
         unpacked: 8 << 20,
         ..Limits::default()
     };
-    for (n, (format, sample)) in samples().iter().enumerate() {
-        let (mut read, mut slowest) = (0, Duration::ZERO);
-        for round in 0..rounds {
-            let seed = 0x9e37_79b9_7f4a_7c15u64.wrapping_mul((n * 1_000_000 + round + 1) as u64);
-            let mut random = Random(seed);
-            let data = if *format == Format::ThreeMf && random.below(4) > 0 {
-                damage_model(sample, &mut random)
-            } else {
-                let mut data = sample.clone();
-                damage(&mut data, &mut random);
-                data
-            };
-            let start = Instant::now();
-            let result = std::panic::catch_unwind(|| import_with(&data, *format, &limits))
-                .unwrap_or_else(|_| panic!("{format:?}, sample {n}, round {round} panicked"));
-            slowest = slowest.max(start.elapsed());
-            let Ok(bodies) = result else { continue };
-            read += 1;
-            for body in bodies {
-                let mesh = body.mesh;
-                assert_eq!(mesh.face.len(), mesh.triangles.len());
-                assert!(mesh.face.iter().all(|&f| (f as usize) < mesh.faces.len()));
-                let points = mesh.positions.len();
-                assert!(
-                    mesh.triangles
-                        .iter()
-                        .flatten()
-                        .all(|&i| (i as usize) < points)
-                );
-                assert!(mesh.positions.iter().flatten().all(|x| x.is_finite()));
-                assert!(body.pose.0.iter().flatten().all(|x| x.is_finite()));
+    let samples = samples();
+    let check = |n: usize, round: u64| {
+        let (format, sample) = &samples[n];
+        let seed = 0x9e37_79b9_7f4a_7c15u64
+            .wrapping_mul((n as u64 * 1_000_000).wrapping_add(round).wrapping_add(1));
+        let mut random = Random(seed);
+        let data = if *format == Format::ThreeMf && random.below(4) > 0 {
+            damage_model(sample, &mut random)
+        } else {
+            let mut data = sample.clone();
+            damage(&mut data, &mut random);
+            data
+        };
+        let result = std::panic::catch_unwind(|| import_with(&data, *format, &limits))
+            .unwrap_or_else(|_| panic!("{format:?}, sample {n}, round {round} panicked"));
+        let Ok(bodies) = result else { return };
+        for body in bodies {
+            let mesh = body.mesh;
+            assert_eq!(mesh.face.len(), mesh.triangles.len());
+            assert!(mesh.face.iter().all(|&f| (f as usize) < mesh.faces.len()));
+            let points = mesh.positions.len();
+            assert!(
+                mesh.triangles
+                    .iter()
+                    .flatten()
+                    .all(|&i| (i as usize) < points)
+            );
+            assert!(mesh.positions.iter().flatten().all(|x| x.is_finite()));
+            assert!(body.pose.0.iter().flatten().all(|x| x.is_finite()));
+        }
+    };
+    if let Some(count) = rounds {
+        for n in 0..samples.len() {
+            for round in 0..count {
+                check(n, round as u64);
             }
         }
-        println!("{format:?} #{n}: {rounds} damaged files, {read} read, slowest {slowest:?}");
+    } else {
+        fuzz::run(|seed, _| {
+            check(
+                (seed % samples.len() as u64) as usize,
+                150 + seed / samples.len() as u64,
+            )
+        });
     }
 }
 
 #[test]
 fn damaged_files() {
-    run(150);
+    run(Some(150));
 }
 
 #[test]
 #[ignore]
-fn damaged_files_at_length() {
-    run(20_000);
+fn fuzz_damaged_files() {
+    if std::env::var_os("HELIX_FUZZ_SEEDS").is_some() {
+        run(None);
+    } else {
+        run(Some(20_000));
+    }
 }
