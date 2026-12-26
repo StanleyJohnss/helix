@@ -1,0 +1,9 @@
+{
+  "as_of": "2026-02-06T09:00:00+00:00",
+  "tickets": [
+    {"id": "A01", "opened": "2026-02-06T09:44:59+01:00", "closed": "2026-02-06T09:00:00+00:00", "plan": "gold", "priority": "P1"},
+    {"id": "A02", "opened": "2026-02-05T07:30:00+00:00", "closed": null, "plan": "standard", "priority": "P2"},
+    {"id": "A03", "opened": "2026-02-06T09:00:01+00:00", "closed": null, "plan": "gold", "priority": "P2"},
+    {"id": "A04", "opened": "2026-02-06T03:15:00-05:00", "closed": "2026-02-06T08:45:00+00:00", "plan": "standard", "priority": "P1"}
+  ]
+}
