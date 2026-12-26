@@ -762,7 +762,7 @@ extension Transport: HelixDocumentService {}
             revised = nil
             let window = Array(merged.suffix(pageSize))
             next["kept"] = kept(next.rows("kept") + merged.dropLast(pageSize), of: next.rows("runs"),
-                                in: window[0])
+                                in: window)
             // Views of turns that left the window go with their records.
             let views = Set(next.rows("kept").lazy.filter { $0.string("kind") == "artifact" }
                 .map { $0.object("data").string("artifact_id") })
@@ -813,14 +813,15 @@ extension Transport: HelixDocumentService {}
     }
 
     /// What a turn keeps when its steps are paged out: the records the service
-    /// sends with a later page of it, for the first turn here and the latest one.
-    private func kept(_ records: [HelixObject], of runs: [HelixObject], in first: HelixObject) -> [HelixObject] {
+    /// sends with a later page of it. Late job receipts can interleave turns.
+    private func kept(_ records: [HelixObject], of runs: [HelixObject], in window: [HelixObject]) -> [HelixObject] {
         let byID = Dictionary(runs.map { ($0.recordID, $0) }) { $1 }
         func turn(_ run: String) -> String {
             guard let record = byID[run], !record.string("parent").isEmpty else { return run }
             return record.string("root_run", record.string("parent"))
         }
-        let turns = [turn(first.string("run")), runs.last { $0.string("parent").isEmpty }?.recordID]
+        var turns = Set(window.map { turn($0.string("run")) })
+        if let latest = runs.last(where: { $0.string("parent").isEmpty }) { turns.insert(latest.recordID) }
         return records.filter { event in
             let run = event.string("run")
             guard turns.contains(turn(run)) else { return false }

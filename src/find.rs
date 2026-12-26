@@ -63,7 +63,8 @@ fn scan(db: &Connection, query: &str, cancelled: impl Fn() -> bool) -> Result<Va
     // Subagents have their own transcript, and text still being written may
     // turn out to be a progress message.
     let mut place = db.prepare(
-        "SELECT json_object('event',e.id,'thread',t.id,'title',t.title,'at',e.at,
+        "SELECT json_object('event',e.id,'thread',t.id,'title',t.title,
+           'at',coalesce(nullif(json_extract(e.data,'$.sent_at'),0),e.at),
            'role',iif(e.kind='assistant','assistant','user'))
          FROM events e JOIN runs r ON r.id=e.run JOIN threads t ON t.id=r.thread
          WHERE e.id=? AND r.parent IS NULL AND NOT coalesce(json_extract(e.data,'$.streaming'),0)",

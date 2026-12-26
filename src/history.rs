@@ -1,7 +1,7 @@
 //! Bound the first frame of a long conversation independently of the size of its
 //! cold archive. The stable event ID, rather than a mutable offset, is the cursor.
 use crate::*;
-use rusqlite::OptionalExtension;
+use std::collections::BTreeSet;
 
 pub const MAX_EVENTS: usize = 500;
 const PAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -312,42 +312,36 @@ fn page(
     Ok(result)
 }
 
-/// A turn's steps can fill several pages. What the chat always shows of a turn,
-/// its messages, errors, questions and views, comes with any part of it: for the
-/// turn the page begins in and for the latest one. A reader who pages back from
-/// `held` has that event's turn already, so it is not read again for each page.
+/// A cancelled job can report back after the next turn has begun. Keep the
+/// messages of every turn crossing this page, even when a late receipt owns
+/// its first event. The reader already has the turn at the paging boundary.
 fn keep(db: &Connection, thread: &str, result: &mut Page, held: Option<i64>) -> Result<()> {
     let Some(first) = result.events.first().filter(|_| result.earlier) else {
         return Ok(());
     };
-    let turn = |sql: &str, key: &dyn rusqlite::ToSql| -> Result<Option<String>> {
-        Ok(db
-            .prepare_cached(sql)?
-            .query_row([key], |row| row.get(0))
-            .optional()?
-            .flatten())
-    };
-    let of_event = "SELECT r.root_run FROM events e JOIN runs r ON r.id=e.run WHERE e.id=?";
-    let begins = turn(of_event, &first["id"].as_i64())?;
-    let latest = match held {
-        Some(event) if turn(of_event, &event)? == begins => return Ok(()),
-        Some(_) => None,
-        None => turn(
-            "SELECT id FROM runs WHERE thread=? AND parent IS NULL ORDER BY rowid DESC LIMIT 1",
-            &thread,
-        )?,
-    };
+    let visible: BTreeSet<_> = result.events.iter().map(|e| s(&e["run"])).collect();
     let mut query = db.prepare_cached(
-        "SELECT json_object('id',e.id,'run',e.run,'at',e.at,'kind',e.kind,'text',e.text,'data',json(e.data)),
+        "WITH turns(root) AS (
+           SELECT root_run FROM runs WHERE id IN (SELECT value FROM json_each(?3))
+           UNION SELECT (SELECT id FROM runs WHERE thread=?1 AND parent IS NULL ORDER BY rowid DESC LIMIT 1)
+                 WHERE ?4 IS NULL
+           EXCEPT SELECT r.root_run FROM events e JOIN runs r ON r.id=e.run WHERE e.id=?4
+         )
+         SELECT json_object('id',e.id,'run',e.run,'at',e.at,'kind',e.kind,'text',e.text,'data',json(e.data)),
           CASE WHEN a.id IS NOT NULL THEN json_object(
               'artifact_id',a.id,'run',a.run,'revision',a.revision,'manifest',json(a.manifest),'state',json(a.state)) END
         FROM runs r CROSS JOIN events e ON e.run=r.id
         LEFT JOIN artifacts a ON e.kind='artifact' AND a.id=json_extract(e.data,'$.artifact_id') AND a.run=e.run
-        WHERE r.thread=?1 AND e.id<?2 AND r.root_run IN (?3,?4)
+        WHERE r.thread=?1 AND e.id<?2 AND r.root_run IN (SELECT root FROM turns)
           AND (e.kind IN ('ask','artifact','error') OR r.parent IS NULL AND e.kind IN ('user','answer','assistant'))
         ORDER BY e.id",
     )?;
-    let mut rows = query.query(params![thread, first["id"].as_i64(), begins, latest])?;
+    let mut rows = query.query(params![
+        thread,
+        first["id"].as_i64(),
+        serde_json::to_string(&visible)?,
+        held
+    ])?;
     let mut artifacts = vec![];
     while let Some(row) = rows.next()? {
         result
@@ -364,6 +358,59 @@ fn keep(db: &Connection, thread: &str, result: &mut Page, held: Option<i64>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn interleaved_receipts_keep_each_visible_turns_prompt() -> Result<()> {
+        let (_tmp, app, first) = crate::tests::setup().await?;
+        let send = async |text: &str| {
+            commands::handle(
+                &app,
+                "send",
+                &json!({"thread":first.thread, "text":text}),
+                &uuid(),
+            )
+            .await
+        };
+        app.db
+            .lock()
+            .execute("UPDATE runs SET status='cancelled' WHERE id=?", [&first.id])?;
+        let middle = send("Second prompt").await?;
+        app.transaction(|db| {
+            // The cancelled job finishes after the next message was sent.
+            event(db, &first.id, "job", "Cancelled", json!({}))?;
+            event(
+                db,
+                s(&middle["run"]),
+                "assistant",
+                "Second answer",
+                json!({}),
+            )?;
+            db.execute(
+                "UPDATE runs SET status='completed' WHERE id=?",
+                [s(&middle["run"])],
+            )?;
+            Ok(())
+        })?;
+        let latest = send("Third prompt").await?;
+        app.transaction(|db| {
+            let late: i64 = db.query_row(
+                "SELECT max(id) FROM events WHERE run=?",
+                [&first.id],
+                |row| row.get(0),
+            )?;
+            let count: usize =
+                db.query_row("SELECT count(*) FROM events WHERE id>=?", [late], |row| {
+                    row.get(0)
+                })?;
+            for _ in count..MAX_EVENTS {
+                event(db, s(&latest["run"]), "commentary", "Working", json!({}))?;
+            }
+            let page = snapshot(db, Some(&first.thread), &mut None, 0, true)?;
+            assert_eq!(page.events[0]["id"], late);
+            assert!(page.kept.iter().any(|e| e["text"] == "Second prompt"));
+            Ok(())
+        })
+    }
 
     /// A fixed sequence, so a failure repeats.
     struct Dice(u64);
