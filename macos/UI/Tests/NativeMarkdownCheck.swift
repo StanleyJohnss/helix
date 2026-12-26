@@ -166,8 +166,7 @@ import SwiftUI
                     }
                 }
                 let wanted = laidHeight(source, type, width)
-                // SwiftUI hangs the empty marker of a list from the last line of a table, 3 pt below it.
-                guard own == 1, abs(total - wanted) <= (source.hasPrefix("10.") ? 3 : 2) else { fail("\(source.debugDescription) at \(width): \(total), SwiftUI \(wanted)") }
+                guard own == 1, abs(total - wanted) <= 2 else { fail("\(source.debugDescription) at \(width): \(total), SwiftUI \(wanted)") }
             }
         }
         print("tables: \(cases) heights as SwiftUI, growing gives what making at once does")

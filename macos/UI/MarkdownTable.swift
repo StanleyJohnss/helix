@@ -7,6 +7,7 @@ struct MarkdownTableView: View {
 
     var body: some View {
         let columns = TableColumns(table: table, type: type)
+        let baseline = 9 + type.tableFont(header: true).ascender
         ViewThatFits(in: .horizontal) {
             rows(columns)
             VStack(alignment: .leading, spacing: 4) {
@@ -18,6 +19,9 @@ struct MarkdownTableView: View {
                     .font(.caption).foregroundStyle(Color.helixOutput)
             }
         }
+        // Lazy rows do not supply a baseline. An empty continuation marker
+        // would otherwise hang below the table and add another line.
+        .alignmentGuide(.firstTextBaseline) { min($0.height, baseline) }
         .contextMenu {
             Button("Copy Table") { HelixFormat.copy(table.text(separator: "\t")) }
             Button("Copy as CSV") { HelixFormat.copy(table.text(separator: ",")) }
