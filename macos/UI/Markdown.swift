@@ -131,7 +131,12 @@ private struct MarkdownAnswer: View, Equatable {
 /// keeps between two updates of a stream.
 @MainActor final class MarkdownPieces {
     struct Piece {
-        enum Content { case native(MarkdownSegment), hosted(() -> AnyView) }
+        enum Content {
+            case native(MarkdownSegment)
+            case code(MarkdownCode, gap: CGFloat, lead: CGFloat)
+            case table(MarkdownGrid, gap: CGFloat, lead: CGFloat)
+            case hosted(() -> AnyView)
+        }
         let id: String
         var gap: CGFloat = 0
         /// The same content looks the same.
@@ -144,6 +149,9 @@ private struct MarkdownAnswer: View, Equatable {
     /// Used on `queue` only.
     private let stream = MarkdownStream()
     private var memo = MarkdownNativeMemo()
+    /// The code blocks by their place. One that grows keeps its colors.
+    private var codes: [Int: MarkdownCode] = [:]
+    private var grids: [Int: MarkdownGrid] = [:]
     private static let queue = DispatchQueue(label: "helix.markdown", qos: .userInteractive)
 
     /// Reads a text into blocks away from the main thread, one update after the other.
@@ -160,7 +168,7 @@ private struct MarkdownAnswer: View, Equatable {
     }
 
     func make(_ text: String, citations: [HelixObject], commentary: Bool, streaming: Bool, answeredAt: Int64,
-              type: HelixTypography, blocks known: [MarkdownBlock]? = nil) -> [Piece] {
+              type: HelixTypography, highlighted: Bool = true, blocks known: [MarkdownBlock]? = nil) -> [Piece] {
         let sources = citations.enumerated().compactMap(MarkdownSource.init)
         let parsed = streaming ? nil : MarkdownParsed.of(text, sources: sources, blocks: known)
         let blocks = parsed?.blocks ?? known ?? HelixPerf.time("parse", bytes: text.utf8.count) {
@@ -168,6 +176,8 @@ private struct MarkdownAnswer: View, Equatable {
         }
         let segments = parsed?.segments(type: type, commentary: commentary, memo: memo)
             ?? memo.segments(blocks, type: type, commentary: commentary)
+        var kept: [Int: MarkdownCode] = [:], keptGrids: [Int: MarkdownGrid] = [:]
+        defer { (codes, grids) = (kept, keptGrids) }
         var pieces = segments.map { segment -> Piece in
             let index = segment.blocks.lowerBound
             if segment.text != nil {
@@ -179,7 +189,40 @@ private struct MarkdownAnswer: View, Equatable {
                                           type: type, commentary: commentary, drawn: drawn, reveals: [])
             var hasher = Hasher()
             hasher.combine(segment.content)
-            hasher.combine(drawn)
+            let block = blocks[index], nesting = block.nesting
+            let bare = nesting.quoteIDs.isEmpty && nesting.callout == nil && nesting.marker ?? "" == ""
+            // The room a list gives its marker, as in `MarkdownSection`.
+            let lead = nesting.listDepth == 0 ? 0 : CGFloat(min(max(nesting.listDepth - 1, 0), 4)) * (type.size + 7)
+                + type.size * (0.35 + 0.66 * CGFloat(nesting.markerDigits)) + 7
+            if case .table(let table) = block.kind, bare {
+                let grid: MarkdownGrid
+                if let known = grids[index], known.fits(type) {
+                    grid = known
+                    grid.take(table)
+                } else {
+                    grid = MarkdownGrid(table, type: type)
+                }
+                keptGrids[index] = grid
+                return Piece(id: "\(index)", content: hasher.finalize(), height: segment.height, shown: .table(grid, gap: section.gap, lead: lead))
+            }
+            if case .code(let language) = block.kind {
+                let source = block.text
+                // Only a diagram looks different once it is complete.
+                let diagram = drawn && MarkdownFigure.diagram(language, source) != nil
+                hasher.combine(diagram)
+                if !diagram, MarkdownCodeView.draws, bare {
+                    let code: MarkdownCode
+                    if let known = codes[index], known.fits(language, type, highlighted) {
+                        code = known
+                        code.take(source)
+                    } else {
+                        code = MarkdownCode(source, language: language, type: type, highlighted: highlighted)
+                    }
+                    kept[index] = code
+                    return Piece(id: "\(index)", content: hasher.finalize(), height: segment.height,
+                                 shown: .code(code, gap: section.gap, lead: lead))
+                }
+            }
             return Piece(id: "\(index)", content: hasher.finalize(), height: segment.height,
                          shown: .hosted {
                              HelixPerf.hosting(String(String(describing: section.block.kind).prefix { $0 != "(" }))
@@ -271,7 +314,7 @@ private struct MarkdownSection: View, Equatable {
     let commentary: Bool
     let drawn: Bool
     let reveals: [MarkdownReveal]
-    let gap: CGFloat
+    fileprivate let gap: CGFloat
     let continuedQuotes: Int
 
     init(block: MarkdownBlock, previous: MarkdownBlock?, type: HelixTypography, commentary: Bool, drawn: Bool,

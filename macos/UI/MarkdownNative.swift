@@ -153,7 +153,7 @@ struct MarkdownSegment {
         return font
     }
 
-    private static func color(_ color: Color) -> NSColor {
+    static func color(_ color: Color) -> NSColor {
         if let known = colors[color] { return known }
         let result = NSColor(color)
         if colors.count > 256 { colors = [:] }
@@ -208,14 +208,28 @@ struct MarkdownSegment {
             style.firstLineHeadIndent = indent
             style.headIndent = indent
         }
-        for run in block.content.runs {
+        append(block.content, to: result, points: points, base: base, heading: heading, ink: text, type: type)
+        if result.length == 0 { result.append(NSAttributedString(string: " ", attributes: [.font: base])) }
+        let all = NSRange(location: 0, length: result.length)
+        result.addAttribute(.paragraphStyle, value: style, range: all)
+        if quotes > 0 {
+            result.addAttribute(.helixQuote, value: MarkdownNativeQuote(depth: quotes, continued: block.continuedQuotes(from: previous),
+                                                                        gap: gap), range: all)
+        }
+        return result
+    }
+
+    /// The runs of a text with their faces, colors and links.
+    private static func append(_ content: AttributedString, to result: NSMutableAttributedString, points: CGFloat, base: NSFont,
+                               heading: Bool, plain: NSFont? = nil, ink text: NSColor, type: HelixTypography) {
+        for run in content.runs {
             let intent = run.inlinePresentationIntent ?? []
             var strong = intent.contains(.stronglyEmphasized)
             let italic = intent.contains(.emphasized)
             if heading { strong = true }
             var font = intent.contains(.code)
                 ? NSFont.monospacedSystemFont(ofSize: max(12, points * 0.9), weight: intent.contains(.stronglyEmphasized) ? .semibold : .regular)
-                : (heading && !italic ? base : face(type, points, strong: strong, italic: italic))
+                : heading && !italic ? base : !strong && !italic ? plain ?? face(type, points) : face(type, points, strong: strong, italic: italic)
             var attributes: [NSAttributedString.Key: Any] = [.foregroundColor: text]
             if let offset = run.swiftUI.baselineOffset {
                 // A citation, or a sub or sup tag.
@@ -230,15 +244,26 @@ struct MarkdownSegment {
             if intent.contains(.strikethrough) { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
             if run.swiftUI.underlineStyle != nil { attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue }
             if let url = run.link { attributes[.link] = url }
-            let characters = String(block.content[run.range].characters).replacingOccurrences(of: "\n", with: "\u{2028}")
+            let characters = String(content[run.range].characters).replacingOccurrences(of: "\n", with: "\u{2028}")
             result.append(NSAttributedString(string: characters, attributes: attributes))
         }
+    }
+
+    /// One cell of a table, as `MarkdownTableView` sets it.
+    static func cell(_ content: AttributedString, header: Bool, align: MarkdownBlock.Table.Alignment, type: HelixTypography) -> NSAttributedString {
+        let base = header ? face(type, type.tableSize, strong: true) : face(type, type.tableSize)
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = 3.5
+        style.lineBreakStrategy = .standard
+        style.alignment = align == .right ? .right : align == .center ? .center : .left
+        let result = NSMutableAttributedString()
+        append(content, to: result, points: type.tableSize, base: base, heading: false, plain: base, ink: color(.helixConversation), type: type)
         if result.length == 0 { result.append(NSAttributedString(string: " ", attributes: [.font: base])) }
         let all = NSRange(location: 0, length: result.length)
         result.addAttribute(.paragraphStyle, value: style, range: all)
-        if quotes > 0 {
-            result.addAttribute(.helixQuote, value: MarkdownNativeQuote(depth: quotes, continued: block.continuedQuotes(from: previous),
-                                                                        gap: gap), range: all)
+        // Without a text view nothing else gives a link its color.
+        result.enumerateAttribute(.link, in: all) { link, range, _ in
+            if link != nil { result.addAttribute(.foregroundColor, value: NSColor.linkColor, range: range) }
         }
         return result
     }
@@ -248,14 +273,16 @@ struct MarkdownSegment {
         return NSFont(descriptor: font.fontDescriptor.addingAttributes([.featureSettings: [feature]]), size: font.pointSize) ?? font
     }
 
-    static func code(_ source: String, language: String, type: HelixTypography, highlighted: Bool = true) -> NSAttributedString {
+    static func codeAttributes(_ type: HelixTypography) -> [NSAttributedString.Key: Any] {
         let style = NSMutableParagraphStyle()
         style.lineSpacing = 4
         let font = type.nativeCode(type.monoSize)
         style.minimumLineHeight = lineHeight(font)
-        let base: [NSAttributedString.Key: Any] = [.font: font, .paragraphStyle: style,
-                                                   .foregroundColor: self.color(.helixConversation)]
-        let result = NSMutableAttributedString(string: source, attributes: base)
+        return [.font: font, .paragraphStyle: style, .foregroundColor: color(.helixConversation)]
+    }
+
+    static func code(_ source: String, language: String, type: HelixTypography, highlighted: Bool = true) -> NSAttributedString {
+        let result = NSMutableAttributedString(string: source, attributes: codeAttributes(type))
         guard highlighted else { return result }
         let colored = MarkdownSyntax.highlight(source, language: language)
         for run in colored.runs {
@@ -351,11 +378,29 @@ struct MarkdownSegment {
     }
 }
 
+extension NSView {
+    /// AppKit sets the scale of its own layers only.
+    func sharpen() {
+        guard let layer, let scale = window?.backingScaleFactor, layer.contentsScale != scale else { return }
+        layer.contentsScale = scale
+        needsDisplay = true
+    }
+}
+
+/// A page that scrolls by the keys a text in it has no use for.
+@MainActor protocol MarkdownKeyScroller {
+    func scroll(with event: NSEvent) -> Bool
+}
+
 /// Selectable text that is as tall as its layout at the width it is given.
 final class MarkdownTextView: NSTextView, NSTextViewDelegate {
     /// Where the window sends a clicked link.
     var open: OpenURLAction?
     private(set) var wraps = true
+    /// Has no quotes to draw.
+    var plain = false
+    /// What the menu offers after Copy, in place of the usual entries.
+    var extras: (() -> [NSMenuItem])?
     /// The text container holds its storage weakly.
     private var contentStorage: NSTextContentStorage?
     private var heights: [CGFloat: CGFloat] = [:]
@@ -414,6 +459,27 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
         if selected.length > 0, NSMaxRange(selected) <= text.length { setSelectedRange(selected) }
     }
 
+    /// The same text with more at its end. Everything before `start` keeps its layout.
+    func grow(_ next: NSAttributedString, from start: Int) {
+        guard let storage = textContentStorage, let text = storage.textStorage, start <= text.length, start <= next.length else { return show(next, wraps: wraps) }
+        heights = [:]
+        let selected = selectedRange(), known = longest
+        storage.performEditingTransaction {
+            text.replaceCharacters(in: NSRange(location: start, length: text.length - start),
+                                   with: next.attributedSubstring(from: NSRange(location: start, length: next.length - start)))
+        }
+        if selected.length > 0, NSMaxRange(selected) <= text.length { setSelectedRange(selected) }
+        // No line gets shorter, so only the new ones can be the longest.
+        guard !wraps, let known, let layout = lay(Self.unbounded),
+              let from = storage.location(storage.documentRange.location, offsetBy: start) else { return longest = nil }
+        var width: CGFloat = 0
+        layout.enumerateTextLayoutFragments(from: from, options: [.ensuresLayout]) { fragment in
+            for line in fragment.textLineFragments { width = max(width, line.typographicBounds.width) }
+            return true
+        }
+        longest = max(known, ceil(width))
+    }
+
     private func lay(_ width: CGFloat) -> NSTextLayoutManager? {
         guard let container = textContainer, let layout = textLayoutManager else { return nil }
         if container.size.width != width { container.size = NSSize(width: width, height: 0) }
@@ -426,7 +492,8 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
     /// width while the body reads the layout.
     private func measure<T>(_ width: CGFloat, _ body: (NSTextLayoutManager) -> T) -> T? {
         let size = frame.size
-        let resize = size.width > 0 && size.width != width
+        // Text that does not wrap is laid out the same in any frame.
+        let resize = wraps && size.width > 0 && size.width != width
         if resize { super.setFrameSize(NSSize(width: width, height: size.height)) }
         defer {
             if resize {
@@ -511,13 +578,34 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
 
     /// The chat scrolls for a text that is read. The text would take the keys and do nothing.
     override func keyDown(with event: NSEvent) {
-        let list = sequence(first: self as NSView, next: \.superview).lazy.compactMap { $0 as? TranscriptView }.first
+        let list = sequence(first: self as NSView, next: \.superview).lazy.compactMap { $0 as? MarkdownKeyScroller }.first
         if event.modifierFlags.isDisjoint(with: [.command, .control, .option]), list?.scroll(with: event) == true { return }
         super.keyDown(with: event)
     }
 
+    /// AppKit's own layer draws again in every pass that moves or scrolls the list.
+    override func makeBackingLayer() -> CALayer { CALayer() }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        sharpen()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        sharpen()
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard let extras else { return super.menu(for: event) }
+        let menu = NSMenu()
+        if selectedRange().length > 0 { menu.addItem(withTitle: "Copy", action: #selector(copy(_:)), keyEquivalent: "") }
+        for item in extras() { menu.addItem(item) }
+        return menu
+    }
+
     override func draw(_ dirtyRect: NSRect) {
-        drawQuotes()
+        if !plain { drawQuotes() }
         super.draw(dirtyRect)
     }
 

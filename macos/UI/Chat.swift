@@ -356,7 +356,7 @@ struct HelixRow: Identifiable {
                 if let next { meter = (threadID, next) } else if meter?.thread == threadID { meter = nil }
             })
             VStack(spacing: 0) {
-                HelixRewindBanner(session: session, threadID: threadID)
+                HelixRewindBanner(session: session, threadID: threadID).id(threadID)
                 ZStack {
                     if !HelixPerf.emptyTranscript {
                         HelixTranscriptList(session: session, threadID: threadID, draft: draft)

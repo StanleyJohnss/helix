@@ -98,7 +98,7 @@ private struct TranscriptHost: NSViewRepresentable {
     }
 
     private struct Look: Hashable {
-        let type: HelixTypography, style: String, voiceOver: Bool, native: Bool
+        let type: HelixTypography, style: String, voiceOver: Bool, native: Bool, highlighted: Bool
     }
 
     /// Everything the rows are made from.
@@ -117,6 +117,7 @@ private struct TranscriptHost: NSViewRepresentable {
     private var type = HelixTypography()
     private var voiceOver = false
     private var native = true
+    private var highlighted = true
     private var source: Source?
     /// The parts of a row changed, but not its record.
     private var dirty = false
@@ -171,8 +172,9 @@ private struct TranscriptHost: NSViewRepresentable {
         type = environment.helixType
         voiceOver = environment.accessibilityVoiceOverEnabled || HelixPerf.voiceOver
         native = environment.helixNativeText
+        highlighted = environment.colorSchemeContrast != .increased
         var hasher = Hasher()
-        hasher.combine(Look(type: type, style: HelixStyle.current.id, voiceOver: voiceOver, native: native))
+        hasher.combine(Look(type: type, style: HelixStyle.current.id, voiceOver: voiceOver, native: native, highlighted: highlighted))
         let look = hasher.finalize()
         let opened = thread != self.thread || draft !== self.draft
         if opened || look != self.look {
@@ -462,17 +464,19 @@ private struct TranscriptHost: NSViewRepresentable {
             let commentary = item.string("kind") == "commentary", streaming = data.flag("streaming")
             let pieces = made.pieces ?? MarkdownPieces()
             made.pieces = pieces
-            let type = type
+            let type = type, highlighted = highlighted
             let text = item.string("text"), citations = data.rows("citations")
             let cut = { (blocks: [MarkdownBlock]?) -> [TranscriptPart] in
                 let list = pieces.make(text, citations: citations, commentary: commentary, streaming: streaming,
-                                       answeredAt: item.answeredAt, type: type, blocks: blocks)
+                                       answeredAt: item.answeredAt, type: type, highlighted: highlighted, blocks: blocks)
                 return list.enumerated().map { index, piece in
                     let entry = TranscriptEntry(id: row.id + "#" + piece.id, row: row.id,
                                                 gap: piece.gap + (index > 0 ? 0 : commentary ? 13 : 17),
                                                 content: piece.content, estimate: piece.height)
                     let content: TranscriptPart.Content = switch piece.shown {
                     case .native(let segment): .text(segment)
+                    case .code(let code, let gap, let lead): .code(code, gap: gap, lead: lead)
+                    case .table(let grid, let gap, let lead): .table(grid, gap: gap, lead: lead)
                     case .hosted(let view): .hosted(view)
                     }
                     return TranscriptPart(entry: entry, inset: row.inset, at: at, content: content)
@@ -531,8 +535,31 @@ private struct TranscriptHost: NSViewRepresentable {
         }
     }
 
-    /// The parts of one row changed, and nothing around them.
+    /// The parts of one row changed, and nothing around them. The list changes at
+    /// most once in a frame of the display; what comes sooner waits for the next.
     private func redraw(_ made: Made, _ row: String) {
+        let now = CACurrentMediaTime(), frame = 1 / Double(view.window?.screen?.maximumFramesPerSecond ?? 60)
+        guard waiting.isEmpty, now - drawn >= frame else {
+            if waiting.isEmpty {
+                DispatchQueue.main.asyncAfter(deadline: .now() + max(0, drawn + frame - now)) { [weak self] in
+                    guard let self else { return }
+                    let rows = self.waiting
+                    (self.waiting, self.drawn) = ([:], CACurrentMediaTime())
+                    // A row that changed again since comes with its own text.
+                    for (row, made) in rows where self.memory?.rows[row] === made { self.draw(made, row) }
+                }
+            }
+            waiting[row] = made
+            return
+        }
+        drawn = now
+        draw(made, row)
+    }
+
+    private var drawn: CFTimeInterval = 0
+    private var waiting: [String: Made] = [:]
+
+    private func draw(_ made: Made, _ row: String) {
         if !dirty, memory?.rows[row] === made, HelixPerf.time("list", { view.show(made.parts, for: row) }) { return }
         dirty = true
         refresh()

@@ -94,6 +94,30 @@ enum MarkdownSyntax {
         return result
     }()
 
+    struct Mark: Equatable {
+        let range: NSRange
+        let color: Color
+    }
+
+    /// Decorative work on a long log is bounded.
+    static let most = 512
+
+    /// The colors from `start` on, which is where a line or a token begins.
+    static func marks(_ source: String, language: String, from start: Int = 0, limit: Int = most) -> [Mark] {
+        let name = language.prefix { !$0.isWhitespace && $0 != "," }.lowercased()
+        let end = min(source.utf16.count, 16_384)
+        guard limit > 0, start < end, let grammar = grammars[name] else { return [] }
+        var marks: [Mark] = []
+        // Further down a rule may still look at what stands before.
+        grammar.regex.enumerateMatches(in: source, options: start == 0 ? [] : [.withTransparentBounds, .withoutAnchoringBounds],
+                                       range: NSRange(location: start, length: end - start)) { match, _, stop in
+            guard let match, let index = grammar.inks.indices.first(where: { match.range(at: $0 + 1).location != NSNotFound }) else { return }
+            marks.append(Mark(range: match.range, color: grammar.inks[index].color))
+            if marks.count == limit { stop.pointee = true }
+        }
+        return marks
+    }
+
     static func highlight(_ source: String, language: String) -> AttributedString {
         let name = language.prefix { !$0.isWhitespace && $0 != "," }.lowercased()
         guard let grammar = grammars[name] else { return AttributedString(source) }
@@ -108,7 +132,7 @@ enum MarkdownSyntax {
             else { return }
             text[range].foregroundColor = grammar.inks[index].color
             count += 1
-            if count == 512 { stop.pointee = true }
+            if count == most { stop.pointee = true }
         }
         return text
     }

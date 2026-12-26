@@ -6,6 +6,9 @@ struct TranscriptPart {
     enum Content {
         /// Prose, drawn by one text view.
         case text(MarkdownSegment)
+        /// A code block, the room above it and beside it.
+        case code(MarkdownCode, gap: CGFloat, lead: CGFloat)
+        case table(MarkdownGrid, gap: CGFloat, lead: CGFloat)
         /// Anything else, in a SwiftUI tree of its own.
         case hosted(() -> AnyView)
         /// An answer that is read once it comes near the window.
@@ -29,6 +32,10 @@ struct TranscriptPart {
     var touched: Bool { get set }
     /// It took another height by itself, so its content does not tell its height.
     var changed: Bool { get }
+    /// A new view would forget something the reader did here.
+    var holds: Bool { get }
+    /// Called with its new height after such a change.
+    var resized: ((CGFloat) -> Void)? { get set }
     func height(width: CGFloat) -> CGFloat
     /// Its height at a new width can be known without asking the view.
     func fit(width: CGFloat)
@@ -40,6 +47,8 @@ struct TranscriptPart {
     private(set) var content = 0
     var touched = false
     var changed: Bool { false }
+    var holds: Bool { false }
+    var resized: ((CGFloat) -> Void)?
     private var gap: CGFloat = 0
     private var quotes = 0
 
@@ -84,6 +93,50 @@ struct TranscriptPart {
     }
 }
 
+/// A code block.
+@MainActor final class TranscriptCodeCell: TranscriptCell {
+    let block = MarkdownCodeView(frame: .zero)
+    private(set) var content = 0
+    var touched = false
+    var changed: Bool { block.wraps }
+    var holds: Bool { block.holds }
+    var resized: ((CGFloat) -> Void)?
+    var view: NSView { block }
+
+    init() {
+        block.rewrapped = { [weak self] in
+            guard let self else { return }
+            self.resized?(self.block.height(width: self.block.bounds.width))
+        }
+    }
+
+    func show(_ code: MarkdownCode, gap: CGFloat, lead: CGFloat, content: Int) {
+        self.content = content
+        block.show(code, gap: gap, lead: lead)
+    }
+
+    func fit(width: CGFloat) {}
+    func height(width: CGFloat) -> CGFloat { block.height(width: width) }
+}
+
+@MainActor final class TranscriptTableCell: TranscriptCell {
+    let table = MarkdownGridView(frame: .zero)
+    private(set) var content = 0
+    var touched = false
+    var changed: Bool { false }
+    var holds: Bool { table.holds }
+    var resized: ((CGFloat) -> Void)?
+    var view: NSView { table }
+
+    func show(_ grid: MarkdownGrid, gap: CGFloat, lead: CGFloat, content: Int, open: OpenURLAction?) {
+        self.content = content
+        table.show(grid, gap: gap, lead: lead, open: open)
+    }
+
+    func fit(width: CGFloat) {}
+    func height(width: CGFloat) -> CGFloat { table.height(width: width) }
+}
+
 /// Whether a hosted part can be seen, for marks that loop.
 @MainActor @Observable final class TranscriptSight {
     var visible = true
@@ -119,6 +172,7 @@ struct TranscriptPart {
     private(set) var content: Int
     var touched = false
     private(set) var changed = false
+    var holds: Bool { touched }
     let sight = TranscriptSight()
     private var shown: AnyView
     private let environment: TranscriptEnvironment
@@ -174,7 +228,7 @@ struct TranscriptPart {
 
 /// The transcript: a list of parts, of which only those near the window have
 /// views. All changes go through `change`, which lays out and scrolls at once.
-@MainActor final class TranscriptView: NSScrollView {
+@MainActor final class TranscriptView: NSScrollView, MarkdownKeyScroller {
     final class Document: NSView {
         weak var owner: TranscriptView?
         override var isFlipped: Bool { true }
@@ -215,7 +269,7 @@ struct TranscriptPart {
     private(set) var parts: [TranscriptPart] = []
     private var layout = TranscriptLayout()
     private var cells: [String: TranscriptCell] = [:]
-    private var spare: [TranscriptTextCell] = []
+    private var spare: [TranscriptTextCell] = [], spareCode: [TranscriptCodeCell] = [], spareTables: [TranscriptTableCell] = []
     private let document = Document()
     /// A change of ours moves the clip view too.
     private var working = false
@@ -328,8 +382,8 @@ struct TranscriptPart {
         let part = parts[index]
         let cell = near ? mount(part) : cells[part.entry.id] ?? make(part)
         let height = HelixPerf.time("measure") { cell.height(width: columnWidth - part.inset) }
-        if !cell.touched, !cell.changed { remember(part.entry, height) }
-        if !near, let text = cell as? TranscriptTextCell, cells[part.entry.id] !== text { spare.append(text) }
+        if !cell.holds, !cell.changed { remember(part.entry, height) }
+        if !near, cells[part.entry.id] !== cell { keep(cell) }
         return .height(height)
     }
 
@@ -364,7 +418,7 @@ struct TranscriptPart {
 
     private func height(known entry: TranscriptEntry) -> CGFloat? {
         // What was opened in a view, or has arrived in it, is not in a height from before.
-        if let cell = cells[entry.id], cell.content == entry.content, cell.touched || cell.changed { return nil }
+        if let cell = cells[entry.id], cell.content == entry.content, cell.holds || cell.changed { return nil }
         return Self.heights[Known(content: entry.content, width: columnWidth)]
     }
 
@@ -386,6 +440,12 @@ struct TranscriptPart {
             case (.text(let segment), let cell as TranscriptTextCell):
                 cell.show(segment, content: part.entry.content, open: environment.values.openURL)
                 return cell
+            case (.code(let code, let gap, let lead), let cell as TranscriptCodeCell):
+                cell.show(code, gap: gap, lead: lead, content: part.entry.content)
+                return cell
+            case (.table(let grid, let gap, let lead), let cell as TranscriptTableCell):
+                cell.show(grid, gap: gap, lead: lead, content: part.entry.content, open: environment.values.openURL)
+                return cell
             case (.hosted(let view), let cell as TranscriptHostCell):
                 cell.show(view(), content: part.entry.content)
                 return cell
@@ -393,7 +453,7 @@ struct TranscriptPart {
             }
         }
         let cell = make(part)
-        (cell as? TranscriptHostCell)?.resized = { [weak self, weak cell] height in
+        cell.resized = { [weak self, weak cell] height in
             if let self, let cell { self.resized(id, cell, height) }
         }
         cells[id] = cell
@@ -427,6 +487,14 @@ struct TranscriptPart {
                 let cell = spare.popLast() ?? TranscriptTextCell(frame: .zero)
                 cell.show(segment, content: part.entry.content, open: environment.values.openURL)
                 return cell
+            case .code(let code, let gap, let lead):
+                let cell = spareCode.popLast() ?? TranscriptCodeCell()
+                cell.show(code, gap: gap, lead: lead, content: part.entry.content)
+                return cell
+            case .table(let grid, let gap, let lead):
+                let cell = spareTables.popLast() ?? TranscriptTableCell()
+                cell.show(grid, gap: gap, lead: lead, content: part.entry.content, open: environment.values.openURL)
+                return cell
             case .hosted(let view):
                 return TranscriptHostCell(view(), content: part.entry.content, width: columnWidth - part.inset, environment: environment)
             case .folded: fatalError("A folded answer has no view.")
@@ -439,14 +507,56 @@ struct TranscriptPart {
         cell.view.removeFromSuperview()
         // A change can come out of the layout of this very view.
         DispatchQueue.main.async { withExtendedLifetime(cell) {} }
-        if let text = cell as? TranscriptTextCell, spare.count < 24 {
-            text.touched = false
-            spare.append(text)
+        keep(cell)
+    }
+
+    private static var warmed = false
+
+    /// The first block of each kind takes three times as long as the next. One of each
+    /// is made while nothing happens, one after the other.
+    private func warm() {
+        guard !Self.warmed else { return }
+        Self.warmed = true
+        let type = environment.values.helixType
+        let work: [() -> Void] = [
+            { [weak self] in
+                let cell = TranscriptCodeCell()
+                cell.show(MarkdownCode("let a = 1", language: "swift", type: type, highlighted: true), gap: 0, lead: 0, content: 0)
+                _ = cell.height(width: 600)
+                self?.keep(cell)
+            }, { [weak self] in
+                let cell = TranscriptTableCell()
+                let table = MarkdownBlock.Table(columns: [.left], rows: [[0: AttributedString("A")], [0: AttributedString("1")]])
+                cell.show(MarkdownGrid(table, type: type), gap: 0, lead: 0, content: 0, open: nil)
+                _ = cell.height(width: 600)
+                self?.keep(cell)
+            }, {
+                let formula = MarkdownFormula(source: "\\int_0^1 x^2 = \\frac{1}{3}", commentary: false).environment(\.helixType, type)
+                _ = NSHostingController(rootView: formula).sizeThatFits(in: CGSize(width: 600, height: 1_000))
+            },
+        ]
+        for (index, item) in work.enumerated() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1 + Double(index) * 0.1, execute: item)
+        }
+    }
+
+    /// Text views are used again. Making one takes longer than filling it.
+    private func keep(_ cell: TranscriptCell) {
+        cell.resized = nil
+        cell.touched = false
+        if let text = cell as? TranscriptTextCell, spare.count < 24 { spare.append(text) }
+        if let code = cell as? TranscriptCodeCell, spareCode.count < 12 {
+            code.block.reuse()
+            spareCode.append(code)
+        }
+        if let table = cell as? TranscriptTableCell, spareTables.count < 8 {
+            table.table.reuse()
+            spareTables.append(table)
         }
     }
 
     private func keeps(_ part: TranscriptPart, _ cell: TranscriptCell) -> Bool {
-        part.kept || cell is TranscriptHostCell && cell.touched || hasFocus(cell)
+        part.kept || cell.holds || hasFocus(cell)
     }
 
     private func hasFocus(_ cell: TranscriptCell) -> Bool {
@@ -716,7 +826,7 @@ struct TranscriptPart {
             case .height(let height): next.measured(index, height)
             }
         } while CACurrentMediaTime() - began < 0.003
-        guard changed else { return }
+        guard changed else { return warm() }
         // A height that differs from its guess can bring others into the window.
         settle(&next, clamp: false)
         put(&next, at: following ? next.origin() : y + next.origin(of: next.anchor) - held)
@@ -728,15 +838,17 @@ struct TranscriptPart {
 #if HELIX_UI_TESTING
 extension TranscriptView {
     /// A point in the last part on screen of this kind of row, in the window.
-    /// Without `x` or `y` it is in the middle.
+    /// Without `x` or `y` it is in the middle. A negative `x` counts from the right.
     func point(in step: HelixObject) -> NSPoint? {
         let cells = parts.filter { part in
             if step.flag("prose") { guard case .text = part.content else { return false } }
+            if step.string("kind") == "code" { guard case .code = part.content else { return false } }
+            if step.string("kind") == "table" { guard case .table = part.content else { return false } }
             return part.entry.row.hasPrefix(step.string("row"))
         }.compactMap { self.cell($0.entry.id)?.view }
         guard let view = cells.last(where: { $0.frame.minY >= contentView.bounds.minY && $0.frame.maxY <= contentView.bounds.maxY }) else { return nil }
         let x = CGFloat(step.number("x")), y = CGFloat(step.number("y"))
-        return document.convert(NSPoint(x: x > 0 ? view.frame.minX + x : view.frame.midX, y: y > 0 ? view.frame.minY + y : view.frame.midY), to: nil)
+        return document.convert(NSPoint(x: x > 0 ? view.frame.minX + x : x < 0 ? view.frame.maxX + x : view.frame.midX, y: y > 0 ? view.frame.minY + y : view.frame.midY), to: nil)
     }
 
     /// What a check can compare before and after a change.
@@ -744,6 +856,8 @@ extension TranscriptView {
         var shown: [[Any]] = [], wrong: [[Any]] = [], text = ""
         for part in parts {
             if case .text(let segment) = part.content { text += (segment.text?.string ?? "") + "\n" }
+            if case .code(let code, _, _) = part.content { text += code.text.string + "\n" }
+            if case .table(let grid, _, _) = part.content { text += grid.table.text(separator: "\t") + "\n" }
             let id = part.entry.id
             guard let cell = self.cell(id), cell.view.frame.intersects(contentView.bounds) else { continue }
             let height = cell.height(width: cell.view.frame.width)

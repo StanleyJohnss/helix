@@ -45,7 +45,7 @@ def noted(home, title):
     notes = {"type": "message", "role": "assistant", "phase": "commentary", "repeat": 400,
              "content": [{"type": "output_text", "text": "Sample.", "annotations": []}]}
     command = smoothness.tool("workspace", op="bash", command="true")
-    call(home, "send", thread=thread, text=smoothness.scripted([notes, command], [notes, command], [smoothness.reply(3)]))
+    call(home, "send", thread=thread, text=smoothness.scripted([notes, command], [notes, command], ["Done."]))
     wait_for(lambda: call(home, "snapshot", thread=thread)["runs"][-1]["status"] == "completed", "No reply", 90)
     return thread
 
@@ -82,8 +82,9 @@ def top(home):
     still(before, back)
     assert len(back["rows"]) == len(before["rows"]), "Opening the chat loaded more of it"
     assert len(more["rows"]) > len(back["rows"]) + 50, len(more["rows"])
-    # The button itself goes up with the page.
-    more["shown"] = [part for part in more["shown"] if part[0] != "earlier"]
+    # The page belongs between the turn's line and its first loaded note. The note stays.
+    for view in (back, more):
+        view["shown"] = [part for part in view["shown"] if part[0].startswith("event-")]
     still(back, more)
 
 
@@ -213,6 +214,23 @@ def pinned(home):
     assert far["mounted"] < far["parts"]
 
 
+def blocks(home):
+    """Long lines of code wrap by the block's button and stay wrapped. Text in a table cell can be selected and stays selected."""
+    thread = keyboard.chat(home, "Blocks")
+    code = "```rust\nlet long = [" + ", ".join(str(n) for n in range(90)) + "];\n```\n\n"
+    table = "| Name | Result |\n|---|---|\n| Alpha | Bravo |\n| Charlie | Delta |\n\n"
+    call(home, "send", thread=thread, text=smoothness.scripted([smoothness.reply(6) + "\n\n" + code + table + "The last line."]))
+    wait_for(lambda: call(home, "snapshot", thread=thread)["runs"][-1]["status"] == "completed", "No reply", 60)
+    plain, wrapped, _, back, chosen, far, again = interface(
+        home, show(thread), WIDE, VIEW, press("event-", kind="code", x=-48, y=30), VIEW, away(10 ** 6), VIEW, away(0), VIEW,
+        press("event-", kind="table", x=20, y=62, times=2), VIEW, away(10 ** 6), VIEW, away(0), VIEW)
+    old, new = ({part: height for part, _, height in view["shown"]} for view in (plain, wrapped))
+    grown = [part for part in new if part in old and new[part] > old[part] + 15]
+    assert len(grown) == 1 and not wrapped["wrong"], (plain["shown"], wrapped["shown"], wrapped["wrong"])
+    assert dict((part, height) for part, _, height in back["shown"])[grown[0]] == new[grown[0]], "The block lost its wrapping"
+    assert chosen["selected"] == far["selected"] == again["selected"] == "Alpha", (chosen["selected"], far["selected"], again["selected"])
+
+
 def hover(home):
     """The actions of the row under the pointer go when another chat opens."""
     thread, other = smoothness.chat(home, "Pointer", 2), smoothness.chat(home, "Other", 1)
@@ -327,7 +345,7 @@ def run(home, *commands):
 
 
 CHECKS = {item.__name__: item for item in (
-    returning, top, growing, resizing, sources, steps, disclosures, leaving, sending, scrollkeys, pinned, hover, slash, popovers,
+    returning, top, growing, resizing, sources, steps, disclosures, leaving, sending, scrollkeys, pinned, blocks, hover, slash, popovers,
     views, paging, voiceover, composer)}
 
 if __name__ == "__main__":

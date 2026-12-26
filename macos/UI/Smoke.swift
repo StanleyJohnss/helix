@@ -438,14 +438,14 @@ import WebKit
                         guard let place = transcript(window)?.point(in: step) else { throw Failure("No row to click.") }
                         point = place
                     }
-                    if let text = content.hitTest(point) as? MarkdownTextView {
-                        // A text follows the pointer until the button is up.
+                    if let text = content.hitTest(point), text is MarkdownTextView || text is MarkdownGridPage || text is NSButton && text.isDescendant(of: transcript(window) ?? content) {
+                        // These follow the pointer until the button is up.
                         let events = [NSEvent.EventType.leftMouseDown, .leftMouseUp].compactMap {
                             NSEvent.mouseEvent(with: $0, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
                                                windowNumber: target.windowNumber, context: nil, eventNumber: 1,
                                                clickCount: Int(max(1, step.number("times"))), pressure: 1)
                         }
-                        target.makeFirstResponder(text)
+                        if text is MarkdownTextView { target.makeFirstResponder(text) }
                         NSApp.postEvent(events[1], atStart: false)
                         text.mouseDown(with: events[0])
                         try await Task.sleep(for: .milliseconds(300))

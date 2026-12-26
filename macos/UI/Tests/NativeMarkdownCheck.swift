@@ -41,6 +41,148 @@ import SwiftUI
         verifyContents()
         verifyGeometry(verbose: arguments.contains("--verbose"))
         verifyBaselines()
+        verifyCode()
+        verifyTables()
+    }
+
+    static func table(_ source: String) -> MarkdownBlock.Table {
+        for block in HelixMarkdown.parse(source) { if case .table(let table) = block.kind { return table } }
+        fail("No table in \(source)")
+    }
+
+    /// The lazy rows of a SwiftUI table are only estimated until they are laid out.
+    static func laidHeight(_ source: String, _ type: HelixTypography, _ width: CGFloat) -> CGFloat {
+        let laid = hosted(source, type, width, native: false)
+        var height: CGFloat = -1
+        for _ in 0..<8 where height != laid.host.fittingSize.height {
+            height = laid.host.fittingSize.height
+            settle(laid.host)
+        }
+        return height
+    }
+
+    /// A table has the height of the SwiftUI one at every width, and one that
+    /// grows cell by cell that of one made at once.
+    static func verifyTables() {
+        let samples = [
+            ("short", "| Step | Time | Note |\n|:--|--:|:-:|\n| one | 12 ms | ok |\n| two | 1,240 ms | slow |\n| three | | `cache` |"),
+            ("wrapping", "| Name | What it does and why it is here | Result |\n|---|---|---|\n| **HelixMarkdown** | Reads a text into blocks, then hands each of them to the view that draws it in the chat, *also while it streams* | See [the notes](https://example.org/a) |\n| `TranscriptView` | Замер завершился за 142 мс, чуть быстрее предыдущего, и абзац занял несколько строк | H<sub>2</sub>O ✅ |"),
+            ("wide", "| A long heading one | A long heading two | A long heading three | A long heading four | A long heading five | A long heading six |\n|---|---|---|---|---|---|\n| some value here | another value here | a third value here | a fourth value here | a fifth value here | a sixth value here |"),
+        ]
+        var cases = 0
+        for style in HelixStyle.all {
+            for size in [13, 14, 17] {
+                let type = typography(size, style)
+                for (name, source) in samples {
+                    for width in [334, 500, 688] as [CGFloat] {
+                        let view = MarkdownGridView(frame: .zero)
+                        view.show(MarkdownGrid(table(source), type: type), gap: 0, lead: 0, open: nil)
+                        let made = view.height(width: width)
+                        let wanted = laidHeight(source, type, width)
+                        guard abs(made - wanted) <= 1.5 else { fail("table \(name) (\(style.id) \(size) pt \(width)): \(made), SwiftUI \(wanted)") }
+                        cases += 1
+                    }
+                }
+            }
+        }
+        let type = typography(14)
+        for (name, source) in samples {
+            let head = source.split(separator: "\n", omittingEmptySubsequences: false).prefix(2).joined(separator: "\n").count
+            let grown = MarkdownGrid(table(String(source.prefix(head))), type: type), view = MarkdownGridView(frame: .zero)
+            var first: MarkdownGrid.Cell?
+            for end in stride(from: head, through: source.count, by: 3) + [source.count] {
+                let next = table(String(source.prefix(end)))
+                grown.take(next)
+                view.show(grown, gap: 5, lead: 9, open: nil)
+                let once = MarkdownGridView(frame: .zero)
+                once.show(MarkdownGrid(next, type: type), gap: 5, lead: 9, open: nil)
+                guard view.height(width: 500) == once.height(width: 500) else { fail("table \(name): another height after growing") }
+                guard first == nil || first === grown.content.rows[0][0] else { fail("table \(name): an unchanged cell was made again") }
+                first = grown.content.rows[0][0]
+            }
+        }
+        // Blocks inside a list stand and take room as in SwiftUI.
+        for source in ["- Point\n\n  ```swift\n  let a = 1\n  ```\n- Next", "10. Point\n\n    | A | B |\n    |---|---|\n    | 1 | 2 |\n\nAfter.", "Text\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n## Next"] {
+            for width in widths {
+                var total: CGFloat = 0, own = 0
+                for piece in MarkdownPieces().make(source, citations: [], commentary: false, streaming: true, answeredAt: 0, type: type) {
+                    switch piece.shown {
+                    case .native(let segment):
+                        let text = MarkdownTextView.make()
+                        text.show(segment.text!)
+                        total += segment.gap + text.height(width: width)
+                    case .code(let code, let gap, let lead):
+                        let view = MarkdownCodeView(frame: .zero)
+                        view.show(code, gap: gap, lead: lead)
+                        (total, own) = (total + view.height(width: width), own + 1)
+                    case .table(let grid, let gap, let lead):
+                        let view = MarkdownGridView(frame: .zero)
+                        view.show(grid, gap: gap, lead: lead, open: nil)
+                        (total, own) = (total + view.height(width: width), own + 1)
+                    case .hosted: fail("Hosted in \(source)")
+                    }
+                }
+                let wanted = laidHeight(source, type, width)
+                // SwiftUI hangs the empty marker of a list from the last line of a table, 3 pt below it.
+                guard own == 1, abs(total - wanted) <= (source.hasPrefix("10.") ? 3 : 2) else { fail("\(source.debugDescription) at \(width): \(total), SwiftUI \(wanted)") }
+            }
+        }
+        print("tables: \(cases) heights as SwiftUI, growing gives what making at once does")
+    }
+
+    /// A code block that grows in pieces has the colors, the size and the text of
+    /// one that is made at once, and that of the SwiftUI block.
+    static func verifyCode() {
+        let type = typography(14)
+        let samples = [
+            ("rust", "/* A comment\nover \"two\" lines */\nfn section(values: &[u64]) -> u64 {\n    // Pick the middle value of a sorted copy, which makes this line rather long for a narrow window.\n    let name = \"a /* b */\";\n    sorted[sorted.len() / 2]\n}\n\n/* Open"),
+            ("python", "def run(values):\n    # Not 'a string'\n    return \"one\" if values else None\n\nprint(run([1, 2.5, 0x1f]))"),
+            ("css", ".a\n\n  { color : #fff; --gap: 2px }\n/* x\n*/ @media print { b\n: c }"),
+            ("html", "<p class=\"a\">One</p>\n<!-- two\nthree -->\n<br/>"), ("yaml", "name: value # note\n\nlist:\n  - \"a\": 1"),
+            ("diff", "@@ -1 +1 @@\n-old\n+new\n same"), ("sh", "export A=$HOME # x\nif true; then echo 'два 🚀'; fi"), ("", "plain\n\ttext"),
+        ]
+        var random = SystemRandomNumberGenerator()
+        for (language, source) in samples {
+            for round in 0..<40 {
+                let grown = MarkdownCode("", language: language, type: type, highlighted: true)
+                let view = MarkdownCodeView(frame: NSRect(x: 0, y: 0, width: 420, height: 100))
+                var end = 0
+                while end < source.count {
+                    end = min(source.count, end + (round == 0 ? 1 : Int.random(in: 1...30, using: &random)))
+                    let text = String(source.prefix(end))
+                    grown.take(text)
+                    let once = MarkdownCode(text, language: language, type: type, highlighted: true)
+                    guard grown.text.isEqual(to: once.text) else { fail("\(language): colors differ after \(text.debugDescription)") }
+                    guard once.text.isEqual(to: MarkdownNative.code(text, language: language, type: type)) else { fail("\(language): not the colors of the SwiftUI block") }
+                    // A view does not have to see every text.
+                    if round % 2 == 1, Bool.random(using: &random) { continue }
+                    view.show(grown, gap: 13, lead: 0)
+                    let height = view.height(width: 420)
+                    view.setFrameSize(NSSize(width: 420, height: height))
+                    view.layoutSubtreeIfNeeded()
+                    let fresh = MarkdownCodeView(frame: view.frame)
+                    fresh.show(once, gap: 13, lead: 0)
+                    guard view.text.string == text, height == fresh.height(width: 420), view.text.naturalWidth == fresh.text.naturalWidth else {
+                        fail("\(language): \(height) and \(view.text.naturalWidth) after growing, \(fresh.height(width: 420)) and \(fresh.text.naturalWidth) at once")
+                    }
+                }
+            }
+            for width in widths {
+                let view = MarkdownCodeView(frame: .zero)
+                view.show(MarkdownCode(source, language: language, type: type, highlighted: true), gap: 0, lead: 0)
+                let wanted = height("```\(language)\n\(source)\n```", type, width, native: true)
+                guard abs(view.height(width: width) - wanted) <= 1 else { fail("\(language): \(view.height(width: width)) at \(width), SwiftUI \(wanted)") }
+            }
+        }
+        // The name of the language arrives in pieces too.
+        let named = MarkdownCodeView(frame: NSRect(x: 0, y: 0, width: 420, height: 80))
+        for name in ["r", "rust"] {
+            named.show(MarkdownCode("a", language: name, type: type, highlighted: true), gap: 0, lead: 0)
+            named.setFrameSize(NSSize(width: 420, height: named.height(width: 420)))
+            named.layoutSubtreeIfNeeded()
+        }
+        guard named.label.frame.width >= named.label.cell!.cellSize.width else { fail("The name of the language is cut off.") }
+        print("code blocks: growing gives what making at once does")
     }
 
     static func fail(_ message: String) -> Never {
