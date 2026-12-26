@@ -14,6 +14,7 @@ struct TranscriptPlace {
     /// The latest message is well below the window.
     fileprivate(set) var away = false
     @ObservationIgnored fileprivate weak var transcript: HelixTranscript?
+    @ObservationIgnored fileprivate var pass = 0
 
     func jump() { transcript?.jump() }
 }
@@ -28,7 +29,8 @@ struct HelixTranscriptList: View {
 
     var body: some View {
         let shown = session.current && !session.runs.isEmpty
-        TranscriptHost(session: session, threadID: threadID, draft: draft, state: state)
+        let _ = state.pass += 1
+        TranscriptHost(session: session, threadID: threadID, draft: draft, state: state, pass: state.pass)
             .background { if shown { HelixBackdrop(color: .helixCanvas, decor: true) } }
             .overlay(alignment: .bottomTrailing) {
                 if shown { TranscriptJump(state: state, passage: session.reading != nil) }
@@ -64,6 +66,8 @@ private struct TranscriptHost: NSViewRepresentable {
     let threadID: String
     let draft: HelixDraft
     let state: HelixTranscriptState
+    /// SwiftUI leaves out an update to equal values, but the session has changed.
+    let pass: Int
 
     func makeCoordinator() -> HelixTranscript { HelixTranscript() }
     func makeNSView(context: Context) -> TranscriptView { context.coordinator.view }
