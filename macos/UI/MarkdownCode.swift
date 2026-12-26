@@ -319,9 +319,19 @@ import SwiftUI
 final class MarkdownSideways: NSScrollView {
     private var passes = false
 
+    #if HELIX_UI_TESTING
+    /// Stands in for the setting of the Mac, which AppKit reads by itself.
+    static var shows: Bool?
+    #endif
+
     /// The room of a bar that is always visible. A block adds it under its last line.
     static var bar: CGFloat {
-        NSScroller.preferredScrollerStyle == .legacy ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy) : 0
+        #if HELIX_UI_TESTING
+        let visible = shows ?? (NSScroller.preferredScrollerStyle == .legacy)
+        #else
+        let visible = NSScroller.preferredScrollerStyle == .legacy
+        #endif
+        return visible ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy) : 0
     }
 
     override init(frame: NSRect) {

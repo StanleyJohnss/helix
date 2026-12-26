@@ -102,7 +102,7 @@ private struct TranscriptHost: NSViewRepresentable {
     }
 
     private struct Look: Hashable {
-        let type: HelixTypography, style: String, voiceOver: Bool, native: Bool, highlighted: Bool, bars: Bool
+        let type: HelixTypography, style: String, voiceOver: Bool, native: Bool, highlighted: Bool, bar: CGFloat
     }
 
     /// Everything the rows are made from.
@@ -185,7 +185,7 @@ private struct TranscriptHost: NSViewRepresentable {
         highlighted = environment.colorSchemeContrast != .increased
         var hasher = Hasher()
         hasher.combine(Look(type: type, style: HelixStyle.current.id, voiceOver: voiceOver, native: native, highlighted: highlighted,
-                            bars: NSScroller.preferredScrollerStyle == .legacy))
+                            bar: MarkdownSideways.bar))
         let look = hasher.finalize()
         let opened = thread != self.thread || draft !== self.draft
         if opened || look != self.look {

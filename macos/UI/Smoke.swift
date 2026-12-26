@@ -492,6 +492,11 @@ import WebKit
                         try await Task.sleep(for: .milliseconds(20))
                     }
                     outcome = ["compared": ["rows": rows, "looks": looks, "longest": longest, "last": last, "streamed": (list.streamed?() ?? 0) - before]]
+                case "bars":
+                    // As when a mouse is connected or taken away.
+                    MarkdownSideways.shows = step.flag("visible")
+                    NotificationCenter.default.post(name: NSScroller.preferredScrollerStyleDidChangeNotification, object: nil)
+                    try await Task.sleep(for: .milliseconds(300))
                 case "leave":
                     // An answer grows, and another chat opens before the new text is read.
                     guard let last = session.events.last(where: { $0.string("kind") == "assistant" }) else { throw Failure("No answer.") }

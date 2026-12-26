@@ -418,7 +418,8 @@ struct TranscriptPart {
 
     // MARK: Heights
 
-    private struct Known: Hashable { let content: Int, width: CGFloat }
+    /// A wide block is taller with a scroll bar that is always visible.
+    private struct Known: Hashable { let content: Int, width: CGFloat, bar = MarkdownSideways.bar }
     private static var heights: [Known: CGFloat] = [:]
 
     private func height(known entry: TranscriptEntry) -> CGFloat? {

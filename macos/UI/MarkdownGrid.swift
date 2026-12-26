@@ -144,6 +144,8 @@ import SwiftUI
     func reuse() {
         leave()
         (measured, near) = (nil, nil)
+        // The same table may come back, with a height that is known.
+        needsLayout = true
         scroll?.contentView.scroll(to: .zero)
     }
 

@@ -105,6 +105,45 @@ import SwiftUI
         let copied = table("| A | B |\n|---|---|\n| one, two | say \"hi\" |\n| | 3 |")
         guard copied.text(separator: "\t") == "A\tB\none, two\tsay \"hi\"\n\t3",
               copied.text(separator: ",") == "A,B\n\"one, two\",\"say \"\"hi\"\"\"\n,3" else { fail("Copied table differs: \(copied.text(separator: ","))") }
+        // A view that is used again shows its rows, for the same table and for another one.
+        func long(_ word: String, _ count: Int) -> MarkdownGrid {
+            MarkdownGrid(table("| Step | Words |\n|---|---|\n" + (0..<count).map { "| \(word) \($0) | Some words |\n" }.joined()), type: type)
+        }
+        func drawn(_ view: MarkdownGridView, _ grid: MarkdownGrid, near: ClosedRange<CGFloat>) -> Data {
+            view.show(grid, gap: 5, lead: 0, open: nil)
+            view.setFrameSize(NSSize(width: 500, height: view.height(width: 500)))
+            return seen(view, near: near)
+        }
+        /// As the list does with a height that it knows.
+        func seen(_ view: MarkdownGridView, near: ClosedRange<CGFloat>) -> Data {
+            view.reveal(near)
+            view.layoutSubtreeIfNeeded()
+            let part = NSRect(x: 0, y: 0, width: 500, height: 600)
+            guard let picture = view.bitmapImageRepForCachingDisplay(in: part) else { fail("No picture of a table.") }
+            view.cacheDisplay(in: part, to: picture)
+            return picture.tiffRepresentation ?? Data()
+        }
+        let first = long("Alpha", 100), second = long("Bravo", 80), top: ClosedRange<CGFloat> = 0...600
+        // In a window a view is laid out only when it asks for it.
+        let used = MarkdownGridView(frame: .zero), page = NSView(frame: NSRect(x: 0, y: 0, width: 500, height: 600)), holder = window(page, page.frame.size)
+        defer { holder.contentView = nil }
+        page.addSubview(used)
+        func fresh(_ grid: MarkdownGrid) -> Data {
+            let view = MarkdownGridView(frame: .zero)
+            page.addSubview(view)
+            defer { view.removeFromSuperview() }
+            return drawn(view, grid, near: top)
+        }
+        let empty = drawn(used, first, near: 90_000...91_000)
+        // The first layout asks for one more.
+        page.layoutSubtreeIfNeeded()
+        used.reuse()
+        used.show(first, gap: 5, lead: 0, open: nil)
+        let again = seen(used, near: top)
+        guard again != empty, again == fresh(first) else { fail("A table that comes back lacks its rows.") }
+        used.reuse()
+        let other = drawn(used, second, near: top)
+        guard other != again, other == fresh(second) else { fail("A view shows rows of its last table.") }
         // Blocks inside a list stand and take room as in SwiftUI.
         for source in ["- Point\n\n  ```swift\n  let a = 1\n  ```\n- Next", "10. Point\n\n    | A | B |\n    |---|---|\n    | 1 | 2 |\n\nAfter.", "Text\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n## Next"] {
             for width in widths {
