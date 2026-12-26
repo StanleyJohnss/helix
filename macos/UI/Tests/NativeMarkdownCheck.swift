@@ -220,7 +220,8 @@ import SwiftUI
             for width in widths {
                 let view = MarkdownCodeView(frame: .zero)
                 view.show(MarkdownCode(source, language: language, type: type, highlighted: true), gap: 0, lead: 0)
-                let wanted = height("```\(language)\n\(source)\n```", type, width, native: true)
+                // A windowless size proposal can omit the space for a legacy scroll bar.
+                let wanted = laidHeight("```\(language)\n\(source)\n```", type, width)
                 guard abs(view.height(width: width) - wanted) <= 1 else { fail("\(language): \(view.height(width: width)) at \(width), SwiftUI \(wanted)") }
             }
         }
