@@ -19,7 +19,7 @@ struct AppearancePanel: View {
         let style = appearance.style
         VStack(alignment: .leading, spacing: 10) {
             Text("Theme").font(.headline).accessibilityAddTraits(.isHeader)
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 130), spacing: 14)], spacing: 14) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 128), spacing: 12)], spacing: 14) {
                 ForEach(HelixStyle.all) { choice in
                     StyleChoice(style: choice, selected: style.id == choice.id) {
                         appearance.style = choice
@@ -214,20 +214,21 @@ private struct StyleChoice: View {
     @State private var hovering = false
 
     var body: some View {
+        let card = HelixShape(10, .continuous, theme: style)
         Button(action: select) {
             VStack(spacing: 7) {
                 miniature
                     .environment(\.colorScheme, style.modes == .both ? scheme : style.modes == .dark ? .dark : .light)
                     .frame(height: 92)
-                    .clipShape(HelixShape(10))
+                    .clipShape(card)
                     .overlay {
-                        HelixShape(10)
+                        card
                             .strokeBorder(selected ? Color.helixMint : Color.primary.opacity(hovering ? 0.3 : 0.14),
                                           lineWidth: selected ? 2 : 1)
                     }
                     .accessibilityHidden(true)
                 VStack(spacing: 1) {
-                    Text(style.name).fontWeight(selected ? .medium : .regular)
+                    Text(style.name).fontWeight(selected ? .medium : .regular).lineLimit(1)
                     Text(style.modes == .both ? "Light and dark" : style.modeNote.prefix(1).uppercased() + style.modeNote.dropFirst())
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -236,6 +237,7 @@ private struct StyleChoice: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
+        .help(style.name)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
@@ -244,10 +246,12 @@ private struct StyleChoice: View {
         let pane = HelixShape(8, .continuous, theme: style)
         let row = HelixShape(5, .continuous, theme: style)
         let field = HelixShape(10, .continuous, theme: style)
-        let title = style.capitals ? "HELIX" : "Helix"
+        let lift = style.lift
         return HStack(spacing: 4) {
             VStack(alignment: .leading, spacing: 5) {
-                Text(title).font(face(style.headFace, 9)).foregroundStyle(colors.ink)
+                Text("Helix").font(.system(size: 9, weight: .semibold)).foregroundStyle(colors.ink)
+                    .modifier(HelixTitle(size: 9, style: style, scale: 0.5))
+                    .lineLimit(1).minimumScaleFactor(0.8)
                 row.fill(colors.rowSelection).frame(height: 10)
                 Capsule().fill(colors.muted).frame(width: 22, height: 3)
                 Capsule().fill(colors.muted).frame(width: 17, height: 3)
@@ -259,14 +263,14 @@ private struct StyleChoice: View {
                 }
             }
             .padding(6).frame(width: 46)
-            .background(colors.sidebar, in: pane)
+            .background { HelixBackdrop(color: colors.sidebar, style: style).clipShape(pane) }
             .overlay(pane.strokeBorder(colors.frame, lineWidth: style.frame))
             VStack(alignment: .leading, spacing: 5) {
                 Text("Aa Яя").font(face(style.textFace, 8)).foregroundStyle(colors.ink)
                     .padding(.horizontal, 6).padding(.vertical, 2)
                     .background(colors.bubble, in: row)
                     .frame(maxWidth: .infinity, alignment: .trailing)
-                Text("The work is done").font(face(style.textFace, 9)).foregroundStyle(colors.ink).lineLimit(1)
+                Text("Build passed").font(face(style.textFace, 9)).foregroundStyle(colors.ink).lineLimit(1)
                 Capsule().fill(colors.output).frame(width: 40, height: 3)
                 Spacer(minLength: 0)
                 HStack {
@@ -274,13 +278,18 @@ private struct StyleChoice: View {
                     HelixShape(6, .continuous, theme: style).fill(colors.send).frame(width: 14, height: 12)
                 }
                 .padding(3)
-                .background(colors.surface, in: field)
-                .overlay(field.strokeBorder(colors.composerLine, lineWidth: max(1, style.frame)))
+                .background {
+                    field.fill(colors.surface)
+                        .shadow(color: lift?.color ?? .clear, radius: 0,
+                                x: (lift?.x ?? 0) * 0.5, y: (lift?.y ?? 0) * 0.5)
+                }
+                .overlay(field.strokeBorder(colors.composerLine, lineWidth: max(0.5, style.frame * 0.5)))
+                .overlay { HelixFrameMark(style: style, scale: 0.5) }
             }
             .padding(6)
         }
         .padding(4)
-        .background(colors.canvas)
+        .background(HelixBackdrop(color: colors.canvas, decor: true, style: style))
     }
 
     private func face(_ name: String?, _ size: CGFloat) -> Font {

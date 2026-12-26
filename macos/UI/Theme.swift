@@ -8,11 +8,11 @@ import SwiftUI
 struct HelixStyle: Identifiable, Equatable {
     enum Modes { case both, light, dark }
     enum Corner { case round, painted, cut }
-    enum Texture { case none, grain, scanlines, grid, halftone }
+    enum Texture { case none, grain, scanlines, grid, halftone, dots, fiber, fineGrain }
     /// What marks the composer and code blocks.
-    enum Mark { case none, stripe, ticks }
+    enum Mark { case none, stripe, ticks, brackets, doubleRule, bar }
     /// Paint or light laid over the canvas, away from text.
-    enum Decor { case none, swatches, glow }
+    enum Decor { case none, swatches, glow, vignette }
 
     var id: String
     var name: String
@@ -132,6 +132,11 @@ enum HelixTone {
     }
 }
 
+/// Syntax colors can be tuned for the code well independently of agent colors.
+struct HelixSyntaxPalette {
+    var string, literal, keyword, name, removed: Int
+}
+
 /// One mode of a custom theme.
 struct HelixSwatch {
     var canvas, side, surface, well: Int
@@ -139,6 +144,11 @@ struct HelixSwatch {
     var row, rowInk, bubble, send, sendInk: Int
     var mint, azure, iris, rose, moss: Int
     var bad, amber: Int
+    var syntax: HelixSyntaxPalette?
+
+    var code: HelixSyntaxPalette {
+        syntax ?? HelixSyntaxPalette(string: moss, literal: amber, keyword: iris, name: azure, removed: bad)
+    }
 }
 
 extension HelixColors {
@@ -163,7 +173,12 @@ extension HelixColors {
         send = c(\.send); sendInk = c(\.sendInk); knob = c(\.surface)
         mint = c(\.mint); azure = c(\.azure); iris = c(\.iris); rose = c(\.rose); moss = c(\.moss)
         machine = c(\.muted); bad = c(\.bad); amber = c(\.amber); accentText = c(\.mint); toggle = c(\.azure)
-        syntaxString = moss; syntaxLiteral = amber; syntaxKeyword = iris; syntaxName = azure; syntaxRemoved = bad
+        let day = l.code, night = d.code
+        syntaxString = HelixTone.tone(day.string, night.string)
+        syntaxLiteral = HelixTone.tone(day.literal, night.literal)
+        syntaxKeyword = HelixTone.tone(day.keyword, night.keyword)
+        syntaxName = HelixTone.tone(day.name, night.name)
+        syntaxRemoved = HelixTone.tone(day.removed, night.removed)
     }
 
     static let instrument: HelixColors = {
