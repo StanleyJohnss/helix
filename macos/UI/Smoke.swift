@@ -342,26 +342,14 @@ import WebKit
                     // A window opened behind another app never becomes key, and
                     // must still leave room for its close button.
                     guard !window.isKeyWindow, session.controlsInset == 0 else { throw Failure("The window is in front.") }
-                    // Exercise AppKit's visible title bar entirely outside the desktop.
-                    let origin = window.frame.origin
-                    let right = NSScreen.screens.map { $0.frame.maxX }.max() ?? 0
-                    window.setFrameOrigin(NSPoint(x: right + 100, y: origin.y))
-                    guard !NSScreen.screens.contains(where: { $0.frame.intersects(window.frame) }) else {
-                        throw Failure("Could not move the fixture offscreen.")
-                    }
+                    // Keep the window out of the display list while its normal opacity
+                    // enables title bar measurement. AppKit can clamp offscreen coordinates.
+                    window.orderOut(nil)
                     window.alphaValue = 1
-                    window.orderBack(nil)
                     window.delegate?.windowDidResize?(Notification(name: NSWindow.didResizeNotification, object: window))
-                    // AppKit updates windows after each event; an idle test process has none.
-                    if let event = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [],
-                                                      timestamp: 0, windowNumber: 0, context: nil, subtype: 0,
-                                                      data1: 0, data2: 0) {
-                        NSApp.postEvent(event, atStart: false)
-                    }
-                    try await Task.sleep(for: .milliseconds(400))
                     let inset = session.controlsInset
                     window.alphaValue = 0
-                    window.setFrameOrigin(origin)
+                    window.orderBack(nil)
                     guard let zoom = window.standardWindowButton(.zoomButton),
                           inset >= zoom.convert(zoom.bounds, to: nil).maxX
                     else { throw Failure("The title covers the window controls.") }
