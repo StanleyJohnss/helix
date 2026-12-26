@@ -23,6 +23,23 @@ Each pass prints JSON. Run without concurrent builds. The fixture workload launc
 - Frame latency covers a full windowed snapshot round trip, view update, forced display and Core Animation flush in the test window. This measures client-side presentation work, without measuring scan-out to the display. The p95 uses the nearest rank. A small sample is a smoke check.
 - After shutdown, the sampler compares PID and process start ticks together to avoid counting an unrelated process reusing a PID. A surviving observed process fails the run.
 
+## Rust benchmarks
+
+Run [`scripts/bench.sh`](../scripts/bench.sh) on a quiet Mac. The [harness](../benches/hot_paths/harness.rs) uses stable Rust and the optimized Cargo bench profile. It selects ignored test modules to reach private functions and runs them serially. No bundle, desktop session or account is needed.
+
+Each JSON line gives the operation, operations per batch (`batch`), sample count and median and nearest-rank p95 in nanoseconds per operation. These are percentiles of batch averages. The harness discards three warm-up batches and measures 31. Fixture setup is outside the timer. Dropping each result is included. Compare the same command on the same machine, filesystem and toolchain. File and Git caches can stay warm even on the first capture of a fresh repository.
+
+| Operation | One iteration |
+| --- | --- |
+| [Capture](../src/workspace/shadow/capture.rs) | Scan 1,024 small files in 16 folders into a new private Git store or rescan the unchanged project after saving a baseline. Includes Git subprocesses. |
+| [Merge](../src/workspace/merge.rs) | Merge 2,048 lines in memory with 32 replacements on each side. Separate, adjacent and conflicting changes run independently. |
+| [History](../src/history.rs) | Read the latest 500 events or eight new events and one edit from 100,000 events over 1,000 runs in SQLite. |
+| [Archive](../crates/memory/src/archive.rs) | Copy, hash, sync and register a 1 MiB log in a fresh store, or verify and recall a match near its end. |
+| [Replay](../crates/memory/src/replay.rs) | Rebuild input for 128 exchanges with 4 KiB previews, then repeat with 16 outputs hidden. |
+| [Sheets](../benches/hot_paths/sheets.rs) | Parse a weighted average formula, or evaluate the parsed expression over 1,024 rows. |
+
+The [service cases](../benches/hot_paths/service.rs) use in-memory SQLite and disposable files. They exclude service startup, IPC and UI work.
+
 ## One window over many cycles
 
 Build the fixture as above. `/usr/bin/python3 -B scripts/ui_soak.py` drives one window through eight cycles in about a minute. In each cycle it switches between a long and a short chat, streams an answer into a new chat and deletes that chat, opens two Workspace documents (Markdown, code, HTML, PDF, XLSX and DOCX in turn), opens and closes a browser tab, Activity, Changes, Memory, one Settings pane and Quick Open, and resizes the window. For a long run pass `--cycles 500 --every 25 --classes --out FILE`. It takes about an hour. `--only` limits the cycle to some of these parts and is the quickest way to find which one grows.

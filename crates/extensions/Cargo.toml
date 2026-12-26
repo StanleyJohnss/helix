@@ -21,6 +21,10 @@ tempfile = "3"
 tokio.workspace = true
 tokio-util.workspace = true
 
+[dev-dependencies.tokio]
+workspace = true
+features = ["test-util"]
+
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
 hyper-util = { version = "0.1", features = ["client-proxy", "client-proxy-system"] }

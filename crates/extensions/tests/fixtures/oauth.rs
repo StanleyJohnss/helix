@@ -37,6 +37,8 @@ impl Seen {
 pub struct Behavior {
     /// The MCP endpoint asks for a token.
     pub protected: bool,
+    /// Reject even a token the server just issued.
+    pub refuse_access: bool,
     pub registration: bool,
     pub pkce: bool,
     pub expires_in: u64,
@@ -65,6 +67,7 @@ impl Default for Behavior {
     fn default() -> Self {
         Self {
             protected: true,
+            refuse_access: false,
             registration: true,
             pkce: true,
             expires_in: 3600,
@@ -97,6 +100,7 @@ pub struct Server {
     grants: Mutex<Grants>,
     executed: Mutex<usize>,
     pub calling: Notify,
+    pub holding_token: Notify,
 }
 
 impl Server {
@@ -109,6 +113,7 @@ impl Server {
             grants: Mutex::default(),
             executed: Mutex::default(),
             calling: Notify::new(),
+            holding_token: Notify::new(),
         });
         let accepting = server.clone();
         tokio::spawn(async move {
@@ -154,11 +159,6 @@ impl Server {
     /// Make every issued access token invalid, as an early expiry does.
     pub fn expire(&self) {
         self.grants.lock().unwrap().access.clear();
-    }
-
-    pub fn readmit(&self, token: &str) {
-        let mut grants = self.grants.lock().unwrap();
-        grants.access.insert(token.to_owned());
     }
 
     pub fn accepts(&self, token: &str) -> bool {
@@ -295,6 +295,7 @@ impl Server {
                     }
                     let reply = self.issue();
                     if let Some(hold) = hold {
+                        self.holding_token.notify_one();
                         hold.notified().await;
                     }
                     return json(reply);
@@ -312,6 +313,7 @@ impl Server {
                 }
                 let reply = self.issue();
                 if let Some(hold) = hold {
+                    self.holding_token.notify_one();
                     hold.notified().await;
                 }
                 json(reply)
@@ -341,7 +343,7 @@ impl Server {
             }
             let valid =
                 token.is_some_and(|token| self.grants.lock().unwrap().access.contains(token));
-            if behavior.protected && !valid {
+            if behavior.protected && (!valid || behavior.refuse_access) {
                 let header = format!(
                     "WWW-Authenticate: Bearer resource_metadata=\"{}/meta\", scope=\"files:read\"\r\n",
                     self.origin
