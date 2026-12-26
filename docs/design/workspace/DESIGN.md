@@ -6,7 +6,7 @@ The right pane of Helix is a shared desk. The user and Astra open the same web p
 
 - The file on disk is the document. There is no import, private copy or proprietary format. An edit rewrites only what changed and keeps the rest of an Office package byte for byte.
 - Every place has an address. Reading, search, citations, comments, selections and changes all use it.
-- Nothing is lost. Each state of a file that Helix has seen is a version. Undoing is also a version.
+- The document editor records each state of a file it opens. Undoing is also a version. Data Studio reads windows of rows without copying the dataset into version history.
 - Astra never needs the panel. Reading, search and editing run in the service, so background work continues with the interface closed. Only `show` touches the panel, and it never takes focus from a user who is typing or reading something else.
 - Say what a format can't do. A page that is only approximated (complex Word layout, some PowerPoint effects) is labeled and opens in the original app with one click.
 
@@ -73,7 +73,7 @@ State lives in `documents/<id>/` of the data directory, where `id` is a digest o
 
 A `state.json` whose JSON or version list is unusable is copied to `state.json.corrupt` (then `.corrupt.2` and on) and replaced by one rebuilt from the blobs that still match their digest. Rebuilt versions have `author:"recovered"` and `at:0`, because nothing proves when, by whom or in what order they were made. The file on disk names the current one. They are never pruned and don't count toward the limits. Comments, title, address and path are carried over when they still parse; review marks are not. A whole file with any other field this build can't read is refused and left as it is, and an unknown `kind` is read again from the file. Recovered ids are `r-` and the start of the digest. `document.open` then carries `document.notice` once.
 
-`version = {id, at, author:"user"|"astra"|"outside"|"recovered", note?, run?, thread?, digest, bytes}`. Opening records the current contents. An edit first records an outside change it finds. Up to 100 versions and 512 MiB per file are kept. The last version the user has reviewed and the contents Helix has just replaced are never dropped, even over the limit.
+`version = {id, at, author:"user"|"astra"|"outside"|"recovered", note?, run?, thread?, digest, bytes}`. Opening in the editor records the current contents. An edit first records an outside change it finds. Up to 100 versions and 512 MiB per file are kept. The last version the user has reviewed and the contents Helix has just replaced are never dropped, even over the limit.
 
 `comment = {id, at_place, quote?, text, author:"user"|"astra", at, state:"draft"|"sent"|"resolved", replies:[{author,text,at}], thread?}`
 
@@ -110,6 +110,18 @@ A `state.json` whose JSON or version list is unusable is copied to `state.json.c
 
 For 3D models there are also `check {path, set?}`, `simulate {path, case?, seconds?, set?}`, `export {path, to, part?, replace?}` and more views for `image`. The model format is explained by `help {name:"document", topic:"hcad"}`, not in the prompt.
 
+## Data Studio
+
+Open a CSV, TSV, Parquet, JSONL, NDJSON, log or SQLite file (`.db`, `.sqlite`, `.sqlite3`) with ⌘O, drop it on the panel or follow a file link in chat. Data Studio reads the rows in view. While a large file is indexing, you can see its first rows. The final row count appears above the table.
+
+- Press ⌘F to filter all columns. Choose a column next to the search field to narrow that column too. Clear the field or remove a filter to undo it.
+- Click a sort arrow to change order. Shift-click another arrow to sort ties by a second column. Drag a header edge to resize a column. Double-click a cell to read its full value.
+- Select a column by name and click **Profile** for its type, missing values, common values and distribution across the current result. Use the menu below the grid to choose a SQLite table or view, or to tell Helix whether a delimited file has a header.
+- Open **SQL** and press ⌘Return to run a read-only query. SQLite uses its own table names. For other files, query `data`, for example `SELECT city, count(*) FROM data GROUP BY city`. **Table** returns to the original rows. **Stop** cancels a long operation.
+- Drag across cells or Shift-click to extend a selection. **Ask Astra** adds the file path, current query or filters, selected fields, column statistics and a sample of the first rows to the message draft. With no selection, it samples the result. Review the chip before sending the message.
+
+For CSV, TSV, JSONL, NDJSON and log files, **Editor** opens the full document with its comments and version history. Editing uses the source rows in file order. The existing size limits for editing still apply. **Data Studio** returns to the read-only grid once edits have been saved.
+
 ## 3D models
 
 A `.hcad` file is JSON: named values, a tree of operations for each part, joints, loads. `crates/cad` builds it, and a slider in the panel or an edit at `param=wall` changes the number in place, so versions, Undo and Compare work as for any text file. STL, 3MF, OBJ, glTF, GLB and basic STEP files open too, without parameters.
@@ -132,7 +144,7 @@ The twelve tabs used last keep their views, six while the Mac is short of memory
 
 ## Viewer
 
-Word, Excel, PowerPoint, text, code, Markdown and images are drawn by one local page in `macos/Workspace/Viewer` without network access. PDF uses PDFKit. Live HTML files run in their own page with access to their folder. Other formats use Quick Look.
+Word, Excel, PowerPoint, Data Studio, text, code, Markdown and images are drawn by one local page in `macos/Workspace/Viewer` without network access. The page loads `data.js` and `data.css` only on opening a dataset. PDF uses PDFKit. Live HTML files run in their own page with access to their folder. Other formats use Quick Look.
 
 ```text
 Swift → page   workspace.load(model, options)  options = {theme, editable, comments, at?, media}

@@ -104,7 +104,7 @@ struct HelixDocumentView: View {
     private var document: some View {
         VStack(spacing: 0) {
             toolbar
-            if tab.finding { HelixFindBar(tab: tab) }
+            if tab.finding && !tab.dataStudio { HelixFindBar(tab: tab) }
             bars
             ZStack(alignment: .topLeading) {
                 content
@@ -112,13 +112,18 @@ struct HelixDocumentView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
-            if !tab.drafts.isEmpty {
+            if !tab.dataStudio && !tab.drafts.isEmpty {
                 HelixCommentTray(drafts: tab.drafts, open: open, remove: { comment in
                     Task { await tab.comment("delete", ["id": comment.id]) }
                 }, send: { send(tab.drafts) })
             }
         }
         .task(id: tab.id) { tab.start() }
+        .onChange(of: tab.finding) {
+            guard tab.finding, tab.dataStudio else { return }
+            (tab.viewer as? HelixPageViewer)?.focusDataFilter()
+            tab.finding = false
+        }
     }
 
     private var readable: Bool { tab.load == .ready }
@@ -142,23 +147,34 @@ struct HelixDocumentView: View {
                         tab.source.toggle()
                     }
                 }
+                if tab.hasDataEditor {
+                    Button(tab.dataStudio ? "Editor" : "Data Studio") {
+                        Task { await tab.showDataStudio(!tab.dataStudio) }
+                    }
+                    .buttonStyle(.helixSoft).controlSize(.small)
+                    .help(tab.dataStudio ? "Open the file with comments and version history" : "Explore rows in Data Studio")
+                }
                 if tab.kind != .other {
-                    HelixIconButton("magnifyingglass", "Find (⌘F)", size: 26, selected: tab.finding) { tab.finding.toggle() }
+                    if !tab.dataStudio {
+                        HelixIconButton("magnifyingglass", "Find (⌘F)", size: 26, selected: tab.finding) { tab.finding.toggle() }
+                    }
                     HelixIconButton("minus.magnifyingglass", "Zoom out", size: 26) { tab.viewer?.zoom(-1) }
                     HelixIconButton("plus.magnifyingglass", "Zoom in", size: 26) { tab.viewer?.zoom(1) }
                 }
-                comments
-                HelixIconButton("clock.arrow.circlepath", "Versions", size: 26, selected: versions) { versions = true }
-                    .popover(isPresented: $versions, arrowEdge: .bottom) {
-                        HelixVersionList(versions: tab.versions, compare: { version in
-                            versions = false
-                            Task { await tab.compare(from: version.id) }
-                        }, restore: { version in
-                            versions = false
-                            Task { await tab.restore(version.id) }
-                        })
-                        .helixPopoverSurface()
-                    }
+                if !tab.dataStudio {
+                    comments
+                    HelixIconButton("clock.arrow.circlepath", "Versions", size: 26, selected: versions) { versions = true }
+                        .popover(isPresented: $versions, arrowEdge: .bottom) {
+                            HelixVersionList(versions: tab.versions, compare: { version in
+                                versions = false
+                                Task { await tab.compare(from: version.id) }
+                            }, restore: { version in
+                                versions = false
+                                Task { await tab.restore(version.id) }
+                            })
+                            .helixPopoverSurface()
+                        }
+                }
             }
             .disabled(!readable)
             menu
@@ -218,7 +234,7 @@ struct HelixDocumentView: View {
             }
             .help(tab.approximate.joined(separator: "\n"))
         }
-        if tab.load == .ready, !tab.editable, let reason = tab.info["reason"] as? String, !reason.isEmpty {
+        if tab.load == .ready, !tab.dataStudio, !tab.editable, let reason = tab.info["reason"] as? String, !reason.isEmpty {
             HelixBar(text: reason) { EmptyView() }
         }
         if let review = tab.review { reviewBar(review) }
