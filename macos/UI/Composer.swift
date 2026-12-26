@@ -662,6 +662,7 @@ extension HelixDraft {
         // Attaching a file must never overwrite the selected part of a draft.
         let insertion = NSRange(location: NSMaxRange(editor.selectedRange()), length: 0)
         editor.breakUndoCoalescing()
+        editor.setSelectedRange(insertion)
         editor.insertText(tags, replacementRange: insertion)
         editor.breakUndoCoalescing()
     }
