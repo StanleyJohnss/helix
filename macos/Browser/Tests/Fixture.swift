@@ -488,23 +488,31 @@ struct BrowserChecks {
         // Background WebKit can defer the first frame of a canvas indefinitely.
         _ = try await scriptResult("""
             const frame = document.createElement("canvas");
-            frame.style = "position:fixed;left:10px;top:30px;z-index:10;background:white";
+            frame.style = "position:fixed;left:10px;top:30px;z-index:10;background:blue;transition:transform 80ms";
+            frame.onclick = () => { frame.style.transform = "rotate(180deg)"; };
             frame.width = frame.height = 24;
             document.body.append(frame);
             const ctx = frame.getContext("2d");
             requestAnimationFrame(() => {
                 ctx.fillStyle = "red";
-                ctx.fillRect(0, 0, 24, 24);
+                ctx.fillRect(0, 0, 12, 24);
             });
             cancelAnimationFrame(requestAnimationFrame(() => ctx.clearRect(0, 0, 24, 24)));
             """)
-        let painted = await run("snapshot", ["tab": target["tab"]!, "rect": ["x": 10, "y": 30, "width": 20, "height": 20]])
-        guard let payload = painted["image_base64"] as? HelixSnapshotPayload,
-              let bytes = Data(base64Encoded: payload.base64), let bitmap = NSBitmapImageRep(data: bytes),
-              let pixel = bitmap.colorAt(x: 8, y: 8)?.usingColorSpace(.sRGB),
-              pixel.redComponent > 0.9, pixel.greenComponent < 0.2, !viewer.isVisible else {
-            throw HelixBrowserError("A hidden snapshot missed the page’s animation frame")
+        func sample() async throws -> NSColor {
+            let shot = await run("snapshot", ["tab": target["tab"]!, "rect": ["x": 10, "y": 30, "width": 20, "height": 20]])
+            guard let payload = shot["image_base64"] as? HelixSnapshotPayload,
+                  let bytes = Data(base64Encoded: payload.base64), let bitmap = NSBitmapImageRep(data: bytes),
+                  let pixel = bitmap.colorAt(x: 5, y: 5)?.usingColorSpace(.sRGB), !viewer.isVisible else {
+                throw HelixBrowserError("Missing hidden snapshot")
+            }
+            return pixel
         }
+        try require(try await sample().redComponent > 0.9, "A hidden snapshot missed the page’s animation frame")
+        // A delivered click can leave the CSS transition at time zero on a hidden page.
+        _ = await run("click", ["tab": target["tab"]!, "x": 22, "y": 42])
+        try await Task.sleep(for: .milliseconds(160))
+        try require(try await sample().blueComponent > 0.9, "A hidden snapshot missed the rotated canvas")
         _ = try await scriptResult("""
             const field = document.createElement("input");
             field.id = "target";

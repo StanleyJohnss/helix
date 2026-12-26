@@ -1,8 +1,7 @@
 import Foundation
 
-/// Hidden WebKit pages can defer every animation frame, including the first
-/// paint of a canvas. Advance one pending frame per observation. There is no
-/// timer running for an idle tab and visible pages keep the native clock.
+/// Hidden WebKit pages can defer the first paint of a canvas and freeze CSS
+/// transitions. Observe them on demand without a timer in idle tabs.
 enum HelixWebFrames {
     private static let event = "helix-frame-" + UUID().uuidString
     static let advance = "if (document.hidden) window.dispatchEvent(new Event('\(event)'));"
@@ -39,6 +38,38 @@ enum HelixWebFrames {
                 catch (error) { window.reportError(error); }
             }
         });
+    })();
+    """
+
+    // Unlike the frame callbacks, the transition clock can stay entirely
+    // in the isolated world, independent of the page's JavaScript globals.
+    static let transitions = """
+    (() => {
+        // WebKit can freeze the document timeline even as performance.now()
+        // advances. Only carry a running CSS transition across an interval
+        // when neither it nor its clock moved. Leave page animations alone.
+        let samples = new WeakMap();
+        const sampleTransitions = () => {
+            if (!document.hidden) return;
+            const now = performance.now(), clock = document.timeline.currentTime;
+            for (const effect of document.getAnimations()) {
+                if (!(effect instanceof CSSTransition) || effect.timeline !== document.timeline) continue;
+                const time = effect.currentTime, rate = effect.playbackRate;
+                const before = samples.get(effect);
+                if (effect.playState !== "running" || time === null || rate <= 0) {
+                    samples.delete(effect);
+                    continue;
+                }
+                if (before && before.clock === clock && before.time === time && before.rate === rate)
+                    effect.currentTime = time + (now - before.now) * rate;
+                samples.set(effect, {now, clock, time: effect.currentTime, rate});
+            }
+        };
+        document.addEventListener("visibilitychange", () => { samples = new WeakMap(); });
+        window.addEventListener("click", () => {
+            if (document.hidden) queueMicrotask(sampleTransitions);
+        });
+        window.addEventListener("\(event)", sampleTransitions);
     })();
     """
 }
