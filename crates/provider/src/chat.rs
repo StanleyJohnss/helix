@@ -864,7 +864,33 @@ async fn consume(
             usage,
         });
     }
-    let mut stream = response.bytes_stream().eventsource();
+    // eventsource-stream 0.2.3 slices a three-byte BOM at byte one. Strip
+    // leading markers across HTTP chunks without copying normal event data.
+    const BOM: &[u8] = b"\xef\xbb\xbf";
+    let mut prefix = Some(0);
+    let mut stream = response
+        .bytes_stream()
+        .map(move |chunk| {
+            chunk.map(|bytes| {
+                let Some(mut matched) = prefix else {
+                    return bytes;
+                };
+                for (at, &byte) in bytes.iter().enumerate() {
+                    if byte != BOM[matched] {
+                        prefix = None;
+                        return if matched == 0 {
+                            bytes.slice(at..)
+                        } else {
+                            [&BOM[..matched], &bytes[at..]].concat().into()
+                        };
+                    }
+                    matched = (matched + 1) % BOM.len();
+                }
+                prefix = Some(matched);
+                bytes.slice(..0)
+            })
+        })
+        .eventsource();
     let mut completed = std::collections::BTreeMap::new();
     while let Some(frame) = stream.next().await {
         let data = frame
