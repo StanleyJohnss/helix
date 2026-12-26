@@ -24,6 +24,7 @@ extension HelixSidebarContent {
     static let shared = HelixSidebarPreferences()
 
     @Published private var collapsed: Set<String>
+    private lazy var persistence = HelixPreference(collapsed.sorted())
     private let file: URL
 
     init() {
@@ -41,13 +42,10 @@ extension HelixSidebarContent {
     @discardableResult
     func toggle(_ id: String) -> Bool {
         guard Self.valid(id) else { return false }
-        collapsed.formSymmetricDifference([id])
-        do {
-            try JSONEncoder().encode(collapsed.sorted()).write(to: file, options: .atomic)
-            return true
-        } catch {
-            return false
-        }
+        let next = collapsed.symmetricDifference([id])
+        persistence.save(next.sorted(), to: file) { [weak self] previous in self?.collapsed = Set(previous) }
+        collapsed = next
+        return true
     }
 }
 
@@ -133,7 +131,7 @@ struct HelixSectionField: View {
         if searching {
             foldedMatches.formSymmetricDifference([id])
         } else if !preferences.toggle(id) {
-            session.failure = "Helix couldn’t save your sidebar layout. This change will last until you quit."
+            session.failure = "Helix couldn’t save your sidebar layout. Nothing was changed."
         }
     }
 
@@ -171,7 +169,10 @@ struct HelixSectionField: View {
         let success = save()
         saved(success)
         if success, pinned, let chat {
-            session.request("thread.pin", ["thread": chat, "pinned": false], key: "pin-" + chat)
+            sections.afterPlacing(chat) { [weak session] in
+                guard let session, session.connected, !session.restarting else { return }
+                session.request("thread.pin", ["thread": chat, "pinned": false], key: "pin-" + chat)
+            }
         }
         return success
     }

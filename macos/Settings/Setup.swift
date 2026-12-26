@@ -128,8 +128,9 @@ struct HelixSetupForm: View {
     let manage: () -> Void
     let restart: () -> Void
     @State private var expanded: Option?
-    @State private var login = HelixServices.agentRegistration
-    @State private var wake = HelixServices.wakeRegistration
+    @State private var login = HelixServices.Registration.checking
+    @State private var wake = HelixServices.Registration.checking
+    @State private var check = 0
     @StateObject private var access = HelixMacAccess.forSettings
     @ObservedObject private var personal = HelixBrowserBroker.shared.personal
 
@@ -189,7 +190,13 @@ struct HelixSetupForm: View {
             if expanded == .gmail, !service.stopped, mail.status == nil { mail.perform("status") }
             reader.scrollTo(expanded, anchor: .top)
         }
-        .onAppear(perform: refreshPermissions)
+        .task(id: check) {
+            let status = await HelixServices.registrations()
+            guard !Task.isCancelled else { return }
+            login = status.login
+            wake = status.wake
+        }
+        .onAppear { access.refresh() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refreshPermissions()
         }
@@ -244,8 +251,7 @@ struct HelixSetupForm: View {
 
     private func refreshPermissions() {
         access.refresh()
-        login = HelixServices.agentRegistration
-        wake = HelixServices.wakeRegistration
+        check += 1
     }
 
     private func row<Content: View>(_ option: Option, _ title: String, _ symbol: String, _ status: String,

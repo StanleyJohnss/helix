@@ -677,7 +677,6 @@ struct HelixMessageEditor: NSViewRepresentable {
     @Binding var height: CGFloat
     @Binding var writing: Bool
     @Binding var focused: Bool
-    /// The chat was already open, for example with a question in place of the editor.
     var returning = false
     let attach: ([URL]) -> Void
     let paste: (Data) -> Void
@@ -726,8 +725,10 @@ struct HelixMessageEditor: NSViewRepresentable {
         text.insertionPointColor = NSColor(Color.helixMint)
         if !text.hasMarkedText(), text.font != type.editor {
             text.font = type.editor
+            coordinator.invalidateMeasurement()
         }
         if text.string != draft.text, !text.hasMarkedText() {
+            coordinator.invalidateMeasurement()
             coordinator.updating = true
             text.string = draft.text
             text.setSelectedRange(NSRange(location: text.string.utf16.count, length: 0))
@@ -737,12 +738,15 @@ struct HelixMessageEditor: NSViewRepresentable {
             DispatchQueue.main.async { slash.update(text) }
         }
         let needsFocus = coordinator.focus != draft.focus
-        let returned = coordinator.focus < 0 && returning && draft.focusSeen == draft.focus
+        let returned = coordinator.focus < 0 && draft.focusSeen == draft.focus
         coordinator.focus = draft.focus
         draft.focusSeen = draft.focus
         DispatchQueue.main.async {
             // An editor that comes back on its own leaves a search field its keyboard.
-            if needsFocus, !(returned && text.window?.firstResponder is NSTextView) { text.window?.makeFirstResponder(text) }
+            let responder = text.window?.firstResponder as? NSTextView
+            if needsFocus, !(returned && responder != nil && (returning || responder?.isFieldEditor == true)) {
+                text.window?.makeFirstResponder(text)
+            }
             coordinator.measure(text)
         }
     }
@@ -758,6 +762,7 @@ struct HelixMessageEditor: NSViewRepresentable {
         }
         func textDidChange(_ notification: Notification) {
             guard let text = notification.object as? NSTextView else { return }
+            invalidateMeasurement()
             parent.writing = text.hasMarkedText() || !text.string.isEmpty
             parent.draft.text = text.string
             parent.slash.update(text)
@@ -768,11 +773,20 @@ struct HelixMessageEditor: NSViewRepresentable {
             guard !updating, let text = notification.object as? NSTextView, text.string == parent.draft.text else { return }
             parent.slash.update(text)
         }
+        private var measured: (width: CGFloat, height: CGFloat)?
+        func invalidateMeasurement() { measured = nil }
+
         func measure(_ text: NSTextView) {
             guard let container = text.textContainer, let manager = text.layoutManager else { return }
+            let width = container.containerSize.width
+            if !text.hasMarkedText(), let measured, measured.width == width {
+                if parent.height != measured.height { parent.height = measured.height }
+                return
+            }
             manager.ensureLayout(for: container)
             let bottom = max(manager.usedRect(for: container).maxY, manager.extraLineFragmentRect.maxY)
             let next = min(160, max(40, ceil(bottom) + 1))
+            measured = text.hasMarkedText() ? nil : (width, next)
             if parent.height != next { parent.height = next }
         }
         func textView(_ text: NSTextView, doCommandBy commandSelector: Selector) -> Bool {

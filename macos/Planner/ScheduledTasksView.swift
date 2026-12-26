@@ -188,7 +188,11 @@ struct ScheduledTasksView: View {
 
     private func checkPermissions() {
         guard canPrompt, permission == nil else { return }
-        background.activated(service: service, transport: transport)
+        background.activated(service: service, transport: transport, ready: showPermissions)
+    }
+
+    private func showPermissions() {
+        guard visible, canPrompt, permission == nil else { return }
         if background.login != .approval && askedLogin { askedLogin = false }
         if background.wake == .enabled && askedWake != .none { askedWake = .none }
 

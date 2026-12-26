@@ -9,10 +9,10 @@ final class BackgroundControls: ObservableObject {
         case login, wake
         var id: String { rawValue }
         var title: String { self == .login ? "Start at macOS login" : "Wake this Mac" }
-        @MainActor var consequence: String {
+        func consequence(local: Bool) -> String {
             switch self {
             case .login: "Running tasks may stop. After you log in to your Mac, open Helix to resume scheduled tasks."
-            case .wake: HelixServices.localWake
+            case .wake: local
                 ? "Helix will cancel your next wake and remove the local helper. macOS will ask for administrator approval."
                 : "Helix will cancel your scheduled wakes. Tasks can still run while the Mac is awake."
             }
@@ -24,11 +24,13 @@ final class BackgroundControls: ObservableObject {
     @Published private(set) var pending: Feature?
     @Published private(set) var warning: String?
     private var requested = false
-    private let read: @MainActor (Feature) -> Registration
+    @Published private(set) var local = false
+    private var generation = 0
+    private let read: @MainActor () async -> HelixServices.Status
     private let apply: @MainActor (Feature, Bool) async throws -> Void
 
-    init(read: @escaping @MainActor (Feature) -> Registration = {
-        $0 == .login ? HelixServices.agentRegistration : HelixServices.wakeRegistration
+    init(read: @escaping @MainActor () async -> HelixServices.Status = {
+        await HelixServices.registrations()
     }, apply: @escaping @MainActor (Feature, Bool) async throws -> Void = { feature, enabled in
         switch feature {
         case .login: try await HelixServices.setAgent(enabled)
@@ -37,24 +39,32 @@ final class BackgroundControls: ObservableObject {
     }) {
         self.read = read
         self.apply = apply
-        refresh()
     }
 
-    func refresh() {
-        let startup = read(.login)
-        let waking = read(.wake)
+    @discardableResult
+    private func refresh() async -> Bool {
+        generation += 1
+        let request = generation
+        let (startup, waking, personal) = await read()
+        guard request == generation else { return false }
         if pending == nil && (startup != login || waking != wake) { warning = nil }
         if startup != login { login = startup }
         if waking != wake { wake = waking }
+        if personal != local { local = personal }
+        return true
     }
 
-    func activated(service: SettingsService, transport: Transport) {
-        let waiting = wake == .approval
-        refresh()
-        // Window and app activation can arrive together. Consume this
-        // transition once, independently of the view's cancellable status task.
-        if waiting, wake == .enabled, pending == nil, !service.stopped {
-            Task { await syncWake(service: service, transport: transport) }
+    func activated(service: SettingsService, transport: Transport, ready: @escaping () -> Void = {}) {
+        guard pending == nil else { return }
+        // Window and app activation can arrive together. Only the newest
+        // read can consume a transition or open a permission prompt.
+        Task {
+            let waiting = wake == .approval
+            guard pending == nil, await refresh(), pending == nil else { return }
+            ready()
+            if waiting, wake == .enabled, !service.stopped {
+                await syncWake(service: service, transport: transport)
+            }
         }
     }
 
@@ -80,26 +90,26 @@ final class BackgroundControls: ObservableObject {
     func set(_ feature: Feature, enabled: Bool, service: SettingsService,
              transport: Transport, onChange: @escaping () -> Void) {
         guard pending == nil, !service.stopped else { return }
-        refresh()
-        let before = feature == .login ? login : wake
-        guard enabled ? before.canEnable : before.registered else { return }
         warning = nil
         requested = enabled
         pending = feature
         Task {
             defer {
-                refresh()
                 pending = nil
                 if !service.stopped { onChange() }
             }
+            guard await refresh(), !service.stopped else { return }
+            let before = feature == .login ? login : wake
+            guard enabled ? before.canEnable : before.registered else { return }
             do {
                 try await apply(feature, enabled)
             } catch {
+                await refresh()
                 warning = (error as? LocalizedError)?.errorDescription ??
                     "macOS couldn’t change “\(feature.title)”. Check Login Items in System Settings."
                 return
             }
-            refresh()
+            await refresh()
             let result = feature == .login ? login : wake
             guard result.registered == enabled else {
                 warning = "macOS hasn’t applied the change to “\(feature.title)”. Check Login Items in System Settings."
@@ -202,7 +212,7 @@ struct BackgroundPanel: View {
             let pendingApproval = (feature == .login ? controls.login : controls.wake) == .approval
             return Alert(
                 title: Text(pendingApproval ? "Cancel the request for “\(feature.title)”?" : "Turn off “\(feature.title)”?"),
-                message: Text(feature.consequence),
+                message: Text(feature.consequence(local: controls.local)),
                 primaryButton: .destructive(Text(pendingApproval ? "Cancel Request" : "Turn off")) { set(feature, enabled: false) },
                 secondaryButton: .cancel(Text(pendingApproval ? "Keep Request" : "Cancel"))
             )
@@ -270,7 +280,7 @@ struct BackgroundPanel: View {
         case (.login, _): "Resume scheduled tasks when you log in, without opening Helix."
         case (.wake, .repair): "Remove the incomplete helper, then turn on Mac wake again."
         case (.wake, .enabled): "Choose which tasks can wake your Mac in Scheduled Tasks. The screen stays locked."
-        case (.wake, _) where HelixServices.localWake: "Install a local helper so scheduled tasks can wake this Mac. Requires administrator approval."
+        case (.wake, _) where controls.local: "Install a local helper so scheduled tasks can wake this Mac. Requires administrator approval."
         case (.wake, _): "Let scheduled tasks wake your Mac. An administrator must approve this change."
         }
     }

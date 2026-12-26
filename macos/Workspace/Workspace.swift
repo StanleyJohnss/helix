@@ -92,7 +92,7 @@ final class HelixCommentDraft {
     var thread: () -> String? = { nil }
     var mediaRoot: URL?
     /// Puts a place in the message field.
-    var ask: (HelixContext, Data?) -> Void = { _, _ in }
+    var ask: (HelixContext, HelixPicture?) -> Void = { _, _ in }
     /// Sends places with comments to Astra.
     var send: ([HelixContext]) async -> Bool = { _ in false }
     var composing: () -> Bool = { false }
@@ -361,20 +361,27 @@ final class HelixCommentDraft {
             documents.append(tab)
             order.insert(tab.id, at: min(item.index, order.count))
         }
+        // DocumentView starts the file watcher and read when the panel actually appears.
         selected = state.selected.flatMap(document(at:))
-        selected?.start()
     }
 
     private func save() {
         guard file != nil, saving == nil else { return }
         saving = Task {
-            try? await Task.sleep(for: .milliseconds(400))
+            do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
             saving = nil
-            flush()
+            writeState()
         }
     }
 
     func flush() {
+        saving?.cancel()
+        saving = nil
+        writeState()
+        HelixPreferenceWrites.flush()
+    }
+
+    private func writeState() {
         guard let file else { return }
         // A closed tab comes back only with words that were not saved.
         let kept = documents + leaving.filter { tab in tab.unsaved != nil && document(at: tab.path) == nil }
@@ -383,8 +390,9 @@ final class HelixCommentDraft {
                                     unsaved: tab.unsaved)
         }
         let state = HelixWorkspaceState(tabs: tabs, selected: selected?.kind == .artifact ? nil : selected?.path, recents: recents)
-        guard let data = try? JSONEncoder().encode(state), (try? data.write(to: file, options: .atomic)) != nil else { return }
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        HelixPreferenceWrites.write(state, to: file, privateFile: true) { [weak self] saved in
+            if !saved { self?.notice = "Helix couldn’t save the open tabs. Keep a copy of any unsaved text before quitting." }
+        }
     }
 
     // MARK: Web comments

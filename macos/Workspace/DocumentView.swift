@@ -344,7 +344,7 @@ struct HelixDocumentView: View {
             HelixAnchored(rect: selection.rect) {
                 HelixSelectionBar(ask: {
                     workspace.ask(HelixContext(path: tab.path, title: tab.name, at: selection.at, quote: selection.text),
-                                  selection.image)
+                                  tab.picture(for: selection))
                     tab.viewer?.clearSelection()
                 }, comment: {
                     tab.compose(selection)

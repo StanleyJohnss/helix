@@ -73,8 +73,8 @@ enum HelixDialog: Identifiable {
     }
     @Published var sending = false
     @Published var focus = 0
-    /// The last value of `focus` an editor has acted on.
-    var focusSeen = -1
+    /// Zero means no explicit request, even if a question replaced the editor at launch.
+    var focusSeen = 0
     /// A saved prompt that Quick Open sent to the composer.
     @Published var prompt: HelixPrompt?
     /// Kept here so the fields survive leaving the chat.
@@ -522,7 +522,7 @@ extension Transport: HelixDocumentService {}
                 } else if !self.hasActiveWork, !updating, let cursor = self.cursor {
                     // Nothing is running, so the service says when to look again.
                     let wait = Task { [transport = self.transport] in
-                        _ = try await transport.send("snapshot.wait", ["cursor": cursor])
+                        _ = try await transport.send("snapshot.wait", ["cursor": cursor, "hold_ms": 3_600_000])
                     }
                     self.idleWait = wait
                     do {
@@ -873,10 +873,8 @@ extension Transport: HelixDocumentService {}
     }
 
     private func saveViewedResults() {
-        do {
-            try JSONEncoder().encode(viewedResults).write(to: viewedFile, options: .atomic)
-        } catch {
-            failure = "Helix couldn’t save which results you’ve read. They may appear as new next time."
+        HelixPreferenceWrites.write(viewedResults, to: viewedFile) { [weak self] saved in
+            if !saved { self?.failure = "Helix couldn’t save which results you’ve read. They may appear as new next time." }
         }
     }
 
@@ -1456,14 +1454,15 @@ extension Transport: HelixDocumentService {}
     }
 
     /// Puts a place in the message field and focuses it.
-    func ask(_ place: HelixContext, image: Data?) async {
+    func ask(_ place: HelixContext, image: HelixPicture?) async {
         guard let draft = placeDraft() else { return }
         var place = place
         if let image {
             draft.pendingPaste += 1
             defer { draft.pendingPaste -= 1 }
             do {
-                let url = try await pastes.save(image)
+                let data = try await image()
+                let url = try await pastes.save(data)
                 place.image = url.path
                 draft.attach([url])
             } catch {
@@ -1556,14 +1555,16 @@ extension Transport: HelixDocumentService {}
         Task {
             defer { working.remove("stop"); refreshMenu() }
             poller?.cancel()
+            idleWait?.cancel()
             generation += 1
             transport.suspend()
             do {
                 if !fixture {
-                    if HelixServices.wakeRegistration.registered {
+                    let status = await HelixServices.registrations()
+                    if status.wake.registered {
                         try await HelixServices.setWake(false)
                     }
-                    if HelixServices.agentRegistration.registered {
+                    if status.login.registered {
                         try await HelixServices.setAgent(false)
                     }
                 }
@@ -1657,6 +1658,7 @@ extension HelixSession {
         // Text typed after the checkpoint would be lost.
         closeQuickEntry()
         try checkpoint(preflight: false)
+        HelixBrowserBroker.shared.workspace.flush()
         if forUpdate {
             transport.suspend()
         } else {
@@ -1669,6 +1671,7 @@ extension HelixSession {
         restarting = true
         generation += 1
         poller?.cancel()
+        idleWait?.cancel()
     }
 
     func resumeAfterFailedRestart() -> Bool {

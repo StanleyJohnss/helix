@@ -48,7 +48,7 @@ final class HelixPDFView: PDFView {
     }
 
     /// PNG of part of a page, for the message's files.
-    static func png(_ page: PDFPage, _ rect: CGRect) -> Data? {
+    nonisolated static func png(_ page: PDFPage, _ rect: CGRect) -> Data? {
         let box = page.bounds(for: .cropBox)
         let fractions = HelixPageMath.fractions(rect, box: box, rotation: page.rotation)
         let turned = page.rotation % 180 != 0
@@ -401,7 +401,7 @@ struct HelixPDFContainer: NSViewRepresentable {
         private func selectionChanged() {
             guard let selection = view.currentSelection, let page = selection.pages.first,
                   let text = selection.string?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
-                if tab.selection?.image == nil { tab.selection = nil }
+                if tab.selection?.area == nil { tab.selection = nil }
                 return
             }
             let bounds = selection.bounds(for: page)
@@ -412,7 +412,7 @@ struct HelixPDFContainer: NSViewRepresentable {
             guard !rect.isNull, !rect.isEmpty else { return }
             let text = page.selection(for: rect)?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             tab.selection = HelixSelection(at: location(page: page, rect: rect), text: text,
-                                           rect: place(rect, on: page), image: HelixPDFView.png(page, rect))
+                                           rect: place(rect, on: page), area: .pdf(page, rect), revision: tab.revision)
         }
 
         private func moved() {

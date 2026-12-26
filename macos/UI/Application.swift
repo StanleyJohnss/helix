@@ -40,6 +40,7 @@ enum HelixRestartError: LocalizedError {
     }
     app.delegate = delegate
     withExtendedLifetime(delegate) { app.run() }
+    HelixPreferenceWrites.flush()
     return delegate.exitCode
 }
 
@@ -68,6 +69,7 @@ enum HelixRestartError: LocalizedError {
             name: Notification.Name("HelixRestartForScreenRecording"), object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(revealBrowser(_:)),
             name: Notification.Name("HelixRevealBrowserPanel"), object: nil)
+        HelixPreferenceWrites.report = { [weak self] in self?.session.failure = $0 }
         session.openWindow = { [weak self] in self?.showMain() }
         session.refreshMenu = { [weak self] in
             guard let self else { return }
@@ -150,6 +152,7 @@ enum HelixRestartError: LocalizedError {
         main.minSize = NSSize(width: 540, height: 460)
         main.isReleasedWhenClosed = false
         main.delegate = self
+        observeControls()
         session.readingWindow = { [weak main] in
             main?.isKeyWindow == true && main?.occlusionState.contains(.visible) == true
         }
@@ -292,8 +295,7 @@ enum HelixRestartError: LocalizedError {
     // with the window style and the whole group disappears in full screen.
     /// Center the native controls on the 52-point title row, inside the
     /// floating sidebar. A toolbar would do this too, but it blanks scroll
-    /// views below it and adds a bar in full screen. AppKit restores its own
-    /// layout on some changes, so compare on every window update.
+    /// views below it and adds a bar in full screen.
     private func placeControls() {
         guard !main.styleMask.contains(.fullScreen),
               let close = main.standardWindowButton(.closeButton),
@@ -310,13 +312,32 @@ enum HelixRestartError: LocalizedError {
         }
     }
 
-    func windowDidUpdate(_ notification: Notification) {
-        if notification.object as? NSWindow === main { measureControls() }
+    // AppKit sometimes restores its own layout, even before a window becomes key.
+    // Watch only those frames and let the current layout pass finish first.
+    private var measurementPending = false
+
+    private func observeControls() {
+        let center = NotificationCenter.default
+        let name = NSView.frameDidChangeNotification
+        center.removeObserver(self, name: name, object: nil)
+        let close = main.standardWindowButton(.closeButton)
+        let views: [NSView?] = [close, main.standardWindowButton(.miniaturizeButton), main.standardWindowButton(.zoomButton),
+                                close?.superview, close?.superview?.superview]
+        for case let view? in views {
+            view.postsFrameChangedNotifications = true
+            center.addObserver(self, selector: #selector(controlsMoved(_:)), name: name, object: view)
+        }
     }
 
-    /// Measured before the window is shown and on every update, because a
-    /// window opened behind another app never becomes key. Offscreen captures
-    /// are transparent and have no controls.
+    @objc private func controlsMoved(_ notification: Notification) {
+        guard !measurementPending else { return }
+        measurementPending = true
+        DispatchQueue.main.async { [weak self] in
+            self?.measureControls()
+            self?.measurementPending = false
+        }
+    }
+
     private func measureControls() {
         placeControls()
         var inset: CGFloat = 0
@@ -329,7 +350,10 @@ enum HelixRestartError: LocalizedError {
 
     func windowDidResize(_ notification: Notification) { measureControls() }
     func windowDidEnterFullScreen(_ notification: Notification) { measureControls() }
-    func windowDidExitFullScreen(_ notification: Notification) { measureControls() }
+    func windowDidExitFullScreen(_ notification: Notification) {
+        observeControls()
+        measureControls()
+    }
     func windowDidBecomeKey(_ notification: Notification) {
         measureControls()
         session.markViewed()

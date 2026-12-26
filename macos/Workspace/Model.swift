@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import PDFKit
 import SwiftUI
 import WebKit
 
@@ -70,9 +71,18 @@ struct HelixSelection: Equatable {
     var at: String
     var text: String
     var rect: CGRect
-    /// PNG of a selected area.
+    /// A solid model already has its rendered picture. Image and PDF selections
+    /// only need their pixels if the user chooses Ask Astra.
     var image: Data?
+    enum Area: Equatable {
+        case image(CGRect)
+        case pdf(PDFPage, CGRect)
+    }
+    var area: Area?
+    var revision: Int?
 }
+
+typealias HelixPicture = @MainActor () async throws -> Data
 
 /// What a viewer does on request. Content and marks reach it through the tab.
 @MainActor protocol HelixDocumentViewer: AnyObject {
@@ -257,6 +267,37 @@ struct HelixReview: Equatable {
 
     private func modificationDate() -> Date? {
         (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+    }
+
+    /// Hand the composer a recipe so it can reserve the right draft before
+    /// waiting for pixels. A replacement file must never supply an old crop.
+    func picture(for selection: HelixSelection) -> HelixPicture? {
+        if let image = selection.image { return { image } }
+        guard let area = selection.area else { return nil }
+        return { [self] in
+            guard load == .ready, revision == selection.revision else { throw CocoaError(.fileReadUnknown) }
+            let bytes: Data?
+            switch area {
+            case .image(let rect):
+                let file = url, expected = modified
+                bytes = await Task.detached(priority: .userInitiated) { () -> Data? in
+                    func current() -> Bool {
+                        let stamp = try? FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date
+                        return stamp == expected
+                    }
+                    guard current() else { return nil }
+                    let data = HelixPageViewer.crop(file, to: rect)
+                    return current() ? data : nil
+                }.value
+            case let .pdf(page, rect):
+                // Use a private page, including unlocked content and edited form fields.
+                // PDFKit's live page belongs to its view on the main thread.
+                guard let copy = page.copy() as? PDFPage else { throw CocoaError(.fileReadUnknown) }
+                bytes = await Task.detached(priority: .userInitiated) { HelixPDFView.png(copy, rect) }.value
+            }
+            guard load == .ready, revision == selection.revision, let bytes else { throw CocoaError(.fileReadUnknown) }
+            return bytes
+        }
     }
 
     /// `own` marks the reading that follows the user's own save.

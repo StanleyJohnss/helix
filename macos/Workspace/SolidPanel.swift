@@ -27,7 +27,7 @@ struct HelixSolidContainer: View {
 
     private func ask() {
         guard let selection = model.pictured() else { return }
-        workspace.ask(HelixContext(path: tab.path, title: tab.name, at: selection.at, quote: selection.text), selection.image)
+        workspace.ask(HelixContext(path: tab.path, title: tab.name, at: selection.at, quote: selection.text), tab.picture(for: selection))
         model.clearSelection()
     }
 }

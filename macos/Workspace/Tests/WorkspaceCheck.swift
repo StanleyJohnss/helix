@@ -2123,11 +2123,16 @@ private struct Failure: LocalizedError {
         let area: [String: Any] = ["type": "selection", "at": "rect=0,0,0.5,0.5", "text": "", "rect": ["x": 0, "y": 0, "w": 9, "h": 9]]
         let viewer = tab.page as! HelixPageViewer
         viewer.receive(area)
-        try require(tab.selection?.image.flatMap { NSBitmapImageRep(data: $0) }?.pixelsWide == 20, "first cut")
+        guard let first = tab.selection.flatMap(tab.picture(for:)) else { throw Failure(errorDescription: "no picture") }
+        let bytes = try await first()
+        try require(NSBitmapImageRep(data: bytes)?.pixelsWide == 20, "first cut")
         try write(80)
         await tab.read()
         viewer.receive(area)
-        try require(tab.selection?.image.flatMap { NSBitmapImageRep(data: $0) }?.pixelsWide == 40, "cut from the old picture")
+        try require((try? await first()) == nil, "old selection used a replacement file")
+        guard let next = tab.selection.flatMap(tab.picture(for:)) else { throw Failure(errorDescription: "no replacement") }
+        let replacement = try await next()
+        try require(NSBitmapImageRep(data: replacement)?.pixelsWide == 40, "cut from the old picture")
         try await wait("the old picture is still shown") { await width() == 80 }
     }
 

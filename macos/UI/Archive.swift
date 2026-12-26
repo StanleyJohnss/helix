@@ -27,6 +27,7 @@ import Foundation
     private var expiry: Task<Void, Never>?
     private let file: URL
     private var writable = true
+    private lazy var persistence = HelixPreference(saved)
 
     init(root: URL) {
         file = root.appendingPathComponent("archive.json")
@@ -63,13 +64,16 @@ import Foundation
         return threads.filter(contains).sorted { (saved[$0.recordID]?.at ?? 0) > (saved[$1.recordID]?.at ?? 0) }
     }
 
-    /// Every change is on disk before it is shown. False means nothing changed.
+    /// False means the edit could not be queued.
     private func change(_ edit: (inout [String: Entry]) -> Void) -> Bool {
         var next = saved
         edit(&next)
         guard next != saved else { return true }
-        guard writable, let data = try? JSONEncoder().encode(next),
-              (try? data.write(to: file, options: .atomic)) != nil else { return false }
+        guard writable else { return false }
+        persistence.save(next, to: file) { [weak self] previous in
+            self?.saved = previous
+            self?.recent = nil
+        }
         saved = next
         return true
     }

@@ -308,7 +308,9 @@ struct HelixCoil: Shape {
     /// runs into the back one. Cutting there would leave a notch in the bend.
     var joint = 14
 
-    func path(in rect: CGRect) -> Path {
+    private static let standard = HelixCoil().outline()
+
+    private func outline() -> Path {
         var runs: [(points: [CGPoint], front: Bool)] = []
         for step in 0...192 {
             let u = Double(step) / 192
@@ -341,6 +343,11 @@ struct HelixCoil: Shape {
             }
             mark = mark.union(turn)
         }
+        return mark
+    }
+
+    func path(in rect: CGRect) -> Path {
+        let mark = turns == 1.74 && width == 7.5 && gap == 3 && joint == 14 ? Self.standard : outline()
         let side = min(rect.width, rect.height)
         return mark.applying(CGAffineTransform(translationX: rect.midX - side / 2, y: rect.midY - side / 2)
             .scaledBy(x: side / 64, y: side / 64))

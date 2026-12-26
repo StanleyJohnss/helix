@@ -312,7 +312,7 @@ struct ConnectionTests {
         var login = HelixServices.Registration.unconfirmed
         var wake = HelixServices.Registration.off
         var changes = 0
-        let controls = BackgroundControls(read: { $0 == .login ? login : wake }, apply: { feature, enabled in
+        let controls = BackgroundControls(read: { (login, wake, false) }, apply: { feature, enabled in
             changes += 1
             switch feature {
             case .login:
@@ -329,7 +329,6 @@ struct ConnectionTests {
         set(.login, true)
         precondition(controls.login == .approval && !controls.isOn(.login))
         login = .enabled
-        controls.refresh()
         set(.login, false)
         precondition(controls.isOn(.login) && controls.warning != nil)
         transport.stopped = true

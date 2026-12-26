@@ -48,6 +48,7 @@ import SwiftUI
     func open() {
         guard !session.restarting else { return }
         if let panel, panel.isVisible {
+            position(panel)
             panel.makeKeyAndOrderFront(nil)
             return
         }
@@ -77,17 +78,24 @@ import SwiftUI
         host.safeAreaRegions = []
         panel.contentView = host
         self.panel = panel
-        let pointer = NSEvent.mouseLocation
-        if let area = (NSScreen.screens.first { $0.frame.contains(pointer) } ?? .main)?.visibleFrame {
-            panel.setFrameOrigin(NSPoint(x: (area.midX - panel.frame.width / 2).rounded(),
-                                         y: (area.maxY - area.height * 0.18 - panel.frame.height).rounded()))
-        }
+        position(panel)
         state.draft.focus += 1
         #if HELIX_UI_TESTING
         // A check never takes the keyboard from the user.
         if ProcessInfo.processInfo.environment["HELIX_UI_SMOKE"] != nil { return }
         #endif
         panel.makeKeyAndOrderFront(nil)
+    }
+
+    // A nonempty draft can stay visible while the user moves to a different display.
+    private func position(_ panel: NSPanel) {
+        let pointer = NSEvent.mouseLocation
+        if let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }) ?? .main,
+           !panel.isVisible || panel.screen !== screen {
+            let area = screen.visibleFrame
+            panel.setFrameOrigin(NSPoint(x: (area.midX - panel.frame.width / 2).rounded(),
+                                         y: (area.maxY - area.height * 0.18 - panel.frame.height).rounded()))
+        }
     }
 
     /// The text and files stay for the next opening.
