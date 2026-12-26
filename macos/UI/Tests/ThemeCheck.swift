@@ -59,7 +59,7 @@ struct ThemeCheck {
         func write(_ name: String, _ contents: String) throws {
             try Data(contents.utf8).write(to: folder.appendingPathComponent(name + ".json"), options: .atomic)
         }
-        try write("day", ##"{ "id":"earl-grey", "name":"Чай", "light":{"canvas":"#FFF1E2","syntax":{"name":"#001122"}}, "monoFace":"PT Mono", "texture":"fiber" }"##)
+        try write("day", ##"{ "id":"earl-grey", "name":"Чай", "light":{"canvas":"#FFF1E2","syntax":{"name":"#001122","future":{"key":2}},"twist":["#012345","#FEDCBA"]}, "monoFace":"PT Mono", "texture":"fiber" }"##)
         try write("night", ##"{ "id":"after-dark", "modes":"dark", "dark":{"ink":"#131417","unexpected":"#123456"}, "textFace":"Missing99999", "unsupported":true }"##)
         try write("broken", "{")
         try write("collision", ##"{ "id":"instrument" }"##)
@@ -72,6 +72,11 @@ struct ThemeCheck {
                "partial theme properties or Cyrillic name were lost")
         let light = NSAppearance(named: .aqua)!
         expect(abs(rgba(day.colors.syntaxName, light)[1] - 17.0 / 255) < 0.001, "custom syntax color was lost")
+        expect(day.twist.count == 2 && appearance.themeNotes.contains { $0.message.contains("syntax.future") },
+               "an unknown nested field hid a valid custom palette")
+        let dark = NSAppearance(named: .darkAqua)!
+        expect(rgba(night.colors.composerLine, dark) == rgba(HelixStyle.instrument.colors.composerLine, dark),
+               "a missing frame turned an inherited translucent border opaque")
         expect(night.modes == .dark && night.textFace == nil, "missing font should fall back")
         let note = appearance.themeNotes.first { $0.url.lastPathComponent == "night.json" }?.message ?? ""
         for warning in ["4.5:1", "unexpected", "unsupported", "Missing99999"] {

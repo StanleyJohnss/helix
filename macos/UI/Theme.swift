@@ -19,8 +19,8 @@ struct HelixStyle: Identifiable, Equatable {
     var name: String
     /// Preferences use the stable ID. A file edit also invalidates native views
     /// and text layout caches, even if its ID hasn't changed.
-    var revision: UUID?
-    var renderID: String { revision.map { id + ":" + $0.uuidString } ?? id }
+    fileprivate(set) var revision: String?
+    var renderID: String { revision ?? id }
     var modes = Modes.both
     var colors: HelixColors
     /// Faces that macOS ships. `nil` means Inter, or the system font.
@@ -720,8 +720,11 @@ struct HelixThemeFile: Codable {
 
     private static func colors(_ l: Palette, _ d: Palette) throws -> HelixColors {
         var result = try HelixColors(light: l.swatch(false), dark: d.swatch(true))
-        func override(_ key: String, _ field: WritableKeyPath<HelixColors, Color>, _ fallback: Color) throws {
-            let light = rgba(fallback, false), dark = rgba(fallback, true)
+        func override(_ key: String, _ field: WritableKeyPath<HelixColors, Color>,
+                      defaultLight: Bool = false, defaultDark: Bool = false) throws {
+            let custom = result[keyPath: field], inherited = HelixColors.instrument[keyPath: field]
+            let light = rgba(defaultLight ? inherited : custom, false)
+            let dark = rgba(defaultDark ? inherited : custom, true)
             let day = try l.extra?[key].map(hex) ?? light.hex
             let night = try d.extra?[key].map(hex) ?? dark.hex
             result[keyPath: field] = try HelixTone.tone(day, night,
@@ -742,42 +745,56 @@ struct HelixThemeFile: Codable {
                     lightContrast: l.contrast?[name].map(hex) ?? (day.hex == highDay.hex ? nil : highDay.hex))
             }
         }
-        for (name, field) in Palette.additional where l.extra?[name] != nil || d.extra?[name] != nil {
-            try override(name, field, result[keyPath: field])
+        for (name, field) in Palette.additional {
+            // The built-in hairline is translucent. A partial palette must
+            // not turn it into an opaque white border in dark mode.
+            let inheritedLine = name == "composerLine" && (l.frame == nil || d.frame == nil)
+            guard inheritedLine || l.extra?[name] != nil || d.extra?[name] != nil else { continue }
+            try override(name, field, defaultLight: inheritedLine && l.frame == nil, defaultDark: inheritedLine && d.frame == nil)
         }
         return result
     }
 
     static func read(_ data: Data, filename: String) throws -> (style: HelixStyle, warnings: [String]) {
-        let file: HelixThemeFile
-        do { file = try JSONDecoder().decode(Self.self, from: data) }
-        catch let DecodingError.typeMismatch(_, context) {
-            throw Problem("Check the value of \(context.codingPath.map(\.stringValue).joined(separator: ".")).")
-        } catch { throw Problem("Check the JSON format.") }
+        guard var object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { throw Problem("Expected one theme object in the JSON file.") }
+        let ignored = unknownFields(&object)
         var warnings: [String] = []
-        if let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            let ignored = unknownFields(object)
-            if !ignored.isEmpty { warnings.append("Ignored \(ignored.sorted().joined(separator: ", ")).") }
-        }
+        if !ignored.isEmpty { warnings.append("Ignored \(ignored.sorted().joined(separator: ", ")).") }
+        let file: HelixThemeFile
+        do {
+            let source = try ignored.isEmpty ? data : JSONSerialization.data(withJSONObject: object)
+            file = try JSONDecoder().decode(Self.self, from: source)
+        } catch let DecodingError.typeMismatch(_, context) {
+            let field = context.codingPath.map(\.stringValue).joined(separator: ".")
+            throw Problem("Check the value of \(field).")
+        } catch { throw Problem("Check the JSON format.") }
         let style = try file.resolve(filename: filename, warnings: &warnings)
         return (style, warnings + style.readabilityWarnings)
     }
 
-    private static func unknownFields(_ object: [String: Any]) -> [String] {
+    private static func unknownFields(_ object: inout [String: Any]) -> [String] {
         var skipped = object.keys.filter { CodingKeys(rawValue: $0) == nil }
         let names = Set(Palette.fields.map { $0.0 })
         for mode in ["light", "dark"] {
-            guard let palette = object[mode] as? [String: Any] else { continue }
+            guard var palette = object[mode] as? [String: Any] else { continue }
             let sections: [String: Set<String>] = ["syntax": Set(Palette.code.keys), "extra": Set(Palette.additional.keys),
                                                     "alpha": names.union(Palette.additional.keys),
                                                     "contrast": names.union(Palette.additional.keys)]
             for key in palette.keys where !names.contains(key) && key != "twist" {
                 if let allowed = sections[key] {
                     if let fields = palette[key] as? [String: Any] {
-                        skipped += fields.keys.filter { !allowed.contains($0) }.map { "\(mode).\(key).\($0)" }
+                        // Codable ignores extra object properties, but a dictionary
+                        // would otherwise decode values of unknown keys as well.
+                        let unknown = fields.keys.filter { !allowed.contains($0) }
+                        if !unknown.isEmpty {
+                            skipped += unknown.map { "\(mode).\(key).\($0)" }
+                            palette[key] = fields.filter { allowed.contains($0.key) }
+                        }
                     }
                 } else { skipped.append("\(mode).\(key)") }
             }
+            object[mode] = palette
         }
         for key in ["lift", "echo"] {
             let offsets = object[key] as? [[String: Any]] ?? [object[key] as? [String: Any] ?? [:]]
@@ -808,7 +825,7 @@ struct HelixThemeFile: Codable {
         let d = mode == .light ? l : dark ?? Palette()
         var style = HelixStyle(id: key, name: title, colors: try Self.colors(l, d))
         style.modes = mode
-        style.revision = UUID()
+        style.revision = key + ":" + UUID().uuidString
         func face(_ name: String?) -> String? {
             guard let name else { return nil }
             let font = CTFontCreateWithName(name as CFString, 14, nil)
@@ -845,14 +862,11 @@ struct HelixThemeFile: Codable {
         style.underline = underline ?? false
         style.inks = inks ?? true
         let day = l.twist ?? twist, night = d.twist ?? twist
-        if day != nil || night != nil {
-            guard [day, night].compactMap({ $0 }).allSatisfy({ $0.count == 3 })
-            else { throw Problem("Use three colors in twist.") }
-            style.twist = try style.twist.enumerated().map { index, color in
-                let first = try day.map { try Self.hex($0[index]) } ?? Self.rgba(color, false).hex
-                let last = try night.map { try Self.hex($0[index]) } ?? Self.rgba(color, true).hex
-                return HelixTone.tone(first, last)
-            }
+        if let first = day ?? night {
+            let day = day ?? first, night = night ?? first
+            guard !day.isEmpty, day.count == night.count
+            else { throw Problem("Use the same number of twist colors in both modes.") }
+            style.twist = try zip(day, night).map { try HelixTone.tone(Self.hex($0), Self.hex($1)) }
         }
         func color(_ offset: Offset) throws -> Color {
             guard abs(offset.x) <= 10_000, abs(offset.y) <= 10_000 else { throw Problem("Check the shadow offsets.") }
