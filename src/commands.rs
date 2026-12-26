@@ -338,7 +338,7 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
     }
     if matches!(cmd, "thread.delete" | "project.delete") {
         rewind::prune(app)?;
-        tips::prune(app)?;
+        tips::prune(app).await?;
         helix_memory::collect(&app.db.lock(), &app.root)?;
     }
     if cmd.starts_with("schedule.")
