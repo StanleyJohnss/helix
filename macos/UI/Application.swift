@@ -606,7 +606,7 @@ enum HelixRestartError: LocalizedError {
         case #selector(nextPendingChat): return main.attachedSheet == nil && session.connected && !session.pendingThreadIDs.isEmpty
         case #selector(stopTask): return session.connected && session.active != nil
         case #selector(takeControl): return HelixBrowserBroker.shared.hasControl
-        case #selector(watchBrowser): return HelixBrowserBroker.shared.agentTab != nil
+        case #selector(watchBrowser): return !HelixBrowserBroker.shared.clearing
         case #selector(toggleDailyCard):
             item.state = HelixDaily.shared.shown ? .on : .off
             return true

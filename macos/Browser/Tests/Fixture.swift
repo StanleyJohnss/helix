@@ -453,14 +453,20 @@ struct BrowserChecks {
         try require((fileStatus["file_status"] as? String)?.contains("Watch Browser") == true &&
                     fileTab.web.window?.isVisible == false,
                     "A hidden download failed silently or opened a dialog")
+        guard let parked = fileTab.web.window else { throw HelixBrowserError("Missing task window") }
+        parked.ignoresMouseEvents = true
+        parked.orderBack(nil)
         _ = await run("close", ["tab": id])
+        try require(parked.isVisible && parked.contentView != nil && broker.agentTab == nil,
+                    "Closing the last page removed the viewer from its desktop")
+        parked.performClose(nil)
         let first = await run("open", ["url": root + "/redirect"])
         try require(!broker.isPresented && window.firstResponder === draftResponder,
                     "Opening a task page displaced the draft or opened the panel")
         try require(first["ok"] as? Bool == true, first["error"] as? String ?? "The browser did not open the first tab")
         try require(first["origin"] as? String == broker.agentTab?.origin && broker.agentTab?.origin != root,
                     "A redirect must expose the destination site")
-        guard let viewer = broker.agentTab?.web.window, viewer !== window, !viewer.isVisible,
+        guard let viewer = broker.agentTab?.web.window, viewer === parked, viewer !== window, !viewer.isVisible,
               !viewer.isKeyWindow, broker.agentTab?.pointer?.window === viewer else {
             throw HelixBrowserError("A task page should start in its own hidden window")
         }
@@ -473,6 +479,47 @@ struct BrowserChecks {
             }
             return result
         }
+        // Background WebKit can defer the first frame of a canvas indefinitely.
+        _ = try await scriptResult("""
+            const frame = document.createElement("canvas");
+            frame.style = "position:fixed;left:10px;top:30px;z-index:10;background:white";
+            frame.width = frame.height = 24;
+            document.body.append(frame);
+            const ctx = frame.getContext("2d");
+            requestAnimationFrame(() => {
+                ctx.fillStyle = "red";
+                ctx.fillRect(0, 0, 24, 24);
+            });
+            cancelAnimationFrame(requestAnimationFrame(() => ctx.clearRect(0, 0, 24, 24)));
+            """)
+        let painted = await run("snapshot", ["tab": target["tab"]!, "rect": ["x": 10, "y": 30, "width": 20, "height": 20]])
+        guard let payload = painted["image_base64"] as? HelixSnapshotPayload,
+              let bytes = Data(base64Encoded: payload.base64), let bitmap = NSBitmapImageRep(data: bytes),
+              let pixel = bitmap.colorAt(x: 8, y: 8)?.usingColorSpace(.sRGB),
+              pixel.redComponent > 0.9, pixel.greenComponent < 0.2, !viewer.isVisible else {
+            throw HelixBrowserError("A hidden snapshot missed the page’s animation frame")
+        }
+        _ = try await scriptResult("""
+            const field = document.createElement("input");
+            field.id = "target";
+            field.style = "position:fixed;left:80px;top:60px;width:160px;height:40px;z-index:10";
+            document.body.append(field);
+            """)
+        let tap: [String: Any] = ["tab": target["tab"]!, "x": 102, "y": 82]
+        let type: [String: Any] = ["tab": target["tab"]!, "text": "Café"]
+        try require(await run("click", tap)["posted"] as? Bool == true, "A field click was lost")
+        let typed = await run("type", type)
+        let value = try await scriptResult("return document.getElementById('target').value")
+        try require(typed["ok"] as? Bool == true && value as? String == "Café", "Typing after a coordinate click failed")
+        _ = await run("click", tap)
+        _ = try await broker.agentTab?.web.evaluateJavaScript("document.getElementById('city').focus()")
+        try require(await run("type", type)["ok"] as? Bool == false, "A focus change redirected text")
+        let reload = await run("reload", target)
+        let reloaded = try await scriptResult("return !document.getElementById('target')")
+        try require(reload["ok"] as? Bool == true && reloaded as? Bool == true, "Reload left the old document in place")
+        let visited = await run("navigate", ["tab": target["tab"]!, "url": root + "/arrived"])
+        try require(visited["origin"] as? String == root && broker.agentTab?.web.window === viewer &&
+                    broker.agentTabs.count == 1 && !viewer.isVisible, "Navigation changed tabs or reported the wrong origin")
         #if HELIX_BROWSER_LOAD
         for _ in 0..<12 { _ = await run("read", target) }
         var updates = 0

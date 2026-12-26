@@ -5,6 +5,9 @@ import AppKit
 @MainActor
 final class HelixAgentPointer: NSView {
     static let lifetime: TimeInterval = 1.15
+    // A browser observer can arrive between actions. A Mac overlay, however,
+    // must get out of the way once the click feedback ends.
+    var keepPosition = false
     private let pointer = CALayer()
     private let ring = CAShapeLayer()
 
@@ -65,14 +68,24 @@ final class HelixAgentPointer: NSView {
             ring.removeAnimation(forKey: "pulse")
         }
         let fade = CAKeyframeAnimation(keyPath: "opacity")
-        fade.values = [1, 1, 0]
         fade.keyTimes = [0, 0.7, 1]
         fade.duration = Self.lifetime
+        ring.opacity = 0
+        if click {
+            fade.values = [1, 1, 0]
+            ring.add(fade, forKey: "click")
+        }
+        pointer.opacity = keepPosition ? 0.68 : 0
+        fade.values = [1, 1, pointer.opacity]
         pointer.add(fade, forKey: "show")
     }
 
     func dismiss() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        pointer.opacity = 0
         pointer.removeAnimation(forKey: "show")
-        ring.removeAnimation(forKey: "pulse")
+        ring.removeAllAnimations()
+        CATransaction.commit()
     }
 }

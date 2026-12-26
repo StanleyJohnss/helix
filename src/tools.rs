@@ -73,7 +73,7 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         tool("extensions", "Skills and MCP. Start with op:'catalog'.", json!({"op":text})),
         tool(
             "screen",
-            "Helix background browser: {surface:'browser',action:'open',url} returns tab. Also key, snapshot, click x,y, drag path, js with script. Shared Chrome: {surface:'personal',action:'status'} returns tab. Mac: {surface:'mac',action:'status'} returns foreground bundle. Use focus for a running app. Pass surface and tab or bundle to read, then click/type with element set to a fresh elements[].id. Code Mode screen(args) throws on failure. Use sleep(ms) between checks. Verify changes before retrying.",
+            "Helix {surface:'browser',action:'open',url} returns a background tab. For forms, batch reads and edits in Code Mode with screen(args). Pass surface and tab to read, then click/type with element set to a fresh elements[].id. Verify the result. screen throws on failure. Also navigate, reload, key, js with script. For visual targets use snapshot, click x,y or drag path in points. Shared Chrome: {surface:'personal',action:'status'} returns tab. Mac: {surface:'mac',action:'status'} returns foreground bundle. Use focus for a running app.",
             json!({"surface":text,"action":text,"tab":text,"bundle":text,"element":text}),
         ),
         tool("gmail", "Connected mailbox. Use help for actions and write requirements.", json!({"action":text})),
@@ -156,6 +156,8 @@ fn screen_title(surface: &str, action: &str) -> &'static str {
         ("personal", "snapshot") => "Screenshot shared Chrome",
         ("personal", "status" | "disconnect") => "Shared Chrome",
         (_, "open") => "Open a page",
+        ("browser", "navigate") => "Navigate to a page",
+        ("browser", "reload") => "Reload a page",
         (_, "click") => "Click in a page",
         ("browser", "drag") => "Drag on a page",
         (_, "type") => "Type in a page",
@@ -1207,6 +1209,8 @@ async fn screen(
             | "upload"
             | "close"
             | "open"
+            | "navigate"
+            | "reload"
             | "key"
             | "scroll"
             | "activate"

@@ -48,7 +48,8 @@ struct HelixWebGesture {
         return event
     }
 
-    func post(pointer: HelixAgentPointer?, current: () -> Bool) async throws -> [String: Any] {
+    func post(pointer: HelixAgentPointer?, world: WKContentWorld, lease: String, origin: String,
+              current: () -> Bool) async throws -> [String: Any] {
         func ready() -> Bool {
             current() && web.window === window && web.bounds == bounds && web.pageZoom == zoom
         }
@@ -85,7 +86,16 @@ struct HelixWebGesture {
         // WebKit queues the release until it has processed the preceding
         // down or drag. Let that acknowledgement reach the UI process before
         // a dependent read can overtake the release. A link can navigate now.
-        _ = try? await web.evaluateJavaScript("0", in: nil, contentWorld: .defaultClient)
+        if path.count == 1, current() {
+            // Use this same round trip to bind the field under the click.
+            // A navigation can discard the reply after the click has landed.
+            let focus: [String: Any] = ["kind": "webkit", "action": "rememberFocus", "origin": origin,
+                                       "lease": lease, "x": path[0].x / zoom, "y": path[0].y / zoom]
+            _ = try? await web.callAsyncJavaScript("helixPage(request);", arguments: ["request": focus],
+                                                   in: nil, contentWorld: world)
+        } else {
+            _ = try? await web.evaluateJavaScript("0", in: nil, contentWorld: .defaultClient)
+        }
         return ["ok": true, "posted": true]
     }
 

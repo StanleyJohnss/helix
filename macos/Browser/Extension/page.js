@@ -45,6 +45,28 @@ function helixPage(request) {
         typeof value === "string" ? value : null]);
     const state = globalThis.__helixBindings;
     const action = request.action;
+    const editableText = el => editor(el) || (el.matches("textarea,input") &&
+        /^(textarea|text|search|url|tel|email|number)$/.test(el.type));
+    // Only an actual click on the active editor can authorize typing without
+    // a handle. Keep this one-use binding in WebKit's isolated content world.
+    const rememberFocus = el => {
+        if (request.kind !== "webkit" || !el || document.activeElement !== el ||
+            !editableText(el) || el.readOnly || disabled(el)) return;
+        const style = controlStyle(el);
+        if (!style || sensitive(el, style) || oversized(el.value)) return;
+        const content = editor(el) ? el.innerText : null;
+        const focused = {el, signature: signature(el, label(el, content), content ?? el.value)};
+        globalThis.__helixBindings = {focused, href: location.href, lease: request.lease, created: performance.now()};
+    };
+    if (action === "rememberFocus" && request.kind === "webkit") {
+        globalThis.__helixBindings = null;
+        const hit = globalThis.__helixPressed?.deref();
+        globalThis.__helixPressed = null;
+        const field = document.activeElement;
+        if (hit && document.elementFromPoint(request.x, request.y) === hit &&
+            (field?.contains(hit) || hit.closest("label")?.control === field)) rememberFocus(field);
+        return {ok: true};
+    }
     if (action === "scroll") {
         if (!Number.isFinite(request.dy)) return fail("Specify the scroll distance.");
         globalThis.__helixBindings = null;
@@ -140,7 +162,10 @@ function helixPage(request) {
         // The native key pair goes to the control that already has focus.
         return {ok: true};
     }
-    const saved = state?.handles.get(request.element);
+    const atCursor = action === "type" && request.kind === "webkit" && request.element == null;
+    const saved = atCursor ? state?.focused : state?.handles?.get(request.element);
+    if (atCursor && (!saved || document.activeElement !== saved.el))
+        return fail("Click the field first or pass a fresh elements[].id as element.");
     if (!saved || state.lease !== request.lease || state.href !== location.href ||
         performance.now() - state.created > 120000) {
         return fail("Read this tab again before interacting.");
@@ -148,7 +173,8 @@ function helixPage(request) {
     const el = saved.el;
     const usable = () => {
         const style = controlStyle(el);
-        if (!style || sensitive(el, style) || disabled(el) || state.href !== location.href) return false;
+        if (!style || sensitive(el, style) || disabled(el) || state.href !== location.href ||
+            (atCursor && document.activeElement !== el)) return false;
         const value = el.value;
         if (oversized(value)) return false;
         const content = editor(el) ? el.innerText : null;
@@ -220,7 +246,10 @@ function helixPage(request) {
                 return fail("Unsupported link.");
             }
         }
+        if (request.kind === "webkit" && editableText(el) && !focus())
+            return fail("The control did not take focus. Read the tab again.");
         el.click();
+        rememberFocus(el);
         return success({clicked: true});
     }
     if (action === "upload" && el.matches("input[type=file]")) {
@@ -235,6 +264,11 @@ function helixPage(request) {
             return fail("Choose an editable text field or a selection.");
         }
         if (!focus()) return fail("Focus changed. Read the tab again.");
+        if (atCursor) {
+            if (!document.execCommand("insertText", false, text))
+                return fail("This field did not accept insertion. Read the field before retrying.");
+            return success({inserted: true});
+        }
         if (editor(el)) {
             // Let the engine deliver input events, preserve undo and insert text literally.
             const selection = window.getSelection();

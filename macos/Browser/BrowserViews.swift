@@ -171,6 +171,21 @@ final class HelixAgentWindow: NSWindow {
         makeFirstResponder(tab.web)
     }
 
+    func showWaitingPage() {
+        initialFirstResponder = nil
+        makeFirstResponder(nil)
+        let host = NSHostingView(rootView: VStack(spacing: 12) {
+            Image(systemName: "cursorarrow").font(.system(size: 30)).foregroundStyle(Color.helixMint)
+            Text("No tabs open").font(.headline)
+            Text("Astra’s pages will appear here. You can leave this window on another desktop.")
+                .foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 290)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.helixCanvas))
+        host.sizingOptions = []
+        contentView = host
+    }
+
     // Closing the viewer should leave the task and its viewport intact.
     override func performClose(_ sender: Any?) {
         if attachedSheet == nil { orderOut(sender) }
@@ -254,6 +269,7 @@ private struct BrowserPointer: NSViewRepresentable {
 
     func makeNSView(context: Context) -> HelixAgentPointer {
         let pointer = HelixAgentPointer(frame: .zero)
+        pointer.keepPosition = true
         tab.pointer = pointer
         return pointer
     }

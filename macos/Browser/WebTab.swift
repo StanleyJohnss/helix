@@ -107,6 +107,17 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             if hasAdapter, let script {
                 config.userContentController.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart,
                                                                          forMainFrameOnly: true, in: world))
+                config.userContentController.addUserScript(WKUserScript(source: HelixWebFrames.script,
+                    injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
+                // The page may replace a button with an autofocused input on
+                // click. Bind the original mouse target in the isolated world.
+                let pressed = """
+                window.addEventListener("pointerdown", event => {
+                    globalThis.__helixPressed = event.isTrusted ? new WeakRef(event.target) : null;
+                }, true);
+                """
+                config.userContentController.addUserScript(WKUserScript(source: pressed, injectionTime: .atDocumentStart,
+                    forMainFrameOnly: true, in: world))
             }
             HelixWebMarks.install(on: config.userContentController)
             // The delegate cannot distinguish a page-generated click from a
@@ -486,6 +497,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             Viewport(page: navigation, lease: lease, bounds: web.bounds, zoom: web.pageZoom)
         }
         func current() -> Bool { active() && page == navigation && site == origin && !loading }
+        var elementLease: String { lease + page.uuidString + bindings.uuidString }
         let action = request["action"] as? String
         if action == "js" { return try await javaScript(request, site: site, current: current) }
         if action == "drag" || (action == "click" && request.screenOption("element") == nil) {
@@ -494,13 +506,17 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             }
             let gesture = try HelixWebGesture(request, in: web)
             bindings = UUID()
-            return try await gesture.post(pointer: pointer, current: current)
+            return try await gesture.post(pointer: pointer, world: world, lease: elementLease, origin: site, current: current)
         }
         if action == "snapshot" {
             // Capture the page as rendered, including WebKit's password masking.
             let source = viewport()
             let config = WKSnapshotConfiguration()
             config.rect = try HelixBrowserSafety.crop(for: request, bounds: source.bounds)
+            if hasAdapter && web.window?.occlusionState.contains(.visible) != true {
+                _ = try? await web.evaluateJavaScript(HelixWebFrames.advance, in: nil, contentWorld: world)
+                guard current(), viewport() == source else { throw HelixBrowserError("The page changed.") }
+            }
             let image = try await web.takeSnapshot(configuration: config)
             guard current(), viewport() == source,
                   let bitmap = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
@@ -521,9 +537,10 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             bindings = UUID()
             return try post(key, current: current)
         }
-        var arguments: [String: Any] = ["kind": "webkit", "lease": lease + page.uuidString + bindings.uuidString, "origin": site]
+        var arguments: [String: Any] = ["kind": "webkit", "lease": elementLease, "origin": site]
         for key in ["dy", "action", "element", "text"] { arguments[key] = request[key] }
-        guard var result = try await web.callAsyncJavaScript("return helixPage(request);", arguments: ["request": arguments],
+        let frame = action == "read" ? HelixWebFrames.advance : ""
+        guard var result = try await web.callAsyncJavaScript(frame + "return helixPage(request);", arguments: ["request": arguments],
             in: nil, contentWorld: world) as? [String: Any], result["ok"] is Bool
         else { throw HelixBrowserError("The page did not confirm this action.") }
         // A successful click can start a navigation. Reads must describe the same document.
