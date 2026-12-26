@@ -215,7 +215,7 @@ import SwiftUI
             .help("Ask Astra about this line")
             .accessibilityLabel("Ask Astra about \(line.kind == .removed ? "old" : "new") line \(line.new ?? line.old ?? 0)")
             VStack(alignment: .leading, spacing: 0) {
-                HelixDiffCode(text: line.text, language: file.path.language, emphasis: line.emphasis, ink: ink)
+                HelixDiffCode(text: line.text, language: file.path.language, emphasis: line.emphasis)
                     .equatable()
                 if line.noNewline {
                     Text("No newline at end of file").font(type.regular(11)).foregroundStyle(Color.helixMuted)
@@ -226,8 +226,7 @@ import SwiftUI
         .padding(.leading, 4).padding(.trailing, 7).padding(.vertical, 1)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background {
-            if marked { Color.helixSelection }
-            else if line.changed && contrast != .increased { ink.opacity(0.06) }
+            if line.changed && contrast != .increased { ink.opacity(0.06) }
         }
         .overlay(alignment: .leading) {
             if line.changed { ink.frame(width: marked ? 3 : 1.5) }
@@ -285,19 +284,17 @@ private struct HelixDiffCode: View, Equatable {
     let text: String
     let language: String
     let emphasis: NSRange?
-    let ink: Color
     @Environment(\.helixType) private var type
-    @Environment(\.colorSchemeContrast) private var contrast
 
     static func == (a: Self, b: Self) -> Bool {
-        a.text == b.text && a.language == b.language && a.emphasis == b.emphasis && a.ink == b.ink
+        a.text == b.text && a.language == b.language && a.emphasis == b.emphasis
     }
 
     var body: some View {
         var value = MarkdownSyntax.highlight(text, language: language)
         if let emphasis, let range = Range(emphasis, in: value) {
-            if contrast == .increased { value[range].underlineStyle = .single }
-            else { value[range].backgroundColor = ink.opacity(0.16) }
+            // Overlaying another fill can make syntax colors illegible.
+            value[range].underlineStyle = .single
         }
         return Text(value).font(type.code(11.5)).foregroundStyle(Color.helixConversation)
             .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
