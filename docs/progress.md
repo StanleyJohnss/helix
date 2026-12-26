@@ -28,6 +28,10 @@ The owner’s Mac supplies the working environment and network. Bash, Code Mode,
 
 These checks exercised the named Mac or public network boundary. Plan requests used the owner’s selected Helix registration.
 
+### Working memory, 26 December 2026
+
+The [live comparison](context-benchmark.md#live-measurements-on-26-december-2026) used an isolated ChatGPT plan sign-in. Both service builds passed four attempts each. Two controlled note sizes gave 32 correct readings with no provider cache reads. An indexed rejection of a working note was tested with a local HTTP fixture. No live request triggered recovery.
+
 ### Tool guidance, 22 December 2026
 
 Six independent Astra requests used low effort, synthetic user messages and the Helix plan adapter. The two comparisons used identical prompts on `189c98f` and the revised [instructions](../src/inference.rs) and [tool definitions](../src/tools.rs). The client inspected local calls without dispatching them. Counts cover each entire request, including the user message. Cached tokens are included in input.

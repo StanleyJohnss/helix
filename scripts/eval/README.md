@@ -58,6 +58,6 @@ Folder names and checkers are never shown to the model. Keep hints out of `files
 ## Limits
 
 - The tasks are small and synthetic. They don't cover browsing, Mac control, mail, media or work over days.
-- The prompts and the live mode have not been run against Astra. Only the runner and the checkers are tested.
+- The [live context comparison](../../docs/context-benchmark.md#live-measurements-on-26-december-2026) covers `memory-handoff` and `long-trail` on Astra. The other tasks have only been checked with scripted answers here.
 - Earlier attempts stay beside the current one, so a model that looks outside its project folder can find them.
 - A live run needs the fixture bundle too, for the document reader, `rg` and the command worker.

@@ -51,3 +51,27 @@ Run both versions of the [evaluation service](../scripts/eval/README.md#measure-
 ```
 
 The first task asks for a working note, an appended correction, hiding a command output and looking up a verification label. The checker scores the final report. Use the [context report](context-report.md) to verify the edits separately. The second task lets Astra choose its own strategy for a chain of 40 records. These short tasks do not measure autonomous memory use over thousands of steps.
+
+## Live measurements on 26 December 2026
+
+The [baseline service](https://github.com/StanleyJohnss/helix/commit/0b817b98f1a3854f44e91857e4f6ee6ee9157949) and the integration build used GPT-6.3 Astra, medium effort, an isolated evaluation sign-in and the same worker and helpers. Both services were debug builds. The baseline ran first. The runner recorded the checkout at report time while development continued. The service source snapshots were `0b817b98` and `68e1a2ef`. Both used the same checker and tasks. Each row sums two attempts. No usage counts were missing.
+
+| Task and build | Passed | Requests | Input | Cached | Uncached | Output | Seconds |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Memory handoff, baseline | 2/2 | 26 | 209,578 | 92,800 | 116,778 | 1,276 | 132.4 |
+| Memory handoff, updated | 2/2 | 25 | 202,633 | 95,744 | 106,889 | 1,128 | 127.5 |
+| Long trail, baseline | 2/2 | 11 | 80,390 | 40,832 | 39,558 | 1,104 | 61.8 |
+| Long trail, updated | 2/2 | 12 | 86,454 | 44,544 | 41,910 | 1,320 | 70.8 |
+
+Both builds took 37 requests. Uncached input fell 4.82% overall and elapsed time rose 2.11%. The two tasks moved in opposite directions. With two attempts per task, variable tool choices, concurrent builds on the Mac and no randomized build order, these results cannot establish an improvement in cost or speed.
+
+The updated service recorded six revision changes. In each memory handoff, Astra saved a note, appended a correction and hid the capture output. The planner estimated 240 tokens removed on each exclusion. The next request shrank by 160 tokens in each case, after including new history. Cache reads stayed at 3,712 across each pair. The estimated break-even points of 210 and 201 requests were beyond these runs. The task explicitly requested the exclusions.
+
+The separate placement experiment made 32 more live requests. Each layout answered all 16 of its questions correctly, including the corrections. The common prefix fraction divides the sum of shared bytes by the sum of prior input bytes within trials. The first trailing request included a Keychain prompt, so times are omitted.
+
+| Readings | Trailing prefix | Anchored prefix | Trailing input tokens | Anchored input tokens | Cached tokens in either layout |
+|---:|---:|---:|---:|---:|---:|
+| 256 | 5.112% | 99.990% | 19,640 | 19,656 | 0 |
+| 1,024 | 1.386% | 99.997% | 75,112 | 75,128 | 0 |
+
+The layout preserved the local serialized prefix. The provider reported no cache reads on these synthetic requests. The end-to-end change in cache share from 46.09% to 48.53% cannot be attributed to note placement alone.
