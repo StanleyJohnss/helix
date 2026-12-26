@@ -1,9 +1,11 @@
 use std::{
+    collections::HashSet,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Command,
+    sync::{LazyLock, Mutex},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -12,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tempfile::{Builder, NamedTempFile};
+use tempfile::{Builder, NamedTempFile, TempPath};
 use uuid::Uuid;
 
 use super::{FAMILY_BLOCK, Memory};
@@ -44,6 +46,9 @@ struct Block {
     redacted: bool,
     pending: Option<String>,
 }
+
+trait Input: Read + Seek {}
+impl<T: Read + Seek> Input for T {}
 
 impl Block {
     fn from_row(r: &Row<'_>) -> rusqlite::Result<Self> {
@@ -79,7 +84,7 @@ impl Block {
         root: &Path,
         cancelled: &dyn Fn() -> bool,
         mut destination: impl Write,
-    ) -> Result<File> {
+    ) -> Result<Box<dyn Input>> {
         self.verify_chunks(root, cancelled, |buf| Ok(destination.write_all(buf)?))
     }
 
@@ -88,15 +93,18 @@ impl Block {
         root: &Path,
         cancelled: &dyn Fn() -> bool,
         mut consume: impl FnMut(&[u8]) -> Result<()>,
-    ) -> Result<File> {
-        let path = object_path(root, &self.id)?;
-        if let Some(items) = &self.pending {
-            // A read can race the worker or even precede commit. Populate
-            // the reserved file under its own lock, without waiting for fsync.
-            fill_record(&path, items, &self.digest, false)?;
-        }
-        let mut file =
-            private_file(&path).context("Source unavailable. The archive is incomplete.")?;
+    ) -> Result<Box<dyn Input>> {
+        // A read may precede commit, or finish after deletion. Verify the
+        // snapshot in memory without creating a file at the revoked name.
+        let mut file: Box<dyn Input> = if let Some(items) = &self.pending {
+            let items: Vec<Value> = serde_json::from_str(items)?;
+            Box::new(io::Cursor::new(searchable(&items)))
+        } else {
+            Box::new(
+                private_file(&object_path(root, &self.id)?)
+                    .context("Source unavailable. The archive is incomplete.")?,
+            )
+        };
         let mut digest = Sha256::new();
         let mut size = 0;
         let mut buffer = [0; 64 * 1024];
@@ -121,7 +129,7 @@ impl Block {
         Ok(file)
     }
 
-    fn open(&self, root: &Path, cancelled: &dyn Fn() -> bool) -> Result<File> {
+    fn open(&self, root: &Path, cancelled: &dyn Fn() -> bool) -> Result<Box<dyn Input>> {
         let mut file = self.verify(root, cancelled, io::sink())?;
         file.rewind()?;
         Ok(file)
@@ -151,6 +159,7 @@ enum ReadRequest {
         revision: i64,
     },
     Search {
+        staging: String,
         blocks: Vec<Block>,
         query: String,
         regex: bool,
@@ -263,12 +272,14 @@ impl ReadPlan {
                 auto_recall::excerpts(root, blocks, terms, &cancelled, &mut digests)
             }
             ReadRequest::Search {
+                staging,
                 blocks,
                 query,
                 regex,
                 next,
             } => {
-                let (value, count) = search(root, &blocks, &query, regex, next, &cancelled)?;
+                let (value, count) =
+                    search(root, &staging, &blocks, &query, regex, next, &cancelled)?;
                 for block in blocks.into_iter().take(count) {
                     digests.insert(block.id, Value::String(block.digest));
                 }
@@ -340,17 +351,15 @@ pub(super) fn directory(root: &Path, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn pending_dir(db: &Connection, root: &Path) -> Result<PathBuf> {
-    let nonce: String = db.query_row(
-        "SELECT nonce FROM memory_store WHERE singleton=1",
-        [],
-        |r| r.get(0),
-    )?;
+fn staging_name(db: &Connection) -> Result<String> {
+    let nonce: String = db
+        .prepare_cached("SELECT nonce FROM memory_store WHERE singleton=1")?
+        .query_row([], |r| r.get(0))?;
     ensure!(
         nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_hexdigit()),
         "Invalid evidence store."
     );
-    directory(root, &format!(".staging-{nonce}"))
+    Ok(format!(".staging-{nonce}"))
 }
 
 fn object_path(root: &Path, id: &str) -> Result<PathBuf> {
@@ -486,18 +495,19 @@ impl Memory<'_> {
                 id
             } else {
                 let bytes = searchable(items.iter().copied());
-                // Reserve the same protected name as a prepared exchange.
-                // Only SQLite holds the content until a reader or worker fills it.
-                let file = PreparedFile {
-                    slot: self.reserve()?,
+                // The complete replay input is authoritative until the worker
+                // publishes the derived search copy. Rollback leaves no files.
+                let file = Held {
+                    id: Uuid::new_v4().to_string(),
                     size: bytes.len() as u64,
                     digest: format!("{:x}", Sha256::digest(&bytes)),
                     binary: bytes.contains(&0),
                 };
-                let id = file.insert(self, key, blob)?;
+                self.register_file(&file, key, &blob)?;
                 self.db
-                    .execute("INSERT INTO memory_pending_sync VALUES (?)", [&id])?;
-                id
+                    .prepare_cached("INSERT INTO memory_pending_sync VALUES (?)")?
+                    .execute([&file.id])?;
+                file.id
             }
         } else {
             self.save(key, blob, |file| {
@@ -655,28 +665,77 @@ impl Memory<'_> {
         FileSlot::new(self.db, self.root, Some(self.owner()))
     }
 
-    /// Reserve the name under the writer lock. The ticket stays locked
-    /// while an unrelated history deletion can run the recovery collector.
+    /// Capture only the database identity and owner. File creation and
+    /// cleanup protection begin when the blocking worker starts the copy.
     pub fn reserve_file(&self) -> Result<FileSlot> {
-        let slot = self.reserve()?;
-        slot.ticket.as_file().try_lock()?;
-        Ok(slot)
+        self.reserve()
     }
 }
 
-/// A detached spool copy owns no database connection. Dropping it before
-/// commit removes both files. A crash leaves the ticket for startup recovery.
 pub struct FileSlot {
     owner: Option<Owner>,
-    id: String,
-    ticket: NamedTempFile,
-    temp: NamedTempFile,
+    root: PathBuf,
+    staging: String,
+}
+
+// The service holds a single-writer process lease. Register before creating
+// a ticket so a concurrent collector cannot see an unprotected copy. The
+// disk ticket survives a crash, but a live reservation cannot leak into exec.
+static WRITING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+struct Writing(String);
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        WRITING
+            .lock()
+            .expect("archive reservations")
+            .remove(&self.0);
+    }
+}
+
+impl Writing {
+    fn start(root: &Path, staging: &str) -> Result<(Self, NamedTempFile, NamedTempFile)> {
+        let id = Uuid::new_v4().to_string();
+        ensure!(
+            WRITING
+                .lock()
+                .expect("archive reservations")
+                .insert(id.clone()),
+            "Duplicate archive ID"
+        );
+        let active = Self(id);
+        let mut files = Builder::new();
+        files.prefix(&active.0).rand_bytes(0);
+        let ticket = files.tempfile_in(directory(root, staging)?)?;
+        let temp = files.tempfile_in(directory(root, "evidence")?)?;
+        Ok((active, ticket, temp))
+    }
+}
+
+struct Staged {
+    owner: Option<Owner>,
+    temp: TempPath,
+    identity: (u64, u64),
+    ticket: TempPath,
+    active: Writing,
+}
+
+impl Staged {
+    fn reopen(&self) -> Result<File> {
+        let file = private_file(&self.temp)?;
+        let metadata = file.metadata()?;
+        ensure!(
+            (metadata.dev(), metadata.ino()) == self.identity,
+            "The staged copy was replaced."
+        );
+        Ok(file)
+    }
 }
 
 pub struct PreparedExchange(pub(super) PreparedFile);
 
 pub struct PreparedFile {
-    slot: FileSlot,
+    slot: Staged,
     size: u64,
     digest: String,
     binary: bool,
@@ -700,25 +759,17 @@ impl FileSlot {
     }
 
     fn new(db: &Connection, root: &Path, owner: Option<Owner>) -> Result<Self> {
-        let id = Uuid::new_v4().to_string();
-        let mut files = Builder::new();
-        files.prefix(&id).rand_bytes(0);
-        let ticket = files.tempfile_in(pending_dir(db, root)?)?;
-        let temp = files.tempfile_in(directory(root, "evidence")?)?;
         Ok(Self {
-            id,
-            ticket,
-            temp,
             owner,
+            root: root.to_owned(),
+            staging: staging_name(db)?,
         })
     }
 
     /// Reserve a name for a file whose run does not exist yet. The run that
     /// passes itself to [`PreparedFile::finish`] becomes the owner.
     pub fn unowned(db: &Connection, root: &Path) -> Result<Self> {
-        let slot = Self::new(db, root, None)?;
-        slot.ticket.as_file().try_lock()?;
-        Ok(slot)
+        Self::new(db, root, None)
     }
 
     pub fn copy(self, path: &Path) -> Result<PreparedFile> {
@@ -756,9 +807,10 @@ impl FileSlot {
         })
     }
 
-    fn write(mut self, write: impl FnOnce(&mut Writer<'_>) -> Result<()>) -> Result<PreparedFile> {
+    fn write(self, write: impl FnOnce(&mut Writer<'_>) -> Result<()>) -> Result<PreparedFile> {
+        let (active, ticket, mut temp) = Writing::start(&self.root, &self.staging)?;
         let mut writer = Writer {
-            file: self.temp.as_file_mut(),
+            file: temp.as_file_mut(),
             hash: Sha256::new(),
             size: 0,
             binary: false,
@@ -768,12 +820,18 @@ impl FileSlot {
         let size = writer.size;
         let binary = writer.binary;
         let digest = format!("{:x}", writer.hash.finalize());
-        self.temp
-            .as_file()
+        temp.as_file()
             .sync_all()
             .context("Could not save evidence. Check available storage.")?;
+        let metadata = temp.as_file().metadata()?;
         Ok(PreparedFile {
-            slot: self,
+            slot: Staged {
+                identity: (metadata.dev(), metadata.ino()),
+                owner: self.owner,
+                temp: temp.into_temp_path(),
+                ticket: ticket.into_temp_path(),
+                active,
+            },
             size,
             binary,
             digest,
@@ -793,11 +851,7 @@ impl PreparedFile {
     /// The first bytes of the copy, up to `limit`.
     pub fn read(&self, limit: u64) -> Result<Vec<u8>> {
         let mut bytes = Vec::with_capacity(self.size.min(limit) as usize);
-        self.slot
-            .temp
-            .reopen()?
-            .take(limit)
-            .read_to_end(&mut bytes)?;
+        self.slot.reopen()?.take(limit).read_to_end(&mut bytes)?;
         Ok(bytes)
     }
 
@@ -816,13 +870,17 @@ impl PreparedFile {
             binary,
             digest,
         } = self;
-        let FileSlot {
-            id, ticket, temp, ..
+        let Staged {
+            active,
+            ticket,
+            temp,
+            ..
         } = slot;
+        let id = active.0.clone();
+        // TempPath::keep only disarms cleanup on Unix. Both descriptors
+        // were closed by the blocking worker before this transaction.
         temp.keep()?;
-        // Recovery removes the file unless this row is committed. A process
-        // being started can hold a copy of the descriptor, so unlock it.
-        ticket.keep()?.0.unlock()?;
+        ticket.keep()?;
         db.execute("INSERT INTO memory_held(id) VALUES(?)", [&id])?;
         Ok(Held {
             id,
@@ -833,7 +891,7 @@ impl PreparedFile {
     }
 
     pub fn preview(&self) -> Result<String> {
-        preview(self.slot.temp.reopen()?, self.size, self.binary)
+        preview(self.slot.reopen()?, self.size, self.binary)
     }
 
     /// Bytes of text that the preview leaves out.
@@ -849,7 +907,7 @@ impl PreparedFile {
         if self.omitted() == 0 {
             return Ok(None);
         }
-        let text = diagnostics(self.slot.temp.reopen()?, self.size)?;
+        let text = diagnostics(self.slot.reopen()?, self.size)?;
         Ok((!text.is_empty()).then_some(text))
     }
 
@@ -891,24 +949,25 @@ impl PreparedFile {
             binary,
             digest,
         } = self;
-        let FileSlot {
-            id, ticket, temp, ..
+        let Staged {
+            active,
+            ticket,
+            temp,
+            ..
         } = slot;
-        let (_, path) = temp.keep()?;
         let held = Held {
-            id,
+            id: active.0.clone(),
             size,
             digest,
             binary,
         };
-        if let Err(err) = memory.register_file(&held, key, &blob) {
-            if fs::remove_file(path).is_err() {
-                ticket.keep()?;
-            }
-            return Err(err);
-        }
-        if !memory.db.is_autocommit() {
-            ticket.keep()?.0.unlock()?;
+        if memory.db.is_autocommit() {
+            memory.register_file(&held, key, &blob)?;
+            temp.keep()?;
+        } else {
+            temp.keep()?;
+            ticket.keep()?;
+            memory.register_file(&held, key, &blob)?;
         }
         Ok(held.id)
     }
@@ -1105,6 +1164,7 @@ impl Memory<'_> {
         );
         let (blocks, next) = self.page(args, true)?;
         Ok(self.read_plan(ReadRequest::Search {
+            staging: staging_name(self.db)?,
             blocks,
             query: query.into(),
             regex,
@@ -1252,7 +1312,7 @@ fn diagnostics(file: File, size: u64) -> Result<String> {
     Ok(found)
 }
 
-fn preview(mut file: File, size: u64, binary: bool) -> Result<String> {
+fn preview(mut file: impl Read + Seek, size: u64, binary: bool) -> Result<String> {
     if binary {
         return Ok(format!(
             "Binary output ({size} bytes). Read a byte range instead."
@@ -1269,7 +1329,7 @@ fn preview(mut file: File, size: u64, binary: bool) -> Result<String> {
 }
 
 struct Interruptible<'a> {
-    file: File,
+    file: Box<dyn Input>,
     cancelled: &'a dyn Fn() -> bool,
 }
 
@@ -1485,6 +1545,7 @@ impl Block {
 
 fn search(
     root: &Path,
+    staging: &str,
     blocks: &[Block],
     query: &str,
     regex: bool,
@@ -1496,11 +1557,22 @@ fn search(
     let mut scanned = 0;
     for page in blocks.chunks(PAGE) {
         let mut files = Vec::new();
+        let mut pending = Vec::new();
         for block in page {
             ensure!(!cancelled(), "Cancelled");
             scanned += 1;
-            if block.verify(root, cancelled, io::sink()).is_ok() {
-                files.push(&block.id);
+            if block.pending.is_some() {
+                // rg needs paths. A pending row may have been deleted since
+                // planning, so use a private, crash-reclaimable scratch copy.
+                let (active, ticket, mut temp) = Writing::start(root, staging)?;
+                if block.verify(root, cancelled, &mut temp).is_ok() {
+                    files.push((active.0.clone(), block));
+                    pending.push((temp, ticket, active));
+                } else {
+                    unavailable.push(block.id.clone());
+                }
+            } else if block.verify(root, cancelled, io::sink()).is_ok() {
+                files.push((block.id.clone(), block));
             } else {
                 unavailable.push(block.id.clone());
             }
@@ -1529,7 +1601,7 @@ fn search(
                     "-",
                     "--",
                 ])
-                .args(&files);
+                .args(files.iter().map(|(name, _)| name));
             let output = crate::search::capture(&mut command, query, cancelled)?;
             for line in String::from_utf8_lossy(&output).lines() {
                 let mut parts = line.splitn(3, ':');
@@ -1539,10 +1611,11 @@ fn search(
                     .context("Missing search line number.")?
                     .parse::<u64>()?;
                 let text = parts.next().context("Missing search preview.")?;
-                let source = page
+                let source = files
                     .iter()
-                    .find(|b| b.id == id)
+                    .find_map(|(name, source)| (name == id).then_some(*source))
                     .context("Unexpected search source.")?;
+                let id = &source.id;
                 hits.push((
                     source.seq,
                     json!({"id":id,"line":number,"preview":text,"observed":source.observed,
@@ -1600,7 +1673,10 @@ pub fn ripgrep() -> Result<PathBuf> {
 
 /// Only the derived search file for a message or signal may await sync.
 /// The ID and complete replay items commit in the same transaction.
-pub struct RecordSync(String);
+pub struct RecordSync {
+    id: String,
+    staging: String,
+}
 
 impl RecordSync {
     pub fn pending(db: &Connection) -> Result<bool> {
@@ -1610,31 +1686,61 @@ impl RecordSync {
     }
 
     pub fn batch(db: &Connection) -> Result<Vec<Self>> {
+        let staging = staging_name(db)?;
         Ok(db
-            .prepare("SELECT id FROM memory_pending_sync")?
-            .query_map([], |r| Ok(Self(r.get(0)?)))?
+            .prepare_cached("SELECT id FROM memory_pending_sync")?
+            .query_map([], |r| {
+                Ok(Self {
+                    id: r.get(0)?,
+                    staging: staging.clone(),
+                })
+            })?
             .collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn load(&self, db: &Connection) -> Result<Option<(String, String)>> {
         Ok(db
-            .query_row(
-                "SELECT items,digest FROM memory_blocks WHERE id=? AND id IN memory_pending_sync AND kind IN ('user','signal')",
-                [&self.0],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+            .prepare_cached(
+                "SELECT items,digest FROM memory_blocks WHERE id=? AND id IN memory_pending_sync AND kind IN ('user','signal')"
+            )?
+            .query_row([&self.id], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?)
     }
 
     /// Called by the blocking worker without a database lock.
     pub fn sync(&self, root: &Path, items: &str, digest: &str) -> Result<()> {
-        fill_record(&object_path(root, &self.0)?, items, digest, false)?.sync_all()?;
+        let path = object_path(root, &self.id)?;
+        // A power loss can roll back an unsynced WAL receipt. Keep a
+        // store-specific ticket so startup can also reclaim that orphan.
+        let ticket = directory(root, &self.staging)?.join(&self.id);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(ticket)
+        {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+        fill_record(&path, items, digest)?.sync_all()?;
         Ok(())
     }
 
-    pub fn finish(&self, db: &Connection) -> Result<()> {
+    /// One WAL commit for the whole drain. A crash before acknowledgement
+    /// leaves only replayable work, including any already synced copies.
+    pub fn finish_batch(db: &Connection, saved: &[Self]) -> Result<()> {
+        let ids = saved.iter().map(|record| &record.id).collect::<Vec<_>>();
+        db.prepare_cached(
+            "DELETE FROM memory_pending_sync WHERE id IN (SELECT value FROM json_each(?))",
+        )?
+        .execute([serde_json::to_string(&ids)?])?;
+        Ok(())
+    }
+
+    fn finish(&self, db: &Connection) -> Result<()> {
         db.prepare_cached("DELETE FROM memory_pending_sync WHERE id=?")?
-            .execute([&self.0])?;
+            .execute([&self.id])?;
         Ok(())
     }
 
@@ -1655,23 +1761,23 @@ impl RecordSync {
 
     fn recover_one(&self, db: &Connection, root: &Path) -> Result<()> {
         if let Some((items, digest)) = self.load(db)? {
-            fill_record(&object_path(root, &self.0)?, &items, &digest, true)?.sync_all()?;
+            self.sync(root, &items, &digest)?;
         }
         self.finish(db)
     }
 }
 
-fn fill_record(path: &Path, items: &str, digest: &str, recover: bool) -> Result<File> {
-    // After deletion a late read or worker must never recreate the file.
+fn fill_record(path: &Path, items: &str, digest: &str) -> Result<File> {
+    // The service serializes publishing a pending copy with unlinking it.
+    // The only other caller is startup recovery under the service lease.
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
-        .create(recover)
+        .create(true)
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
-    file.lock()?;
     let metadata = file.metadata()?;
     ensure!(
         metadata.is_file() && metadata.nlink() == 1,
@@ -1681,10 +1787,8 @@ fn fill_record(path: &Path, items: &str, digest: &str, recover: bool) -> Result<
         let mut hash = Sha256::new();
         io::copy(&mut file, &mut hash)?;
         if format!("{:x}", hash.finalize()) == digest {
-            file.unlock()?;
             return Ok(file);
         }
-        ensure!(recover, "Incomplete evidence file.");
         file.rewind()?;
     }
     {
@@ -1694,7 +1798,7 @@ fn fill_record(path: &Path, items: &str, digest: &str, recover: bool) -> Result<
             format!("{:x}", Sha256::digest(&bytes)) == digest,
             "Cannot recover archive text."
         );
-        if recover {
+        if metadata.len() != 0 {
             file.set_len(0)?;
         }
         if let Err(error) = file.write_all(&bytes) {
@@ -1702,70 +1806,105 @@ fn fill_record(path: &Path, items: &str, digest: &str, recover: bool) -> Result<
             return Err(error.into());
         }
     }
-    file.unlock()?;
     Ok(file)
 }
 
 /// Settle interrupted writes and committed revocations. Run outside a transaction
 /// while the service holds its single-writer lease. Safe to retry.
 pub fn collect(db: &Connection, root: &Path) -> Result<()> {
-    ensure!(
-        db.is_autocommit(),
-        "Commit revocations before collecting evidence."
-    );
-    let mut exists = db.prepare(
-        "SELECT EXISTS(SELECT 1 FROM memory_blocks WHERE id=?1
-         UNION ALL SELECT 1 FROM memory_held WHERE id=?1)",
-    )?;
-    for entry in fs::read_dir(pending_dir(db, root)?)? {
-        let entry = entry?;
-        let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if !Uuid::parse_str(&id).is_ok_and(|uuid| uuid.to_string() == id) {
-            continue;
-        }
-        let ticket = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(entry.path())
-        {
-            Ok(file) => file,
-            Err(error)
-                if error.kind() == io::ErrorKind::NotFound
-                    || error.raw_os_error() == Some(libc::ELOOP) =>
-            {
+    let plan = Collection::plan(db)?;
+    plan.remove(root, |id| Collection::retained(db, id))?;
+    plan.finish(db)
+}
+
+/// Snapshot committed tombstones. Ticket ownership must be checked later,
+/// after observing a completed writer, since a new copy can commit meanwhile.
+pub struct Collection {
+    staging: String,
+    ids: Vec<String>,
+}
+
+impl Collection {
+    pub fn plan(db: &Connection) -> Result<Self> {
+        ensure!(
+            db.is_autocommit(),
+            "Commit revocations before collecting evidence."
+        );
+        let ids = db
+            .prepare("SELECT id FROM memory_unlink")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Self {
+            staging: staging_name(db)?,
+            ids,
+        })
+    }
+
+    pub fn retained(db: &Connection, id: &str) -> Result<bool> {
+        Ok(db.prepare_cached(
+            "SELECT 1 FROM memory_blocks WHERE id=?1 UNION ALL SELECT 1 FROM memory_held WHERE id=?1"
+        )?.exists([id])?)
+    }
+
+    pub fn remove(&self, root: &Path, retained: impl Fn(&str) -> Result<bool>) -> Result<()> {
+        for entry in fs::read_dir(directory(root, &self.staging)?)? {
+            let entry = entry?;
+            let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !Uuid::parse_str(&id).is_ok_and(|uuid| uuid.to_string() == id) {
                 continue;
             }
-            Err(error) => return Err(error.into()),
-        };
-        let metadata = ticket.metadata()?;
-        if !metadata.is_file() || metadata.len() != 0 {
-            continue;
+            if WRITING.lock().expect("archive reservations").contains(&id) {
+                continue;
+            }
+            let ticket = match OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(entry.path())
+            {
+                Ok(file) => file,
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound
+                        || error.raw_os_error() == Some(libc::ELOOP) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let metadata = ticket.metadata()?;
+            if !metadata.is_file() || metadata.len() != 0 {
+                continue;
+            }
+            match ticket.try_lock() {
+                Ok(()) => (),
+                Err(fs::TryLockError::WouldBlock) => continue,
+                Err(error) => return Err(error.into()),
+            }
+            if !retained(&id)? {
+                unlink(root, &id)?;
+            }
+            // A writer that gave up may have removed its own ticket meanwhile.
+            match fs::remove_file(entry.path()) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+                _ => (),
+            }
         }
-        match ticket.try_lock() {
-            Ok(()) => (),
-            Err(fs::TryLockError::WouldBlock) => continue,
-            Err(error) => return Err(error.into()),
+        for id in &self.ids {
+            unlink(root, id)?;
         }
-        if !exists.query_row([&id], |row| row.get::<_, bool>(0))? {
-            unlink(root, &id)?;
-        }
-        // A writer that gave up may have removed its own ticket meanwhile.
-        match fs::remove_file(entry.path()) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
-            _ => (),
-        }
+        Ok(())
     }
-    let ids = db
-        .prepare("SELECT id FROM memory_unlink")?
-        .query_map([], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for id in ids {
-        unlink(root, &id)?;
-        db.execute("DELETE FROM memory_unlink WHERE id=?", [id])?;
+
+    pub fn finish(self, db: &Connection) -> Result<()> {
+        if !self.ids.is_empty() {
+            db.execute(
+                "DELETE FROM memory_unlink WHERE id IN (SELECT value FROM json_each(?))",
+                [serde_json::to_string(&self.ids)?],
+            )?;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 fn unlink(root: &Path, id: &str) -> Result<()> {
@@ -1875,7 +2014,7 @@ mod tests {
         fs::write(&spool, b"snapshot\n")?;
         let staged = memory.reserve_file()?.copy(&spool)?;
         // A process started at this moment holds the same open file until exec.
-        let inherited = staged.slot.ticket.as_file().try_clone()?;
+        let inherited = File::open(&staged.slot.ticket)?;
         db.execute_batch("BEGIN")?;
         staged.finish(&memory, "attach", "demo.txt", false)?;
         db.execute_batch("ROLLBACK")?;

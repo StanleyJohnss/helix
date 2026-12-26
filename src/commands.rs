@@ -279,10 +279,9 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
     });
     drop(prepared);
     // A transaction that failed may have left an archive copy that no row owns.
-    // Copies still being written keep their tickets locked, and nothing else
-    // is inside a transaction while the database is locked here.
+    // The collector skips active copies and rechecks each settled ticket.
     if attached && committed.is_err() {
-        let result = helix_memory::collect(&app.db.lock(), &app.root);
+        let result = store::sweep_archive(app).await;
         if let Err(e) = result {
             app.diagnostics.error("uploads.unsent", &e);
         }
@@ -336,11 +335,10 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
     cleanup.clean(app).await;
     // Withdrawn and cancelled messages leave their copies to remove.
     if matches!(cmd, "followup.retract" | "cancel" | "steer") {
-        let db = app.db.lock();
-        if find(&db, "SELECT id FROM memory_unlink LIMIT 1", [])?.is_some() {
+        let pending = find(&app.db.lock(), "SELECT id FROM memory_unlink LIMIT 1", [])?;
+        if pending.is_some() {
             // The command is committed. Startup cleans up what remains.
-            let result = helix_memory::collect(&db, &app.root);
-            drop(db);
+            let result = store::sweep_archive(app).await;
             if let Err(e) = result {
                 app.diagnostics.error("uploads.withdrawn", &e);
             }
@@ -349,7 +347,7 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
     if matches!(cmd, "thread.delete" | "project.delete") {
         rewind::prune(app)?;
         tips::prune(app).await?;
-        helix_memory::collect(&app.db.lock(), &app.root)?;
+        store::sweep_archive(app).await?;
     }
     if cmd.starts_with("schedule.")
         || matches!(cmd, "project.delete" | "cancel" | "resume" | "wake")
