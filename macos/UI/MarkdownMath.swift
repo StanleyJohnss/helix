@@ -506,8 +506,9 @@ struct MarkdownFormula: View {
     @Environment(\.helixType) private var type
 
     var body: some View {
-        let formula = MathView(node: MarkdownMath.parse(source), size: type.size + 3)
-            .foregroundStyle(commentary ? Color.helixOutput : .helixConversation)
+        let node = MarkdownMath.parse(source)
+        let formula = FormulaLayout.make(node, size: type.size + 3)
+            .view(ink: commentary ? .helixOutput : .helixConversation)
             .padding(.vertical, 6)
         ViewThatFits(in: .horizontal) {
             formula.fixedSize().frame(maxWidth: .infinity)
@@ -517,93 +518,161 @@ struct MarkdownFormula: View {
         .contentShape(Rectangle())
         .contextMenu { Button("Copy LaTeX") { HelixFormat.copy(source.trimmingCharacters(in: .whitespacesAndNewlines)) } }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Formula: " + String(MarkdownMath.parse(source).inline().characters))
+        .accessibilityLabel("Formula: " + String(node.inline().characters))
     }
 }
 
-private struct MathView: View {
-    let node: MarkdownMath
-    let size: CGFloat
+/// A formula is a single drawing. Each term contributes its width, the room
+/// above and below its baseline, and a few glyphs or rules. A streamed equation
+/// no longer builds and measures a nested SwiftUI view for each symbol.
+private struct FormulaLayout {
+    private enum Mark {
+        case glyph(Text)
+        case rule(Path, CGFloat)
+    }
 
-    private var small: CGFloat { max(9, (size * 0.72).rounded()) }
+    private var width, height, baseline: CGFloat
+    private var marks: [(CGPoint, Mark)] = []
 
-    var body: some View {
-        switch node {
-        case .text(let text, let italic):
-            let large = ["∑", "∏", "∫", "∬", "∭", "∮", "⋃", "⋂"].contains(text)
-            Text(verbatim: text)
-                .font(.system(size: large ? size * 1.5 : size, weight: large ? .light : .regular, design: .serif).slanted(italic))
-        case .row(let items):
-            HStack(alignment: .firstTextBaseline, spacing: 0.5) {
-                ForEach(items.indices, id: \.self) { MathView(node: items[$0], size: size) }
-            }
-        case .fraction(let top, let bottom, let bar):
-            VStack(spacing: bar ? 3 : 5) {
-                MathView(node: top, size: size * 0.92)
-                if bar { Rectangle().frame(height: 1) }
-                MathView(node: bottom, size: size * 0.92)
-            }
-            .fixedSize()
-            .padding(.horizontal, 2)
-            // Put the bar on the axis of the line instead of the first baseline.
-            .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + size * 0.27 }
-        case .root(let body, let index):
-            HStack(alignment: .firstTextBaseline, spacing: 0) {
-                if let index { MathView(node: index, size: small * 0.9).alignmentGuide(.firstTextBaseline) { $0[.firstTextBaseline] + size * 0.45 }.padding(.trailing, -5) }
-                MathView(node: body, size: size)
-                    .padding(.leading, size * 0.75).padding(.trailing, 2).padding(.top, 4)
-                    .overlay { RootShape(lead: size * 0.7).stroke(lineWidth: 1.1) }
-            }
-        case .script(let base, let up, let down, true):
-            VStack(spacing: 1) {
-                if let up { MathView(node: up, size: small) }
-                MathView(node: base, size: size).alignmentGuide(.mathBase) { $0[.firstTextBaseline] }
-                if let down { MathView(node: down, size: small) }
-            }
-            .alignmentGuide(.firstTextBaseline) { $0[.mathBase] }
-            .padding(.horizontal, 2)
-        case .script(let base, let up, let down, false):
-            HStack(alignment: .firstTextBaseline, spacing: 1) {
-                MathView(node: base, size: size)
-                ZStack(alignment: Alignment(horizontal: .leading, vertical: .mathBase)) {
-                    if let up { MathView(node: up, size: small).alignmentGuide(.mathBase) { $0[.firstTextBaseline] + size * 0.42 } }
-                    if let down { MathView(node: down, size: small).alignmentGuide(.mathBase) { $0[.firstTextBaseline] - size * 0.24 } }
+    private init(_ width: CGFloat, _ height: CGFloat, _ baseline: CGFloat) {
+        (self.width, self.height, self.baseline) = (width, height, baseline)
+    }
+
+    private mutating func add(_ part: Self, _ x: CGFloat, _ y: CGFloat) {
+        for (point, mark) in part.marks { marks.append((CGPoint(x: point.x + x, y: point.y + y), mark)) }
+    }
+
+    private mutating func line(_ y: CGFloat, inset: CGFloat = 0) {
+        var rule = Path()
+        rule.move(to: CGPoint(x: inset, y: y))
+        rule.addLine(to: CGPoint(x: width - inset, y: y))
+        marks.append((.zero, .rule(rule, 1)))
+    }
+
+    func view(ink: Color) -> some View {
+        Canvas { context, _ in
+            // Leave room for italic overhangs and the tip of a radical.
+            context.translateBy(x: 2, y: 2)
+            for (point, mark) in marks {
+                switch mark {
+                case .glyph(let text):
+                    context.draw(text.foregroundColor(ink), at: point, anchor: .topLeading)
+                case .rule(let path, let weight):
+                    var pen = context
+                    pen.translateBy(x: point.x, y: point.y)
+                    pen.stroke(path, with: .color(ink), lineWidth: weight)
                 }
-                .alignmentGuide(.firstTextBaseline) { $0[.mathBase] }
-            }
-        case .fence(let open, let body, let close):
-            let edge = size * 0.42
-            MathView(node: body, size: size)
-                .padding(.leading, open.isEmpty ? 0 : edge + 2).padding(.trailing, close.isEmpty ? 0 : edge + 2)
-                .overlay(alignment: .leading) { if !open.isEmpty { FenceShape(mark: open).stroke(lineWidth: 1.15).frame(width: edge) } }
-                .overlay(alignment: .trailing) { if !close.isEmpty { FenceShape(mark: close).stroke(lineWidth: 1.15).frame(width: edge) } }
-        case .matrix(let rows, let leading):
-            Grid(alignment: leading ? .leadingFirstTextBaseline : .centerFirstTextBaseline, horizontalSpacing: leading ? 4 : 14, verticalSpacing: 7) {
-                ForEach(rows.indices, id: \.self) { r in
-                    GridRow { ForEach(rows[r].indices, id: \.self) { MathView(node: rows[r][$0], size: size) } }
-                }
-            }
-            .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + size * 0.27 }
-        case .accent(let body, let mark):
-            if case .text(let text, let italic) = body {
-                Text(verbatim: text + mark).font(.system(size: size, design: .serif).slanted(italic))
-            } else {
-                MathView(node: body, size: size).padding(.top, 3).overlay(alignment: .top) { Rectangle().frame(height: 1) }
             }
         }
+        .frame(width: width + 4, height: height + 4)
+        .padding(-2)
+        .alignmentGuide(.firstTextBaseline) { _ in baseline }
     }
-}
 
-private extension VerticalAlignment {
-    private enum MathBase: AlignmentID {
-        static func defaultValue(in context: ViewDimensions) -> CGFloat { context[.firstTextBaseline] }
+    private static func glyph(_ text: String, italic: Bool, size: CGFloat) -> Self {
+        let large = ["∑", "∏", "∫", "∬", "∭", "∮", "⋃", "⋂"].contains(text)
+        let points = large ? size * 1.5 : size
+        let regular = NSFont.systemFont(ofSize: points, weight: large ? .light : .regular)
+        let face = regular.fontDescriptor.withDesign(.serif).flatMap { NSFont(descriptor: $0, size: points) } ?? regular
+        let font = italic ? NSFontManager.shared.convert(face, toHaveTrait: .italicFontMask) : face
+        let bounds = (text as NSString).boundingRect(with: CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude),
+                                                    options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font])
+        var result = Self(ceil(bounds.width * 2) / 2, ceil(bounds.height), ceil(font.ascender))
+        result.marks = [(.zero, .glyph(Text(verbatim: text).font(Font(font))))]
+        return result
     }
-    static let mathBase = VerticalAlignment(MathBase.self)
-}
 
-private extension View {
-    func baselineOffset(_ value: CGFloat) -> some View {
-        alignmentGuide(.firstTextBaseline) { $0[.firstTextBaseline] + value }
+    /// Place the terms on one baseline. Superscripts and subscripts share a column.
+    private static func row(_ terms: [Self], spacing: CGFloat, stacked: Bool = false) -> Self {
+        let above = terms.map(\.baseline).max() ?? 0
+        let below = terms.map { $0.height - $0.baseline }.max() ?? 0
+        var result = Self(0, above + below, above)
+        for term in terms {
+            let x = stacked ? 0 : result.width + (result.width > 0 ? spacing : 0)
+            result.add(term, x, above - term.baseline)
+            result.width = max(result.width, x + term.width)
+        }
+        return result
+    }
+
+    static func make(_ node: MarkdownMath, size: CGFloat) -> Self {
+        let small = max(9, (size * 0.72).rounded())
+        switch node {
+        case .text(let text, let italic):
+            return glyph(text, italic: italic, size: size)
+        case .row(let items):
+            return row(items.map { make($0, size: size) }, spacing: 0.5)
+        case .fraction(let top, let bottom, let bar):
+            let a = make(top, size: size * 0.92), b = make(bottom, size: size * 0.92)
+            let width = max(a.width, b.width) + 4, height = a.height + b.height + (bar ? 7 : 5)
+            var result = Self(width, height, height / 2 + size * 0.27)
+            result.add(a, (width - a.width) / 2, 0)
+            if bar { result.line(a.height + 3.5, inset: 2) }
+            result.add(b, (width - b.width) / 2, height - b.height)
+            return result
+        case .root(let body, let index):
+            let value = make(body, size: size), lead = size * 0.75
+            var root = Self(value.width + lead + 2, value.height + 4, value.baseline + 4)
+            root.add(value, lead, 4)
+            let path = RootShape(lead: size * 0.7).path(in: CGRect(x: 0, y: 0, width: root.width, height: root.height))
+            root.marks.append((.zero, .rule(path, 1.1)))
+            guard let index else { return root }
+            var power = make(index, size: small * 0.9)
+            power.baseline += size * 0.45
+            return row([power, root], spacing: -5)
+        case .script(let base, let up, let down, let limits):
+            let value = make(base, size: size)
+            var top = up.map { make($0, size: small) }, bottom = down.map { make($0, size: small) }
+            if limits {
+                let width = max(value.width, top?.width ?? 0, bottom?.width ?? 0) + 4
+                let y = top.map { $0.height + 1 } ?? 0
+                let height = y + value.height + (bottom.map { 1 + $0.height } ?? 0)
+                var result = Self(width, height, y + value.baseline)
+                result.add(value, (width - value.width) / 2, y)
+                if let top { result.add(top, (width - top.width) / 2, 0) }
+                if let bottom { result.add(bottom, (width - bottom.width) / 2, height - bottom.height) }
+                return result
+            }
+            top?.baseline += size * 0.42
+            bottom?.baseline -= size * 0.24
+            let column = row([top, bottom].compactMap { $0 }, spacing: 0, stacked: true)
+            return row([value, column], spacing: 1)
+        case .fence(let open, let body, let close):
+            let value = make(body, size: size), edge = size * 0.42
+            let before = open.isEmpty ? 0 : edge + 2, after = close.isEmpty ? 0 : edge + 2
+            var result = Self(before + value.width + after, value.height, value.baseline)
+            result.add(value, before, 0)
+            for (mark, x) in [(open, 0), (close, result.width - edge)] where !mark.isEmpty {
+                let path = FenceShape(mark: mark).path(in: CGRect(x: 0, y: 0, width: edge, height: value.height))
+                result.marks.append((CGPoint(x: x, y: 0), .rule(path, 1.15)))
+            }
+            return result
+        case .matrix(let rows, let leading):
+            let cells = rows.map { $0.map { make($0, size: size) } }
+            var widths = Array(repeating: CGFloat.zero, count: cells.map(\.count).max() ?? 0)
+            for row in cells { for (i, cell) in row.enumerated() { widths[i] = max(widths[i], cell.width) } }
+            let spacing: CGFloat = leading ? 4 : 14
+            var result = Self(widths.reduce(0, +) + CGFloat(max(0, widths.count - 1)) * spacing, 0, 0)
+            for row in cells {
+                let base = row.map(\.baseline).max() ?? 0
+                var x: CGFloat = 0
+                if result.height > 0 { result.height += 7 }
+                for (i, cell) in row.enumerated() {
+                    result.add(cell, x + (leading ? 0 : (widths[i] - cell.width) / 2), result.height + base - cell.baseline)
+                    x += widths[i] + spacing
+                }
+                result.height += base + (row.map { $0.height - $0.baseline }.max() ?? 0)
+            }
+            result.baseline = result.height / 2 + size * 0.27
+            return result
+        case .accent(let body, let mark):
+            if case .text(let text, let italic) = body { return glyph(text + mark, italic: italic, size: size) }
+            let value = make(body, size: size)
+            var result = Self(value.width, value.height + 3, value.baseline + 3)
+            result.add(value, 0, 3)
+            result.line(0.5)
+            return result
+        }
     }
 }
 
@@ -654,8 +723,4 @@ private struct FenceShape: Shape {
             }
         }
     }
-}
-
-private extension Font {
-    func slanted(_ on: Bool) -> Font { on ? italic() : self }
 }

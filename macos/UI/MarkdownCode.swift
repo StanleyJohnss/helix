@@ -142,6 +142,9 @@ import SwiftUI
             text.grow(next, from: code.kept)
         } else if self.code !== code || shown != code.version {
             text.show(next, wraps: wraps)
+            // A different language creates a new code block whose version can
+            // equal the old one, even after several lines have arrived.
+            measured = nil
         }
         (self.code, shown) = (code, code.version)
         let name = code.language.isEmpty ? "Code" : code.language

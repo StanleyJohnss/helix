@@ -87,6 +87,14 @@ import SwiftUI
             }
         }
         let type = typography(14)
+        let pieces = MarkdownPieces()
+        func revision(_ text: String) -> Int {
+            let next = pieces.make(text, citations: [], commentary: false, streaming: true, answeredAt: 0, type: type)
+            guard let first = next.first, case .table = first.shown else { fail("Missing streamed table.") }
+            return first.content
+        }
+        let headings = "| Name | Bytes |\n|---|---"
+        guard revision(headings) != revision(headings + ":|") else { fail("A streamed alignment change kept the previous table.") }
         for (name, source) in samples {
             let head = source.split(separator: "\n", omittingEmptySubsequences: false).prefix(2).joined(separator: "\n").count
             let grown = MarkdownGrid(table(String(source.prefix(head))), type: type), view = MarkdownGridView(frame: .zero)
@@ -166,8 +174,7 @@ import SwiftUI
                     }
                 }
                 let wanted = laidHeight(source, type, width)
-                // SwiftUI hangs the empty marker of a list from the last line of a table, 3 pt below it.
-                guard own == 1, abs(total - wanted) <= (source.hasPrefix("10.") ? 3 : 2) else { fail("\(source.debugDescription) at \(width): \(total), SwiftUI \(wanted)") }
+                guard own == 1, abs(total - wanted) <= 2 else { fail("\(source.debugDescription) at \(width): \(total), SwiftUI \(wanted)") }
             }
         }
         print("tables: \(cases) heights as SwiftUI, growing gives what making at once does")
@@ -230,10 +237,14 @@ import SwiftUI
         }
         // The name of the language arrives in pieces too.
         let named = MarkdownCodeView(frame: NSRect(x: 0, y: 0, width: 420, height: 80))
-        for name in ["r", "rust"] {
-            named.show(MarkdownCode("a", language: name, type: type, highlighted: true), gap: 0, lead: 0)
+        for (name, source) in [("r", ""), ("rust", "let a = 3;\nlet b = 4;\nlet c = a * b;")] {
+            let block = MarkdownCode(source, language: name, type: type, highlighted: true)
+            named.show(block, gap: 0, lead: 0)
             named.setFrameSize(NSSize(width: 420, height: named.height(width: 420)))
             named.layoutSubtreeIfNeeded()
+            let fresh = MarkdownCodeView(frame: named.frame)
+            fresh.show(block, gap: 0, lead: 0)
+            guard named.frame.height == fresh.height(width: 420) else { fail("Completing the language name clipped the code.") }
         }
         guard named.label.frame.width >= named.label.cell!.cellSize.width else { fail("The name of the language is cut off.") }
         print("code blocks: growing gives what making at once does")
@@ -328,6 +339,12 @@ import SwiftUI
             fail("Copied text differs: \(found.first?.copyText.debugDescription ?? "none")")
         }
         guard found.last?.string == "let a = 1" else { fail("Code differs.") }
+        let recipe = "\t@echo \"Привет\"\n\t$(MAKE)\tcheck"
+        let block = MarkdownCodeView(frame: .zero)
+        block.show(MarkdownCode("all:\n" + recipe, language: "makefile", type: type, highlighted: true), gap: 0, lead: 0)
+        block.text.setSelectedRange(NSRange(location: 5, length: recipe.utf16.count))
+        guard block.text.copyText == recipe else { fail("Copying a selected Makefile recipe changed its tabs.") }
+
         // Growing text ends as if it had been laid out at once, and keeps a selection.
         let type16 = typography(16)
         let whole = samples.first { $0.0 == "document" }!.1

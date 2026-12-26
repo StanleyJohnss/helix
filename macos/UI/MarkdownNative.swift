@@ -25,6 +25,8 @@ extension MarkdownBlock {
 extension NSAttributedString.Key {
     /// The number of quote bars beside a block, and how many continue from above.
     static let helixQuote = NSAttributedString.Key("helix.quote")
+    /// Fenced code has no list tabs or soft breaks to undo when copied.
+    static let helixVerbatim = NSAttributedString.Key("helix.verbatim")
 }
 
 struct MarkdownNativeQuote: Hashable {
@@ -278,7 +280,7 @@ struct MarkdownSegment {
         style.lineSpacing = 4
         let font = type.nativeCode(type.monoSize)
         style.minimumLineHeight = lineHeight(font)
-        return [.font: font, .paragraphStyle: style, .foregroundColor: color(.helixConversation)]
+        return [.font: font, .paragraphStyle: style, .foregroundColor: color(.helixConversation), .helixVerbatim: true]
     }
 
     static func code(_ source: String, language: String, type: HelixTypography, highlighted: Bool = true) -> NSAttributedString {
@@ -617,6 +619,7 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
     var copyText: String {
         let range = selectedRange()
         let text = range.length > 0 ? (string as NSString).substring(with: range) : string
+        if !text.isEmpty, textContentStorage?.textStorage?.attribute(.helixVerbatim, at: 0, effectiveRange: nil) != nil { return text }
         return text.components(separatedBy: "\n").map { line in
             line.hasPrefix("\t") ? String(line.dropFirst()).replacingOccurrences(of: "\t", with: " ") : line
         }.joined(separator: "\n").replacingOccurrences(of: "\u{2028}", with: "\n")

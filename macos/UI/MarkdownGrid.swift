@@ -4,24 +4,49 @@ import SwiftUI
 /// The cells of a table, laid out by TextKit. A table that grows keeps those
 /// that did not change, with their heights.
 @MainActor final class MarkdownGrid {
+    /// Plain values can share the height of a single line. A font switch,
+    /// explicit break or styled span still needs a full text layout.
+    @MainActor fileprivate final class Face {
+        let type: HelixTypography, header: Bool, font: NSFont
+        private let covered: CharacterSet
+        lazy var height = MarkdownNative.lineHeight(font)
+
+        init(_ type: HelixTypography, header: Bool) {
+            (self.type, self.header) = (type, header)
+            font = type.tableFont(header: header)
+            covered = font.coveredCharacterSet.subtracting(.controlCharacters).subtracting(.newlines)
+        }
+
+        func singleLine(_ content: AttributedString) -> CGFloat? {
+            guard let run = content.runs.first, run.range.upperBound == content.endIndex,
+                  run.attributes == AttributeContainer() else { return nil }
+            let value = String(content.characters)
+            guard value.unicodeScalars.allSatisfy(covered.contains) else { return nil }
+            // Allow for rounding in the text container near a line break.
+            return ceil((value as NSString).size(withAttributes: [.font: font]).width) + 2
+        }
+    }
+
     @MainActor final class Cell {
         let content: AttributedString
-        let header: Bool
         let align: MarkdownBlock.Table.Alignment
-        let text: NSAttributedString
+        private let face: Face
+        private(set) lazy var text = MarkdownNative.cell(content, header: face.header, align: align, type: face.type)
+        private let single: CGFloat?
         fileprivate let natural: CGFloat
         private var layout: NSTextLayoutManager?
         /// The layout manager holds its storage weakly.
         private var storage: NSTextContentStorage?
         private var measured: (width: CGFloat, height: CGFloat)?
 
-        init(_ content: AttributedString, header: Bool, align: MarkdownBlock.Table.Alignment, type: HelixTypography, measured: Bool) {
-            (self.content, self.header, self.align) = (content, header, align)
-            text = MarkdownNative.cell(content, header: header, align: align, type: type)
-            natural = measured ? TableColumns.natural(content, header: header, type: type) : 0
+        fileprivate init(_ content: AttributedString, align: MarkdownBlock.Table.Alignment, face: Face, measured: Bool) {
+            (self.content, self.align, self.face) = (content, align, face)
+            natural = measured ? TableColumns.natural(content, header: face.header, type: face.type) : 0
+            single = face.singleLine(content)
         }
 
         func height(width: CGFloat) -> CGFloat {
+            if let single, single <= width { return face.height }
             if let measured, measured.width == width { return measured.height }
             let layout = lay(width)
             var bottom: CGFloat = 0
@@ -61,6 +86,8 @@ import SwiftUI
     }
 
     private let type: HelixTypography
+    private lazy var header = Face(type, header: true)
+    private lazy var body = Face(type, header: false)
     private(set) var table: MarkdownBlock.Table
     /// Counts the tables that were made.
     private(set) var version = 0
@@ -81,12 +108,18 @@ import SwiftUI
         if !pending, let made { return made }
         return HelixPerf.time("table") {
             let old = made?.rows ?? []
+            var previous: [Cell] = []
             let rows = table.rows.indices.map { i in
-                table.columns.indices.map { j -> Cell in
+                let row = table.columns.indices.map { j -> Cell in
                     let text = table.rows[i][j] ?? AttributedString(), align = table.columns[j]
                     if old.indices.contains(i), old[i].indices.contains(j), old[i][j].align == align, old[i][j].content == text { return old[i][j] }
-                    return Cell(text, header: i == 0, align: align, type: type, measured: i < TableColumns.sampled && table.rows[i][j] != nil)
+                    // Adjacent values in a column often repeat. Body cells in
+                    // that column share a width, but the header has its own face.
+                    if i > 1, previous[j].content == text { return previous[j] }
+                    return Cell(text, align: align, face: i == 0 ? header : body, measured: i < TableColumns.sampled && table.rows[i][j] != nil)
                 }
+                previous = row
+                return row
             }
             var widths = Array(repeating: TableColumns.least, count: table.columns.count)
             for row in rows.prefix(TableColumns.sampled) {
