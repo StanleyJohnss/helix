@@ -195,8 +195,8 @@ pub async fn serve(app: App, mut socket: UnixStream) -> Result<()> {
         app.updates.healthy(&app, pid as u32).map(|_| json!({}))
     } else if cmd != "snapshot" && !app.updates.wait_for_window(&app.shutdown).await {
         bail!("Helix stopped during startup");
-    } else if matches!(cmd, "broker.next" | "snapshot.wait") {
-        // Nothing is lost by dropping a poll whose interface has quit.
+    } else if matches!(cmd, "broker.next" | "snapshot.wait" | "document.data") {
+        // Stop waiting or scanning data when the viewer disconnects.
         tokio::select! {
             biased;
             result = commands::dispatch(&app, cmd, args, id) => result,
@@ -219,6 +219,13 @@ pub async fn serve(app: App, mut socket: UnixStream) -> Result<()> {
         Err(e) => json!({"ok":false,"error":clip(&e.to_string(),2048)}),
     };
     let mut wire = serde_json::to_vec(&response)?;
+    // The Swift transport rejects replies over 64 MiB. Let the viewer retry
+    // a smaller page instead of dropping the socket on an exceptionally wide row.
+    if cmd == "document.data" && wire.len() > 64 * 1024 * 1024 {
+        wire = serde_json::to_vec(&json!({
+            "ok":false, "error":"This data page is too large. Request fewer rows."
+        }))?;
+    }
     wire.push(b'\n');
     let written = tokio::time::timeout(Duration::from_secs(10), socket.write_all(&wire)).await;
     if stop {
