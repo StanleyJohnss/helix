@@ -5,6 +5,8 @@
     "code"
   ],
   "min_calls": {"workspace.code": 1},
+  "max_calls": {"workspace.code": 1},
+  "forbidden_calls": ["workspace.bash"],
   "timeout": 900,
   "messages": [
     {

@@ -198,6 +198,19 @@ def tool_counts(events):
                                                         if key in done))
 
 
+def peak_agents(events):
+    """Event order distinguishes agents that start and finish in the same second."""
+    active, peak = set(), 0
+    for event in events:
+        data = event["data"]
+        if event["kind"] == "activity" and data.get("tool") == "agent" and data.get("parent"):
+            active.add(event["run"])
+            peak = max(peak, len(active))
+        elif event["kind"] == "job" and data.get("status") in ENDED:
+            active.discard(data.get("child"))
+    return peak
+
+
 def attempt(service, task, project, options, solution=None):
     """Send the task's messages and wait for the work to end."""
     folder = service.call("project.create", name="Project", path=str(project))
@@ -272,6 +285,7 @@ def attempt(service, task, project, options, solution=None):
                 cache_share=cache_share(usage),
                 tool_rounds=sum(turn["tools"] > 0 for turn in turns),
                 tool_calls=calls, completed_calls=completed, model_turns=turns,
+                peak_agents=peak_agents(state["events"]),
                 agents=sum(run["parent"] is not None for run in runs.values())), \
         answers[-1] if answers else "", problem
 
@@ -291,6 +305,11 @@ def judge(service, task, work, options, solution=None):
             for tool, minimum in task.get("min_calls", {}).items():
                 if result["completed_calls"].get(tool, 0) < minimum:
                     problems.append(f"Expected at least {minimum} successful calls to {tool}")
+            for tool, maximum in task.get("max_calls", {}).items():
+                if result["tool_calls"].get(tool, 0) > maximum:
+                    problems.append(f"Expected at most {maximum} calls to {tool}")
+            if task.get("parallel_agents", 0) > result.get("peak_agents", 0):
+                problems.append("The requested agents did not run in parallel")
             for tool in task.get("forbidden_calls", []):
                 if tool in result["tool_calls"]:
                     problems.append(f"The task rules out {tool}")

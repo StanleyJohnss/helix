@@ -54,7 +54,7 @@ Create a folder in `tasks` with:
 
 - `task.json`: `title`, `tags`, `timeout` in seconds and `messages`. A later message is sent when the previous work ends, or as soon as the file in `after` exists.
 - `files/` for the starting files, and `setup.py` for generated ones. It runs in the new project and must give the same result each time.
-- `check.py` with `check(project, original, answer)`, which yields a sentence per problem. [checker.py](checker.py) lists the helpers. Check the result and accept every reasonable solution. When the prompt explicitly requires a tool or forbids one, use `min_calls` for successful calls or `forbidden_calls` for attempts in `task.json`.
+- `check.py` with `check(project, original, answer)`, which yields a sentence per problem. [checker.py](checker.py) lists the helpers. Check the result and accept every reasonable solution. When the prompt explicitly requires a tool or forbids one, use `min_calls` for successful calls, `max_calls` for total calls, `parallel_agents` for overlapping children or `forbidden_calls` for attempts in `task.json`.
 - `solutions.json` with `correct`, `wrong` and `because`, a part of the expected problem. Each has one entry per run, with shell commands or tool calls as `steps`.
 
 Folder names and checkers are never shown to the model. Keep hints out of `files/`.

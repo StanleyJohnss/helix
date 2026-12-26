@@ -83,6 +83,14 @@ class Numbers(unittest.TestCase):
         self.assertEqual(found["after"]["failures"], {})
         self.assertIn("missing file", runner.table(found))
 
+    def test_serial_children_do_not_count_as_parallel(self):
+        def start(child):
+            return dict(kind="activity", run=child, data=dict(tool="agent", parent="root"))
+
+        end = dict(kind="job", data=dict(child="a", status="completed"))
+        self.assertEqual(runner.peak_agents([start("a"), end, start("b")]), 1)
+        self.assertEqual(runner.peak_agents([start("a"), start("b"), end]), 2)
+
     def test_a_failed_call_cannot_satisfy_an_explicit_tool_requirement(self):
         events = [
             dict(kind="tool", data=dict(operation_id="a", tool="memory", op="recall")),

@@ -2,6 +2,7 @@
   "title": "Two agents repair an incident report before the next shift",
   "tags": ["subagents", "multi-file"],
   "min_calls": {"agent": 2},
+  "parallel_agents": 2,
   "timeout": 900,
   "messages": [
     {
