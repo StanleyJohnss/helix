@@ -1,6 +1,18 @@
 // A dedicated, disposable foreground app. The AX check never selects another app.
 import AppKit
 
+private final class CityField: NSTextField {
+    var suggestion: String?
+
+    override func becomeFirstResponder() -> Bool {
+        if let suggestion {
+            self.suggestion = nil
+            stringValue = suggestion
+        }
+        return super.becomeFirstResponder()
+    }
+}
+
 private final class ScrollTarget: NSView {
     var received = false
 
@@ -22,15 +34,18 @@ final class FixtureForm: NSObject, NSApplicationDelegate {
     private var main: NSWindow!
     private var other: NSWindow!
     private let name = NSTextField(string: "Original")
-    private let city = NSTextField(string: "Harbor")
+    private let city = CityField(string: "Harbor")
+    private let contact = NSTextField(string: "Visitor")
     private let protected = NSSecureTextField(string: "fixture-hidden-value")
     private let checkbox = NSButton(checkboxWithTitle: "Confirm", target: nil, action: nil)
+    private let radio = NSButton(radioButtonWithTitle: "Walk-in", target: nil, action: nil)
     private let second = NSTextField(string: "Second window")
     private let keyboard = NSTextField(string: "Replace me")
     private let target = ScrollTarget(frame: NSRect(x: 18, y: 23, width: 264, height: 44))
     private let scratch = URL(fileURLWithPath: CommandLine.arguments[1])
     private let receipt = NSTextField(labelWithString: "Waiting for preview")
     private var previews = 0
+    private let multiple = CommandLine.arguments.contains("--live-fields")
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let bar = NSMenu()
@@ -38,12 +53,15 @@ final class FixtureForm: NSObject, NSApplicationDelegate {
         items.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         bar.addItem(withTitle: "Edit", action: nil, keyEquivalent: "").submenu = items
         NSApp.mainMenu = bar
-        if CommandLine.arguments.contains("--live") {
+        city.placeholderString = "City"
+        if CommandLine.arguments.contains("--live") || multiple {
             name.setAccessibilityLabel("Exhibit")
-            main = makeWindow([name])
+            contact.setAccessibilityLabel("Contact")
+            main = makeWindow(multiple ? [name, city, contact] : [name])
             let button = NSButton(title: "Preview", target: self, action: #selector(preview))
-            button.frame = NSRect(x: 18, y: 80, width: 104, height: 36)
-            receipt.frame = NSRect(x: 18, y: 30, width: 264, height: 24)
+            button.frame = NSRect(x: 18, y: multiple ? 10 : 80, width: 104, height: 36)
+            receipt.frame = multiple ? NSRect(x: 124, y: 15, width: 172, height: 24) :
+                NSRect(x: 18, y: 30, width: 264, height: 24)
             main.contentView?.addSubview(button)
             main.contentView?.addSubview(receipt)
             main.orderBack(nil)
@@ -52,8 +70,10 @@ final class FixtureForm: NSObject, NSApplicationDelegate {
             return
         }
         main = makeWindow([name, city, protected])
-        checkbox.frame = NSRect(x: 18, y: 12, width: 264, height: 24)
+        checkbox.frame = NSRect(x: 18, y: 12, width: 130, height: 24)
+        radio.frame = NSRect(x: 150, y: 12, width: 130, height: 24)
         main.contentView?.addSubview(checkbox)
+        main.contentView?.addSubview(radio)
         other = makeWindow([second, keyboard])
         other.contentView?.addSubview(target)
         // Plenty of real accessibility entries to exercise large-window capture.
@@ -71,7 +91,9 @@ final class FixtureForm: NSObject, NSApplicationDelegate {
 
     @objc private func preview() {
         previews += 1
-        let value = name.stringValue == "North Hall" ? "DEMO-\(Int.random(in: 100000...999999))" : "Invalid"
+        let valid = name.stringValue == "North Hall" &&
+            (!multiple || (city.stringValue == "Split" && contact.stringValue == "Ada"))
+        let value = valid ? "DEMO-\(Int.random(in: 100000...999999))" : "Invalid"
         receipt.stringValue = value
         try? "\(previews) \(value)".write(to: scratch.appendingPathComponent("preview"), atomically: true, encoding: .utf8)
     }
@@ -92,6 +114,8 @@ final class FixtureForm: NSObject, NSApplicationDelegate {
         let toggle = scratch.appendingPathComponent("toggle")
         if FileManager.default.fileExists(atPath: toggle.path) {
             checkbox.state = .on
+            radio.state = .on
+            city.suggestion = "Suggested"
             try? FileManager.default.moveItem(at: toggle, to: scratch.appendingPathComponent("toggled"))
         }
         if FileManager.default.fileExists(atPath: scratch.appendingPathComponent("switch").path) {
@@ -104,7 +128,7 @@ final class FixtureForm: NSObject, NSApplicationDelegate {
 
     private func verify() {
         if FileManager.default.fileExists(atPath: scratch.appendingPathComponent("done").path) {
-            exit(target.received && checkbox.state == .on && name.stringValue == "Ada" && city.stringValue == "Harbor" &&
+            exit(target.received && checkbox.state == .on && name.stringValue == "Ada" && city.stringValue == "Split" &&
                  protected.stringValue == "fixture-hidden-value" && second.stringValue == "Second window" &&
                  keyboard.stringValue == "Résumé · 日本語" ? 0 : 1)
         } else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { self.verify() } }

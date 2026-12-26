@@ -110,16 +110,16 @@ struct BrowserChecks {
     static func checkSelection() throws {
         let focus = HelixMacFocus(bundle: "fixture", pid: 123, window: "A", focused: "name")
         let other = HelixMacFocus(bundle: "fixture", pid: 123, window: "B", focused: "name")
-        let field = HelixMacSelection(focus: focus, element: "name", signature: ["first"])
+        let field = HelixMacSelection(element: "name", signature: ["first"])
         var form = ["name": "", "city": "Harbor"]
-        if field.permits("type", in: focus, window: "A", signature: ["first"]) {
+        if field.permits("type", from: focus, in: focus, window: "A", signature: ["first"]) {
             form[field.element] = "Ada"
         }
-        if field.permits("type", in: other, window: "A", signature: ["first"]) {
+        if field.permits("type", from: focus, in: other, window: "A", signature: ["first"]) {
             form[field.element] = "wrong"
         }
         try require(form == ["name": "Ada", "city": "Harbor"] &&
-                    !field.permits("type", in: focus, window: "A", signature: ["stale"]),
+                    !field.permits("type", from: focus, in: focus, window: "A", signature: ["stale"]),
                     "AX selection outlived the original field or window")
         print("Verified locally — simulated AX form and focus change")
     }
@@ -961,7 +961,7 @@ struct BrowserChecks {
             let photo = try await run("snapshot", ["format": "jpeg", "rect": area])
             try require(photo["mime_type"] as? String == "image/jpeg", "No JPEG of the focused field")
         }
-        let changed = try await run("type", ["element": id, "text": "Ada"])
+        let changed = try await run("type", ["element": id, "text": "Alan"])
         try require(changed["matches"] as? Bool == true, "Actual AX change not confirmed")
         let controls = try await run("read")["elements"] as? [[String: Any]]
         guard let checkbox = controls?.first(where: { $0["role"] as? String == "AXCheckBox" }),
@@ -977,6 +977,23 @@ struct BrowserChecks {
         try require(FileManager.default.fileExists(atPath: toggled.path), "Fixture did not toggle the checkbox")
         let retry = try await run("click", ["element": checkboxID])
         try require(retry["ok"] as? Bool == false, "Accepted an outdated checkbox state")
+        let choices = try await run("read")["elements"] as? [[String: Any]]
+        guard let cityID = choices?.first(where: { $0["label"] as? String == "City" })?["id"] as? String,
+              choices?.contains(where: { $0["role"] as? String == "AXRadioButton" && $0["value"] as? String == "1" }) == true
+        else { throw HelixBrowserError("The field placeholder or radio state is missing") }
+        // The app supplies a new value as the field gains focus. Stop before
+        // writing, then make both edits with fresh IDs from the same read.
+        let edit = try await run("type", ["element": cityID, "text": "Overwrite", "focus_field": true])
+        guard edit["ok"] as? Bool == false, let form = try await run("read")["elements"] as? [[String: Any]],
+              let suggested = form.first(where: { $0["value"] as? String == "Suggested" })?["id"] as? String,
+              let nameID = form.first(where: { $0["value"] as? String == "Alan" })?["id"] as? String else {
+            throw HelixBrowserError("A change during focus went unnoticed")
+        }
+        let moved = try await run("type", ["element": suggested, "text": "Split", "focus_field": true])
+        try require(moved["matches"] as? Bool == true, "The new city was not confirmed")
+        let returned = try await run("type", ["element": nameID, "text": "Ada", "focus_field": true])
+        try require(returned["matches"] as? Bool == true, "An unused edit target was lost after a checked focus move")
+        print("Verified live — field placeholder, radio state, changed value on focus and two edits from one read")
         let stale = try await field("Ada")
         if capture {
             let sample = try await run("sample", ["points": [["x": 20, "y": 50]]])
