@@ -387,6 +387,20 @@ pub fn listed(files: &[Upload]) -> (Vec<&str>, Vec<&Path>) {
     )
 }
 
+/// Timeline image numbers must follow the captured content even if a file
+/// has a misleading name or no longer exists when the chat is opened.
+pub fn screens(files: &[Upload]) -> Vec<usize> {
+    files
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let bytes = &item.file.as_ref()?.bytes;
+            (media::label(mime(bytes)?) == "Image" && document(&item.path, bytes).is_none())
+                .then_some(index)
+        })
+        .collect()
+}
+
 /// The model sees these contents, so its first edit counts places from them.
 pub fn seen(app: &Service, thread: &str, files: &[Upload]) {
     for file in files {
@@ -861,13 +875,13 @@ pub fn include(
     source: &str,
     text: &str,
     selected: &[Value],
-) -> Result<String> {
+) -> Result<(String, Vec<usize>)> {
     let mut files = queued_files(intake, db, &r.id, source)?;
     let key = format!("signal:{source}");
     let id = record(r, db, &app.root, &key, text, &mut files, selected)?;
     seen(app, &r.thread, &files);
     discard(db, &r.id, source)?;
-    Ok(id)
+    Ok((id, screens(&files)))
 }
 
 #[cfg(test)]
@@ -929,7 +943,7 @@ async fn attachments_are_read_and_parsed_before_the_database_is_locked() -> Resu
     assert!(!intake.ready(&app.db.lock(), &r.id)?);
     let mut intake = intake.read(&app.root, &CancellationToken::new())?;
     app.transaction(|db| {
-        let kept = include(&mut intake, &app, db, &r, "one", "Check this", &[])?;
+        let (kept, _) = include(&mut intake, &app, db, &r, "one", "Check this", &[])?;
         let request = inference::request(&r, db, &app)?.to_string();
         assert!(!kept.is_empty() && request.contains("Its text:\\n[p=1] Saved numbers"));
         Ok(())

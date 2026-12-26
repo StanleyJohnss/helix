@@ -22,9 +22,14 @@ struct HelixSentContent: View {
         let text = item.string("text")
         let data = item.object("data")
         let files = HelixSentFile.list(data.strings("files"), paths: data.strings("paths"))
-        let screens = files.indices.filter { index in
-            HelixDraft.Attachment.isImage(files[index].name)
-        }.enumerated().map { SentScreen(id: $1, number: $0 + 1, file: files[$1]) }
+        // Older messages only stored names. Never inspect a live file to
+        // infer what was sent in the past.
+        let indices = data["screens"] as? [Int] ?? files.indices.filter {
+            HelixDraft.Attachment.imageName(files[$0].name)
+        }
+        let screens = indices.filter { files.indices.contains($0) }.enumerated().map {
+            SentScreen(id: $1, number: $0 + 1, file: files[$1])
+        }
         let tags = HelixScreenTags.matches(in: text, count: screens.count)
         VStack(alignment: .leading, spacing: 7) {
             ForEach(HelixSession.places(item)) { place in

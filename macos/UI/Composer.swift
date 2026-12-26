@@ -676,11 +676,9 @@ extension HelixDraft {
 
     /// A queued follow-up can come back to a draft with its own attachments.
     func retractedText(_ text: String, from paths: [String]) -> String {
-        let images = paths.filter(Attachment.isImage)
         let current = screens
-        return HelixScreenTags.remap(text, count: images.count) { number in
-            current.firstIndex { $0.path == images[number - 1] }.map { $0 + 1 }
-        }
+        let positions = paths.compactMap { path in current.firstIndex { $0.path == path } }
+        return HelixScreenTags.remap(text, count: positions.count) { positions[$0 - 1] + 1 }
     }
 }
 
@@ -774,7 +772,8 @@ private struct HelixDraftAttachment: View {
         .help(path)
         .task(id: path) {
             let path = path
-            let result = await Task.detached(priority: .utility) { Self.preview(path) }.value
+            let image = number != nil
+            let result = await Task.detached(priority: .utility) { Self.preview(path, image: image) }.value
             guard !Task.isCancelled else { return }
             folder = result.folder
             thumbnail = result.thumbnail
@@ -783,11 +782,11 @@ private struct HelixDraftAttachment: View {
 
     // Query metadata and downsample outside the main actor. A large image
     // never needs a full-size decoded bitmap just to draw a draft thumbnail.
-    private nonisolated static func preview(_ path: String) -> (folder: Bool, thumbnail: CGImage?) {
+    private nonisolated static func preview(_ path: String, image: Bool) -> (folder: Bool, thumbnail: CGImage?) {
         let url = URL(filePath: path, directoryHint: .inferFromPath)
         let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
         if values?.isDirectory == true { return (true, nil) }
-        guard values?.isRegularFile == true, HelixDraft.Attachment.isImage(path),
+        guard values?.isRegularFile == true, image,
               let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
         else { return (false, nil) }
         let options: [CFString: Any] = [

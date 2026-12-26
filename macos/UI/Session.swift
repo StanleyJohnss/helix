@@ -73,10 +73,30 @@ enum HelixDialog: Identifiable {
     struct Attachment: Identifiable {
         let id = UUID()
         var path: String?
-        var isScreen: Bool { path.map(Self.isImage) ?? true }
+        let isScreen: Bool
 
-        static func isImage(_ path: String) -> Bool {
-            ["png", "jpg", "jpeg", "gif", "webp"].contains((path as NSString).pathExtension.lowercased())
+        init(path: String?) {
+            self.path = path
+            // An in-flight paste always becomes a PNG. Classify picked files
+            // once, in the same order and by the same signatures as media::mime.
+            isScreen = path.map(Self.isImage) ?? true
+        }
+
+        static func imageName(_ path: String) -> Bool {
+            ["png", "jpg", "jpeg", "jfif", "gif", "webp"].contains((path as NSString).pathExtension.lowercased())
+        }
+
+        private static func isImage(_ path: String) -> Bool {
+            let url = URL(fileURLWithPath: path)
+            guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey]) else { return imageName(path) }
+            guard values.isRegularFile == true else { return false }
+            guard let file = try? FileHandle(forReadingFrom: url) else { return imageName(path) }
+            defer { try? file.close() }
+            guard let head = try? file.read(upToCount: 12) else { return false }
+            return head.starts(with: [0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10])
+                || head.starts(with: [0xff, 0xd8, 0xff])
+                || head.starts(with: "GIF87a".utf8) || head.starts(with: "GIF89a".utf8)
+                || (head.starts(with: "RIFF".utf8) && head.dropFirst(8).starts(with: "WEBP".utf8))
         }
     }
     @Published private(set) var attachments: [Attachment] = []

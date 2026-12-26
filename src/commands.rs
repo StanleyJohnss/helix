@@ -993,7 +993,7 @@ fn send_with_compaction(
     uploads::seen(app, &r.thread, &files);
     // Run::get reads the speed back from this message for the whole task.
     let (names, paths) = uploads::listed(&files);
-    let mut data = json!({"source_id":source,"files":names,"paths":paths,
+    let mut data = json!({"source_id":source,"files":names,"paths":paths,"screens":uploads::screens(&files),
         "speed":a["speed"]});
     if !selected.is_empty() {
         data["context"] = json!(selected);
@@ -1095,7 +1095,7 @@ fn control(
                 cancel_tree(db, s(&child), cancel)?;
             }
             let (names, paths) = uploads::listed(&files);
-            let mut data = json!({"correction":true,"source":source,"files":names,"paths":paths});
+            let mut data = json!({"correction":true,"source":source,"files":names,"paths":paths,"screens":uploads::screens(&files)});
             let mut message = json!({"text":text});
             if !selected.is_empty() {
                 data["context"] = json!(selected);

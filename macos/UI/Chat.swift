@@ -805,6 +805,7 @@ private struct HelixNewsRow: View {
 }
 
 private struct HelixUserMessage: View {
+    @Environment(\.helixType) private var type
     let item: HelixObject
     let transport: Transport
     private var text: String { item.string("text") }
