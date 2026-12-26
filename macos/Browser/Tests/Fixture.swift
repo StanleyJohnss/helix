@@ -385,6 +385,15 @@ struct BrowserChecks {
         let zoom = try await action("click", extra: ["element": handle("Zoom")])
         let zoomed = try await tab.web.evaluateJavaScript("plan.dataset.zoomed")
         try require(zoom["clicked"] as? Bool == true && zoomed as? String == "yes", "A labeled SVG control missed its click")
+        _ = try await tab.web.evaluateJavaScript("""
+            plan.style.cssText = 'position:fixed;left:10px;top:20px;width:160px;height:80px;overflow:auto;z-index:5';
+            plan.innerHTML = '<div style="width:420px;height:350px">Pan here</div>';
+            const priorY = scrollY;
+            """)
+        let pan = try await action("scroll", extra: ["x": 30, "y": 50, "dx": 45, "dy": 90])
+        let scrolled = try await tab.web.evaluateJavaScript("plan.scrollLeft === 45 && plan.scrollTop === 90 && scrollY === priorY")
+        try require((pan["scroll"] as? [String: Any])?["moved"] as? Bool == true && scrolled as? Bool == true,
+                    "Scrolling a panel missed its target or moved the page")
         _ = try await tab.web.evaluateJavaScript("plan.remove()")
         let details = try await handle("Details")
         _ = try await tab.web.evaluateJavaScript("document.querySelector('#details').value += 'y'; void 0")

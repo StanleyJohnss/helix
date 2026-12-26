@@ -123,11 +123,37 @@ function helixPage(request) {
         return {ok: true};
     }
     if (action === "scroll") {
-        if (!Number.isFinite(request.dy)) return fail("Specify the scroll distance.");
+        const dx = request.dx ?? 0, dy = request.dy ?? 0;
+        if ((request.dx == null && request.dy == null) || !Number.isFinite(dx) || !Number.isFinite(dy))
+            return fail("Specify the scroll distance.");
+        let target = window;
+        if (request.x != null || request.y != null) {
+            const {x, y, viewport} = request;
+            if (!viewport || !Number.isFinite(x) || !Number.isFinite(y) ||
+                x < 0 || y < 0 || x >= viewport.width || y >= viewport.height)
+                return fail("Specify x and y inside the viewport.");
+            const hit = document.elementFromPoint(x / viewport.zoom, y / viewport.zoom);
+            if (!hit) return fail("The scroll point is outside the page.");
+            // Pick one scrollport and stay in it at the edge. A repeated
+            // scroll at the same point must not displace the outer page.
+            const allows = overflow => /^(auto|scroll|overlay)$/.test(overflow);
+            for (let el = hit; el && el !== document.scrollingElement; el = el.parentElement) {
+                const style = getComputedStyle(el);
+                if ((dy && allows(style.overflowY) && el.scrollHeight > el.clientHeight) ||
+                    (dx && allows(style.overflowX) && el.scrollWidth > el.clientWidth)) {
+                    target = el;
+                    break;
+                }
+            }
+        }
         globalThis.__helixBindings = null;
         globalThis.__helixPointer?.dismiss();
-        window.scrollBy({top: Math.max(-8000, Math.min(8000, request.dy)), behavior: "instant"});
-        return {ok: true, y: window.scrollY};
+        const nested = target !== window;
+        const position = () => nested ? {x: target.scrollLeft, y: target.scrollTop} : {x: window.scrollX, y: window.scrollY};
+        const before = position();
+        target.scrollBy({left: dx, top: nested ? dy : Math.max(-8000, Math.min(8000, dy)), behavior: "instant"});
+        const {x, y} = position();
+        return {ok: true, y: window.scrollY, scroll: {nested, x, y, moved: x !== before.x || y !== before.y}};
     }
     if (action === "read") {
         // A full view after a click can include a fresh empty answer field.

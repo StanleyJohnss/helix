@@ -502,10 +502,12 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         var elementLease: String { lease + page.uuidString + bindings.uuidString }
         let action = request["action"] as? String
         if action == "js" { return try await javaScript(request, site: site, current: current) }
-        if action == "drag" || (action == "click" && request.screenOption("element") == nil) {
-            if let captured, captured != viewport() {
-                throw HelixBrowserError("The page or its size changed. Read or capture it again before using coordinates.")
-            }
+        let pointGesture = action == "drag" || (action == "click" && request.screenOption("element") == nil)
+        let pointScroll = action == "scroll" && (request.screenOption("x") != nil || request.screenOption("y") != nil)
+        if pointGesture || pointScroll, let captured, captured != viewport() {
+            throw HelixBrowserError("The page or its size changed. Read or capture it again before using coordinates.")
+        }
+        if pointGesture {
             let gesture = try HelixWebGesture(request, in: web)
             bindings = UUID()
             return try await gesture.post(pointer: pointer, world: world, lease: elementLease, origin: site, current: current)
@@ -561,9 +563,12 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             return try post(key, current: current)
         }
         var arguments: [String: Any] = ["kind": "webkit", "lease": elementLease, "origin": site]
-        for key in ["dy", "action", "element", "text", "value", "label"] { arguments[key] = request[key] }
+        for key in ["action", "element", "text", "value", "label"] { arguments[key] = request[key] }
+        if action == "scroll" {
+            for key in ["x", "y", "dx", "dy"] { arguments[key] = request[key] }
+        }
         let source = viewport()
-        if action == "read" {
+        if action == "read" || pointScroll {
             arguments["viewport"] = ["width": source.bounds.width, "height": source.bounds.height, "zoom": source.zoom]
         }
         let frame = action == "read" ? HelixWebFrames.advance : ""
