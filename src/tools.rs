@@ -1216,6 +1216,7 @@ async fn screen(
     );
     let action = required(&a, "action")?;
     let observation = browser_observation(&a)?;
+    let may_submit = matches!(action, "click" | "key");
     if !app.broker.available()
         && app.transaction(|db| {
             r.check_effect(db)?;
@@ -1284,6 +1285,14 @@ async fn screen(
         }
         if request["tab"].is_null() {
             request["tab"] = data["tab"].clone();
+        }
+        if may_submit {
+            // Give asynchronous form responses and short transitions a chance
+            // to land. The input is already recorded and the broker is free.
+            tokio::select! {
+                _ = cancel.cancelled() => return Ok(data),
+                _ = tokio::time::sleep(Duration::from_millis(180)) => {}
+            }
         }
         // Use the same owner and exact tab. The second dispatch rechecks the
         // live task, cancellation and selection, including a manual takeover.
