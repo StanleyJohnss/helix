@@ -271,9 +271,6 @@ impl Provider {
         let enabled = credentials.can_infer();
         self.store(&account, credentials).await?;
         old.end.cancel();
-        if let Ok(latest) = self.0.state.get(&account.id) {
-            account.usage = latest.usage;
-        }
         account.connected = true;
         account.plan_enabled = enabled;
         if !enabled {
@@ -286,7 +283,7 @@ impl Provider {
         account.session = Arc::default();
         account.notice = (!enabled)
             .then(|| "ChatGPT plan usage is disabled. Sign in again to grant access.".into());
-        self.0.state.connect(account.clone()).await?;
+        self.0.state.connect(&mut account).await?;
         Ok(account)
     }
 

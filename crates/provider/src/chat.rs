@@ -1197,7 +1197,11 @@ impl Provider {
                 .state
                 .start_attempt(account, slug, &body["reasoning"])
                 .await?;
-            self.current(account)?;
+            self.current(account)?.check_inference()?;
+            ensure!(
+                prior.is_none_or(|end| end > Utc::now()),
+                "The native Persistent deadline has expired. Start a new run."
+            );
             attempts.begin();
             let response = request
                 .send()

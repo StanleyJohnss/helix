@@ -625,17 +625,19 @@ impl State {
         .await
     }
 
-    pub async fn connect(self: &Arc<Self>, account: Account) -> Result<()> {
+    pub async fn connect(self: &Arc<Self>, account: &mut Account) -> Result<()> {
         self.transaction(|r| {
             r.active = Some(account.id.clone());
             if let Some(a) = r.accounts.iter_mut().find(|a| a.id == account.id) {
-                *a = account;
+                // Include usage published while this sign-in waited for the writer.
+                account.usage = a.usage.clone();
+                *a = account.clone();
             } else {
                 ensure!(
                     !r.accounts.iter().any(|a| a.client_id == account.client_id),
                     "This ChatGPT registration already exists. Sign in to its saved account."
                 );
-                r.accounts.push(account);
+                r.accounts.push(account.clone());
             }
             Ok(())
         })
