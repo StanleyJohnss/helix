@@ -766,7 +766,11 @@ struct HelixMessageEditor: NSViewRepresentable {
         draft.focusSeen = draft.focus
         DispatchQueue.main.async {
             // An editor that comes back on its own leaves a search field its keyboard.
-            if needsFocus, !(returned && (text.window?.firstResponder as? NSTextView)?.isEditable == true) { text.window?.makeFirstResponder(text) }
+            // The editor of the chat before is on its way out and holds nothing.
+            let holder = text.window?.firstResponder as? NSTextView
+            if needsFocus, !(returned && holder?.isEditable == true && !(holder is HelixDraftTextView)) {
+                if let window = text.window { window.makeFirstResponder(text) } else { (text as? HelixDraftTextView)?.arrivesFocused = true }
+            }
             coordinator.measure(text)
         }
     }
@@ -823,6 +827,16 @@ extension NSTextView {
 /// AppKit delivers the user's chosen paste or drop here. Leave ordinary
 /// text, including rich text converted to plain text, to NSTextView.
 private final class HelixDraftTextView: NSTextView {
+    /// It was asked for the keyboard before it had a window.
+    var arrivesFocused = false
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard arrivesFocused, let window else { return }
+        arrivesFocused = false
+        DispatchQueue.main.async { [weak self] in if let self, self.window === window { window.makeFirstResponder(self) } }
+    }
+
     var attach: (([URL]) -> Void)?
     var pasteImage: ((Data) -> Void)?
     var focusChanged: ((Bool) -> Void)?
