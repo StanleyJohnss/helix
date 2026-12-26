@@ -81,7 +81,7 @@ impl Memory<'_> {
         );
         let mut q = self.db.prepare(
             "SELECT b.id,coalesce(v.original_bytes,length(cast(b.items AS blob))),v.slots,
-                    CASE WHEN b.kind='signal' THEN json_extract(v.compact,'$[0].content') END
+                    CASE WHEN b.kind='signal' THEN json_extract(v.compact,'$[0].content') END, b.seq
              FROM memory_blocks b LEFT JOIN memory_views v ON v.owner=b.id
              WHERE b.project=? AND b.thread=? AND b.kind<>'file' ORDER BY b.seq DESC",
         )?;
@@ -89,8 +89,18 @@ impl Memory<'_> {
         let mut page = Vec::new();
         let mut more = false;
         let mut batch = Batch::default();
-        let mut suffix = rev.state.note.len() as u64;
+        let parts = rev.state.fragments()?;
+        let mut suffix = if parts.is_empty() {
+            rev.state.note.len() as u64
+        } else {
+            0
+        };
+        let mut parts = parts.into_iter().rev().peekable();
         while let Some(row) = rows.next()? {
+            let seq: i64 = row.get(4)?;
+            while let Some((_, part)) = parts.next_if(|(after, _)| *after >= seq) {
+                suffix += serde_json::to_vec(&part)?.len() as u64;
+            }
             let owner = row.get_ref(0)?.as_str()?;
             let job = row.get_ref(3)?.as_str_or_null()?;
             if job.is_none() && hidden.contains(owner) {

@@ -838,3 +838,66 @@ fn a_streamed_copy_that_fails_or_never_commits_leaves_no_file() -> Result<()> {
     assert_eq!(read["text"], "body");
     Ok(())
 }
+
+#[test]
+fn appended_notes_keep_their_prefix_and_survive_hidden_boundaries() -> Result<()> {
+    let (dir, db) = setup()?;
+    let m = Memory::new(&db, dir.path(), "p", "t", "run");
+    m.user("goal", "Keep the units.")?;
+    m.command(json!({"op":"edit","note":"α = 10 µs"}))?;
+    let start = m.input()?;
+    let id = m.exchange(
+        "step",
+        &[json!({"type":"function_call","name":"workspace","call_id":"c","arguments":"{}"})],
+        &[json!({"type":"function_call_output","call_id":"c","output":"ok"})],
+    )?;
+    let files = m.checkout()?;
+    fs::write(files.path().join("memory.md"), "α = 10 µs\nβ = 5 ms")?;
+    m.apply(&files)?;
+    m.user("correct", "Check both again.")?;
+    let visible = m.input()?;
+    assert_eq!(visible[..2], start);
+    assert_eq!(visible[2]["call_id"], "c");
+    assert_eq!(visible[3]["call_id"], "c");
+    assert!(visible[4]["content"].as_str().unwrap().contains("β = 5 ms"));
+    assert_eq!(json!(visible).to_string().matches('α').count(), 1);
+    m.command(json!({"op":"edit","hide":[id]}))?;
+    let hidden = m.input()?;
+    assert_eq!(hidden[..2], start);
+    assert_eq!(hidden[2..], visible[4..]);
+    m.command(json!({"op":"edit","show":[id]}))?;
+    assert_eq!(m.input()?, visible);
+    m.write_note("α = 10 µs\nβ = 5 ms", "Corrected both")?;
+    assert!(!json!(m.input()?).to_string().contains('α'));
+    m.undo_note(5)?;
+    assert_eq!(m.input()?, visible);
+    Ok(())
+}
+
+#[test]
+fn old_revisions_and_incomplete_anchors_replay_one_complete_note() -> Result<()> {
+    let (dir, db) = setup()?;
+    let m = Memory::new(&db, dir.path(), "p", "t", "run");
+    m.user("start", "Check the units.")?;
+    m.write_note("", "µs")?;
+    db.execute("ALTER TABLE memory_revisions DROP COLUMN note_anchors", [])?;
+    init(&db)?;
+    m.user("next", "Check the second file.")?;
+    assert_eq!(m.input()?, m.input_with_anchors(false)?);
+    assert_eq!(m.input_at_revision(0)?.len(), 2);
+    m.write_note("µs", "µs and ms")?;
+    m.user("later", "Show both.")?;
+    let previous = m.input_at_revision(1)?;
+    assert_eq!(previous.len(), 4);
+    assert!(previous[3]["content"].as_str().unwrap().contains("µs"));
+    assert_eq!(m.input()?[3]["content"], "Show both.");
+    // A boundary may be in the other chat after a rewind.
+    db.execute(
+        "UPDATE memory_blocks SET thread='split' WHERE event_key='next'",
+        [],
+    )?;
+    let fallback = m.input()?;
+    assert_eq!(fallback, m.input_with_anchors(false)?);
+    assert_eq!(json!(fallback).to_string().matches("µs and ms").count(), 1);
+    Ok(())
+}

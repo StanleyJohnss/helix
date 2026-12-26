@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS memory_revisions (
     parent INTEGER NOT NULL,
     restored_from INTEGER,
     state TEXT NOT NULL,
+    note_anchors TEXT,
     PRIMARY KEY(project, thread, revision)
 );
 

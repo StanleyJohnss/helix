@@ -38,6 +38,12 @@ The `read`, `recall`, `bytes` and `image` operations also accept `source_id` in 
 
 A requested edit validates the entire selection before publication. The service passes `checkout().path()` to a worker as `HELIX_CONTEXT_DIR`. It contains `memory.md` and a `context.json` with `base`, `hidden` and `evidence`. If the selection exceeds 256 KiB, `hidden` shows a read-only count. Edit the full set with the memory tool. The worker can still update notes and selected excerpts. Call `apply` only for a still-current, completed command. It rejects forged roles, stale revisions, links in the checkout, invalid sources and oversized edits. Notes are limited to 64 KiB. Ordered excerpts are limited to 64 entries and 128 KiB in total. Changed context prefixes may lose provider cache or encrypted reasoning reuse.
 
+## Stable working notes
+
+Following [OCM’s anchored notes](https://github.com/0FL01/OCM/blob/v0.2.2/docs/memory.md#note-projection), Helix inserts a note after the last complete history block at the time of the edit. Appending to a note leaves the earlier text in place and adds just the continuation at the next boundary. This lets the provider reuse a longer prefix, but puts older facts farther from the end of the request. Rewriting or shortening a note replaces its fragments with one current copy. Edits at the same boundary coalesce. After 128 fragments the newest fragment grows at the latest boundary. This never truncates the note.
+
+The editor, file and revision history still show one complete note. Only sequence numbers and UTF-8 offsets go in the new nullable `memory_revisions.note_anchors` column. Undo and restore recover the saved placement. Hiding or showing a block preserves nearby note positions. A legacy revision, a note saved before the first block or a missing boundary after a rewind falls back to one trailing note. Selected sources still follow the history and are checked on every replay. Use `input_with_anchors(false)` to compare against the previous layout.
+
 ## Planning a batch
 
 Helix implements the [CCM approach by Kiwunaka](https://github.com/Kiwunaka/codex-context-manager/blob/b1862768c137ebcb49b3198fe4523adb0c2e41e8/docs/design.md) in Rust using its own service, archive and revision history. [Command previews](../worker/README.md) are selected once on delivery. Subsequent changes to past results require an explicit edit.

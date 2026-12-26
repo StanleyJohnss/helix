@@ -30,6 +30,13 @@ const FAMILY_BLOCK: &str = "(b.thread IN (SELECT key FROM json_each(?3))
 
 pub fn init(db: &Connection) -> Result<()> {
     db.execute_batch(include_str!("schema.sql"))?;
+    // Keep placement outside state so older readers still understand every revision.
+    if !db.column_exists(None, "memory_revisions", "note_anchors")? {
+        db.execute(
+            "ALTER TABLE memory_revisions ADD COLUMN note_anchors TEXT",
+            [],
+        )?;
+    }
     replay::backfill(db)
 }
 
