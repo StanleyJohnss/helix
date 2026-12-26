@@ -55,6 +55,10 @@ extension HelixPanelTab {
     ]
     static let hues = ["gray"] + HelixChatSection.hues.reversed()
 
+    static func colorName(_ hue: String) -> String {
+        HelixStyle.current.sectionColorNames[hue] ?? hue.capitalized
+    }
+
     static func color(_ name: String?) -> Color {
         switch name {
         case "mint": .helixMint
@@ -335,7 +339,7 @@ private struct HelixSectionButton: View {
                 HStack(spacing: 4) {
                     ForEach(HelixSectionLook.hues, id: \.self) { hue in
                         let on = (section.color ?? "gray") == hue
-                        HelixSwatchButton(label: hue.capitalized, on: on, wash: nil) {
+                        HelixSwatchButton(label: HelixSectionLook.colorName(hue), on: on, wash: nil) {
                             failed = !sections.style(id, icon: section.icon, color: hue)
                         } content: {
                             Circle().fill(HelixSectionLook.color(hue)).frame(width: 14, height: 14)

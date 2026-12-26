@@ -2,7 +2,7 @@
 
 [Instrument](design/instrument/CONCEPT.md) sets the visual direction. The interface is in English and conversations follow the user’s language. Keep interactions familiar, use space efficiently and make the hierarchy easy to scan. Helix has its own code, name and logo. The logo, Coil, is a four-color spiral.
 
-Color identifies who is working. Astra uses mint. Agents get azure, iris, rose and moss in launch order and keep their color throughout the app. Commands use neutral colors. The strand’s shape shows the state.
+Color identifies who is working. In the default theme, Astra uses sky blue. Agents get cobalt, iris, rose and moss in launch order and keep their color throughout the app. Commands use neutral colors. The strand’s shape shows the state.
 
 | Shape | State |
 |---|---|
@@ -48,7 +48,7 @@ Hover over a chat to reveal **…**. Use the shortcut menu to pin, unpin or rena
 
 Each group, section and project folder collapses independently. Search matches chat, section and project names and temporarily expands matches. A chat shown outside its project folder carries the project name.
 
-The indicator to the left of the chat title shows a strand and dots for active agents, or a wake time for a waiting chat. An amber dot marks a question or approval request. A mint dot marks an unread result and disappears when you open the chat. Helix counts a chat in the foreground as read immediately.
+The indicator to the left of the chat title shows a strand and dots for active agents, or a wake time for a waiting chat. An amber dot marks a question or approval request. A dot in the accent color marks an unread result and disappears when you open the chat. Helix counts a chat in the foreground as read immediately.
 
 ### Inspect activity
 

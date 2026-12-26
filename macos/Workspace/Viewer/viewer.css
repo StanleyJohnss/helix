@@ -3,7 +3,7 @@
   color-scheme: light;
   --canvas: #fff; --sidebar: #f5f6f8; --surface: #fff; --ink: #17191d; --output: #4a4e57; --muted: #656a74; --faint: #a3a8b1;
   --line: rgb(20 26 40 / .1); --hover: rgb(20 26 40 / .04); --selection: rgb(20 26 40 / .085); --tint: rgb(20 26 40 / .05);
-  --mint: #00846a; --azure: #1f6fd6; --rose: #bf3a82; --moss: #527d12; --amber: #b97800; --bad: #c23a32; --iris: #6552dc; --accentText: #006b56;
+  --mint: #00749b; --azure: #275de1; --rose: #bf3a82; --moss: #527d12; --amber: #b97800; --bad: #c23a32; --iris: #6552dc; --accentText: #005f82;
   --syntaxString: #527d12; --syntaxLiteral: #b97800; --syntaxKeyword: #6552dc; --syntaxName: #1f6fd6;
   --size: 14px; --pt: 1.3333px;
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;

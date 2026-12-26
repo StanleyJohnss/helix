@@ -18,6 +18,8 @@ struct HelixStyle: Identifiable, Equatable {
     var name: String
     var modes = Modes.both
     var colors: HelixColors
+    /// Display names for section colors whose saved keys predate this palette.
+    var sectionColorNames: [String: String] = [:]
     /// Faces that macOS ships. `nil` means Inter, or the system font.
     var textFace: String?
     var headFace: String?
@@ -182,8 +184,8 @@ extension HelixColors {
         let line = t(0x141A28, 0xFFFFFF, 0.08, 0.07, contrast: 0x6B6F79)
         let selection = t(0x141A28, 0xFFFFFF, 0.085, 0.11)
         let tint = t(0x141A28, 0xFFFFFF, 0.05, 0.06)
-        // Color says who is working: Astra is mint, each agent takes the next hue.
-        let mint = t(0x00846A, 0x4FE0BF)
+        let skyBlue = t(0x00749B, 0x54D4FF)
+        let cobalt = t(0x275DE1, 0x639BFF)
         let iris = t(0x6552DC, 0xAA9DFF)
         func ink2(_ light: Int, _ dark: Int) -> Color { t(light, dark) }
         return HelixColors(
@@ -195,9 +197,9 @@ extension HelixColors {
             selection: selection, tint: tint,
             rowSelection: selection, rowSelectionInk: ink, rowSelectionMark: muted, bubble: tint, send: ink, sendInk: canvas,
             knob: t(0xFFFFFF, 0xFFFFFF),
-            mint: mint, azure: t(0x1F6FD6, 0x6DB3FF), iris: iris, rose: t(0xBF3A82, 0xFF8FC6),
+            mint: skyBlue, azure: cobalt, iris: iris, rose: t(0xBF3A82, 0xFF8FC6),
             moss: t(0x527D12, 0xB6D968), machine: t(0x6D727C, 0x9A9EAA),
-            bad: t(0xC23A32, 0xFF837A), amber: t(0x855600, 0xF2B632), accentText: t(0x006B56, 0x6CE8CB),
+            bad: t(0xC23A32, 0xFF837A), amber: t(0x855600, 0xF2B632), accentText: t(0x005F82, 0x80DFFF),
             toggle: t(0x6F63F0, 0x6F63F0),
             syntaxString: ink2(0x187143, 0xADDCA4), syntaxLiteral: ink2(0x924111, 0xF7B786),
             syntaxKeyword: ink2(0x7840A3, 0xD6AFF6), syntaxName: ink2(0x135D9C, 0x8CCAF8),
@@ -206,7 +208,11 @@ extension HelixColors {
 }
 
 extension HelixStyle {
-    static let instrument = HelixStyle(id: "instrument", name: "Instrument", colors: .instrument)
+    static let instrument: HelixStyle = {
+        var style = HelixStyle(id: "instrument", name: "Instrument", colors: .instrument)
+        style.sectionColorNames = ["mint": "Sky Blue", "azure": "Cobalt"]
+        return style
+    }()
 
     /// Opaque matte paint on cold-press paper.
     static let gouache: HelixStyle = {

@@ -6,7 +6,7 @@ The [first mockup](index.html) shows the original layout. The app now puts custo
 
 - **Needs You** temporarily holds chats with an open question or approval and shows the request below the title. The row moves back after the last response. Reduce Motion makes both moves instant. Hiding Needs You keeps each chat in its usual group. **Running** is an optional shortcut for chats at work. Both groups disappear when empty.
 - **Customize** (the button beside Add Section, the View menu, a group's shortcut menu) turns the list itself into an editor: drag to reorder, the eye hides a group, Row height is Comfortable (30 pt) or Compact (25 pt). Each change is saved at once. Restore Defaults resets order, visibility, built-in markers and row height. Custom sections keep their icons and colors.
-- **Hidden groups** are never lost: a row at the end says how many are hidden, with a mint dot when one of their chats has news, search still finds their chats, and Needs You still shows them.
+- **Hidden groups** are never lost: a row at the end says how many are hidden, with a dot in the accent color when one of their chats has news, search still finds their chats, and Needs You still shows them.
 - **A section** has a name, one of 12 icons and one of 6 colors from the theme. Amber is left out because it means "needs you". A new section starts with a dot. Picking the current icon again restores the dot in the chosen color.
 
 ## Right panel
