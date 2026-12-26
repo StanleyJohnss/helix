@@ -1001,7 +1001,7 @@ async fn consume(
         let mut event: Value =
             serde_json::from_str(&data).map_err(|_| anyhow!("Malformed ChatGPT stream event."))?;
         limits.event(&event, model);
-        if let Some(terminal) = completed.consume(&mut event, status, id.clone(), credentials)? {
+        if let Some(terminal) = completed.consume(&mut event, status, id.as_deref(), credentials)? {
             return Ok(terminal);
         }
         forward(events, event, offset).await?;
@@ -1032,7 +1032,7 @@ impl Completed {
         &mut self,
         event: &mut Value,
         status: u16,
-        id: Option<String>,
+        id: Option<&str>,
         credentials: &Credentials,
     ) -> Result<Option<Terminal>> {
         let kind = event["type"]
@@ -1062,18 +1062,24 @@ impl Completed {
             "response.failed" => Some(Failure::parse(
                 &event["response"],
                 status,
-                id,
+                id.map(str::to_owned),
                 "response.failed",
                 credentials,
             )),
             "response.incomplete" => Some(Failure::parse(
                 &event["response"]["incomplete_details"],
                 status,
-                id,
+                id.map(str::to_owned),
                 "response.incomplete",
                 credentials,
             )),
-            "error" => Some(Failure::parse(event, status, id, "error", credentials)),
+            "error" => Some(Failure::parse(
+                event,
+                status,
+                id.map(str::to_owned),
+                "error",
+                credentials,
+            )),
             _ => {
                 if kind == "response.output_item.done" {
                     let index = event["output_index"]

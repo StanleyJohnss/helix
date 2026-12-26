@@ -4,7 +4,7 @@
 use super::*;
 use futures_util::SinkExt;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex},
 };
 use tokio::{
@@ -40,7 +40,50 @@ const LIFETIME: Duration = Duration::from_secs(60 * 60);
 const IDLE: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Default)]
-pub(crate) struct Pool(Mutex<HashMap<String, Lane>>);
+pub(crate) struct Pool(Mutex<HashMap<String, (Lane, tokio_util::sync::DropGuard)>>);
+
+impl Provider {
+    /// Release the idle connection immediately when a run exits.
+    pub fn finish_run(&self, account: &str, run: &str) {
+        if let Ok(account) = self.0.state.get(account) {
+            account
+                .session
+                .sockets
+                .0
+                .lock()
+                .expect("sockets")
+                .remove(run);
+        }
+    }
+}
+
+impl Pool {
+    fn park(session: &Arc<crate::state::Session>, run: String, lane: Lane) {
+        let expires = lane.expires;
+        let released = CancellationToken::new();
+        session
+            .sockets
+            .0
+            .lock()
+            .expect("sockets")
+            .insert(run.clone(), (lane, released.clone().drop_guard()));
+        let signed_out = session.end.clone();
+        let session = Arc::downgrade(session);
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = released.cancelled() => return,
+                _ = sleep_until(expires) => (),
+                _ = signed_out.cancelled() => (),
+            }
+            if let Some(session) = session.upgrade() {
+                let mut pool = session.sockets.0.lock().expect("sockets");
+                if !released.is_cancelled() {
+                    pool.remove(&run);
+                }
+            }
+        });
+    }
+}
 
 struct Lane {
     model: String,
@@ -55,7 +98,7 @@ struct Connection {
     grant: [u8; 32],
     previous: String,
     prefix: Prefix,
-    pending: Option<Prefix>,
+    pending: Option<(String, Prefix)>,
 }
 
 // Avoid retaining attachment bytes in an idle connection. Continue only when
@@ -66,13 +109,15 @@ struct Prefix {
 }
 
 impl Prefix {
-    fn new(items: &[Value]) -> Self {
+    fn new<'a>(items: impl IntoIterator<Item = &'a Value>) -> Self {
+        let mut count = 0;
         let mut hash = Sha256::new();
         for item in items {
             serde_json::to_writer(&mut hash, item).expect("JSON value");
+            count += 1;
         }
         Self {
-            count: items.len(),
+            count,
             digest: hash.finalize().into(),
         }
     }
@@ -85,25 +130,51 @@ impl Prefix {
 }
 
 impl Connection {
-    fn delta(&self, input: &[Value]) -> Option<Vec<Value>> {
+    fn delta<'a>(&self, input: &'a [Value]) -> Option<Vec<&'a Value>> {
         if !self.prefix.matches(input) {
             return None;
         }
         let tail = &input[self.prefix.count..];
         let mut delta = Vec::new();
-        if let Some(pending) = &self.pending {
+        if let Some((_, pending)) = &self.pending {
             // The server prepends the steer to the matching tool results.
             // Locally the exchange is atomic, followed by the user block.
             let user = tail.iter().position(|item| item["role"] == "user")?;
             if !pending.matches(&tail[user..]) {
                 return None;
             }
-            delta.extend_from_slice(&tail[..user]);
-            delta.extend_from_slice(&tail[user + pending.count..]);
+            delta.extend(&tail[..user]);
+            delta.extend(&tail[user + pending.count..]);
         } else {
-            delta.extend_from_slice(tail);
+            delta.extend(tail);
         }
         Some(delta)
+    }
+}
+
+// Borrow large media items until serialization. Only the resulting text
+// frame needs to own a second copy of the bytes.
+#[derive(serde::Serialize)]
+#[serde(tag = "type")]
+enum Command<'a> {
+    #[serde(rename = "response.create")]
+    Create {
+        stream_id: &'static str,
+        previous_response_id: Option<&'a str>,
+        input: Vec<&'a Value>,
+        #[serde(flatten)]
+        settings: BTreeMap<&'a str, &'a Value>,
+    },
+    #[serde(rename = "response.steer")]
+    Steer {
+        previous_response_id: &'a str,
+        input: &'a [Value],
+    },
+}
+
+impl Command<'_> {
+    fn frame(self) -> Result<Message> {
+        Ok(Message::text(serde_json::to_string(&self)?))
     }
 }
 
@@ -283,6 +354,7 @@ impl Turn<'_> {
             .lock()
             .expect("sockets")
             .remove(&steering.run)
+            .map(|(lane, _)| lane)
             .filter(|lane| lane.model == self.model.slug && lane.expires > Instant::now())
             .unwrap_or_else(|| Lane {
                 model: self.model.slug.clone(),
@@ -318,31 +390,20 @@ impl Turn<'_> {
                         pending: None,
                     }
                 };
-                let mut create = body
-                    .as_object()
-                    .unwrap()
-                    .iter()
-                    .filter(|(k, _)| !matches!(k.as_str(), "input" | "stream"))
-                    .map(|(k, v)| (k.to_owned(), v.clone()))
-                    .collect::<serde_json::Map<_, _>>();
-                create.insert("type".into(), json!("response.create"));
-                create.insert("stream_id".into(), json!("main"));
-                create.insert(
-                    "previous_response_id".into(),
-                    if delta.is_some() {
-                        json!(connection.previous)
-                    } else {
-                        Value::Null
-                    },
-                );
-                create.insert(
-                    "input".into(),
-                    delta
-                        .map(Value::Array)
-                        .unwrap_or_else(|| body["input"].clone()),
-                );
-                let frame = Message::text(serde_json::to_string(&create)?);
-                drop(create);
+                let frame = Command::Create {
+                    stream_id: "main",
+                    previous_response_id: delta.as_ref().map(|_| connection.previous.as_str()),
+                    input: delta
+                        .unwrap_or_else(|| body["input"].as_array().unwrap().iter().collect()),
+                    settings: body
+                        .as_object()
+                        .unwrap()
+                        .iter()
+                        .filter(|(k, _)| !matches!(k.as_str(), "input" | "stream"))
+                        .map(|(k, v)| (k.as_str(), v))
+                        .collect(),
+                }
+                .frame()?;
                 self.begin(body).await?;
                 let outcome = if write(&mut connection.socket, frame, lane.expires).await {
                     self.drive(body, steering, replay, &mut connection, &mut lane)
@@ -369,27 +430,7 @@ impl Turn<'_> {
             body["image"]["context_compression"] = json!(compression);
         }
         if lane.connected.is_some() || lane.compression.is_some() {
-            let expires = lane.expires;
-            let run = steering.run.clone();
-            session
-                .sockets
-                .0
-                .lock()
-                .expect("sockets")
-                .insert(run.clone(), lane);
-            let session = Arc::downgrade(session);
-            tokio::spawn(async move {
-                sleep_until(expires).await;
-                if let Some(session) = session.upgrade() {
-                    let mut pool = session.sockets.0.lock().expect("sockets");
-                    if pool
-                        .get(&run)
-                        .is_some_and(|lane| lane.expires <= Instant::now())
-                    {
-                        pool.remove(&run);
-                    }
-                }
-            });
+            Pool::park(session, steering.run.clone(), lane);
         }
         Ok(reply)
     }
@@ -403,7 +444,7 @@ impl Turn<'_> {
         lane: &mut Lane,
     ) -> Result<Outcome> {
         let mut completed = Completed::default();
-        let mut active = None;
+        let mut active: Option<String> = None;
         let mut sent: Option<Steer> = None;
         let mut accepted: Option<String> = None;
         let mut terminal: Option<Terminal> = None;
@@ -420,9 +461,12 @@ impl Turn<'_> {
             let frame = tokio::select! {
                 Some(msg) = steering.inbox.recv(), if active.is_some() && sent.is_none() && eligible && terminal.is_none() => {
                     if msg.revoke.is_cancelled() { continue; }
-                    let frame = json!({"type":"response.steer","previous_response_id":active,"input":msg.input});
+                    let frame = Command::Steer {
+                        previous_response_id: active.as_deref().expect("active response"),
+                        input:&msg.input,
+                    }.frame()?;
                     sent = Some(msg);
-                    if !write(socket,Message::text(frame.to_string()), lane.expires).await { break; }
+                    if !write(socket,frame, lane.expires).await { break; }
                     continue;
                 }
                 result = timeout_at(lane.expires.min(Instant::now()+until),socket.next()) => result,
@@ -516,7 +560,10 @@ impl Turn<'_> {
                         self.availability(Availability::Verified, Some(Availability::Unavailable))
                             .await?;
                     }
-                    if pending.is_some() && sent.is_none() {
+                    if pending
+                        .as_ref()
+                        .is_some_and(|(id, _)| event["steer"]["id"] == *id)
+                    {
                         break;
                     }
                     let Some(msg) = sent.take() else { continue };
@@ -540,7 +587,10 @@ impl Turn<'_> {
                     let done = terminal
                         .as_ref()
                         .context("Missing response for pending steering.")?;
-                    connection.pending = Some(Prefix::new(&msg.input));
+                    connection.pending = Some((
+                        accepted.take().expect("verified steering ID"),
+                        Prefix::new(&msg.input),
+                    ));
                     event["helix_id"] = json!(msg.id);
                     send(self.events, event).await?;
                     replay.steers.push(json!({"id":msg.id,"index":replay.output.len()+output(&done.event["response"]).len(),"pending":true}));
@@ -613,9 +663,15 @@ impl Turn<'_> {
             {
                 if eligible {
                     connection.previous = active.context("Missing active response.")?;
-                    let input = body["input"].as_array_mut().expect("prepared input");
-                    input.extend_from_slice(output(&done.event["response"]));
-                    connection.prefix = Prefix::new(input);
+                    let input = body["input"].as_array().expect("prepared input");
+                    connection.prefix =
+                        Prefix::new(input.iter().chain(output(&done.event["response"])));
+                } else if output(&done.event["response"]).is_empty() {
+                    // Retraction or refusal after an immediate steer left no
+                    // completed item to run. Resume from the original request.
+                    self.settle(&done.usage).await?;
+                    completed = Completed::default();
+                    break;
                 }
                 return Ok(Outcome::Reply(Box::new(done)));
             }
@@ -626,7 +682,11 @@ impl Turn<'_> {
         if let Some(done) = terminal {
             // The complete predecessor can still run its client calls. Local
             // intake owns the unapplied user message on the next request.
-            return Ok(Outcome::Reply(Box::new(done)));
+            if !output(&done.event["response"]).is_empty() {
+                return Ok(Outcome::Reply(Box::new(done)));
+            }
+            self.settle(&done.usage).await?;
+            completed = Completed::default();
         }
         if active.is_some() {
             let partial: Vec<_> = completed
