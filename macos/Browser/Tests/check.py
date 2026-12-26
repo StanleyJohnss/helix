@@ -3,12 +3,13 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import platform
-import plistlib
 import sys
 import subprocess
 import tempfile
 import threading
 import uuid
+
+from form_app import form_app
 
 browser = Path(__file__).resolve().parents[1]
 
@@ -97,18 +98,7 @@ with tempfile.TemporaryDirectory(prefix="helix-browser-") as scratch:
                     browser / "Tests/Fixture.swift", "-o", runner], check=True)
     subprocess.run(["codesign", "--force", "--sign", "-", "--identifier", "org.helix.fixture.web", runner], check=True)
     if "--mac" in sys.argv:
-        app = Path(scratch) / "Form.app"
-        executable = app / "Contents/MacOS/Form"
-        executable.parent.mkdir(parents=True)
-        bundle = "org.helix.fixture.form." + str(uuid.uuid4())
-        (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
-            "CFBundleIdentifier": bundle, "CFBundleExecutable": "Form", "CFBundlePackageType": "APPL",
-            "CFBundleName": "Helix Test Form", "CFBundleVersion": "1",
-        }))
-        subprocess.run(["xcrun", "swiftc", "-parse-as-library", browser / "Tests/Form.swift", "-o", executable], check=True)
-        subprocess.run(["codesign", "--force", "--sign", "-", app], check=True)
-        form = subprocess.Popen([executable, scratch])
-        try:
+        with form_app(scratch) as (form, bundle):
             options = ["--capture-fixture"] if "--capture-fixture" in sys.argv else []
             result = subprocess.run([runner, "mac", bundle, scratch, str(form.pid), *options], timeout=15)
             if result.returncode != 77:
@@ -116,10 +106,6 @@ with tempfile.TemporaryDirectory(prefix="helix-browser-") as scratch:
                 if form.wait(timeout=5) != 0:
                     raise RuntimeError("Unexpected final state of the AX fixture")
                 print("Verified live — app focus, Accessibility on the isolated form, window change, wheel target and handoff")
-        finally:
-            if form.poll() is None:
-                form.terminate()
-                form.wait(timeout=5)
         sys.exit(0)
 
     profile = str(uuid.uuid4())

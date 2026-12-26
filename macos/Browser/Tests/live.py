@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the installed Helix browser with a real Astra chat on the owner's plan."""
+"""Exercise the installed Helix browser or Mac controls with a real Astra chat on the owner's plan."""
 
 import argparse
 import json
@@ -10,6 +10,8 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+from form_app import form_app
 
 
 FORM = """
@@ -146,6 +148,39 @@ document.querySelector("form").onsubmit = async e => {
 </script>"""
 
 
+def ask(command, prompt):
+    start = time.monotonic()
+    thread = subprocess.check_output(
+        [command, "--no-folder", "--model", "gpt-6.3-astra", "--effort", "high", "-b", prompt],
+        stdin=subprocess.DEVNULL, text=True).strip()
+    print(f"Helix chat {thread}", flush=True)
+    answer = subprocess.run([command, "wait", thread, "--json"], stdout=subprocess.PIPE)
+    elapsed = time.monotonic() - start
+    result = json.loads(answer.stdout) if answer.stdout else {}
+    completed = answer.returncode == 0 and result.get("status") == "completed"
+    return completed, result.get("text") or "", elapsed
+
+
+def check_mac(command):
+    with tempfile.TemporaryDirectory() as folder, form_app(folder, "--live") as (form, bundle):
+        deadline = time.monotonic() + 10
+        while not (Path(folder) / "ready").exists():
+            if form.poll() is not None or time.monotonic() >= deadline:
+                raise RuntimeError("Test form did not start.")
+            time.sleep(0.05)
+        prompt = (f"Use only screen on surface mac for the running test form with bundle {bundle}. "
+                  "Focus this app once. If it loses focus, stop. Replace Exhibit with North Hall, "
+                  "click Preview once and report the confirmation code. Use Accessibility only. "
+                  "Do not take screenshots, change permissions or use the clipboard.")
+        completed, text, elapsed = ask(command, prompt)
+        path = Path(folder) / "preview"
+        count, code = path.read_text().split() if path.is_file() else ("0", "")
+        matched = code.startswith("DEMO-") and code in text
+        ok = completed and count == "1" and matched
+        print(f"mac  {'PASS' if ok else 'FAIL'}  {elapsed:.1f}s  previews={count}  receipt={matched}")
+        return ok
+
+
 def check(command, case):
     receipt = f"DEMO-{random.randrange(100000, 1000000)}"
     positions = [random.randrange(60, 235), random.randrange(50, 230),
@@ -216,20 +251,12 @@ def check(command, case):
                   f"{task} Submit once, check the confirmation and report its number. "
                   "Use only screen on surface browser, including Code Mode if useful. "
                   "Work through the interface without page scripts. Close only your own tab.")
-        start = time.monotonic()
         try:
-            thread = subprocess.check_output(
-                [command, "--no-folder", "--model", "gpt-6.3-astra", "--effort", "high", "-b", prompt],
-                stdin=subprocess.DEVNULL, text=True).strip()
-            print(f"Helix chat {thread}", flush=True)
-            answer = subprocess.run([command, "wait", thread, "--json"], stdout=subprocess.PIPE)
-            elapsed = time.monotonic() - start
+            completed, text, elapsed = ask(command, prompt)
         finally:
             server.shutdown()
-    result = json.loads(answer.stdout) if answer.stdout else {}
-    matched = receipt in (result.get("text") or "")
-    ok = (answer.returncode == 0 and result.get("status") == "completed" and matched
-          and len(submissions) == 1 and submissions[0][0])
+    matched = receipt in text
+    ok = completed and matched and len(submissions) == 1 and submissions[0][0]
     print(f"{case}  {'PASS' if ok else 'FAIL'}  {elapsed:.1f}s  "
           f"submissions={len(submissions)}  receipt={matched}  hidden={submissions[0][1] if submissions else '-'}")
     return ok
@@ -237,8 +264,8 @@ def check(command, case):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", choices=["form", "canvas", "signals", "turnstile"],
-                        help="Start one new chat in the installed app. Only turnstile loads an external widget.")
+    parser.add_argument("case", choices=["form", "canvas", "signals", "turnstile", "mac"],
+                        help="Start one new chat. Turnstile loads an external widget. Mac takes focus on a test form.")
     args = parser.parse_args()
     app = Path.home() / "Applications/Helix.app/Contents/MacOS/Helix"
     if not app.is_file():
@@ -247,4 +274,5 @@ if __name__ == "__main__":
         # The app exposes its CLI under the lowercase name. No global link needed.
         command = Path(folder) / "helix"
         command.symlink_to(app)
-        raise SystemExit(0 if check(command, args.case) else 1)
+        passed = check_mac(command) if args.case == "mac" else check(command, args.case)
+        raise SystemExit(0 if passed else 1)
