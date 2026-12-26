@@ -259,8 +259,8 @@ const THEMES = [
 ];
 /* the default is a value like any other */
 const style = document.createElement('style');
-style.textContent = `.win[data-theme=instrument][data-mode=light]{--canvas:#fff;--side:#f5f6f8;--surface:#fff;--composer:#fff;--well:#eef0f3;--ink:#17191d;--output:#4a4e57;--muted:#656a74;--line:rgb(20 26 40/.08);--compline:rgb(20 26 40/.14);--hover:rgb(20 26 40/.04);--sel:rgb(20 26 40/.085);--tint:rgb(20 26 40/.05);--bubble:rgb(20 26 40/.05);--mint:#00846a;--azure:#1f6fd6;--iris:#6552dc;--rose:#bf3a82;--moss:#527d12}
-.win[data-theme=instrument][data-mode=dark]{--canvas:#131417;--side:#1b1d21;--surface:#212328;--composer:#212328;--well:#0e0f11;--ink:#eeeff2;--output:#b4b7bf;--muted:#9195a0;--line:rgb(255 255 255/.07);--compline:rgb(255 255 255/.12);--hover:rgb(255 255 255/.045);--sel:rgb(255 255 255/.11);--tint:rgb(255 255 255/.06);--bubble:rgb(255 255 255/.06);--mint:#4fe0bf;--azure:#6db3ff;--iris:#aa9dff;--rose:#ff8fc6;--moss:#b6d968}`;
+style.textContent = `.win[data-theme=instrument][data-mode=light]{--canvas:#fff;--side:#f5f6f8;--surface:#fff;--composer:#fff;--well:#eef0f3;--ink:#17191d;--output:#4a4e57;--muted:#656a74;--line:rgb(20 26 40/.08);--compline:rgb(20 26 40/.14);--hover:rgb(20 26 40/.04);--sel:rgb(20 26 40/.085);--tint:rgb(20 26 40/.05);--bubble:rgb(20 26 40/.05);--mint:#00749b;--azure:#275de1;--iris:#6552dc;--rose:#bf3a82;--moss:#527d12}
+.win[data-theme=instrument][data-mode=dark]{--canvas:#131417;--side:#1b1d21;--surface:#212328;--composer:#212328;--well:#0e0f11;--ink:#eeeff2;--output:#b4b7bf;--muted:#9195a0;--line:rgb(255 255 255/.07);--compline:rgb(255 255 255/.12);--hover:rgb(255 255 255/.045);--sel:rgb(255 255 255/.11);--tint:rgb(255 255 255/.06);--bubble:rgb(255 255 255/.06);--mint:#54d4ff;--azure:#639bff;--iris:#aa9dff;--rose:#ff8fc6;--moss:#b6d968}`;
 document.head.append(style);
 
 const wave = (p) => `M${-22+p} 6Q${-16.5+p} ${1} ${-11+p} 6T${p} 6T${11+p} 6T${22+p} 6T${33+p} 6T${44+p} 6`;

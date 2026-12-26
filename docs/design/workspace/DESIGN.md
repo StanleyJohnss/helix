@@ -126,7 +126,7 @@ A document has one quiet toolbar: position ("Page 3 of 12", "Budget · B2:D5"), 
 
 When Astra has changed an open file since the user last reviewed it, a bar says "Astra changed 4 places" with previous and next, **Review**, **Undo** and **Keep**. Changed places are marked in the document. **Undo** restores the version from before Astra's work.
 
-If the user is busy in the panel, `show` adds the tab with a mint dot instead of switching to it.
+If the user is busy in the panel, `show` adds the tab with a dot in the accent color instead of switching to it.
 
 The twelve tabs used last keep their views, six while the Mac is short of memory, so switching between them redraws nothing. An older tab drops its view and keeps its place, zoom, sheet, selection and search for the next one. One or two empty viewer pages wait loaded, so an older page tab only sends its document. Typed words are saved first. A tab keeps its view while it holds words the file doesn't have, a PDF whose form was clicked or password entered, or a live page that was typed into.
 

@@ -174,7 +174,7 @@ final class HelixCommentDraft {
         }
         // Refused text is written down at once.
         tab.watching.append(tab.$held.dropFirst().sink { [weak self] _ in Task { self?.save() } })
-        // A mint dot marks a background tab Astra changed.
+        // An accent dot marks a background tab Astra changed.
         tab.watching.append(tab.$review.dropFirst().sink { [weak self, weak tab] review in
             guard let self, let tab, review?.comparing == false, self.selected !== tab else { return }
             self.fresh.insert(tab.id)

@@ -1,8 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// Who is working. Astra is mint, each agent takes the next hue in start
-/// order and keeps it on every surface. Commands stay neutral.
+/// Who is working. Astra uses the accent. Agents take their hues in start
+/// order and keep them on every surface. Commands stay neutral.
 enum HelixHue: Int {
     case azure, iris, rose, moss, mint, machine
 

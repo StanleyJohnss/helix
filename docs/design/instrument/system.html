@@ -52,7 +52,7 @@ a{color:var(--acc-tx)}
 <div class="pg">
   <header><span id="mk"></span><h1>Helix design system</h1><button type="button" class="ib" id="th" aria-label="Switch appearance"><i data-i="contrast"></i></button><a class="btn" href="index.html">Open the app</a></header>
 
-  <section><div><h2>The mark</h2><p>A coil. Its color runs through the four hues below: mint for Astra, then azure, iris and rose for the agents.</p><p><a href="logo.html">Sizes and files</a></p></div><div class="pane"><div class="rowx" id="marks" style="gap:28px"></div></div></section>
+  <section><div><h2>The mark</h2><p>A coil. Its gradient runs from mint through azure and iris to rose.</p><p><a href="logo.html">Sizes and files</a></p></div><div class="pane"><div class="rowx" id="marks" style="gap:28px"></div></div></section>
 
   <section><div><h2>The strand</h2><p>One shape stands for all work: Astra, its agents, commands and waits.</p><p>Color says who is working. Shape says what state the work is in.</p><button type="button" class="btn" id="cyc">Change state</button></div>
     <div class="stack"><div class="pane"><div class="rowx" id="morph" style="gap:20px;min-height:48px"></div></div><div class="states" id="states"></div></div></section>
@@ -60,7 +60,7 @@ a{color:var(--acc-tx)}
   <section><div><h2>The braid</h2><p>A map of one run over time. Astra’s strand is on top. It twists while the model works and lies flat while it waits.</p><p>Agents leave the strand and come back with a result. Commands end in a square.</p></div>
     <div class="pane"><div id="map"></div></div></section>
 
-  <section><div><h2>Who</h2><p>Agents take azure, iris, rose, moss in order. The hue follows an agent through the map, the thread, the shelf and the sidebar.</p><p>Commands have no hue.</p></div><div class="sws" id="who"></div></section>
+  <section><div><h2>Who</h2><p>Astra uses sky blue. Agents take cobalt, iris, rose and moss in order. The hue follows an agent through the map, the thread, the shelf and the sidebar.</p><p>Commands have no hue.</p></div><div class="sws" id="who"></div></section>
   <section><div><h2>Surfaces and text</h2><p>One cool neutral ramp. The canvas runs edge to edge and two panes float over it.</p></div><div class="sws" id="surf"></div></section>
   <section><div><h2>Meaning</h2><p>Each of these always comes with a shape or a word.</p></div><div class="sws" id="mean"></div></section>
 
@@ -91,7 +91,7 @@ $('#morph').innerHTML = ['mint', 'azure', 'iris', 'rose', 'moss', 'machine'].map
 const order = ['run', 'wait', 'run', 'done', 'fail', 'stop']; let oi = 0;
 $('#cyc').onclick = () => { oi = (oi + 1) % order.length; document.querySelectorAll('#morph .hx').forEach((g, i) => setTimeout(() => { g.dataset.s = order[oi]; }, i * 45)); $('#ml').textContent = STATE[order[oi]]; };
 const sw = (el, l) => { $(el).innerHTML = l.map(([v, n, d]) => `<div><i style="--c:var(--${v})"></i><b>${n}</b><small>${d}</small></div>`).join(''); };
-sw('#who', [['mint', 'Mint', 'Astra'], ['azure', 'Azure', 'Agent 1'], ['iris', 'Iris', 'Agent 2, Persistent'], ['rose', 'Rose', 'Agent 3'], ['moss', 'Moss', 'Agent 4'], ['machine', 'Machine', 'Commands']]);
+sw('#who', [['mint', 'Sky Blue', 'Astra'], ['azure', 'Cobalt', 'Agent 1'], ['iris', 'Iris', 'Agent 2, Persistent'], ['rose', 'Rose', 'Agent 3'], ['moss', 'Moss', 'Agent 4'], ['machine', 'Machine', 'Commands']]);
 sw('#surf', [['canvas', 'Canvas', 'Thread'], ['pane', 'Pane', 'Sidebar, panel, shelf'], ['raised', 'Raised', 'Composer'], ['well', 'Well', 'Command output'], ['ink', 'Ink', 'Text, main button'], ['ink2', 'Ink 2', 'Secondary'], ['ink3', 'Ink 3', 'Muted']]);
 sw('#mean', [['bad', 'Failed', 'Broken strand, exit code'], ['amber', 'Attention', 'Your turn, stale evidence, Fast'], ['iris', 'Persistent', 'With the ∞ mark']]);
 $('#ics').innerHTML = Object.keys(ICONS).map(k => `<div>${icon(k)}${k}</div>`).join('');

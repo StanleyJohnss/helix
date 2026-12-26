@@ -34,7 +34,7 @@ The code is in `macos/UI`: `Theme.swift` (values, `HelixStyle.instrument` and `H
 
 ## Contrast
 
-Body and secondary text in the new themes is at least 4.5:1 on canvas, sidebar and code well. The default is left as it is: its light mint, azure, rose and moss sit between 4.08 and 4.44 on the sidebar or well, where they mostly draw marks. `check-theme.sh` checks them, including Increase Contrast.
+In Instrument, sky blue for Astra and cobalt for the first agent both reach 4.5:1 on the canvas, sidebar and code well in light and dark modes. Rose and moss are mainly used for marks and fall below 4.5:1 on the light code well. For the other themes, `check-theme.sh` checks the 4.5:1 threshold, including Increase Contrast.
 
 ## Sources and licenses
 

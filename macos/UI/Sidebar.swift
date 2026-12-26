@@ -542,7 +542,7 @@ struct HelixSectionField: View {
             Menu("Section Color") {
                 Button("No Color") { arranged(layout.mark(id, color: nil)) }
                 ForEach(HelixSectionLook.hues, id: \.self) { hue in
-                    Button(hue.capitalized) { arranged(layout.mark(id, color: hue)) }
+                    Button(HelixSectionLook.colorName(hue)) { arranged(layout.mark(id, color: hue)) }
                 }
             }
             arrange(id)

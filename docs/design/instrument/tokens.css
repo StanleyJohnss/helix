@@ -23,9 +23,9 @@
   --sel:light-dark(rgb(20 26 40/.085),rgb(255 255 255/.11));
   --fillc:light-dark(rgb(20 26 40/.05),rgb(255 255 255/.06));
 
-  /* who: Astra is mint, each agent takes the next hue, commands stay neutral */
-  --mint:light-dark(#00846a,#4fe0bf);
-  --azure:light-dark(#1f6fd6,#6db3ff);
+  /* who: Astra uses sky blue, each agent takes the next hue, commands stay neutral */
+  --mint:light-dark(#00749b,#54d4ff);
+  --azure:light-dark(#275de1,#639bff);
   --iris:light-dark(#6552dc,#aa9dff);
   --rose:light-dark(#bf3a82,#ff8fc6);
   --moss:light-dark(#527d12,#b6d968);
@@ -36,7 +36,7 @@
   --amber:light-dark(#b97800,#f2b632);
   --amber-ink:light-dark(#855600,#f2b632);
   --acc:var(--mint);
-  --acc-tx:light-dark(#006b56,#6ce8cb);
+  --acc-tx:light-dark(#005f82,#80dfff);
   --violet:var(--iris);
   --mode-persist:#6f63f0;
   --mode-fast:var(--amber);
