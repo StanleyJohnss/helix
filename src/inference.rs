@@ -550,6 +550,7 @@ pub async fn respond(
     let mut queued = uploads::Intake::default();
     let mut excerpts = helix_memory::Excerpts::default();
     let (mut request, recall, base, started) = loop {
+        ensure!(!cancel.is_cancelled(), "Cancelled");
         // Owner instructions can change while we read the attachments.
         // Reload on every pass and reject a stale read before consuming mail.
         let generation = app.instruction_writer.generation();
@@ -587,7 +588,9 @@ pub async fn respond(
             excerpts = sources::read_excerpts(excerpts, cancel).await?;
         } else {
             let root = app.root.clone();
-            queued = tokio::task::spawn_blocking(move || queued.read(&root)).await?;
+            let stop = cancel.child_token();
+            let _cancel_on_drop = stop.clone().drop_guard();
+            queued = tokio::task::spawn_blocking(move || queued.read(&root, &stop)).await??;
         }
     };
     drop(queued);

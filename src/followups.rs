@@ -384,9 +384,9 @@ mod tests {
         commands::handle(&app, "followup.retract", &retract, &uuid()).await?;
         std::fs::write(&path, "replacement contents")?;
         commands::handle(&app, "followup.queue", &a, &uuid()).await?;
-        let mut files = files.read(&app.root);
+        let mut files = files.read(&app.root, &CancellationToken::new())?;
         assert!(!receive(&mut files)?);
-        let mut files = files.read(&app.root);
+        let mut files = files.read(&app.root, &CancellationToken::new())?;
         assert!(receive(&mut files)?);
         let input = inference::request(&r, &app.db.lock(), &app)?["input"].to_string();
         assert!(!input.contains("withdrawn contents"));

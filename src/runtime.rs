@@ -175,7 +175,7 @@ fn claim(app: &App) -> Result<()> {
 pub(super) fn receive(app: &Service, db: &Connection, r: &Run) -> Result<()> {
     let mut intake = uploads::Intake::default();
     while !receive_ready(app, db, r, &mut intake)? {
-        intake = intake.read(&app.root);
+        intake = intake.read(&app.root, &CancellationToken::new())?;
     }
     Ok(())
 }

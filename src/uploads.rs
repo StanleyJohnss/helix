@@ -614,9 +614,14 @@ impl Intake {
             "SELECT path,file,size,digest,binary FROM pending_uploads WHERE run=? AND file IS NOT NULL",
         )?;
         let mut rows = statement.query([run])?;
+        // A follow-up can be replaced repeatedly during preparation. Carry
+        // over only the files still referenced by the current inbox.
+        let mut prior = std::mem::take(&mut self.loaded);
         while let Some(row) = rows.next()? {
             let id: String = row.get("file")?;
-            if !self.loaded.contains_key(&id) {
+            if let Some(bytes) = prior.remove(&id) {
+                self.loaded.insert(id, bytes);
+            } else {
                 self.missing
                     .push((PathBuf::from(row.get::<_, String>("path")?), held(row, id)?));
             }
@@ -624,8 +629,9 @@ impl Intake {
         Ok(self.missing.is_empty())
     }
 
-    pub fn read(mut self, root: &Path) -> Self {
+    pub fn read(mut self, root: &Path, cancel: &CancellationToken) -> Result<Self> {
         for (path, file) in self.missing.drain(..) {
+            ensure!(!cancel.is_cancelled(), "Cancelled");
             let result = file.read(root, HEAD).and_then(|head| {
                 if file.size <= HEAD
                     || mime(&head).is_some_and(|m| m.starts_with("video/"))
@@ -638,7 +644,7 @@ impl Intake {
             });
             self.loaded.insert(file.id, result);
         }
-        self
+        Ok(self)
     }
 }
 
@@ -722,7 +728,7 @@ async fn legacy_attachment_survives_restart_before_intake() -> Result<()> {
     let app = Service::open(tmp.path().canonicalize()?, true).await?;
     let mut intake = Intake::default();
     assert!(!intake.ready(&app.db.lock(), &r.id)?);
-    let mut intake = intake.read(&app.root);
+    let mut intake = intake.read(&app.root, &CancellationToken::new())?;
     app.transaction(|db| {
         ensure!(
             db.prepare("SELECT 1 FROM pending_uploads WHERE body IS NULL AND file IS NOT NULL")?
@@ -761,7 +767,7 @@ async fn attachments_are_read_and_parsed_before_the_database_is_locked() -> Resu
     })?;
     let mut intake = Intake::default();
     assert!(!intake.ready(&app.db.lock(), &r.id)?);
-    let mut intake = intake.read(&app.root);
+    let mut intake = intake.read(&app.root, &CancellationToken::new())?;
     app.transaction(|db| {
         let kept = include(&mut intake, &app, db, &r, "one", "Check this", &[])?;
         let request = inference::request(&r, db, &app)?.to_string();
