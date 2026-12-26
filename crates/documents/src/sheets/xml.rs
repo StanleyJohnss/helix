@@ -57,8 +57,8 @@ impl Node {
     }
 }
 
-pub fn local(name: &[u8]) -> &[u8] {
-    name.rsplit(|b| *b == b':').next().unwrap_or(name)
+pub fn local(name: &str) -> &[u8] {
+    name.rsplit(':').next().unwrap_or(name).as_bytes()
 }
 
 pub fn attrs(start: &BytesStart) -> Vec<(String, String)> {
@@ -70,8 +70,8 @@ pub fn attrs(start: &BytesStart) -> Vec<(String, String)> {
             let value = a
                 .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                 .map(|v| v.into_owned())
-                .unwrap_or_else(|_| String::from_utf8_lossy(&a.value).into_owned());
-            (String::from_utf8_lossy(a.key.as_ref()).into_owned(), value)
+                .unwrap_or_else(|_| a.value.into_owned());
+            (a.key.as_ref().to_owned(), value)
         })
         .collect()
 }
@@ -81,7 +81,7 @@ pub fn attr(start: &BytesStart, name: &str) -> Option<String> {
         .attributes()
         .with_checks(false)
         .map_while(|a| a.ok())
-        .find(|a| a.key.as_ref() == name.as_bytes())?;
+        .find(|a| a.key.as_ref() == name)?;
     a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
         .ok()
         .map(|v| v.into_owned())
@@ -93,11 +93,11 @@ pub fn reference(entity: &BytesRef, out: &mut String) {
         return;
     }
     match &**entity {
-        b"amp" => out.push('&'),
-        b"lt" => out.push('<'),
-        b"gt" => out.push('>'),
-        b"quot" => out.push('"'),
-        b"apos" => out.push('\''),
+        "amp" => out.push('&'),
+        "lt" => out.push('<'),
+        "gt" => out.push('>'),
+        "quot" => out.push('"'),
+        "apos" => out.push('\''),
         _ => {}
     }
 }
@@ -105,8 +105,8 @@ pub fn reference(entity: &BytesRef, out: &mut String) {
 /// Appends the character data of an event.
 pub fn text(event: &Event, out: &mut String) {
     match event {
-        Event::Text(t) => out.push_str(&t.xml11_content().unwrap_or_default()),
-        Event::CData(t) => out.push_str(&t.xml11_content().unwrap_or_default()),
+        Event::Text(t) => out.push_str(&t.xml11_content()),
+        Event::CData(t) => out.push_str(&t.xml11_content()),
         Event::GeneralRef(r) => reference(r, out),
         _ => {}
     }
@@ -126,7 +126,7 @@ pub fn parse(bytes: &[u8]) -> Result<Node> {
                     "A part of the workbook is too complex."
                 );
                 let node = Node {
-                    name: String::from_utf8_lossy(local(e.name().as_ref())).into_owned(),
+                    name: e.local_name().as_ref().to_owned(),
                     attrs: attrs(e),
                     ..Node::default()
                 };

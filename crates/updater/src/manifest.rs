@@ -2,7 +2,7 @@
 use crate::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use ring::digest;
+use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -170,12 +170,12 @@ pub(crate) fn filename(build: u64) -> String {
 }
 
 pub(crate) fn hash(reader: impl Read) -> Result<String> {
-    let mut context = digest::Context::new(&digest::SHA256);
+    let mut context = Sha256::new();
     hash_input(&mut context, reader)?;
     Ok(finish(context))
 }
 
-pub(crate) fn hash_input(ctx: &mut digest::Context, reader: impl Read) -> Result<()> {
+pub(crate) fn hash_input(ctx: &mut Sha256, reader: impl Read) -> Result<()> {
     let mut chunk = [0u8; 64 * 1024];
     let mut input = reader.take(LIMIT + 1);
     loop {
@@ -189,13 +189,8 @@ pub(crate) fn hash_input(ctx: &mut digest::Context, reader: impl Read) -> Result
     Ok(())
 }
 
-pub(crate) fn finish(ctx: digest::Context) -> String {
-    use std::fmt::Write;
-    let mut hex = String::with_capacity(64);
-    for byte in ctx.finish().as_ref() {
-        write!(&mut hex, "{byte:02x}").unwrap();
-    }
-    hex
+pub(crate) fn finish(ctx: Sha256) -> String {
+    format!("{:x}", ctx.finalize())
 }
 
 #[test]

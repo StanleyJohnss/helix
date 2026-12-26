@@ -160,7 +160,7 @@ impl Xml {
                     let mut raw = Vec::new();
                     for attribute in tag.attributes() {
                         let attribute = attribute.context("A part has malformed XML.")?;
-                        let key = String::from_utf8_lossy(attribute.key.as_ref()).into_owned();
+                        let key = attribute.key.as_ref().to_owned();
                         let value = attribute
                             .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                             .context("A part has malformed XML.")?
@@ -195,7 +195,7 @@ impl Xml {
                     nodes += 1;
                     attributes += raw.len();
                     let node = Node {
-                        tag: resolve(&String::from_utf8_lossy(tag.name().as_ref()), true),
+                        tag: resolve(tag.name().as_ref(), true),
                         attrs: raw
                             .into_iter()
                             .map(|(k, v)| (resolve(&k, false), v))
@@ -226,18 +226,12 @@ impl Xml {
                     }
                     continue;
                 }
-                Event::Text(t) => t
-                    .xml10_content()
-                    .context("A part has malformed XML.")?
-                    .into_owned(),
-                Event::CData(t) => t
-                    .decode()
-                    .context("A part has malformed XML.")?
-                    .into_owned(),
+                Event::Text(t) => t.xml10_content().into_owned(),
+                Event::CData(t) => t.into_inner().into_owned(),
                 Event::GeneralRef(r) => {
                     match r.resolve_char_ref().context("Bad character reference")? {
                         Some(c) => c.to_string(),
-                        None => match &*r.decode().context("A part has malformed XML.")? {
+                        None => match r.as_ref() {
                             "amp" => "&".into(),
                             "lt" => "<".into(),
                             "gt" => ">".into(),

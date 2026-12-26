@@ -204,13 +204,24 @@ pub fn edit(path: &Path, bytes: &[u8], changes: &[Change]) -> Result<Vec<u8>> {
     }
 }
 
+/// Compare sources without building CAD geometry.
 pub fn compare(path: &Path, before: &[u8], after: &[u8]) -> Result<Vec<Difference>> {
+    compare_with_model(path, before, after, helix_cad_schema::revise::compare)
+}
+
+/// Service callers supply a model comparison that also measures the parts.
+pub fn compare_with_model(
+    path: &Path,
+    before: &[u8],
+    after: &[u8],
+    compare_model: impl FnOnce(&str, &str) -> Result<Vec<helix_cad_schema::revise::Difference>>,
+) -> Result<Vec<Difference>> {
     match kind(path, after) {
         Kind::Docx => word::compare(before, after),
         Kind::Pptx => slides::compare(before, after),
         Kind::Xlsx | Kind::Csv => sheets::compare(path, before, after),
         Kind::Text => text::compare(before, after),
-        Kind::Model => model::compare(before, after),
+        Kind::Model => model::compare(before, after, compare_model),
         _ => bail!("Helix can't compare versions of this format."),
     }
 }

@@ -18,7 +18,7 @@ serde-saphyr = { version = "3", default-features = false, features = ["deseriali
 serde_json.workspace = true
 sha2 = "0.10"
 tempfile = "3"
-tokio.workspace = true
+tokio = { workspace = true, features = ["net", "process", "rt-multi-thread", "time"] }
 tokio-util.workspace = true
 
 [dev-dependencies.tokio]

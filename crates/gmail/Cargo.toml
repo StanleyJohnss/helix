@@ -10,7 +10,7 @@ serde_json.workspace = true
 base64.workspace = true
 reqwest.workspace = true
 serde.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["fs", "net", "process", "time"] }
 tokio-util.workspace = true
 chrono.workspace = true
 futures-util = "0.3"

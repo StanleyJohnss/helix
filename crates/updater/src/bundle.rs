@@ -1,7 +1,7 @@
 //! Only flat, signed Helix application bundles are eligible for local installation.
 use crate::manifest::{self, LIMIT, MANIFEST_LIMIT, Manifest, Release};
 use crate::*;
-use ring::digest;
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::{Read, Seek, Write},
@@ -173,15 +173,15 @@ fn relative<'a>(file: &'a Path, app: &Path) -> Result<&'a str> {
 }
 
 fn digest(app: &Path) -> Result<String> {
-    let mut hash = digest::Context::new(&digest::SHA256);
+    let mut hash = Sha256::new();
     for file in paths(app)? {
         let name = relative(&file, app)?;
         let mut input = manifest::file(&file, LIMIT)?;
         let metadata = input.metadata()?;
-        hash.update(&(name.len() as u64).to_be_bytes());
+        hash.update((name.len() as u64).to_be_bytes());
         hash.update(name.as_bytes());
-        hash.update(&[u8::from(metadata.mode() & 0o111 != 0)]);
-        hash.update(&metadata.len().to_be_bytes());
+        hash.update([u8::from(metadata.mode() & 0o111 != 0)]);
+        hash.update(metadata.len().to_be_bytes());
         manifest::hash_input(&mut hash, &mut input)?;
     }
     Ok(manifest::finish(hash))
