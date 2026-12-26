@@ -52,6 +52,19 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
     @Published private(set) var agentTabs: [HelixWebTab] = []
     @Published private(set) var agentTab: HelixWebTab?
     private var agentWindow: HelixAgentWindow?
+    private var appearanceUpdates: AnyCancellable?
+
+    /// The task window has its own SwiftUI root. Refresh its chrome after
+    /// the new palette is installed, keeping the same web view and focus.
+    func observeAppearance(_ appearance: HelixAppearance) {
+        appearanceUpdates = appearance.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] in
+            guard let self, let window = agentWindow, window.contentView != nil else { return }
+            guard let tab = agentTab else { return window.showWaitingPage() }
+            objectWillChange.send()
+            tab.objectWillChange.send()
+            tab.pointer?.refreshTint()
+        }
+    }
 
     private var activeSurface: String? {
         if let executing, !executing.passive { return executing.surface }
