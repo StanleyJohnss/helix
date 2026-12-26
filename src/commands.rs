@@ -366,7 +366,7 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
         }
     }
     if matches!(cmd, "thread.delete" | "project.delete") {
-        rewind::prune(app)?;
+        rewind::prune(app).await?;
         tips::prune(app).await?;
         store::sweep_archive(app).await?;
     }
