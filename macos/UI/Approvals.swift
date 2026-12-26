@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// The card is native SwiftUI and is the only place that sends "approval.decide".
-/// Web content has no path to it (see PreviewMessages in Artifacts/WebPreview.swift).
+/// On this Mac, only the native card sends "approval.decide". Artifact
+/// previews cannot call it. Paired devices use the service’s Mobile Remote API.
 @MainActor struct HelixApproval: View {
     @Environment(\.helixType) private var type
     @ObservedObject var session: HelixSession
