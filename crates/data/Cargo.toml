@@ -1,0 +1,18 @@
+[package]
+name = "helix-data"
+version = "0.2.1"
+edition = "2024"
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio-util.workspace = true
+rusqlite = { workspace = true, features = ["hooks", "vtab"] }
+encoding_rs = "0.8"
+memchr = "2"
+parking_lot = "0.12"
+parquet = { version = "60.3", default-features = false, features = ["snap", "zstd", "flate2-zlib-rs"] }
+tempfile = "3"
