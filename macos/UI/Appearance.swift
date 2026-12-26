@@ -55,14 +55,15 @@ final class HelixAppearance: ObservableObject {
         var light = HelixStyle.instrument.id
         var dark = HelixStyle.instrument.id
         var systemDark = false
+        var libraryRevision = 0
 
-        var style: HelixStyle {
+        @MainActor var style: HelixStyle {
             guard paired else { return .named(single) }
             return mode == .dark || (mode == .system && systemDark) ? .named(dark) : .named(light)
         }
 
         /// Even a dark-only member must leave the app following macOS.
-        var appearance: NSAppearance? { paired ? mode.appearance : mode.appearance(in: style) }
+        @MainActor var appearance: NSAppearance? { paired ? mode.appearance : mode.appearance(in: style) }
 
         mutating func choose(_ choice: HelixStyle) {
             single = choice.id
@@ -77,6 +78,12 @@ final class HelixAppearance: ObservableObject {
             defaults.set(dark, forKey: HelixAppearance.darkKey)
         }
     }
+
+    private var themeFolder: URL?
+    private var files: [URL: ThemeFile] = [:]
+    private var watches: [ThemeWatch] = []
+    private var pendingReload: Task<Void, Never>?
+    @Published private(set) var themeNotes: [ThemeNote] = []
 
     @Published var icon = HelixDockIcon.white
     @Published var typography = HelixTypography()
@@ -114,5 +121,182 @@ final class HelixAppearance: ObservableObject {
     func save(to defaults: UserDefaults) {
         defaults.set(icon.rawValue, forKey: Self.iconKey)
         selection.save(to: defaults)
+    }
+}
+
+/// A directory source sees renames and atomic saves. A source on each file
+/// also sees editors that write through an existing descriptor.
+private final class ThemeWatch {
+    private let source: DispatchSourceFileSystemObject
+
+    init?(_ url: URL, changed: @escaping @MainActor () -> Void) {
+        let descriptor = open(url.path, O_EVTONLY | O_CLOEXEC)
+        guard descriptor >= 0 else { return nil }
+        source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: descriptor, eventMask: [.write, .extend, .rename, .delete, .revoke, .attrib], queue: .main)
+        source.setEventHandler { MainActor.assumeIsolated { changed() } }
+        source.setCancelHandler { close(descriptor) }
+        source.resume()
+    }
+
+    deinit { source.cancel() }
+}
+
+extension HelixAppearance {
+    struct ThemeNote: Equatable, Identifiable {
+        let url: URL
+        let message: String
+        var id: URL { url }
+    }
+
+    private struct ThemeFile {
+        let data: Data
+        let style: HelixStyle
+        let warnings: [String]
+    }
+
+    /// The application supplies a separate folder for smoke tests. Standalone
+    /// panels and the other Swift checks never look in the user's home folder.
+    func openThemes(in directory: URL) {
+        themeFolder = directory
+        reloadThemes()
+    }
+
+    private func scheduleReload() {
+        pendingReload?.cancel()
+        pendingReload = Task { [weak self] in
+            // Coalesce a save's create, write and rename notifications.
+            do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+            self?.reloadThemes()
+        }
+    }
+
+    func reloadThemes() {
+        guard let folder = themeFolder else { return }
+        let manager = FileManager.default
+        var notes: [ThemeNote] = []
+        var observed: [ThemeWatch] = []
+        func watch(_ url: URL) {
+            if let watch = ThemeWatch(url, changed: { [weak self] in self?.scheduleReload() }) {
+                observed.append(watch)
+            } else {
+                notes.append(.init(url: url, message: "Reopen Appearance to reload changes to this file."))
+            }
+        }
+        var urls: [URL] = []
+        if manager.fileExists(atPath: folder.path) {
+            watch(folder)
+            do {
+                urls = try manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
+                    .filter { $0.pathExtension.lowercased() == "json" }
+                    .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            } catch {
+                // An inaccessible folder is not the same thing as a deletion.
+                themeNotes = [.init(url: folder, message: error.localizedDescription)]
+                watches = observed
+                return
+            }
+        } else {
+            // Do not create a directory just for opening the app. Reattach
+            // when the folder (or its parent) appears again.
+            var parent = folder.deletingLastPathComponent()
+            while !manager.fileExists(atPath: parent.path), parent.path != "/" { parent.deleteLastPathComponent() }
+            let next = folder.pathComponents.dropFirst(parent.pathComponents.count).first
+            if let next, let watch = ThemeWatch(parent, changed: { [weak self] in
+                if manager.fileExists(atPath: parent.appendingPathComponent(next).path)
+                    || !manager.fileExists(atPath: parent.path) { self?.scheduleReload() }
+            }) { observed.append(watch) }
+        }
+
+        var loaded: [URL: ThemeFile] = [:]
+        var ids = Set(HelixStyle.builtIn.map { $0.id.lowercased() })
+        // A newly copied file cannot take the ID of an installed theme.
+        for url in urls.filter({ files[$0] != nil }) + urls.filter({ files[$0] == nil }) {
+            let previous = files[url]
+            let item: ThemeFile
+            do {
+                guard try url.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true
+                else { continue }
+                watch(url)
+                let data = try Data(contentsOf: url)
+                if let previous, previous.data == data {
+                    item = previous
+                } else {
+                    let read = try HelixThemeFile.read(data, filename: url.deletingPathExtension().lastPathComponent)
+                    item = ThemeFile(data: data, style: read.style, warnings: read.warnings)
+                }
+            } catch {
+                // A partial write keeps the last good theme and its selection.
+                let kept = previous == nil ? "" : " The last working version is still in use."
+                notes.append(.init(url: url, message: error.localizedDescription + kept))
+                guard let previous else { continue }
+                item = previous
+            }
+            guard ids.insert(item.style.id.lowercased()).inserted else {
+                notes.append(.init(url: url, message: "The ID “\(item.style.id)” is already in use. Choose a different ID."))
+                continue
+            }
+            loaded[url] = item
+            if !item.warnings.isEmpty, notes.last?.url != url {
+                notes.append(.init(url: url, message: item.warnings.joined(separator: " ")))
+            }
+        }
+        watches = observed
+        files = loaded
+        if themeNotes != notes { themeNotes = notes }
+        let catalog = HelixStyle.builtIn + urls.compactMap { loaded[$0]?.style }
+        guard catalog != HelixStyle.all else { return }
+        HelixStyle.all = catalog
+        var next = selection
+        next.single = HelixStyle.named(next.single).id
+        let day = HelixStyle.named(next.light), night = HelixStyle.named(next.dark)
+        next.light = day.modes == .dark ? HelixStyle.instrument.id : day.id
+        next.dark = night.modes == .light ? HelixStyle.instrument.id : night.id
+        next.libraryRevision += 1
+        selection = next
+    }
+
+    func themesDirectory() throws -> URL {
+        guard let folder = themeFolder else { throw HelixThemeFile.Problem("The themes folder is unavailable.") }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder
+    }
+
+    private func copyOfCurrent() throws -> (file: URL, data: Data) {
+        let folder = try themesDirectory()
+        var n = 1
+        while true {
+            let id = style.id + "-copy" + (n == 1 ? "" : "-\(n)")
+            let file = folder.appendingPathComponent(id + ".json")
+            if !FileManager.default.fileExists(atPath: file.path), !HelixStyle.all.contains(where: { $0.id.lowercased() == id.lowercased() }) {
+                let title = style.name + " Copy" + (n == 1 ? "" : " \(n)")
+                return (file, try HelixThemeFile(style, id: id, name: title).data())
+            }
+            n += 1
+        }
+    }
+
+    func duplicateTheme() throws -> URL {
+        let copy = try copyOfCurrent()
+        try copy.data.write(to: copy.file, options: .withoutOverwriting)
+        reloadThemes()
+        return copy.file
+    }
+
+    func exportedTheme() throws -> Data {
+        // Built-in IDs are reserved on any other Mac as well.
+        if style.revision == nil { return try copyOfCurrent().data }
+        return try HelixThemeFile(style, id: style.id, name: style.name).data()
+    }
+
+    func importTheme(from source: URL) throws {
+        let folder = try themesDirectory()
+        let data = try Data(contentsOf: source)
+        let item = try HelixThemeFile.read(data, filename: source.deletingPathExtension().lastPathComponent)
+        guard !HelixStyle.all.contains(where: { $0.id.lowercased() == item.style.id.lowercased() }) else {
+            throw HelixThemeFile.Problem("The ID “\(item.style.id)” is already in use. Choose a different ID in the JSON file.")
+        }
+        try data.write(to: folder.appendingPathComponent(source.lastPathComponent), options: .withoutOverwriting)
+        reloadThemes()
     }
 }

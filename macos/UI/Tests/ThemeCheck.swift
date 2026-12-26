@@ -44,7 +44,101 @@ struct ThemeCheck {
                "\(style.id): \(face) is missing Cyrillic glyphs")
     }
 
-    @MainActor static func main() {
+    @MainActor static func files(_ defaults: UserDefaults) throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("helix-themes-\(UUID().uuidString)")
+        let folder = root.appendingPathComponent("themes")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        let appearance = HelixAppearance()
+        appearance.openThemes(in: folder)
+        defer {
+            HelixStyle.all = HelixStyle.builtIn
+            HelixStyle.current = .instrument
+        }
+        func write(_ name: String, _ contents: String) throws {
+            try Data(contents.utf8).write(to: folder.appendingPathComponent(name + ".json"), options: .atomic)
+        }
+        try write("day", ##"{ "id":"earl-grey", "name":"Чай", "light":{"canvas":"#FFF1E2","syntax":{"name":"#001122"}}, "monoFace":"PT Mono", "texture":"fiber" }"##)
+        try write("night", ##"{ "id":"after-dark", "modes":"dark", "dark":{"ink":"#131417","unexpected":"#123456"}, "textFace":"Missing99999", "unsupported":true }"##)
+        try write("broken", "{")
+        try write("collision", ##"{ "id":"instrument" }"##)
+        try write("bad-color", ##"{ "light":{"canvas":"#ZZZZZZ"} }"##)
+        appearance.reloadThemes()
+        let day = HelixStyle.named("earl-grey"), night = HelixStyle.named("after-dark")
+        expect(HelixStyle.all.count == HelixStyle.builtIn.count + 2, "invalid files must not enter the catalog")
+        expect(HelixStyle.named("instrument") == .instrument, "custom IDs cannot replace a built-in")
+        expect(day.name == "Чай" && day.modes == .light && day.texture == .fiber && day.monoFace == "PT Mono",
+               "partial theme properties or Cyrillic name were lost")
+        let light = NSAppearance(named: .aqua)!
+        expect(abs(rgba(day.colors.syntaxName, light)[1] - 17.0 / 255) < 0.001, "custom syntax color was lost")
+        expect(night.modes == .dark && night.textFace == nil, "missing font should fall back")
+        let note = appearance.themeNotes.first { $0.url.lastPathComponent == "night.json" }?.message ?? ""
+        for warning in ["4.5:1", "unexpected", "unsupported", "Missing99999"] {
+            expect(note.contains(warning), "no warning for \(warning)")
+        }
+        appearance.selection.light = day.id
+        appearance.selection.dark = night.id
+        appearance.selection.paired = true
+        appearance.save(to: defaults)
+        let restored = HelixAppearance()
+        restored.load(from: defaults)
+        restored.follow(NSAppearance(named: .darkAqua)!)
+        expect(restored.style == night, "low-contrast theme cannot be selected in a saved pair")
+        restored.follow(light)
+        expect(restored.style == day, "custom daytime theme was not restored")
+        try write("day", "{")
+        appearance.reloadThemes()
+        expect(appearance.style == day, "intermediate save replaced the last valid palette")
+        try write("day", ##"{ "id":"earl-grey", "name":"Чай", "light":{"canvas":"#FFFFFF"} }"##)
+        appearance.reloadThemes()
+        expect(appearance.style.id == day.id && appearance.style.renderID != day.renderID,
+               "an edit with the same ID did not invalidate the rendered theme")
+        let same = appearance.style.renderID
+        appearance.reloadThemes()
+        expect(appearance.style.renderID == same, "a no-op reload invalidated the active theme")
+        try fm.removeItem(at: folder.appendingPathComponent("day.json"))
+        appearance.reloadThemes()
+        expect(appearance.style == .instrument && appearance.selection.dark == night.id,
+               "deleting a custom theme invalidated the other half of the pair")
+        let imported = root.appendingPathComponent("ocean.json")
+        try Data(##"{ "id":"ocean", "name":"Ocean", "corner":"cut", "mark":"bar" }"##.utf8).write(to: imported)
+        try appearance.importTheme(from: imported)
+        expect(HelixStyle.named("ocean").corner == .cut, "import did not add the theme")
+        do {
+            try appearance.importTheme(from: imported)
+            failures.append("a second import overwrote the original")
+        } catch { }
+        let one = try appearance.duplicateTheme(), two = try appearance.duplicateTheme()
+        expect(one != two && fm.fileExists(atPath: one.path), "duplicate overwrote an existing theme")
+        for original in HelixStyle.builtIn {
+            let file = HelixThemeFile(original, id: original.id + "-copy", name: original.name)
+            let copy = try HelixThemeFile.read(file.data(), filename: "copy")
+            let style = copy.style
+            expect(copy.warnings.isEmpty, "\(original.id) copy: \(copy.warnings)")
+            expect(style.modes == original.modes && style.headFace == original.headFace &&
+                style.textFace == original.textFace && style.monoFace == original.monoFace &&
+                style.mark == original.mark && style.decor == original.decor && style.texture == original.texture &&
+                style.lift?.x == original.lift?.x && style.echo.count == original.echo.count &&
+                style.corner == original.corner && style.strandDash == original.strandDash &&
+                style.strand == original.strand && style.turn == original.turn, "\(original.id) lost style information")
+            for dark in [false, true] where style.modes == .both || (style.modes == .dark) == dark {
+                for high in [false, true] {
+                    let name: NSAppearance.Name = dark ? (high ? .accessibilityHighContrastDarkAqua : .darkAqua)
+                        : (high ? .accessibilityHighContrastAqua : .aqua)
+                    let mode = NSAppearance(named: name)!
+                    let tokens = zip(Mirror(reflecting: original.colors).children, Mirror(reflecting: style.colors).children)
+                    for (a, b) in tokens {
+                        guard let expected = a.value as? Color, let actual = b.value as? Color else { continue }
+                        let equal = zip(rgba(expected, mode), rgba(actual, mode)).allSatisfy { abs($0 - $1) < 0.001 }
+                        expect(equal, "\(style.id) changed \(a.label ?? "color") in \(name.rawValue)")
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor static func main() throws {
         for style in HelixStyle.all {
             for face in [style.textFace, style.headFace, style.monoFace].compactMap({ $0 }) {
                 checkFace(face, in: style)
@@ -153,12 +247,13 @@ struct ThemeCheck {
         defaults.set("zine", forKey: HelixAppearance.darkKey)
         pair.load(from: defaults)
         expect(pair.selection.dark == "instrument" && pair.selection.light == "instrument", "incompatible modes are unsafe")
+        try files(defaults)
         defaults.removePersistentDomain(forName: suite)
 
         guard failures.isEmpty else {
             print(failures.joined(separator: "\n"))
             exit(1)
         }
-        print("themes: \(checked) contrast pairs, Cyrillic glyphs and persistence passed")
+        print("themes: \(checked) contrast pairs, Cyrillic glyphs, persistence and theme files passed")
     }
 }
