@@ -73,7 +73,7 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         tool("extensions", "Skills and MCP. Start with op:'catalog'.", json!({"op":text})),
         tool(
             "screen",
-            "Helix {surface:'browser',action:'open',url} returns a background tab. For forms, batch reads and edits in Code Mode with screen(args). Pass surface and tab to read, then click/type with element set to a fresh elements[].id. Verify the result. screen throws on failure. Also navigate, reload, key, js with script. For visual targets use snapshot, click x,y or drag path in points. Shared Chrome: {surface:'personal',action:'status'} returns tab. Mac: {surface:'mac',action:'status'} returns foreground bundle. Use focus for a running app.",
+            "Helix {surface:'browser',action:'open',url} returns a background tab. Batch steps in workspace op:'code' with synchronous screen(args), which throws on failure. Pass surface and tab to read. Set element to elements[].id for click/type. One read can fill several unchanged fields. Verify before retrying. Also navigate, reload, key, js with script. For visual targets use snapshot, click x,y or drag path in points. Shared Chrome: {surface:'personal',action:'status'} returns tab. Mac: {surface:'mac',action:'status'} returns foreground bundle. Use focus for a running app.",
             json!({"surface":text,"action":text,"tab":text,"bundle":text,"element":text}),
         ),
         tool("gmail", "Connected mailbox. Use help for actions and write requirements.", json!({"action":text})),

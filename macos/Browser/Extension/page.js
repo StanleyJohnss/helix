@@ -204,6 +204,11 @@ function helixPage(request) {
     let point = reachable();
     if (!point || !usable()) return fail("The control is covered or out of view.");
     const success = data => {
+        // A form can be filled from one read. Consume the edited field,
+        // keeping the original expiry and each other control's signature.
+        // A later use still checks the exact node, value and destination.
+        if (action === "type" && data.matches && state.handles?.delete(request.element) && state.handles.size)
+            globalThis.__helixBindings = state;
         const result = {ok: true, ...data};
         if (request.kind === "webkit") result._pointer = point;
         else if (request.kind === "request" && !document.hidden) {

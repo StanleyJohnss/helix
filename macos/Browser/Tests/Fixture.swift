@@ -359,11 +359,17 @@ struct BrowserChecks {
         try require(changed["matches"] as? Bool == true, "The selected field was not updated")
         let replay = try await action("type", extra: ["element": name, "text": "wrong"])
         try require(replay["ok"] as? Bool == false, "A stale control was accepted")
-        let editor = try await handle("Note")
+        // Astra can read the input and submit button together. Typing must
+        // consume the input's ID without discarding the unchanged button.
+        guard let formFields = try await action("read")["elements"] as? [[String: Any]],
+              let editor = formFields.first(where: { $0["label"] as? String == "Note" })?["id"] as? String,
+              let submit = formFields.first(where: { $0["label"] as? String == "Check" })?["id"] as? String else {
+            throw HelixBrowserError("Missing form controls")
+        }
         let edited = try await action("type", extra: ["element": editor, "text": "Updated <plain text>\nΚαλημέρα"])
         try require(edited["matches"] as? Bool == true, "The editable region did not accept plain text")
-        let submit = try await handle("Check")
-        _ = try await action("click", extra: ["element": submit])
+        let submitted = try await action("click", extra: ["element": submit])
+        try require(submitted["ok"] as? Bool == true, "Typing invalidated an unchanged submit button")
         let checked = try await action("read")
         try require((checked["text"] as? String)?.contains("Correct field") == true, "The form did not confirm its values")
         let shot = try await action("snapshot", extra: ["rect": ["x": 0, "y": 0, "width": 150, "height": 100]])
