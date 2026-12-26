@@ -130,7 +130,10 @@ struct MarkdownBlock: Equatable {
         case .code(let language): hasher.combine(language)
         case .formula(let source): hasher.combine(source)
         case .table(let table):
-            for row in table.rows { for column in row.keys.sorted() { hasher.combine(column); hasher.combine(row[column]) } }
+            // A trailing colon can realign a streamed column without changing
+            // any cell text. Empty rows affect the layout too.
+            hasher.combine(table.columns)
+            hasher.combine(table.rows)
         }
     }
 }

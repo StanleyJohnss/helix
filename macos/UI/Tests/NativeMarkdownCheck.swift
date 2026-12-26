@@ -87,6 +87,14 @@ import SwiftUI
             }
         }
         let type = typography(14)
+        let pieces = MarkdownPieces()
+        func revision(_ text: String) -> Int {
+            let next = pieces.make(text, citations: [], commentary: false, streaming: true, answeredAt: 0, type: type)
+            guard let first = next.first, case .table = first.shown else { fail("Missing streamed table.") }
+            return first.content
+        }
+        let headings = "| Name | Bytes |\n|---|---"
+        guard revision(headings) != revision(headings + ":|") else { fail("A streamed alignment change kept the previous table.") }
         for (name, source) in samples {
             let head = source.split(separator: "\n", omittingEmptySubsequences: false).prefix(2).joined(separator: "\n").count
             let grown = MarkdownGrid(table(String(source.prefix(head))), type: type), view = MarkdownGridView(frame: .zero)
