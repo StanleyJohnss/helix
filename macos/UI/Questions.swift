@@ -36,7 +36,7 @@ enum HelixReply: Codable, Equatable {
 extension View {
     @MainActor func questionControl(_ id: String) -> some View {
         #if HELIX_UI_TESTING
-        background(HelixQuestionProbe(id: id).id(id))
+        background(HelixControlProbe(id: id).id(id))
         #else
         self
         #endif
@@ -60,8 +60,8 @@ extension View {
     @FocusState private var headerFocused: Bool
     @FocusState private var activeReply: String?
 
-    init(session: HelixSession, question: HelixObject, child: Bool, answerHeight: CGFloat = 0,
-         collapsed: Binding<Bool> = .constant(false), @ViewBuilder controls: () -> Controls = { EmptyView() }) {
+    init(session: HelixSession, question: HelixObject, child: Bool, answerHeight: CGFloat,
+         collapsed: Binding<Bool>, @ViewBuilder controls: () -> Controls) {
         self.session = session
         self.question = question
         self.child = child
@@ -121,8 +121,6 @@ extension View {
                 draft.questionFocus = nil
                 expand()
             }
-        } else if !pending {
-            receipt
         }
     }
 
@@ -395,33 +393,60 @@ extension View {
         if last { session.answer(question, draft) }
         else { go(to: page + 1) }
     }
+}
 
-    private var receiptStatus: String {
-        guard question.string("status") == "answered" else { return "No longer needed" }
-        return items.allSatisfy { question.object("answers")[$0.recordID] is NSNull } ? "Skipped" : "Answered"
+extension Dictionary where Key == String, Value == Any {
+    var questionID: String {
+        let data = object("data")
+        return data.string("question", data.string("question_id"))
     }
+}
 
-    private var receipt: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack {
-                Label("Question", systemImage: "questionmark.bubble").font(type.regular(13))
-                if child { HelixQuestionAgent(session: session, question: question) }
-                Spacer()
-                Text(receiptStatus).font(.callout)
-            }
-            .foregroundStyle(Color.helixOutput)
+/// One history row, independent of the turn's disclosure and the composer's draft.
+@MainActor struct HelixQuestionReceipt: View {
+    @Environment(\.helixType) private var type
+    let session: HelixSession
+    let question: HelixObject
+    var child = false
+
+    var body: some View {
+        let answers = question.object("answers")
+        let items = question.rows("items")
+        let answered = question.string("status") == "answered"
+        let hasReply = answered && items.contains { answers[$0.recordID] is String }
+        VStack(alignment: .leading, spacing: 10) {
+            if child { HelixQuestionAgent(session: session, question: question) }
             ForEach(items, id: \.recordID) { item in
-                HelixQuestionPrompt(title: item.string("title"), type: promptType)
-                if let answer = question.object("answers")[item.recordID] as? String {
-                    Text(verbatim: answer).font(promptType.body).textSelection(.enabled)
-                } else if items.count > 1, question.object("answers")[item.recordID] is NSNull {
-                    Text("Skipped").font(.callout).foregroundStyle(Color.helixOutput)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        HelixQuestionPrompt(title: item.string("title"), type: type, ink: .helixOutput)
+                        if !(answers[item.recordID] is String) {
+                            Text(answered ? "Skipped" : "No longer needed")
+                                .font(type.regular(12)).foregroundStyle(Color.helixMuted).fixedSize()
+                        }
+                    }
+                    if let text = answers[item.recordID] as? String {
+                        HStack(alignment: .firstTextBaseline, spacing: 7) {
+                            Image(systemName: "arrow.turn.down.right").font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(Color.helixAccentText).accessibilityHidden(true)
+                            Text(verbatim: text).font(type.body).lineSpacing(type.leading)
+                                .foregroundStyle(Color.helixConversation)
+                                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                                .accessibilityLabel("Your answer, " + text)
+                        }
+                    }
                 }
             }
         }
-        .padding(16)
+        .padding(.horizontal, hasReply ? 13 : 0)
+        .padding(.vertical, hasReply ? 10 : 2)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.helixTint, in: HelixShape(17))
+        .background {
+            if hasReply {
+                HelixShape(12).fill(Color.helixMint.opacity(0.045))
+                    .overlay { HelixShape(12).strokeBorder(Color.helixFrame) }
+            }
+        }
     }
 }
 
@@ -489,6 +514,7 @@ private struct HelixTextButtonStyle: ButtonStyle {
 struct HelixQuestionPrompt: View {
     let title: String
     let type: HelixTypography
+    var ink: Color = .helixConversation
 
     var body: some View {
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
@@ -496,7 +522,7 @@ struct HelixQuestionPrompt: View {
         Text(type.styled(text, at: type.size))
             .font(type.body)
             .lineSpacing(3)
-            .foregroundStyle(Color.helixConversation)
+            .foregroundStyle(ink)
             .tint(.helixAccentText)
             .fixedSize(horizontal: false, vertical: true)
             .textSelection(.enabled)

@@ -42,8 +42,13 @@ struct HelixAgentHistory {
         }
         // A sibling's progress or a scroll gesture does not change receipts.
         // The assignment has a separate section above the transcript.
-        entries = HelixRow.activity(events).filter {
-            $0.string("kind") != "activity" || $0.object("data").string("tool") != "agent"
+        var questions = Set<String>()
+        entries = HelixRow.activity(events).filter { event in
+            let kind = event.string("kind")
+            if kind == "ask" || kind == "answer", !event.questionID.isEmpty {
+                return questions.insert(event.questionID).inserted
+            }
+            return kind != "activity" || event.object("data").string("tool") != "agent"
         }
         loaded = true
     }
@@ -211,7 +216,11 @@ private extension Dictionary where Key == String, Value == Any {
         let text = event.string("text")
         let data = event.object("data")
         let kind = event.string("kind")
-        if kind == "user" || kind == "answer" {
+        if kind == "ask" || kind == "answer", let question = session.snapshot.rows("questions").first(where: {
+            $0.string("run") == item.run && $0.recordID == event.questionID
+        }), question.string("status") != "open" {
+            HelixQuestionReceipt(session: session, question: question)
+        } else if kind == "user" || kind == "answer" {
             bubble("You", text, copy: true)
         } else if kind == "assistant" || kind == "commentary" {
             HelixMarkdown(text: text, citations: data.rows("citations"),
@@ -222,7 +231,7 @@ private extension Dictionary where Key == String, Value == Any {
             Text(verbatim: text).foregroundStyle(Color.helixBad).textSelection(.enabled)
         } else if kind == "ask" {
             let question = session.snapshot.rows("questions").first {
-                $0.string("run") == item.run && $0.recordID == data.string("question")
+                $0.string("run") == item.run && $0.recordID == event.questionID
             }
             let titles = question?.rows("items").map { $0.string("title") }.joined(separator: "\n")
             bubble("Question", titles ?? text)

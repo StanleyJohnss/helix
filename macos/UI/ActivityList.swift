@@ -333,6 +333,9 @@ struct HelixActivityItem: Identifiable {
                 .accessibilityElement(children: .combine)
                 .accessibilityValue(state.label)
                 .accessibilityIdentifier("activity-summary")
+                #if HELIX_UI_TESTING
+                .background(HelixControlProbe(id: "activity-summary"))
+                #endif
                 Spacer(minLength: 0)
                 if let deadline {
                     Button("Wake") { session.wake(run) }

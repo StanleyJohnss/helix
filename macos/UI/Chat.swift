@@ -3,10 +3,11 @@ import SwiftUI
 
 struct HelixRow: Identifiable {
     enum Kind {
-        case user, said, step, asked, note, summary, answer, research, question, artifact, error, wake, halt
+        case user, said, step, note, summary, answer, research, artifact, error, wake, halt
         /// The line at the start of a turn: `tail` while it is live, `header` once
         /// it has ended. Both share one row ID, so the line stays where it is.
         case header(disclosure: Bool), tail(disclosure: Bool)
+        case question(answerEvent: Int64?)
         case agent(HelixActivityItem)
         case returned(HelixActivityItem)
         case group(HelixOperationGroup)
@@ -175,11 +176,15 @@ struct HelixRow: Identifiable {
         // still needs normal receipt matching to find its first visible row.
         var assigned = Set<String>()
         var events: [String: [HelixObject]] = [:]
+        var replyEvents: [String: Int64] = [:]
         for event in session.keptEvents + session.shownEvents {
+            if event.string("kind") == "answer" {
+                replyEvents[event.questionID] = event.number("id")
+            }
             let run = event.string("run")
             if assigned.contains(run) {
                 switch event.string("kind") {
-                case "ask", "artifact", "error": break
+                case "ask", "answer", "artifact", "error": break
                 default: continue
                 }
             } else if agents[run] != nil, event.string("kind") == "activity", event.object("data").string("tool") == "agent" {
@@ -225,7 +230,12 @@ struct HelixRow: Identifiable {
                 }
                 if placed.insert(key).inserted { rows.append(HelixRow(id: key, kind: kind, record: record, owner: id, nested: nested)) }
             }
+            // Keep the pair at the prompt, or at the answer when a page starts between them.
             let answers = questions[id] ?? []
+            func receipt(_ question: HelixObject) {
+                let key = question.recordID
+                add(.question(answerEvent: replyEvents[key]), "question-" + key, question)
+            }
             let objects = artifacts[id] ?? []
             // A compact wake control leaves the note in the transcript.
             let waitShownInStatus = HelixWait.isResting(run) ? 0 : run.number("wait_id")
@@ -267,7 +277,7 @@ struct HelixRow: Identifiable {
                         flushActions()
                         add(.returned(agent), "return-" + agentID, event, detail: true)
                     }
-                    if !["ask", "artifact", "error"].contains(kind) { continue }
+                    if !["ask", "answer", "artifact", "error"].contains(kind) { continue }
                 }
                 if kind == "summary" && (!isRoot || event.string("text").isEmpty) { continue }
                 if let operation = HelixOperation(event, runStatus: isRoot ? run.string("status") : session.run(id: runID)?.string("status") ?? "") {
@@ -282,15 +292,15 @@ struct HelixRow: Identifiable {
                 switch kind {
                 case "user" where isRoot:
                     if first?.number("id") != event.number("id") { add(visible ? .said : .user, key, event) }
-                case "answer" where isRoot: add(visible ? .said : .user, key, event)
                 case "assistant" where isRoot: add(.answer, key, event)
                 // An agent's error is news while the turn works, and a step after it.
                 case "error": add(.error, key, event, detail: !isRoot && !run.isActive)
-                case "ask":
-                    let question = data.string("question", data.string("question_id"))
-                    if let match = answers.first(where: { $0.recordID == question }) {
-                        add(visible ? .asked : .question, "question-" + question, match,
-                            detail: match.string("status") == "answered")
+                case "ask", "answer":
+                    if let match = answers.first(where: { $0.recordID == event.questionID }) {
+                        receipt(match)
+                    } else if kind == "answer", isRoot {
+                        // Retain an older, unlinked answer even without a question record.
+                        add(visible ? .said : .user, key, event)
                     }
                 case "artifact":
                     let artifact = data.string("artifact_id")
@@ -310,16 +320,14 @@ struct HelixRow: Identifiable {
                     } else if data["schedule"] != nil || event.string("text") == "This scheduled run was superseded." {
                         add(.step, key, event, detail: true)
                     }
-                case "tool", "job", "activity", "result", "assistant", "commentary", "answer":
+                case "tool", "job", "activity", "result", "assistant", "commentary":
                     add(.step, key, event, detail: true)
                 default: break
                 }
             }
             flushActions()
             if !passage && !session.hasEarlier {
-                for item in answers {
-                    add(.question, "question-" + item.recordID, item, detail: item.string("status") == "answered")
-                }
+                for item in answers { receipt(item) }
             }
             if run.string("status") == "cancelled" && disclosure && id != unfinished { add(.halt, "halt-" + id, run, detail: true) }
             for item in objects { add(.artifact, "artifact-" + item.string("artifact_id"), item) }
@@ -508,22 +516,6 @@ struct HelixRow: Identifiable {
         case .said:
             HelixUserMessage(text: item.string("text"), files: Self.sent(item),
                              places: HelixSession.places(item), at: HelixChat.sentAt(item), joined: true)
-        case .asked:
-            let answered = item.string("status") == "answered"
-            let answers = item.object("answers")
-            VStack(alignment: .leading, spacing: 6) {
-                HelixStepLine(icon: .ask, title: child ? "An agent asked you" : "Asked you",
-                              detail: answered ? "" : "no longer needed", ink: .helixConversation, at: item.number("at"))
-                ForEach(item.rows("items"), id: \.recordID) { part in
-                    Text(verbatim: part.string("title")).foregroundStyle(Color.helixOutput)
-                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-                    // The chat records its own answers as the user's step.
-                    if child, let answer = answers[part.recordID] as? String {
-                        HelixUserMessage(text: answer, files: [], places: [], at: 0, joined: true)
-                    }
-                }
-                .font(type.regular(13)).padding(.leading, 25)
-            }
         case .returned(let agent):
             HelixReturnRow(agent: agent, result: item.object("data")) {
                 draft.expanded[row.owner] = true
@@ -568,7 +560,7 @@ struct HelixRow: Identifiable {
                     .foregroundStyle(.secondary)
             }
         case .question:
-            HelixQuestion(session: session, question: item, child: child)
+            HelixQuestionReceipt(session: session, question: item, child: child)
         case .artifact:
             let follow: (String) -> Void = { [draft] text in
                 draft.text += draft.text.isEmpty ? text : "\n" + text

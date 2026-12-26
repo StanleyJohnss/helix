@@ -76,7 +76,7 @@ struct HelixDetailKeys: NSViewRepresentable {
             }
         }
 
-        private func handle(_ event: NSEvent) -> Bool {
+        func handle(_ event: NSEvent) -> Bool {
             guard let window, event.window === window, window.attachedSheet == nil,
                   (window.firstResponder as? NSTextView)?.isEditable != true,
                   !HelixBrowserBroker.shared.hasBrowserFocus(in: window) else { return false }

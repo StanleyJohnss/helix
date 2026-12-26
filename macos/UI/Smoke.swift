@@ -342,8 +342,16 @@ import WebKit
                     // A window opened behind another app never becomes key, and
                     // must still leave room for its close button.
                     guard !window.isKeyWindow, session.controlsInset == 0 else { throw Failure("The window is in front.") }
+                    // Exercise AppKit's visible title bar entirely outside the desktop.
+                    let origin = window.frame.origin
+                    let right = NSScreen.screens.map { $0.frame.maxX }.max() ?? 0
+                    window.setFrameOrigin(NSPoint(x: right + 100, y: origin.y))
+                    guard !NSScreen.screens.contains(where: { $0.frame.intersects(window.frame) }) else {
+                        throw Failure("Could not move the fixture offscreen.")
+                    }
                     window.alphaValue = 1
                     window.orderBack(nil)
+                    window.delegate?.windowDidResize?(Notification(name: NSWindow.didResizeNotification, object: window))
                     // AppKit updates windows after each event; an idle test process has none.
                     if let event = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [],
                                                       timestamp: 0, windowNumber: 0, context: nil, subtype: 0,
@@ -353,6 +361,7 @@ import WebKit
                     try await Task.sleep(for: .milliseconds(400))
                     let inset = session.controlsInset
                     window.alphaValue = 0
+                    window.setFrameOrigin(origin)
                     guard let zoom = window.standardWindowButton(.zoomButton),
                           inset >= zoom.convert(zoom.bounds, to: nil).maxX
                     else { throw Failure("The title covers the window controls.") }
@@ -362,7 +371,9 @@ import WebKit
                         timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
                         context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)
                     else { throw Failure("No Escape event.") }
-                    window.sendEvent(event)
+                    // Direct delivery to an inactive window skips AppKit's local monitors.
+                    let detail = window.contentView.flatMap { views($0).compactMap { $0 as? HelixDetailKeys.Monitor }.first }
+                    if detail?.handle(event) != true { window.sendEvent(event) }
                 case "quickOpen":
                     // Type and choose as a person would: through the field.
                     let quick = HelixQuickOpenState.shared
@@ -438,7 +449,15 @@ import WebKit
                         guard let place = transcript(window)?.point(in: step) else { throw Failure("No row to click.") }
                         point = place
                     }
-                    if let text = content.hitTest(point), text is MarkdownTextView || text is MarkdownGridPage || text is NSButton && text.isDescendant(of: transcript(window) ?? content) {
+                    let hit = content.hitTest(point)
+                    if let button = hit as? NSButton, let list = transcript(window), button.isDescendant(of: list) {
+                        // NSButton tracks the real pointer during mouseDown. Activate only the
+                        // button hit at the requested point in the offscreen transcript.
+                        button.performClick(nil)
+                        try await Task.sleep(for: .milliseconds(300))
+                        break
+                    }
+                    if let text = hit, text is MarkdownTextView || text is MarkdownGridPage {
                         // These follow the pointer until the button is up.
                         let events = [NSEvent.EventType.leftMouseDown, .leftMouseUp].compactMap {
                             NSEvent.mouseEvent(with: $0, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
@@ -456,12 +475,12 @@ import WebKit
                     var events: [(NSEvent.EventType, CGFloat)] = [(.leftMouseDown, 0)]
                     if dx != 0 { events += [(.leftMouseDragged, dx / 2), (.leftMouseDragged, dx)] }
                     events.append((.leftMouseUp, dx))
-                    for _ in 0..<max(1, step.number("times")) {
+                    for click in 1...max(1, step.number("times")) {
                         for (type, offset) in events {
                             let point = NSPoint(x: start.x + offset, y: start.y)
                             guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
                                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: target.windowNumber,
-                                context: nil, eventNumber: 1, clickCount: 1, pressure: 1) else { throw Failure("No click event.") }
+                                context: nil, eventNumber: 1, clickCount: Int(click), pressure: 1) else { throw Failure("No click event.") }
                             target.sendEvent(event)
                         }
                     }
@@ -850,7 +869,7 @@ import WebKit
         [view] + view.subviews.flatMap(views)
     }
 
-    static var questionControls: [String: [HelixProbe]] = [:]
+    static var controlProbes: [String: [HelixProbe]] = [:]
 
     // Send only to the isolated offscreen window. No global events or cursor changes.
     /// Drives the Git view of the first project's Changes panel.
@@ -888,7 +907,7 @@ import WebKit
     private static func press(_ id: String, in window: NSWindow) async throws {
         // Ask the live view. Reported geometry can arrive out of order when a
         // resize changes state during the same layout pass.
-        func find() -> NSView? { questionControls[id]?.last(where: { $0.view?.window === window })?.view }
+        func find() -> NSView? { controlProbes[id]?.last(where: { $0.view?.window === window })?.view }
         for _ in 0..<20 where find() == nil { try await Task.sleep(for: .milliseconds(100)) }
         guard let probe = find() else {
             throw Failure("Missing question button \(id).")
@@ -1045,6 +1064,9 @@ import WebKit
         report["stage"] = session.active?.string("stage") ?? ""
         report["settings"] = session.settingsOpen ? session.settings.pane.rawValue : ""
         report["activity"] = session.activityPresented
+        if let summary = controlProbes["activity-summary"]?.last(where: { $0.view?.window === window })?.view {
+            report["summary_height"] = summary.bounds.height
+        }
         report["inspector"] = session.shownPanel != nil
         report["run_status"] = rows.compactMap { row -> String? in
             switch row.kind {
@@ -1070,6 +1092,9 @@ import WebKit
         if case let .activity(item) = session.activityPanel { report["activity_id"] = item.id }
         report["browser"] = broker.isPresented
         report["browser_attached"] = broker.current?.web.window === window
+        if !broker.isPresented, let handle = views(view).compactMap({ $0 as? HelixPaneHandle.Handle }).first {
+            report["panel_width"] = handle.divider?.width
+        }
         report["browser_width"] = broker.current?.web.bounds.width
         report["tabs"] = broker.tabs.count
         if let list = transcript(window) { report["list"] = list.report }
@@ -1236,12 +1261,12 @@ struct HelixProbe {
 }
 
 /// Marks a control that the interface check may click.
-struct HelixQuestionProbe: NSViewRepresentable {
+struct HelixControlProbe: NSViewRepresentable {
     let id: String
 
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
-        HelixSmoke.questionControls[id, default: []].append(HelixProbe(view: view))
+        HelixSmoke.controlProbes[id, default: []].append(HelixProbe(view: view))
         return view
     }
 

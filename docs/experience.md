@@ -52,17 +52,17 @@ The indicator to the left of the chat title shows a strand and dots for active a
 
 ### Inspect activity
 
-Click the activity button at the top right to open **Activity**, **Changes** (in a project) and **Memory**. Hide or reorder tabs as needed. Each chat remembers its last tab. Drag the divider to set the panel width between 320 and 560 points. Double-click it to restore 376 points. The panel stays open until you close it and overlays the conversation when space is tight.
+Click the activity button at the top right to open **Activity**, **Changes** (in a project) and **Memory**. Hide or reorder tabs as needed. Each chat remembers its last tab. Drag the divider to resize the panel, even when it overlays the conversation. The minimum is 320 points. A split keeps at least 424 points for chat. In a narrow window the panel can cover all but 48 points of the available space. Helix remembers the width you chose when you widen the window again. Double-click the divider to restore 376 points.
 
-If the last run used agents or background commands, **Activity** starts with a timeline. Next come the current chat’s active tasks, including downloads, followed by up to 20 recent subagent results and 20 recent command results. Stop an agent or a managed command from its row or detail view. Other work continues. Select a subagent to read its assignment, messages, actions and reply. Click the browser button or press ⇧⌘B to open the browser on the right, with activity below it.
+When the current or latest run used agents or commands, **Activity** starts with its state, elapsed time and counts on one line. A plus sign after the command count means earlier commands may be outside the loaded history. **Wake** ends a timed wait. Next come the current chat’s active tasks, including downloads, followed by up to 20 recent subagent results and 20 recent command results. Stop an agent or a managed command from its row or detail view. Other work continues. Select a subagent to read its assignment, messages, actions and reply. Jump to the latest message from the footer. **Activity** or Esc returns to your place in the list. The header and content move together, or switch immediately with Reduce Motion. Click the browser button or press ⇧⌘B to open the browser on the right, with activity below it.
 
-In the [native SwiftUI and AppKit window](../macos/UI/README.md), progress updates line up with the final reply. Actions sit slightly to the right. Each action has an icon that pulses while it runs. Expand a group such as `Ran 5 commands` to see commands, searches and other tool calls. Click a command to see **Shell**, the original command, its output and exit status in the conversation. Large logs link to the saved source. Click an agent’s name to see its conversation and result.
+In the [native SwiftUI and AppKit window](../macos/UI/README.md), a thin accent line marks progress updates. Messages you add during the turn carry a **Joined run** timestamp. Actions sit slightly to the right. Each action has an icon that pulses while it runs. Expand a group such as `Ran 5 commands` or `4 steps` to see commands, searches, tool calls and public reasoning summaries. A failed command shows its exit code until you open it. Click a command to see **Shell**, the original command, its output and exit status in the conversation. Large logs link to the saved source. Click an agent’s name to see its conversation and result.
 
 Expand a search or its linked summary in the turn history. Searches and commands can share a group. Each query expands to show the links it returned. When you expand a search, Helix requests `/favicon.ico` from each visible site and falls back to `/favicon.png`. The site sees your IP address. Helix omits cookies, the page path and the search query. Icons stay in memory. A letter or globe appears if the icon fails to load. Citations stay beside the claims they support even when the provider omits the connection to a specific query.
 
 ### Questions, context and usage
 
-An open question appears on the shelf above the composer and replaces the text field. The stop button, context gauge and current model stay visible. Collapse the card to write a separate message. Helix keeps your message and pending answer separate. When the service is waiting only for your reply, the card is the sole waiting indicator.
+An open question shares the composer’s frame and controls. It replaces the message field unless you’re already writing or dictating. The stop button, context gauge and current model stay visible. Collapse the card to write a separate message. Helix keeps your message and pending answer separate.
 
 The **Context** gauge beside the model shows how much of the context window is in use. Click it for the last request’s input token count, cached share, **Compact context** and **Working memory**.
 
@@ -91,13 +91,13 @@ In **Settings → Appearance**, choose Instrument (the default), Gouache, Cyberp
 
 ## A single turn
 
-Approval requests, the open question and the wake control appear above the composer. **Sleeping** shows hours and minutes remaining, then minutes and seconds below one hour, then seconds alone in the final minute. When a task waits for a command or agent, the indicator shows the reason and a countdown if there is a deadline. Waiting does not open or close the turn’s steps. A note the model left about its next action is one of those steps, so it shows when they are open.
+Approval requests and the wake control appear above the composer. **Sleeping** shows hours and minutes remaining, then minutes and seconds below one hour, then seconds alone in the final minute. When a task waits for a command or agent, the indicator shows the reason and a countdown if there is a deadline. Waiting does not open or close the turn’s steps. A note the model left about its next action is one of those steps, so it shows when they are open.
 
 Click the indicator for details and **Wake**. **Wake & Send** resumes the same task with a new message. Background commands keep running. The wake reason stays in the history.
 
 A single status line at the start of the turn shows elapsed time and stays there until the turn ends. **Thinking** covers request preparation, waiting for the model and its reasoning, also while something runs in the background. **Working** covers a tool call, search, command or subagent. **Writing a reply** and **Writing an update** cover streaming text. The turn’s steps start closed under the line. Click it to open them; the line stays where you clicked it. A turn too long to load at once still shows your messages, its replies, errors and views; **Show earlier activity** loads the rest. Before there are any steps, a click shows the task status; afterwards, use the line’s shortcut menu. Reduce Motion stops the rotating strand and pulsing icons.
 
-Progress updates use a softer text color than the final reply. If the provider returns a public reasoning summary, it appears as it arrives. Click the heading to read it. Private reasoning never reaches the interface.
+Progress updates use a softer text color than the final reply. A public reasoning summary can appear inside a group of steps. Click its heading to read it. Private reasoning never reaches the interface.
 
 Body text defaults to 14-point Inter. Choose the system font in **Settings → Appearance** or **View → Chat Font**. Use ⌘+ and ⌘− to adjust the size from 13 to 22 points and ⌘0 to reset it. Labels use Inter or the system font. Tables and body text use a minimum Inter weight of 400. Commands and code use a monospaced font.
 
@@ -109,7 +109,7 @@ Show a result as soon as it is ready, even when monitoring continues. Keep pendi
 
 ## Ask
 
-Astra can ask one or more questions during a task. A question can offer alternatives, accept custom text or consist of a free-text field alone. Mark an option as recommended only when the agent explicitly identifies it. The user makes the choice. **Next** and **Back** move through a group. The down chevron collapses the card and preserves the draft. Selecting a pending question opens its card above the composer.
+Astra can ask one or more questions during a task. A question can offer alternatives, accept custom text or consist of a free-text field alone. Mark an option as recommended only when the agent explicitly identifies it. Click an option to select it or type a custom answer. When the question header has focus, 1–9 select the numbered options. **Next** and **Back** move through a group. **Send** submits your answers. Return confirms the current step. Switch requests with the arrows in the header.
 
 ```json
 {
@@ -121,8 +121,8 @@ Astra can ask one or more questions during a task. A question can offer alternat
 ```
 
 1. The runtime saves the group, the `project/thread/run/question/item` association and the decision version. The tool immediately receives `accepted` and the question ID as a receipt. If the window is closed, restore the question on reopening and notify the owner when permitted.
-2. The down chevron or Esc folds the card with its draft. **Skip** explicitly leaves an empty item unanswered. **Skip and send** on the last item submits the group with earlier replies. Skipping never grants approval. Independent checks continue. For an optional clarification, the agent may make a reversible choice and state its assumption. Elapsed time never counts as consent. When permission, a recipient or a prerequisite is missing, only the dependent action waits.
-3. Record the answer as a separate event and user message linked to the original question. Deliver it at the next safe request boundary. Wake a waiting run once. If the answer changes the goal, advance the version, cancel obsolete intents and reconsider dependent results.
+2. **Write message** or Esc folds the card with its draft. **Answer question** reopens it. **Skip** explicitly leaves an empty item unanswered. **Skip and send** on the last item submits the group with earlier replies. Skipping never grants approval. Independent checks continue. For an optional clarification, the agent may make a reversible choice and state its assumption. Elapsed time never counts as consent. When permission, a recipient or a prerequisite is missing, only the dependent action waits.
+3. Record the answer as a separate event and user message linked to the original question. In the chat, keep the prompt and reply together even with steps closed. Show **Skipped** beside each unanswered item. Deliver it at the next safe request boundary. Wake a waiting run once. If the answer changes the goal, advance the version, cancel obsolete intents and reconsider dependent results.
 4. Repeated delivery has no additional effect. After cancellation or a superseding decision, show **No longer needed**. The user can carry a late answer into a new assignment. It never repeats a completed action. A child agent’s question in the main chat identifies its owner and routes the reply back to that agent.
 
 ## Interactive visualizations

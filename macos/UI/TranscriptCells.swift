@@ -350,6 +350,11 @@ private struct TranscriptHost: NSViewRepresentable {
     private static func target(_ target: String, in rows: [HelixRow]) -> String? {
         if rows.contains(where: { $0.id == target }) { return target }
         if target.hasPrefix("message-"), let event = Int64(target.dropFirst(8)) {
+            // Search indexes the original answer event, even when the pair is anchored to its question.
+            if let pair = rows.first(where: {
+                if case .question(let reply) = $0.kind { return reply == event }
+                return false
+            }) { return pair.id }
             // The first message of a task is a row of its own kind.
             return (rows.first { $0.record.number("id") == event }
                 ?? rows.last { (1..<event).contains($0.record.number("id")) })?.id
@@ -475,11 +480,17 @@ private struct TranscriptHost: NSViewRepresentable {
             estimate = MarkdownBlock.height(row.record.string("text")) + 60
         case .said: tag += "said"; estimate = MarkdownBlock.height(row.record.string("text")) + 39
         case .step: tag += "step"
-        case .asked: tag += "asked"; estimate = 60
         case .note, .answer: tag += "answer"
         case .summary: tag += "summary"
         case .research: tag += "research"
-        case .question: tag += "question"; estimate = 120; kept = true
+        case .question:
+            tag += "question"
+            let replies = row.record.object("answers")
+            estimate = row.record.rows("items").reduce(CGFloat(8)) { total, item in
+                let reply = (replies[item.recordID] as? String).map { MarkdownBlock.height($0) + 4 } ?? 0
+                return total + MarkdownBlock.height(item.string("title")) + reply + 10
+            }
+            if row.record.string("run") != row.owner { estimate += 26 }
         case .artifact: tag += "artifact"; estimate = 320; kept = true
         case .error: tag += "error"
         case .wake: tag += "wake"
