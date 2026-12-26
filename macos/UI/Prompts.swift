@@ -27,7 +27,12 @@ struct HelixPrompt: Identifiable, Equatable {
     @Published var error: String?
     private var generation = 0
 
+    private var project: String?
+
     func load(_ transport: Transport, project: String?, all: Bool = false) async {
+        // Another project's prompts must not stand in for its own while it loads.
+        if project != self.project { (prompts, skills) = ([], []) }
+        self.project = project
         generation += 1
         let request = generation
         var args: HelixObject = [:]

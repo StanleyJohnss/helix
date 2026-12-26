@@ -13,6 +13,8 @@ struct TranscriptEntry: Equatable {
     let estimate: CGFloat
     /// An answer that has not been read into its parts yet.
     var folded = false
+    /// A button for another page. The page takes its place, so the reader never holds it.
+    var passing = false
 }
 
 /// What stays still while everything around it changes.
@@ -133,14 +135,20 @@ struct TranscriptLayout {
     /// guess that comes into view must not push away the text next to it.
     mutating func hold(at origin: CGFloat, seenAt old: CGFloat) {
         let shown = range(from: origin, to: origin + viewport).clamped(to: range(from: old, to: old + viewport))
-        guard let index = shown.first(where: { exact[$0] }) else { return hold(at: origin) }
+        guard let index = shown.first(where: { exact[$0] && !entries[$0].passing }) else { return hold(at: origin) }
         anchor = .part(entries[index].id, origin - top(index))
     }
 
     /// The part at the top of the window, or the first one below it.
     mutating func first(at origin: CGFloat) -> Int? {
         let index = range(from: origin, to: .infinity).lowerBound
-        return index < entries.count ? index : entries.indices.last
+        return entries.indices.suffix(from: min(index, entries.count)).first { !entries[$0].passing } ?? entries.lastIndex { !$0.passing }
+    }
+
+    /// Hold a place that was saved when the part had this height.
+    mutating func hold(_ id: String, offset: CGFloat, of height: CGFloat) {
+        hold(id, offset: offset)
+        if offset > 0, height > 0, places[id] != nil { rescaling = (id, offset, height) }
     }
 
     // MARK: Changes
@@ -156,7 +164,7 @@ struct TranscriptLayout {
         var fallback: [(id: String, row: String, offset: CGFloat)] = []
         if case .part(let id, let offset) = anchor, let index = places[id] {
             let origin = top(index) + offset
-            for other in Array(index..<entries.count) + (0..<index).reversed() {
+            for other in Array(index..<entries.count) + (0..<index).reversed() where !entries[other].passing {
                 fallback.append((entries[other].id, entries[other].row, origin - top(other)))
             }
         }
@@ -165,20 +173,9 @@ struct TranscriptLayout {
         heights.reserveCapacity(next.count)
         exact.reserveCapacity(next.count)
         for entry in next[same...] {
-            if let old = places[entry.id], entries[old].content == entry.content, self.exact[old] {
-                heights.append(self.heights[old])
-                exact.append(true)
-            } else if let height = entry.folded ? nil : known(entry) {
-                heights.append(height)
-                exact.append(true)
-            } else if let old = places[entry.id], !entries[old].folded, !entry.folded {
-                // A growing text is nearer to its last height than to a guess.
-                heights.append(self.heights[old])
-                exact.append(false)
-            } else {
-                heights.append(entry.estimate)
-                exact.append(false)
-            }
+            let measured = height(of: entry, was: places[entry.id], known: known)
+            heights.append(measured.height)
+            exact.append(measured.exact)
         }
         entries = next
         (self.heights, self.exact) = (heights, exact)
@@ -191,11 +188,47 @@ struct TranscriptLayout {
             anchor = .part(kept.id, kept.offset)
         } else if let row = fallback.first.flatMap({ index(ofRow: $0.row) }) {
             anchor = .part(entries[row].id, 0)
-        } else if let first = entries.first {
+        } else if let first = entries.first(where: { !$0.passing }) {
             anchor = .part(first.id, 0)
         } else {
             anchor = .end
         }
+    }
+
+    /// New contents of a few parts that stand together, such as those of the answer
+    /// that grows. What stands before them is not touched.
+    mutating func replace(_ range: Range<Int>, with next: [TranscriptEntry], known: (TranscriptEntry) -> CGFloat? = { _ in nil }) {
+        if case .part(let id, _) = anchor, let index = places[id], range.contains(index), !next.contains(where: { $0.id == id }) {
+            // The nearest part that is left has to take over.
+            var all = entries
+            all.replaceSubrange(range, with: next)
+            return replace(with: all, known: known)
+        }
+        var heights: [CGFloat] = [], exact: [Bool] = [], same = 0
+        while same < min(range.count, next.count), entries[range.lowerBound + same] == next[same] { same += 1 }
+        if same == range.count, same == next.count { return }
+        for entry in next {
+            let old = places[entry.id].flatMap { range.contains($0) ? $0 : nil }
+            let measured = height(of: entry, was: old, known: known)
+            heights.append(measured.height)
+            exact.append(measured.exact)
+        }
+        for entry in entries[range] { places[entry.id] = nil }
+        entries.replaceSubrange(range, with: next)
+        self.heights.replaceSubrange(range, with: heights)
+        self.exact.replaceSubrange(range, with: exact)
+        tops.replaceSubrange((range.lowerBound + same)..<range.upperBound, with: repeatElement(0, count: next.count - same))
+        placed = min(placed, range.lowerBound + same)
+        let end = next.count == range.count ? range.upperBound : entries.count
+        for index in range.lowerBound..<end { places[entries[index].id] = index }
+    }
+
+    private func height(of entry: TranscriptEntry, was old: Int?, known: (TranscriptEntry) -> CGFloat?) -> (height: CGFloat, exact: Bool) {
+        if let old, entries[old].content == entry.content, exact[old] { return (heights[old], true) }
+        if !entry.folded, let height = known(entry) { return (height, true) }
+        // A growing text is nearer to its last height than to a guess.
+        if let old, !entries[old].folded, !entry.folded { return (heights[old], false) }
+        return (entry.estimate, false)
     }
 
     /// The parts of an answer take the place of the whole. An anchor in it goes
@@ -246,6 +279,8 @@ struct TranscriptLayout {
         }
         placed = 0
         guard let held, held.offset > 0 else { return }
+        // Two changes of width can come before the next look at the window.
+        if let old = rescaling, anchor == .part(old.id, old.offset) { return }
         let id = entries[held.index].id
         if let offset = reflow(id, held.offset) {
             anchor = .part(id, offset)
@@ -273,11 +308,12 @@ struct TranscriptLayout {
     @discardableResult
     mutating func settle(margin: CGFloat = 0, clamp: Bool = true, known: (TranscriptEntry) -> CGFloat? = { _ in nil },
                          measure: (Int, TranscriptEntry) -> Measure) -> Range<Int> {
-        if case .part(let id, _) = anchor, let index = places[id], !exact[index] {
+        if case .part(let id, _) = anchor, let index = places[id] {
             // Its own height decides where an offset from another width goes.
-            step(index, known: known, measure: measure)
+            if !exact[index] { step(index, known: known, measure: measure) }
             if let index = places[id] { rescale(index) }
         }
+        rescaling = nil
         while true {
             let y = origin()
             let shown = range(from: y - margin, to: y + viewport + margin)

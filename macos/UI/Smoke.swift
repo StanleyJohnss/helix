@@ -433,7 +433,24 @@ import WebKit
                     // A point in the front window, measured from its top left corner.
                     let target = front(window)
                     guard let content = target.contentView else { throw Failure("Nothing to click.") }
-                    let point = NSPoint(x: Double(step.number("x")), y: content.bounds.height - Double(step.number("y")))
+                    var point = NSPoint(x: Double(step.number("x")), y: content.bounds.height - Double(step.number("y")))
+                    if step["row"] != nil {
+                        guard let place = transcript(window)?.point(in: step) else { throw Failure("No row to click.") }
+                        point = place
+                    }
+                    if let text = content.hitTest(point) as? MarkdownTextView {
+                        // A text follows the pointer until the button is up.
+                        let events = [NSEvent.EventType.leftMouseDown, .leftMouseUp].compactMap {
+                            NSEvent.mouseEvent(with: $0, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                               windowNumber: target.windowNumber, context: nil, eventNumber: 1,
+                                               clickCount: Int(max(1, step.number("times"))), pressure: 1)
+                        }
+                        target.makeFirstResponder(text)
+                        NSApp.postEvent(events[1], atStart: false)
+                        text.mouseDown(with: events[0])
+                        try await Task.sleep(for: .milliseconds(300))
+                        break
+                    }
                     for _ in 0..<max(1, step.number("times")) {
                         for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
                             guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
@@ -444,6 +461,30 @@ import WebKit
                     }
                     try await Task.sleep(for: .milliseconds(max(350, step.number("pause_ms"))))
                     outcome = focus(session, window)
+                case "pointAt":
+                    // The pointer over a row, and then perhaps another chat. The real pointer
+                    // is elsewhere, and the next change of the page finds that out.
+                    guard let list = transcript(window), let point = list.point(in: step),
+                          let event = NSEvent.mouseEvent(with: .mouseMoved, location: point, modifierFlags: [],
+                            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                            context: nil, eventNumber: 1, clickCount: 0, pressure: 0) else { throw Failure("No row to point at.") }
+                    list.documentView?.mouseMoved(with: event)
+                    if let other = step["thread"] as? String {
+                        session.show(.chat(other))
+                        window.contentView?.layoutSubtreeIfNeeded()
+                    }
+                    outcome = ["list": list.report]
+                case "leave":
+                    // An answer grows, and another chat opens before the new text is read.
+                    guard let last = session.events.last(where: { $0.string("kind") == "assistant" }) else { throw Failure("No answer.") }
+                    var short = last
+                    short["text"] = String(last.string("text").prefix(40))
+                    session.replace(short)
+                    try await Task.sleep(for: .milliseconds(500))
+                    session.replace(last)
+                    session.show(.chat(step.string("thread")))
+                    window.contentView?.layoutSubtreeIfNeeded()
+                    try await Task.sleep(for: .milliseconds(500))
                 case "pasteImage":
                     guard let id = session.threadID, let view = window.contentView,
                           let editor = views(view).compactMap({ $0 as? NSTextView }).first(where: { $0.editsHelixDraft(session.draft(id)) }),
@@ -825,6 +866,10 @@ import WebKit
     }
 
     /// The window a key would reach: a sheet or a popover over the main one.
+    private static func transcript(_ window: NSWindow) -> TranscriptView? {
+        window.contentView.flatMap { views($0).lazy.compactMap { $0 as? TranscriptView }.first }
+    }
+
     private static func front(_ window: NSWindow) -> NSWindow {
         if let sheet = window.attachedSheet { return front(sheet) }
         return window.childWindows?.last { $0.isVisible && $0.canBecomeKey }.map(front) ?? window
@@ -834,7 +879,8 @@ import WebKit
     private static func send(_ name: String, to window: NSWindow) throws {
         let special: [String: (String, UInt16)] = [
             "tab": ("\t", 48), "return": ("\r", 36), "escape": ("\u{1b}", 53), "space": (" ", 49),
-            "down": ("\u{F701}", 125), "up": ("\u{F700}", 126), "delete": ("\u{7f}", 51)
+            "down": ("\u{F701}", 125), "up": ("\u{F700}", 126), "home": ("\u{F729}", 115), "end": ("\u{F72B}", 119),
+            "pageup": ("\u{F72C}", 116), "pagedown": ("\u{F72D}", 121), "delete": ("\u{7f}", 51)
         ]
         let parts = name.split(separator: "+").map(String.init)
         var flags: NSEvent.ModifierFlags = []
@@ -844,7 +890,7 @@ import WebKit
         guard let last = parts.last else { throw Failure("No key.") }
         var (text, code) = special[last] ?? (last, 0)
         if last == "tab", flags.contains(.shift) { text = "\u{19}" }
-        if ["up", "down"].contains(last) { flags.formUnion([.numericPad, .function]) }
+        if ["up", "down", "home", "end", "pageup", "pagedown"].contains(last) { flags.formUnion([.numericPad, .function]) }
         code = code == 0 ? ["n": 45, "k": 40, "s": 1, "1": 18, "2": 19][last] ?? 0 : code
         let target = front(window)
         guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
@@ -861,7 +907,7 @@ import WebKit
     /// Where the keyboard is, and what it has changed.
     private static func focus(_ session: HelixSession, _ window: NSWindow) -> HelixObject {
         let target = front(window), draft = session.threadID.map(session.draft)
-        return ["window": target === window ? "main" : target === window.attachedSheet ? "sheet" : "popover",
+        return ["popovers": window.childWindows?.filter(\.isVisible).count ?? 0, "window": target === window ? "main" : target === window.attachedSheet ? "sheet" : "popover",
                 "responder": target.firstResponder.map { String(describing: type(of: $0)) } ?? "",
                 "text": (target.firstResponder as? NSTextView)?.string ?? "",
                 "page": String(describing: session.page), "sidebar": session.sidebar, "failure": session.failure ?? "",
@@ -980,7 +1026,7 @@ import WebKit
         report["browser"] = broker.isPresented
         report["browser_attached"] = broker.current?.web.window === window
         report["tabs"] = broker.tabs.count
-        if let list = views(view).lazy.compactMap({ $0 as? TranscriptView }).first { report["list"] = list.report }
+        if let list = transcript(window) { report["list"] = list.report }
         report["scrolls"] = views(view).compactMap { $0 as? NSScrollView }
             .filter { $0.frame.height > 80 }.map { [$0.frame.width, $0.frame.height, $0.documentVisibleRect.origin.y] }
         if let label = editor?.accessibilityLabel() { report["editor_label"] = label }

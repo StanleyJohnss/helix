@@ -8,7 +8,7 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import keyboard
-from keyboard import WIDE, call, chat, keys, launch, wait_for
+from keyboard import LOOK, WIDE, call, chat, keys, launch, wait_for
 import smoothness
 
 VIEW = {"cmd": "inspect"}
@@ -34,6 +34,22 @@ def show(thread):
     return {"cmd": "show", "thread": thread}
 
 
+def press(row, **where):
+    """A click in the last row on screen of this kind."""
+    return dict(cmd="click", row=row, **where)
+
+
+def noted(home, title):
+    """A turn with more notes than one page holds."""
+    thread = keyboard.chat(home, title)
+    notes = {"type": "message", "role": "assistant", "phase": "commentary", "repeat": 400,
+             "content": [{"type": "output_text", "text": "Sample.", "annotations": []}]}
+    command = smoothness.tool("workspace", op="bash", command="true")
+    call(home, "send", thread=thread, text=smoothness.scripted([notes, command], [notes, command], [smoothness.reply(3)]))
+    wait_for(lambda: call(home, "snapshot", thread=thread)["runs"][-1]["status"] == "completed", "No reply", 90)
+    return thread
+
+
 def away(distance):
     return {"cmd": "scrollTranscript", "distance": distance}
 
@@ -57,6 +73,20 @@ def returning(home):
     assert abs(end["gap"]) < 1, end
 
 
+def top(home):
+    """The button for earlier activity adds a page above the reader. A chat left at its top opens there again."""
+    thread, other = noted(home, "Top"), smoothness.chat(home, "Other", 2)
+    before, there, back, more = interface(home, show(thread), WIDE, {"cmd": "clickTurn"}, away(10 ** 6), VIEW, show(other), VIEW,
+                                          show(thread), {"cmd": "probe", "seconds": 1}, VIEW, press("earlier"), VIEW)
+    assert before["rows"][0] == "earlier" and before["shown"][0][1] >= 0, before["shown"]
+    still(before, back)
+    assert len(back["rows"]) == len(before["rows"]), "Opening the chat loaded more of it"
+    assert len(more["rows"]) > len(back["rows"]) + 50, len(more["rows"])
+    # The button itself goes up with the page.
+    more["shown"] = [part for part in more["shown"] if part[0] != "earlier"]
+    still(back, more)
+
+
 def growing(home):
     """A reply that grows below the reader moves nothing. At the end the chat follows it."""
     thread = smoothness.chat(home, "Growing", 4)
@@ -71,12 +101,42 @@ def growing(home):
 
 def resizing(home):
     """The line at the top of the window stays there at another width, and the end stays the end."""
-    thread = smoothness.chat(home, "Resizing", 6)
+    thread = keyboard.chat(home, "Resizing")
+    smoothness.send(home, thread, smoothness.scripted(["\n\n".join(f"Paragraph {n}. " + "Some words that wrap. " * 60 for n in range(12))]))
+    smoothness.settled(home, thread)
     narrow = dict(WIDE, width=700, sidebar=False)
     end, small, before, thin, back = interface(home, show(thread), WIDE, VIEW, narrow, VIEW, WIDE, away(1500), VIEW, narrow, VIEW, WIDE, VIEW)
     assert end["following"] and small["following"] and abs(small["gap"]) < 1, small
     assert before["place"][0] == thin["place"][0] == back["place"][0], (before["place"], thin["place"], back["place"])
     assert not thin["following"] and not back["following"]
+    # Inside a part the place keeps its share of the height, there and back again.
+    def share(view):
+        part, offset = view["place"]
+        return offset / next(height for name, _, height in view["shown"] if name == part)
+
+    assert before["place"][1] > 20 and before["shown"][0][2] != thin["shown"][0][2], (before["place"], before["shown"][0], thin["shown"][0])
+    assert abs(share(before) - share(thin)) < 0.01, (share(before), share(thin))
+    assert abs(before["place"][1] - back["place"][1]) < 1, (before["place"], back["place"])
+    # The same for a chat that is left at one width and opened at another.
+    other = smoothness.chat(home, "Other", 1)
+    before, thin = interface(home, show(thread), WIDE, away(1500), VIEW, show(other), narrow, show(thread), VIEW)
+    assert before["place"][0] == thin["place"][0] and abs(share(before) - share(thin)) < 0.01, (before["place"], thin["place"])
+
+
+def sources(home):
+    """An answer whose sources are open has room for them at every width."""
+    thread = keyboard.chat(home, "Sources")
+    links = [{"type": "url_citation", "url": f"https://example.org/{n}", "title": f"Source {n}", "start_index": n, "end_index": n + 1}
+             for n in range(6)]
+    answer = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": smoothness.reply(2), "annotations": links}]}
+    call(home, "send", thread=thread, text=smoothness.scripted([answer]))
+    wait_for(lambda: call(home, "snapshot", thread=thread)["runs"][-1]["status"] == "completed", "No reply", 60)
+    narrow = dict(WIDE, width=700, sidebar=False)
+    closed, opened, thin, back = interface(home, show(thread), WIDE, VIEW, press("event-", x=20, y=12), VIEW, narrow, VIEW, WIDE, VIEW)
+    assert closed["parts"] == opened["parts"] and opened["shown"][-1][2] > closed["shown"][-1][2] + 80, (closed["shown"][-1], opened["shown"][-1])
+    for view in (opened, thin, back):
+        assert not view["wrong"], view["wrong"]
+    assert back["shown"][-1][2] == opened["shown"][-1][2]
 
 
 def steps(home):
@@ -97,6 +157,88 @@ def steps(home):
                                     {"cmd": "turnStatus", "label": "Working"}, {"cmd": "wait", "status": "running"}, click, away(0), VIEW,
                                     click, VIEW, {"cmd": "wait", "status": "completed", "timeout": 60}, VIEW)
     assert held["following"] and closed["following"] and ended["following"] and abs(ended["gap"]) < 1, ended["gap"]
+
+
+def disclosures(home):
+    """The turn's line and a step still open and close after a visit to another page."""
+    thread = keyboard.chat(home, "Lines")
+    command = smoothness.tool("workspace", op="bash", command="seq 1 5")
+    call(home, "send", thread=thread, text=smoothness.scripted([command], ["Done."]))
+    wait_for(lambda: call(home, "snapshot", thread=thread)["runs"][-1]["status"] == "completed", "No reply", 60)
+    line = press("run-", x=60)
+    closed, opened, back, shut, again = interface(
+        home, show(thread), WIDE, VIEW, line, VIEW, {"cmd": "show", "page": "scheduled"}, WIDE, show(thread), WIDE, VIEW, line, VIEW, line, VIEW)
+    assert len(opened["rows"]) > len(closed["rows"]), "The line did not open"
+    assert back["rows"] == opened["rows"] == again["rows"] and shut["rows"] == closed["rows"], (len(back["rows"]), len(shut["rows"]))
+
+
+def leaving(home):
+    """Text that arrives as the reader leaves is there when the reader comes back."""
+    thread, other = smoothness.chat(home, "Leaving", 1), smoothness.chat(home, "Other", 1)
+    whole, back = interface(home, show(thread), WIDE, VIEW, {"cmd": "leave", "thread": other}, show(thread), VIEW)
+    assert "The end." in whole["text"] and back["text"] == whole["text"], back["text"]
+
+
+def sending(home):
+    """A message sent from further up brings the chat to its end, though the editor shrinks first."""
+    thread = smoothness.chat(home, "Sending", 5)
+    before, after = interface(home, show(thread), WIDE, away(1500),
+                              {"cmd": "editor", "text": "One\ntwo\nthree\nfour\nfive", "keepCaret": True, "focus": True}, VIEW,
+                              {"cmd": "editor", "submit": True}, {"cmd": "probe", "seconds": 1}, VIEW)
+    assert not before["following"] and after["following"] and abs(after["gap"]) < 1, (before["gap"], after["gap"])
+
+
+def scrollkeys(home):
+    """Space, the arrows, Page Up, Page Down, Home and End move the chat once it has the keyboard."""
+    thread = smoothness.chat(home, "Keys", 6)
+
+    def key(name):
+        return [{"cmd": "keys", "keys": [name], "pause_ms": 500}, VIEW]
+
+    names = ["pageup", "pagedown", "home", "space", "down", "up", "shift+space", "end"]
+    start, *seen = interface(home, show(thread), WIDE, press("event-", x=60, prose=True), VIEW, *sum(map(key, names), []))
+    at = dict(zip(names, (view["gap"] for view in seen)))
+    page = 400
+    assert abs(start["gap"]) < 1 and at["pageup"] > page and at["pagedown"] < 1, at
+    assert at["home"] > page * 3 and at["home"] - at["space"] > page, at
+    assert 0 < at["space"] - at["down"] < 100 and abs(at["up"] - at["space"]) < 1 and at["shift+space"] == at["home"], at
+    assert at["end"] < 1 and seen[-1]["following"] and not seen[2]["following"], at
+
+
+def pinned(home):
+    """Selected text keeps its view and selection however far the reader scrolls. An untouched part gives its view back."""
+    thread = smoothness.chat(home, "Pinned", 8)
+    chosen, far, back = interface(home, show(thread), WIDE, press("event-", x=60, prose=True, times=2), VIEW, away(10 ** 6), VIEW, away(0), VIEW)
+    assert chosen["selected"] and chosen["selected"] == far["selected"] == back["selected"], (chosen["selected"], far["selected"])
+    assert far["mounted"] < far["parts"]
+
+
+def hover(home):
+    """The actions of the row under the pointer go when another chat opens."""
+    thread, other = smoothness.chat(home, "Pointer", 2), smoothness.chat(home, "Other", 1)
+    on, off = interface(home, show(thread), WIDE, dict(cmd="pointAt", row="event-"), dict(cmd="pointAt", row="event-", thread=other))
+    assert on["hovering"] and not off["hovering"], (on["hovering"], off["hovering"])
+
+
+def slash(home):
+    """The list of commands of one chat does not act on another."""
+    first, other = keyboard.chat(home, "First"), keyboard.chat(home, "Second")
+
+    def editor(**more):
+        return dict(cmd="editor", keepCaret=True, focus=True, **more)
+
+    *_, state = keyboard.interface(home, show(other), WIDE, editor(text="Hello there"), show(first), WIDE, editor(text="/mo"),
+                                   show(other), WIDE, editor(expect="Hello there"), keys("return"), WIDE, LOOK)
+    text = [event["text"] for event in call(home, "snapshot", thread=other)["events"] if event["kind"] == "user"]
+    assert text == ["Hello there"] and state["popovers"] == 0, (text, state)
+
+
+def popovers(home):
+    """A popover belongs to its chat. It closes with the chat and does not open by itself on the way back."""
+    first, other = keyboard.chat(home, "First"), keyboard.chat(home, "Second")
+    opened, there, back = [state["popovers"] for state in keyboard.interface(
+        home, show(first), WIDE, {"cmd": "click", "x": 980, "y": 785}, show(other), WIDE, LOOK, show(first), WIDE, LOOK) if "popovers" in state]
+    assert (opened, there, back) == (1, 0, 0), (opened, there, back)
 
 
 def views(home):
@@ -139,12 +281,7 @@ def views(home):
 
 def paging(home):
     """An earlier page comes in above the reader and moves nothing."""
-    thread = keyboard.chat(home, "Paging")
-    notes = {"type": "message", "role": "assistant", "phase": "commentary", "repeat": 400,
-             "content": [{"type": "output_text", "text": "Sample.", "annotations": []}]}
-    command = smoothness.tool("workspace", op="bash", command="true")
-    call(home, "send", thread=thread, text=smoothness.scripted([notes, command], [notes, command], [smoothness.reply(3)]))
-    wait_for(lambda: call(home, "snapshot", thread=thread)["runs"][-1]["status"] == "completed", "No reply", 90)
+    thread = noted(home, "Paging")
     before, after = interface(home, show(thread), WIDE, {"cmd": "clickTurn"}, away(3000), VIEW, {"cmd": "earlier"}, VIEW)
     assert len(after["rows"]) > len(before["rows"]) + 100, (len(before["rows"]), len(after["rows"]))
     still(before, after)
@@ -189,7 +326,9 @@ def run(home, *commands):
     return report
 
 
-CHECKS = {item.__name__: item for item in (returning, growing, resizing, steps, views, paging, voiceover, composer)}
+CHECKS = {item.__name__: item for item in (
+    returning, top, growing, resizing, sources, steps, disclosures, leaving, sending, scrollkeys, pinned, hover, slash, popovers,
+    views, paging, voiceover, composer)}
 
 if __name__ == "__main__":
     failed = []

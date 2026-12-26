@@ -5,6 +5,8 @@ import SwiftUI
 /// Where the reader was: a part of a row, and how far below its top.
 struct TranscriptPlace {
     let row: String, part: String, offset: CGFloat
+    /// What the offset was measured in.
+    var height: CGFloat = 0, width: CGFloat = 0, look = 0
 }
 
 /// What the views around the list have to know about it.
@@ -90,6 +92,8 @@ private struct TranscriptHost: NSViewRepresentable {
     @MainActor private final class Memory {
         let look: Int
         var rows: [String: Made] = [:]
+        /// Who shows the chat now. A row outlives the page it was made for.
+        weak var owner: HelixTranscript?
         init(look: Int) { self.look = look }
     }
 
@@ -99,7 +103,8 @@ private struct TranscriptHost: NSViewRepresentable {
 
     /// Everything the rows are made from.
     private struct Source: Equatable {
-        let version: UInt64, connected: Bool, expanded: [String: Bool]
+        var version: UInt64
+        let connected: Bool, expanded: [String: Bool]
         let earlier: Bool, passage: Bool, loadingEarlier: Bool, loadingLater: Bool
     }
 
@@ -129,8 +134,13 @@ private struct TranscriptHost: NSViewRepresentable {
     init() {
         view.placed = { [weak self] in self?.placed() }
         view.hovered = { [weak self] row, inside in self?.memory?.rows[row]?.pieces?.hover.inside = inside }
-        stream = HelixStream.shared.changed.sink { [weak self] in self?.refresh() }
+        stream = HelixStream.shared.changed.sink { [weak self] records in
+            if let self, !self.stream(records) { self.refresh() }
+        }
         #if HELIX_UI_TESTING
+        view.hovers = {
+            Self.memories.flatMap { $0.memory.rows.filter { $0.value.pieces?.hover.inside == true }.map(\.key) }
+        }
         // A click on a turn's line, for checks that cannot use the mouse.
         click = NotificationCenter.default.addObserver(forName: .helixClickTurn, object: nil, queue: nil) { [weak self] note in
             MainActor.assumeIsolated {
@@ -171,6 +181,8 @@ private struct TranscriptHost: NSViewRepresentable {
             self.draft = nil
             view.clear()
             (self.thread, self.draft, self.look) = (thread, draft, look)
+            view.look = look
+            pinned = draft.pinned
             source = nil
             memory = nil
             rows = []
@@ -198,6 +210,9 @@ private struct TranscriptHost: NSViewRepresentable {
 
     /// The open chat has not been shown yet.
     private var pending = true
+    /// What `draft.pinned` was when this list last read or wrote it. Another value is
+    /// a request, such as a message sent from further up, and waits for `refresh`.
+    private var pinned = true
 
     /// Take up what was made of this chat before.
     private func remember() {
@@ -207,6 +222,7 @@ private struct TranscriptHost: NSViewRepresentable {
         }
         let memory = memory ?? Memory(look: look)
         self.memory = memory
+        memory.owner = self
         Self.memories.append((thread, memory))
         if Self.memories.count > 8 { Self.memories.removeFirst() }
     }
@@ -228,7 +244,8 @@ private struct TranscriptHost: NSViewRepresentable {
         }
         view.isHidden = rows.isEmpty
         if let place { return locate(place) }
-        if draft.pinned != view.following, !next.passage { view.setFollowing(draft.pinned) }
+        pinned = draft.pinned
+        if pinned != view.following, !next.passage { view.setFollowing(pinned) }
         if changed || dirty {
             let next = HelixPerf.time("parts") { parts() }
             HelixPerf.time("list") { view.show(next, holding: held) }
@@ -236,9 +253,45 @@ private struct TranscriptHost: NSViewRepresentable {
         dirty = false
     }
 
+    /// A reply that only grew. Its row takes the new record, and its text reaches the
+    /// list once it is read. False if anything else may have changed.
+    private func stream(_ records: [HelixObject]?) -> Bool {
+        guard let session, let draft, let memory, let source, !dirty, session.current, session.threadID == thread, session.reading == nil,
+              draft.pinned == pinned, let records, !records.isEmpty else { return false }
+        var next = source
+        next.version = session.snapshotVersion
+        guard source.version &+ 1 == next.version, source.expanded == draft.expanded, source.connected == session.connected,
+              source.earlier == session.showsEarlier, source.loadingEarlier == session.loadingEarlier else { return false }
+        var changed: [Int] = []
+        for record in records {
+            let id = record.number("id")
+            guard let index = rows.lastIndex(where: { $0.record.number("id") == id && $0.id.hasPrefix("event-") }) else { return false }
+            let old = rows[index].record
+            switch rows[index].kind {
+            case .note, .answer: break
+            default: return false
+            }
+            guard old.string("kind") == record.string("kind"), old.string("run") == record.string("run"), !record.string("text").isEmpty,
+                  !record.object("data").flag("public_research"), memory.rows[rows[index].id]?.pieces != nil else { return false }
+            rows[index] = HelixRow(id: rows[index].id, kind: rows[index].kind, record: record, owner: rows[index].owner, nested: rows[index].nested)
+            changed.append(index)
+        }
+        self.source = next
+        for row in changed.map({ rows[$0] }) {
+            let old = memory.rows[row.id], made = make(row, old)
+            memory.rows[row.id] = made
+            // Without a reader on the side the parts are new at once.
+            if let old, made !== old, made.parts.map(\.entry) != old.parts.map(\.entry) { redraw(made, row.id) }
+        }
+        return true
+    }
+
     private func placed() {
         guard let draft, session?.threadID == thread, memory != nil else { return }
-        draft.pinned = view.following && session?.reading == nil
+        if draft.pinned == pinned {
+            pinned = view.following && session?.reading == nil
+            draft.pinned = pinned
+        }
         if !view.following, let place = view.place {
             draft.visibleRow = place.row
             draft.place = place
@@ -271,7 +324,7 @@ private struct TranscriptHost: NSViewRepresentable {
     private func locate(_ row: String) {
         guard let session, let draft else { return }
         let saved = draft.visibleRow == row && draft.place?.row == row ? draft.place : nil
-        draft.pinned = false
+        (draft.pinned, pinned) = (false, false)
         if let target = Self.target(row, in: rows) {
             seeking?.cancel()
             seeking = nil
@@ -307,10 +360,20 @@ private struct TranscriptHost: NSViewRepresentable {
         }
     }
 
+    /// An earlier page comes in above what was loaded. That can be below the message
+    /// and the line of a turn whose first steps are missing.
+    private func holdForPage() {
+        // A page shorter than the window has never been scrolled.
+        view.setFollowing(false)
+        guard let first = session?.shownEvents.first?.number("id") else { return }
+        if let row = rows.first(where: { $0.record.number("id") >= first }) { view.hold(row: row.id) }
+    }
+
     func jump() {
         seeking?.cancel()
         seeking = nil
         draft?.pinned = true
+        pinned = true
         session?.leavePassage()
         view.canFollow = true
         view.follow()
@@ -334,8 +397,7 @@ private struct TranscriptHost: NSViewRepresentable {
         parts.reserveCapacity(rows.count + 8)
         if session.showsEarlier {
             parts.append(button("earlier", "chevron.up", loading: session.loadingEarlier) { [weak self] in
-                // A page shorter than the window has never been scrolled.
-                self?.view.setFollowing(false)
+                self?.holdForPage()
                 await self?.session?.prependActivity()
             })
         }
@@ -419,9 +481,11 @@ private struct TranscriptHost: NSViewRepresentable {
             if let old, old.read == nil, source != nil {
                 // It is on screen and goes on. Its new text is read aside.
                 made.parts = old.parts
-                pieces.read(text, citations: citations, streaming: streaming) { [weak self, weak made] blocks in
-                    guard let self, let made, self.memory?.rows[row.id] === made else { return }
-                    self.show(cut(blocks), for: made)
+                pieces.read(text, citations: citations, streaming: streaming) { [weak memory, weak made] blocks in
+                    guard let memory, let made, memory.rows[row.id] === made else { return }
+                    let parts = cut(blocks)
+                    // Another chat may be open by now. This one still has to be complete.
+                    if let owner = memory.owner, owner.memory === memory { owner.show(parts, for: made, row: row.id) } else { made.parts = parts }
                 }
             } else if streaming || old != nil && old?.read == nil {
                 made.parts = cut(nil)
@@ -441,33 +505,35 @@ private struct TranscriptHost: NSViewRepresentable {
         default: break
         }
         let entry = TranscriptEntry(id: row.id, row: row.id, gap: 13, content: Self.next(), estimate: estimate)
-        made.parts = [TranscriptPart(entry: entry, inset: row.inset, kept: kept, at: at, content: .hosted { [weak self, weak session, weak draft] in
+        made.parts = [TranscriptPart(entry: entry, inset: row.inset, kept: kept, at: at, content: .hosted { [weak memory, weak session, weak draft] in
             guard let session, let draft else { return AnyView(EmptyView()) }
-            return AnyView(HelixRowView(session: session, draft: draft, row: row, open: open) { self?.toggle(row) })
+            return AnyView(HelixRowView(session: session, draft: draft, row: row, open: open) { memory?.owner?.toggle(row) })
         })]
         return made
     }
 
-    /// The next text of an answer. A block that needs a SwiftUI tree comes in the
-    /// next turn of the run loop, so that neither takes long.
-    private func show(_ next: [TranscriptPart], for made: Made) {
+    /// The next text of an answer. A block that needs a SwiftUI tree comes with the
+    /// next frame, so that neither takes long.
+    private func show(_ next: [TranscriptPart], for made: Made, row: String) {
         let old = Dictionary(made.parts.map { ($0.entry.id, $0) }) { first, _ in first }
         func fresh(_ part: TranscriptPart) -> Bool { old[part.entry.id]?.entry.content != part.entry.content }
         func hosted(_ part: TranscriptPart) -> Bool { if case .hosted = part.content { true } else { false } }
         guard let first = next.firstIndex(where: { fresh($0) && hosted($0) }), first > 0, next[..<first].contains(where: fresh) else {
             made.parts = next
-            return redraw()
+            return redraw(made, row)
         }
         made.parts = Array(next[..<first]) + (old[next[first].entry.id].map { [$0] } ?? [])
-        redraw()
-        DispatchQueue.main.async { [weak self, weak made] in
-            guard let self, let made else { return }
+        redraw(made, row)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.008) { [weak self, weak made, weak memory] in
+            guard let made, let memory, memory.rows[row] === made else { return }
             made.parts = next
-            self.redraw()
+            if let self, self.memory === memory { self.redraw(made, row) }
         }
     }
 
-    private func redraw() {
+    /// The parts of one row changed, and nothing around them.
+    private func redraw(_ made: Made, _ row: String) {
+        if !dirty, memory?.rows[row] === made, HelixPerf.time("list", { view.show(made.parts, for: row) }) { return }
         dirty = true
         refresh()
     }
@@ -475,7 +541,7 @@ private struct TranscriptHost: NSViewRepresentable {
     private func button(_ side: String, _ symbol: String, loading: Bool, load: @escaping () async -> Void) -> TranscriptPart {
         let connected = session?.connected == true
         let entry = TranscriptEntry(id: side, row: side, gap: 13,
-                                    content: "\(side) \(loading) \(connected)".hashValue, estimate: 28)
+                                    content: "\(side) \(loading) \(connected)".hashValue, estimate: 28, passing: true)
         return TranscriptPart(entry: entry, content: .hosted {
             AnyView(HelixPageButton(side: side, symbol: symbol, loading: loading, load: load).disabled(loading || !connected))
         })

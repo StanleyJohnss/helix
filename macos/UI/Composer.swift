@@ -172,7 +172,7 @@ struct HelixComposer: View {
 
     var body: some View {
         let question = session.selectedQuestion
-        let _ = (slash.source = { slashEntries }, slash.choose = { run($0, $1) },
+        let _ = (slash.draft = draft, slash.source = { slashEntries }, slash.choose = { run($0, $1) },
                  slash.blocked = { [weak draft] in draft?.step != nil })
         let answering = question.map { !collapsed($0.recordID).wrappedValue } ?? false
         let tight = availableHeight < 460
@@ -198,7 +198,7 @@ struct HelixComposer: View {
                     HelixPromptStepView(slash: slash, draft: draft, step: step, transport: session.transport,
                                         project: session.project,
                                         ready: canAccept, send: { submit() })
-                        .id(step.id)
+                        .id(threadID + step.id)
                 } else if focused {
                     HelixSlashPanel(slash: slash, maxHeight: max(96, min(320, availableHeight * 0.42)))
                 }
@@ -229,6 +229,7 @@ struct HelixComposer: View {
                 use(prompt, at: nil)
             }
         }
+        .onChange(of: threadID) { (modelIn, writingIn, settledIn) = (nil, nil, nil) }
         .onDisappear {
             // Both closures hold this view, which holds the controller.
             slash.source = { [] }
@@ -736,7 +737,7 @@ struct HelixMessageEditor: NSViewRepresentable {
         text.string = draft.text
         text.setAccessibilityLabel("Message Helix")
         text.delegate = context.coordinator
-        slash.editor = text
+        slash.edit(text, of: draft)
         return scroll
     }
 

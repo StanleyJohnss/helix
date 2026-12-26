@@ -27,6 +27,8 @@ struct TranscriptPart {
     var content: Int { get }
     /// The reader has used it. A new view would forget what was opened in it.
     var touched: Bool { get set }
+    /// It took another height by itself, so its content does not tell its height.
+    var changed: Bool { get }
     func height(width: CGFloat) -> CGFloat
     /// Its height at a new width can be known without asking the view.
     func fit(width: CGFloat)
@@ -37,6 +39,7 @@ struct TranscriptPart {
     let text = MarkdownTextView.make()
     private(set) var content = 0
     var touched = false
+    var changed: Bool { false }
     private var gap: CGFloat = 0
     private var quotes = 0
 
@@ -115,6 +118,7 @@ struct TranscriptPart {
     private let host: NSHostingController<Root>
     private(set) var content: Int
     var touched = false
+    private(set) var changed = false
     let sight = TranscriptSight()
     private var shown: AnyView
     private let environment: TranscriptEnvironment
@@ -139,12 +143,14 @@ struct TranscriptPart {
         known = nil
         host.rootView = Root(content: shown, width: width, environment: environment, sight: sight) { [weak self] height in
             guard let self, height != self.known else { return }
+            if self.known != nil { self.changed = true }
             self.known = height
             self.resized?(height)
         }
     }
 
     func show(_ shown: AnyView, content: Int) {
+        changed = false
         (self.shown, self.content) = (shown, content)
         HelixPerf.label(host.view)
         update()
@@ -233,6 +239,10 @@ struct TranscriptPart {
     /// The pointer came to a row, or left it.
     var hovered: ((_ row: String, _ inside: Bool) -> Void)?
     private var hovering: String?
+    #if HELIX_UI_TESTING
+    /// The rows that show themselves under the pointer.
+    var hovers: (() -> [String])?
+    #endif
     /// After every change of place or size.
     var placed: (() -> Void)?
 
@@ -243,6 +253,7 @@ struct TranscriptPart {
         drawsBackground = false
         borderType = .noBorder
         hasVerticalScroller = true
+        autohidesScrollers = true
         hasHorizontalScroller = false
         horizontalScrollElasticity = .none
         automaticallyAdjustsContentInsets = false
@@ -287,7 +298,9 @@ struct TranscriptPart {
         precondition(!working, "The transcript changed during a change")
         working = true
         defer { working = false }
-        var next = layout
+        // Moved and not copied, or every change would copy the whole chat.
+        var next = TranscriptLayout()
+        swap(&next, &layout)
         next.viewport = clipSize.height
         next.resize(to: columnWidth, known: height(known:))
         body(&next)
@@ -315,7 +328,7 @@ struct TranscriptPart {
         let part = parts[index]
         let cell = near ? mount(part) : cells[part.entry.id] ?? make(part)
         let height = HelixPerf.time("measure") { cell.height(width: columnWidth - part.inset) }
-        if !cell.touched { remember(part.entry, height) }
+        if !cell.touched, !cell.changed { remember(part.entry, height) }
         if !near, let text = cell as? TranscriptTextCell, cells[part.entry.id] !== text { spare.append(text) }
         return .height(height)
     }
@@ -350,7 +363,9 @@ struct TranscriptPart {
     private static var heights: [Known: CGFloat] = [:]
 
     private func height(known entry: TranscriptEntry) -> CGFloat? {
-        Self.heights[Known(content: entry.content, width: columnWidth)]
+        // What was opened in a view, or has arrived in it, is not in a height from before.
+        if let cell = cells[entry.id], cell.content == entry.content, cell.touched || cell.changed { return nil }
+        return Self.heights[Known(content: entry.content, width: columnWidth)]
     }
 
     private func remember(_ entry: TranscriptEntry, _ height: CGFloat) {
@@ -431,9 +446,11 @@ struct TranscriptPart {
     }
 
     private func keeps(_ part: TranscriptPart, _ cell: TranscriptCell) -> Bool {
-        if part.kept || cell is TranscriptHostCell && cell.touched { return true }
-        guard let focus = window?.firstResponder as? NSView else { return false }
-        return focus.isDescendant(of: cell.view)
+        part.kept || cell is TranscriptHostCell && cell.touched || hasFocus(cell)
+    }
+
+    private func hasFocus(_ cell: TranscriptCell) -> Bool {
+        (window?.firstResponder as? NSView)?.isDescendant(of: cell.view) == true
     }
 
     private func touch(_ view: NSView) {
@@ -442,13 +459,16 @@ struct TranscriptPart {
 
     /// Something in a part was opened, or its content arrived later.
     private func resized(_ id: String, _ cell: TranscriptCell, _ height: CGFloat) {
-        guard cells[id] === cell, let index = layout.index(of: id) else { return }
+        guard cells[id] === cell else { return }
+        // The keyboard opens things too.
+        if hasFocus(cell) { cell.touched = true }
         guard !working else {
             DispatchQueue.main.async { [weak self, weak cell] in
                 if let self, let cell { self.resized(id, cell, height) }
             }
             return
         }
+        guard let index = layout.index(of: id) else { return }
         guard abs(layout.frame(index).height - height) > 0.01 || !layout.isExact(index) else { return }
         change { $0.measured(index, height) }
     }
@@ -492,20 +512,59 @@ struct TranscriptPart {
         hover()
     }
 
+    // MARK: Keyboard
+
+    /// Keys that nothing inside the chat has used.
+    override func keyDown(with event: NSEvent) {
+        guard event.modifierFlags.isDisjoint(with: [.command, .control, .option]), scroll(with: event) else { return super.keyDown(with: event) }
+    }
+
+    func scroll(with event: NSEvent) -> Bool {
+        let page = clipSize.height - 40, y = contentView.bounds.minY, back = event.modifierFlags.contains(.shift)
+        // Shift extends a selection.
+        guard !back || event.charactersIgnoringModifiers == " " else { return false }
+        let to: CGFloat
+        switch event.specialKey {
+        case .pageUp: to = y - page
+        case .pageDown: to = y + page
+        case .upArrow: to = y - 40
+        case .downArrow: to = y + 40
+        case .home: to = 0
+        case .end: to = .infinity
+        default:
+            guard event.charactersIgnoringModifiers == " " else { return false }
+            to = back ? y - page : y + page
+        }
+        contentView.scroll(to: NSPoint(x: 0, y: min(max(0, to), max(0, document.frame.height - clipSize.height))))
+        reflectScrolledClipView(contentView)
+        return true
+    }
+
     // MARK: Contents
+
+    /// Which fonts and colors the parts are made with.
+    var look = 0
 
     /// The place to save.
     var place: TranscriptPlace? {
         var layout = layout
         let y = contentView.bounds.minY
         guard let index = layout.first(at: y) else { return nil }
-        return TranscriptPlace(row: layout.entries[index].row, part: layout.entries[index].id, offset: y - layout.top(index))
+        let frame = layout.frame(index)
+        return TranscriptPlace(row: layout.entries[index].row, part: layout.entries[index].id, offset: y - frame.top,
+                               height: frame.height, width: columnWidth, look: look)
     }
 
     /// Where a row begins in the window.
     func position(of row: String) -> CGFloat? {
         var layout = layout
         return layout.index(ofRow: row).map { layout.top($0) - contentView.bounds.minY }
+    }
+
+    /// Keep this row where it is, if it can be seen.
+    func hold(row: String) {
+        guard let place = position(of: row), place < clipSize.height, let index = layout.index(ofRow: row) else { return }
+        layout.hold(layout.entries[index].id, offset: -place)
     }
 
     /// New contents. The clicked row, if any, stays where it is in the window. The
@@ -525,12 +584,25 @@ struct TranscriptPart {
         if place != nil { followAtEnd() }
     }
 
+    /// New contents of one row. False if the list does not have that row.
+    func show(_ next: [TranscriptPart], for row: String) -> Bool {
+        guard let last = parts.lastIndex(where: { $0.entry.row == row }) else { return false }
+        var first = last
+        while first > 0, parts[first - 1].entry.row == row { first -= 1 }
+        parts.replaceSubrange(first...last, with: next)
+        change { $0.replace(first..<(last + 1), with: next.map(\.entry), known: height(known:)) }
+        return true
+    }
+
     /// New contents, with the window at a place in them.
     func show(_ next: [TranscriptPart], at place: TranscriptPlace) {
         following = false
         replace(next) { layout in
             guard let index = layout.index(of: place.part) ?? layout.index(ofRow: place.row) else { return }
-            layout.hold(layout.entries[index].id, offset: layout.entries[index].id == place.part ? place.offset : 0)
+            guard layout.entries[index].id == place.part else { return layout.hold(layout.entries[index].id, offset: 0) }
+            // Another width or font wraps the text elsewhere. Text that has only grown did not move.
+            if place.width == columnWidth, place.look == look { layout.hold(place.part, offset: place.offset) }
+            else { layout.hold(place.part, offset: place.offset, of: place.height) }
         }
         if place.offset == 0 { followAtEnd() }
     }
@@ -604,6 +676,7 @@ struct TranscriptPart {
     /// Another chat.
     func clear() {
         for (id, cell) in cells { unmount(id, cell) }
+        if let hovering { hovered?(hovering, false) }
         hovering = nil
         parts = []
         layout = TranscriptLayout()
@@ -654,14 +727,31 @@ struct TranscriptPart {
 
 #if HELIX_UI_TESTING
 extension TranscriptView {
+    /// A point in the last part on screen of this kind of row, in the window.
+    /// Without `x` or `y` it is in the middle.
+    func point(in step: HelixObject) -> NSPoint? {
+        let cells = parts.filter { part in
+            if step.flag("prose") { guard case .text = part.content else { return false } }
+            return part.entry.row.hasPrefix(step.string("row"))
+        }.compactMap { self.cell($0.entry.id)?.view }
+        guard let view = cells.last(where: { $0.frame.minY >= contentView.bounds.minY && $0.frame.maxY <= contentView.bounds.maxY }) else { return nil }
+        let x = CGFloat(step.number("x")), y = CGFloat(step.number("y"))
+        return document.convert(NSPoint(x: x > 0 ? view.frame.minX + x : view.frame.midX, y: y > 0 ? view.frame.minY + y : view.frame.midY), to: nil)
+    }
+
     /// What a check can compare before and after a change.
     var report: HelixObject {
-        var shown: [[Any]] = []
-        for id in parts.map(\.entry.id) {
+        var shown: [[Any]] = [], wrong: [[Any]] = [], text = ""
+        for part in parts {
+            if case .text(let segment) = part.content { text += (segment.text?.string ?? "") + "\n" }
+            let id = part.entry.id
             guard let cell = self.cell(id), cell.view.frame.intersects(contentView.bounds) else { continue }
+            let height = cell.height(width: cell.view.frame.width)
+            if abs(height - cell.view.frame.height) > 0.6 { wrong.append([id, cell.view.frame.height, height]) }
             shown.append([id, cell.view.frame.minY - contentView.bounds.minY, cell.view.frame.height])
         }
-        return ["place": place.map { [$0.part, $0.offset] } ?? [], "following": following, "gap": gap, "parts": parts.count,
+        let picked = (window?.firstResponder as? NSTextView).map { ($0.string as NSString).substring(with: $0.selectedRange()) } ?? ""
+        return ["wrong": wrong, "text": text, "selected": picked, "hovering": hovers?() ?? [], "place": place.map { [$0.part, $0.offset] } ?? [], "following": following, "gap": gap, "parts": parts.count,
                 "mounted": mounted, "shown": shown, "rows": parts.map(\.entry.row)]
     }
 }

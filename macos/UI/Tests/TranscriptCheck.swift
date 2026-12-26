@@ -32,6 +32,7 @@ import Foundation
         var changes = 0, measured = 0
         for seed in 0..<seeds { run(UInt64(seed), &changes, &measured) }
         unfolding()
+        paging()
         print("Passed \(changes) changes in \(seeds) transcripts, \(measured) heights, no shift")
     }
 
@@ -41,6 +42,10 @@ import Foundation
         var made = 0
         /// What a folded answer reads as.
         var answers: [String: [TranscriptEntry]] = [:]
+        /// Heights that were measured before, as the list keeps them.
+        var heights: [String: CGFloat] = [:]
+        var column: CGFloat = 688
+        func known(_ entry: TranscriptEntry) -> CGFloat? { heights["\(entry.content) \(column)"] }
 
         func part(_ row: String, folded: Bool = false, id: String? = nil) -> TranscriptEntry {
             made += 1
@@ -62,9 +67,10 @@ import Foundation
         }
         func settle(clamp: Bool = true) -> Range<Int> {
             let width = layout.width
-            return layout.settle(clamp: clamp) { _, entry in
+            return layout.settle(clamp: clamp, known: known) { _, entry in
                 measured += 1
                 if entry.folded { return .parts(answers[entry.id]!) }
+                heights["\(entry.content) \(width)"] = real(entry.content, width)
                 return .height(real(entry.content, width))
             }
         }
@@ -87,6 +93,10 @@ import Foundation
             let anchor = layout.anchor
             var next = layout.entries
             var wide = false
+            var share: (id: String, offset: CGFloat, part: CGFloat)?
+            if case .part(let id, let offset) = anchor, let index = layout.index(of: id), layout.isExact(index) {
+                share = (id, offset, layout.frame(index).height)
+            }
 
             switch Int.random(in: 0..<11, using: &random) {
             case 0: // The reader scrolls. What was in the window and still is moves as far as the wheel.
@@ -116,32 +126,42 @@ import Foundation
                 continue
             case 2: // Another page above.
                 next = (0..<Int.random(in: 1...20, using: &random)).flatMap { _ in row() } + next
-                layout.replace(with: next)
+                layout.replace(with: next, known: known)
             case 3: // A new row below.
                 next += row()
-                layout.replace(with: next)
+                layout.replace(with: next, known: known)
             case 4, 5: // The last part grows, or splits off a new one.
                 guard let last = next.last, !last.folded else { continue }
                 next[next.count - 1] = part(last.row, id: last.id)
                 next[next.count - 1].gap = last.gap
                 if Bool.random(using: &random) { next.append(part(last.row, id: "\(last.row) more \(made)")) }
-                layout.replace(with: next)
+                if Bool.random(using: &random) {
+                    // As the list does it for the answer that grows.
+                    let start = 1 + (layout.entries.lastIndex { $0.row != last.row } ?? -1)
+                    layout.replace(start..<layout.entries.count, with: Array(next[start...]), known: known)
+                } else {
+                    layout.replace(with: next, known: known)
+                }
                 contents[last.id] = nil
             case 6: // Something above or below the window grows.
                 let outside = next.indices.filter { !shown.contains($0) && !next[$0].folded }
                 guard let index = outside.randomElement(using: &random) else { continue }
                 next[index] = part(next[index].row, id: next[index].id)
-                layout.replace(with: next)
+                if Bool.random(using: &random) {
+                    layout.replace(index..<(index + 1), with: [next[index]], known: known)
+                } else {
+                    layout.replace(with: next, known: known)
+                }
             case 7: // Rows go, for example when a turn is closed.
                 guard next.count > 3 else { continue }
                 let first = Int.random(in: 0..<next.count - 1, using: &random)
                 next.removeSubrange(first..<min(next.count - 1, first + Int.random(in: 1...6, using: &random)))
-                layout.replace(with: next)
+                layout.replace(with: next, known: known)
             case 8: // The reader opens a row in the window, which stays under the pointer.
                 guard let index = shown.randomElement(using: &random), !next[index].folded else { continue }
                 layout.hold(next[index].id, offset: before - layout.top(index))
                 next.insert(contentsOf: row(), at: index + 1)
-                layout.replace(with: next)
+                layout.replace(with: next, known: known)
                 guard let now = layout.index(of: next[index].id) else { fail("the opened row is gone") }
                 _ = settle()
                 let place = layout.top(now) - layout.origin()
@@ -160,7 +180,9 @@ import Foundation
             default: // Another window size.
                 layout.viewport = .random(in: 300...1200, using: &random)
                 if Bool.random(using: &random) {
-                    layout.resize(to: .random(in: 300...688, using: &random).rounded())
+                    let next = [CGFloat(420), 560, 688].randomElement(using: &random)!
+                    column = next
+                    layout.resize(to: next, known: known)
                     wide = true
                 }
             }
@@ -177,6 +199,11 @@ import Foundation
             if wide {
                 guard case .part(let id, let offset) = layout.anchor, let index = layout.index(of: id) else { fail("no anchor") }
                 guard abs(layout.origin() - layout.top(index) - offset) < 0.001 else { fail("seed \(seed): resize lost the anchor") }
+                // What the reader sees of a part keeps its share of the height at any width, also at one seen before.
+                if let share, share.id == id {
+                    let wanted = share.offset > 0 ? share.offset * layout.frame(index).height / share.part : share.offset
+                    guard abs(offset - wanted) < 0.01 else { fail("seed \(seed): resize moved the reader from \(wanted) to \(offset)") }
+                }
                 continue
             }
             // Nothing that was in the window and is the same has moved, from
@@ -192,6 +219,7 @@ import Foundation
     static func check(_ layout: inout TranscriptLayout, _ seed: UInt64) {
         var y = layout.head
         for (index, entry) in layout.entries.enumerated() {
+            guard layout.index(of: entry.id) == index else { fail("seed \(seed): part \(index) is not found") }
             y += entry.gap
             let frame = layout.frame(index)
             guard abs(frame.top - y) < 0.001 else { fail("seed \(seed): part \(index) at \(frame.top), not \(y)") }
@@ -201,6 +229,27 @@ import Foundation
         let from = layout.origin(), to = from + layout.viewport
         let walked = layout.entries.indices.filter { layout.top($0) + layout.frame($0).height > from && layout.top($0) < to }
         guard Array(layout.range(from: from, to: to)) == walked else { fail("seed \(seed): range") }
+    }
+
+    /// The button above the chat is not a place. A page comes in between it and the reader.
+    static func paging() {
+        func rows(_ range: ClosedRange<Int>) -> [TranscriptEntry] {
+            [TranscriptEntry(id: "earlier", row: "earlier", gap: 13, content: -1, estimate: 28, passing: true)]
+                + range.map { TranscriptEntry(id: "\($0)", row: "\($0)", gap: 13, content: $0, estimate: 90) }
+        }
+        var layout = TranscriptLayout()
+        layout.viewport = 700
+        layout.resize(to: 688)
+        layout.replace(with: rows(50...80))
+        for y in [CGFloat(0), 20, 60] {
+            layout.replace(with: rows(50...80))
+            layout.hold(at: y)
+            layout.settle { _, _ in .height(100) }
+            let before = layout.top(layout.index(of: "50")!) - layout.origin()
+            layout.replace(with: rows(20...80))
+            layout.settle { _, _ in .height(100) }
+            guard abs(layout.top(layout.index(of: "50")!) - layout.origin() - before) < 0.001 else { fail("A page above moved the reader at \(y)") }
+        }
     }
 
     /// Opening a tall chat reads and measures one screen, not the chat.

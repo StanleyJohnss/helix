@@ -19,10 +19,18 @@ enum HelixPromptStep: Equatable {
 
 /// Connects the slash state machine to the native text view.
 @MainActor final class HelixSlashController: ObservableObject {
-    @Published private(set) var state = HelixSlashState()
+    /// The composer and this controller serve every chat. The list, the editor and
+    /// the text it changes belong to one draft.
+    @Published private var known: (draft: ObjectIdentifier?, state: HelixSlashState) = (nil, .init())
+    private(set) var state: HelixSlashState {
+        get { known.draft == draft.map(ObjectIdentifier.init) ? known.state : .init() }
+        set { known = (draft.map(ObjectIdentifier.init), newValue) }
+    }
+    /// The draft of the chat that is open.
+    weak var draft: HelixDraft? { didSet { if draft !== oldValue { editor = nil } } }
     /// The list is out of sight while a step asks for values.
     var blocked: () -> Bool = { false }
-    weak var editor: NSTextView?
+    private weak var editor: NSTextView?
     var source: () -> [HelixSlashEntry] = { [] }
     var choose: (HelixSlashEntry, HelixSlashQuery) -> Void = { _, _ in }
 
@@ -31,7 +39,15 @@ enum HelixPromptStep: Equatable {
         return HelixSlashEntry.matches(source(), query: query.query)
     }
 
+    func edit(_ text: NSTextView, of draft: HelixDraft) {
+        // Quick entry has one draft and names it here.
+        if self.draft == nil { self.draft = draft }
+        if draft === self.draft { editor = text }
+    }
+
     func update(_ text: NSTextView) {
+        // The editor of the last chat can still report a change.
+        guard text === editor else { return }
         let range = text.selectedRange()
         var next = state
         next.update(text: text.string, caret: range.length == 0 ? range.location : 0, marked: text.hasMarkedText())
@@ -65,10 +81,12 @@ enum HelixPromptStep: Equatable {
     }
 
     /// False when the editor is not on screen to take the text.
-    var mounted: Bool { editor?.window != nil && editor?.isEditable == true }
+    func edits(_ draft: HelixDraft) -> Bool {
+        draft === self.draft && editor?.window != nil && editor?.isEditable == true
+    }
 
-    func focusEditor() {
-        if let editor { editor.window?.makeFirstResponder(editor) }
+    func focusEditor(of draft: HelixDraft) {
+        if draft === self.draft, let editor { editor.window?.makeFirstResponder(editor) }
     }
 
     private func announce(_ title: String) {
@@ -273,7 +291,7 @@ struct HelixPromptStepView: View {
     private func cancel() {
         draft.step = nil
         draft.stepValues = [:]
-        slash.focusEditor()
+        slash.focusEditor(of: draft)
     }
 
     private func save(_ body: String, _ sent: Bool) {
@@ -304,7 +322,7 @@ extension HelixDraft {
         var insert = string
         let target = min(location ?? length, length)
         if target == length, !text.isEmpty, !text.hasSuffix("\n") { insert = "\n" + string }
-        if slash.mounted {
+        if slash.edits(self) {
             slash.replace(NSRange(location: target, length: 0), with: insert)
         } else {
             text = (text as NSString).replacingCharacters(in: NSRange(location: target, length: 0), with: insert)

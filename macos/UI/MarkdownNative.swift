@@ -509,6 +509,13 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
         return true
     }
 
+    /// The chat scrolls for a text that is read. The text would take the keys and do nothing.
+    override func keyDown(with event: NSEvent) {
+        let list = sequence(first: self as NSView, next: \.superview).lazy.compactMap { $0 as? TranscriptView }.first
+        if event.modifierFlags.isDisjoint(with: [.command, .control, .option]), list?.scroll(with: event) == true { return }
+        super.keyDown(with: event)
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         drawQuotes()
         super.draw(dirtyRect)

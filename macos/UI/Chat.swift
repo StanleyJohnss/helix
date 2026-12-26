@@ -374,6 +374,7 @@ struct HelixRow: Identifiable {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlayPreferenceValue(MeterAnchors.self) { anchors in usage.panel(anchors) }
+            .onChange(of: threadID) { meter = nil }
             .sheet(item: $session.rewindTarget) { HelixRewindSheet(session: session, target: $0) }
         }
     }
