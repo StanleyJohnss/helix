@@ -104,13 +104,11 @@ extension Transport: HelixDocumentService {}
 /// Keep stable indexes across event-only updates. Each projection can be
 /// observed independently. Session still publishes the complete snapshot.
 @MainActor final class HelixLibrary: ObservableObject {
-    let objectWillChange = ObservableObjectPublisher()
-    private(set) var projects: [HelixObject] = []
+    @Published private(set) var projects: [HelixObject] = []
     private(set) var threads: [HelixObject] = []
     private(set) var ids: Set<String> = []
 
     func replace(_ snapshot: HelixObject) {
-        objectWillChange.send()
         projects = snapshot.rows("projects")
         threads = snapshot.rows("threads")
         ids = Set(threads.map(\.recordID))
@@ -118,8 +116,7 @@ extension Transport: HelixDocumentService {}
 }
 
 @MainActor final class HelixDecisions: ObservableObject {
-    let objectWillChange = ObservableObjectPublisher()
-    private(set) var questions: [HelixObject] = []
+    @Published private(set) var questions: [HelixObject] = []
     private(set) var approvals: [HelixObject] = []
     private(set) var questionsByThread: [String: [HelixObject]] = [:]
     private(set) var approvalsByThread: [String: [HelixObject]] = [:]
@@ -130,7 +127,6 @@ extension Transport: HelixDocumentService {}
         let pending = HelixApprovals.pending(snapshot)
         guard !(open.isEmpty && questions.isEmpty && pending.isEmpty && approvals.isEmpty) else { return }
         guard !(open as NSArray).isEqual(to: questions) || !(pending as NSArray).isEqual(to: approvals) else { return }
-        objectWillChange.send()
         questions = open
         approvals = pending
         questionsByThread = Dictionary(grouping: questions) { $0.string("thread") }
@@ -140,15 +136,13 @@ extension Transport: HelixDocumentService {}
 }
 
 @MainActor final class HelixRunIndex: ObservableObject {
-    let objectWillChange = ObservableObjectPublisher()
-    private(set) var currentRuns: [HelixObject] = []
+    @Published private(set) var currentRuns: [HelixObject] = []
     private(set) var runPositions: [String: Int] = [:]
     private(set) var familyPositions: [String: [Int]] = [:]
     private(set) var rootPositions: [Int] = []
     private(set) var agentHues: [String: HelixHue] = [:]
 
     func receive(_ snapshot: HelixObject) {
-        objectWillChange.send()
         let priorCount = currentRuns.count
         currentRuns = snapshot.rows("runs")
         if snapshot["runs_after"] as? NSNumber == nil || currentRuns.count < priorCount {
@@ -647,10 +641,15 @@ extension Transport: HelixDocumentService {}
                 }
                 sameLists = next.rows("projects").isEmpty && next.rows("threads").isEmpty
                     && next.strings("projects_removed").isEmpty && next.strings("threads_removed").isEmpty
-                next["projects"] = HelixListMerge.projects(
-                    projects, changed: next.rows("projects"), removed: next.strings("projects_removed"))
-                next["threads"] = HelixListMerge.threads(
-                    threads, changed: next.rows("threads"), removed: next.strings("threads_removed"))
+                if sameLists {
+                    next["projects"] = snapshot["projects"]
+                    next["threads"] = snapshot["threads"]
+                } else {
+                    next["projects"] = HelixListMerge.projects(
+                        projects, changed: next.rows("projects"), removed: next.strings("projects_removed"))
+                    next["threads"] = HelixListMerge.threads(
+                        threads, changed: next.rows("threads"), removed: next.strings("threads_removed"))
+                }
             }
             if let boundary = (next["events_after"] as? NSNumber)?.int64Value {
                 guard current, threadID == next.string("thread"), !force,
@@ -698,7 +697,8 @@ extension Transport: HelixDocumentService {}
                     return
                 }
                 sameRuns = next.rows("runs").isEmpty
-                next["runs"] = mergeRuns(next.rows("runs"))
+                if sameRuns { next["runs"] = snapshot["runs"] }
+                else { next["runs"] = mergeRuns(next.rows("runs")) }
             }
             listCursor = next.number("cursor")
             apply(next, sameLists: sameLists, sameRuns: sameRuns)
