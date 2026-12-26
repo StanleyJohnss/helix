@@ -514,13 +514,26 @@ struct BrowserChecks {
             }
             return pixel
         }
-        try require(try await sample().redComponent > 0.9, "A hidden snapshot missed the page’s animation frame")
+        let initialColor = try await sample()
+        try require(initialColor.redComponent > 0.9, "A hidden snapshot missed the page’s animation frame")
         // A click can start a transition and a keyframe animation on a frozen timeline.
         _ = await run("click", ["tab": target["tab"]!, "x": 22, "y": 42])
         try await Task.sleep(for: .milliseconds(160))
         let rotated = try await sample()
         try require(rotated.redComponent < 0.1, "A hidden snapshot missed the rotated canvas")
         try require(rotated.greenComponent > 0.9, "A hidden snapshot missed the animated mark")
+        // One cropped Retina frame must preserve point order and pixel locations.
+        let colors = await run("sample", ["tab": target["tab"]!,
+            "points": [["x": 29, "y": 42], ["x": 14, "y": 40], ["x": 29, "y": 42]]])
+        func matches(_ components: [Int], _ pixel: NSColor) -> Bool {
+            let channels = [pixel.redComponent, pixel.greenComponent, pixel.blueComponent]
+            return components.count == 3 && zip(components, channels).allSatisfy { abs(CGFloat($0) - 255 * $1) <= 2 }
+        }
+        guard let rgb = colors["rgb"] as? [[Int]], rgb.count == 3, rgb[0] == rgb[2],
+              matches(rgb[0], initialColor), matches(rgb[1], rotated),
+              colors["image_base64"] == nil else {
+            throw HelixBrowserError("Sampled colors missed their points in the hidden window")
+        }
         // After a visual prompt, the pre-click IDs are stale. The field in
         // the new view must still be empty when Astra comes back to fill it.
         let visual = await run("snapshot", ["tab": target["tab"]!, "empty_fields": true])

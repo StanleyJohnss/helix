@@ -35,6 +35,45 @@ struct HelixSnapshotPayload {
     init(png: NSData) { base64 = png.base64EncodedData() }
 }
 
+/// Read several visible colors at the same instant. Capture just the bounding
+/// box in view points, then map each point into the actual bitmap (including Retina).
+struct HelixColorSample: Sendable {
+    let rect: CGRect
+    private let points: [CGPoint]
+
+    init(_ request: [String: Any], bounds: CGRect) throws {
+        guard let entries = request["points"] as? [[String: Any]], !entries.isEmpty,
+              request.screenOption("rect") == nil, request.screenOption("compare") == nil else {
+            throw HelixBrowserError("Pass points as an array of {x, y} pairs without rect or compare.")
+        }
+        var area = CGRect.null
+        points = try entries.map { entry in
+            let point = try entry.screenPoint()
+            guard bounds.contains(point) else { throw HelixBrowserError("Choose points inside the view.") }
+            area = area.union(CGRect(x: floor(point.x), y: floor(point.y), width: 1, height: 1))
+            return point
+        }
+        rect = area.intersection(bounds)
+    }
+
+    @concurrent func colors(in image: CGImage) async throws -> [[Int]] {
+        let bitmap = NSBitmapImageRep(cgImage: image)
+        let sx = CGFloat(image.width) / rect.width, sy = CGFloat(image.height) / rect.height
+        return try points.map { point in
+            try Task.checkCancellation()
+            // A fractional edge can round up to the bitmap size.
+            let x = min(image.width - 1, Int((point.x - rect.minX) * sx))
+            let y = min(image.height - 1, Int((point.y - rect.minY) * sy))
+            guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else {
+                throw HelixBrowserError("The captured color could not be read.")
+            }
+            return [color.redComponent, color.greenComponent, color.blueComponent].map {
+                Int((min(1, max(0, $0)) * 255).rounded())
+            }
+        }
+    }
+}
+
 /// Retain only the geometry and a digest. WebKit can return several pixels
 /// per point on a Retina screen. Check both the point and pixel dimensions.
 struct HelixSnapshotComparison<Source: Equatable & Sendable> {
@@ -75,8 +114,13 @@ struct HelixSnapshotComparison<Source: Equatable & Sendable> {
 
     /// Commit the new comparison only after rechecking the target on return.
     @MainActor static func capture(_ image: CGImage, rect: CGRect, source: Source, token: String?,
-                                   previous: Self?, active: () -> Bool) async throws
+                                   previous: Self?, sample: HelixColorSample? = nil, active: () -> Bool) async throws
         -> (result: [String: Any], comparison: Self?) {
+        if let sample {
+            let rgb = try await sample.colors(in: image)
+            guard active() else { throw CancellationError() }
+            return (["ok": true, "rgb": rgb], previous)
+        }
         let frame = token == nil ? nil : await Frame.make(image)
         guard active() else { throw CancellationError() }
         if let frame, let previous, previous.id == token, previous.source == source,

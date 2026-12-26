@@ -505,9 +505,9 @@ final class HelixMacControl {
         if action == "activate" || action == "focus" {
             return try await activate(bundle, launch: action == "activate", active: active)
         }
-        if action == "snapshot" {
+        if action == "snapshot" || action == "sample" {
             selections.removeAll()
-            return try await snapshot(bundle, request: request, active: active)
+            return try await snapshot(bundle, request: request, sampling: action == "sample", active: active)
         }
         // A failed foreground check must also consume the previous one-use IDs.
         let selected = (request["element"] as? String).flatMap { selections[$0] }
@@ -613,13 +613,16 @@ final class HelixMacControl {
         return CGRect(origin: point, size: size)
     }
 
-    private func snapshot(_ bundle: String, request: [String: Any], active: () -> Bool) async throws -> [String: Any] {
+    private func snapshot(_ bundle: String, request: [String: Any], sampling: Bool,
+                          active: () -> Bool) async throws -> [String: Any] {
         guard active() else { throw CancellationError() }
         guard let target = frontWindow(bundle) else {
             if Self.foregroundPID(bundle) == nil { throw inactiveApp }
             throw HelixBrowserError("The app has no visible window to capture.")
         }
-        let rect = try HelixBrowserSafety.crop(for: request, bounds: CGRect(origin: .zero, size: target.frame.size))
+        let bounds = CGRect(origin: .zero, size: target.frame.size)
+        let sample = sampling ? try HelixColorSample(request, bounds: bounds) : nil
+        let rect = try sample?.rect ?? HelixBrowserSafety.crop(for: request, bounds: bounds)
         func current() -> Bool { active() && frontWindow(bundle) == target }
         var shot = try await captureImage(target, rect, current)
         // WindowServer can list a new window before ScreenCaptureKit does.
@@ -635,7 +638,7 @@ final class HelixMacControl {
         guard active() else { throw CancellationError() }
         let exact = image.width == Int(rect.width) && image.height == Int(rect.height)
         let shotResult = try await HelixSnapshotComparison.capture(image, rect: rect, source: target,
-            token: exact ? request["compare"] as? String : nil, previous: comparison, active: active)
+            token: exact ? request["compare"] as? String : nil, previous: comparison, sample: sample, active: active)
         guard current() else { throw focusError }
         comparison = shotResult.comparison
         var result = shotResult.result

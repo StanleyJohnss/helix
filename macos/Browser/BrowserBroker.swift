@@ -591,7 +591,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             guard !tab.shown.isEmpty else { throw HelixBrowserError("Navigate to a page first.") }
             return await load(nil, in: tab, active: active)
         }
-        guard ["read", "type", "select", "key", "js", "click", "drag", "snapshot", "scroll", "upload"].contains(action)
+        guard ["read", "type", "select", "key", "js", "click", "drag", "snapshot", "sample", "scroll", "upload"].contains(action)
             else { throw HelixBrowserError("Unsupported browser action. See screen help for browser actions.") }
         if action == "upload" && (!visible(tab) || tab.web.window?.isOnActiveSpace != true) {
             return ["ok": false, "requires_user": true, "error": "Use Watch Browser in Helix to choose a file."]
@@ -599,7 +599,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         var result = try await tab.interact(request, lease: generation.uuidString) {
             active() && mounted(tab)
         }
-        if result["ok"] as? Bool == true, action == "read" || action == "snapshot" || action == "js" {
+        if result["ok"] as? Bool == true, ["read", "snapshot", "sample", "js"].contains(action) {
             guard mounted(tab) else { throw HelixBrowserError("The page changed.") }
             result["origin"] = tab.origin ?? ""
             result["tab"] = tab.id

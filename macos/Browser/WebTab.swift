@@ -510,16 +510,17 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             bindings = UUID()
             return try await gesture.post(pointer: pointer, world: world, lease: elementLease, origin: site, current: current)
         }
-        if action == "snapshot" {
+        if action == "snapshot" || action == "sample" {
             // Capture the page as rendered, including WebKit's password masking.
             let source = viewport()
             let config = WKSnapshotConfiguration()
-            config.rect = try HelixBrowserSafety.crop(for: request, bounds: source.bounds)
+            let sample = action == "sample" ? try HelixColorSample(request, bounds: source.bounds) : nil
+            config.rect = try sample?.rect ?? HelixBrowserSafety.crop(for: request, bounds: source.bounds)
             // AppKit can keep the visible occlusion bit after orderOut.
             // The document's visibility is the clock WebKit actually uses.
             var fields: [[String: Any]]?
             if hasAdapter {
-                if request["empty_fields"] as? Bool == true, request.screenOption("rect") == nil,
+                if sample == nil, request["empty_fields"] as? Bool == true, request.screenOption("rect") == nil,
                    request.screenOption("compare") == nil {
                     let query: [String: Any] = ["kind": "webkit", "action": "read", "empty_fields": true,
                                                 "origin": site, "lease": elementLease]
@@ -537,7 +538,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
                 throw HelixBrowserError("The page changed. Check the selected tab.")
             }
             let shot = try await HelixSnapshotComparison.capture(bitmap, rect: config.rect, source: source,
-                token: request["compare"] as? String, previous: comparison, active: active)
+                token: request["compare"] as? String, previous: comparison, sample: sample, active: active)
             guard current(), viewport() == source else { throw HelixBrowserError("The page changed.") }
             captured = source
             comparison = shot.comparison

@@ -73,7 +73,7 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         tool("extensions", "Skills and MCP. Start with op:'catalog'.", json!({"op":text})),
         tool(
             "screen",
-            "Helix {surface:'browser',action:'open',url,observe:'read'} returns a background tab and controls. Pass surface and tab next. Add observe:'read' or 'snapshot' to navigation or input for the resulting controls or image. Check the result before retrying after observation_error. Use elements[].id as element for click or type. For multiple fields use action:'fill',fields:[{element,text},...],observe:'read' then submit separately. Use option values for dropdowns. Each unchanged ID works once. Click clears old IDs. A checkbox’s label can toggle it. Full snapshot observations may include fresh empty fields. For visual targets use snapshot (optional regions[].rect from read), click x,y or drag path in points. Batch steps in workspace op:'code' with synchronous screen(args), which throws on failure. Also navigate, reload, key, js with script. Shared Chrome: {surface:'personal',action:'status'} returns tab. Mac: {surface:'mac',action:'status'} returns foreground bundle. Use focus for a running app.",
+            "Helix {surface:'browser',action:'open',url,observe:'read'} returns a background tab and controls. Pass surface and tab next. Add observe:'read' or 'snapshot' to navigation or input for the resulting controls or image. Check the result before retrying after observation_error. Use elements[].id as element for click or type. For multiple fields use action:'fill',fields:[{element,text},...],observe:'read' then submit separately. Use option values for dropdowns. Each unchanged ID works once. Click clears old IDs. A checkbox’s label can toggle it. Full snapshot observations may include fresh empty fields. For visual targets use snapshot (optional regions[].rect from read), click x,y or drag path in points. For fast visual checks on Helix or Mac, sample points:[{x,y},...] returns rgb:[[r,g,b],...] in one frame. Batch steps in workspace op:'code' with synchronous screen(args), which throws on failure. Also navigate, reload, key, js with script. Shared Chrome: {surface:'personal',action:'status'} returns tab. Mac: {surface:'mac',action:'status'} returns foreground bundle. Use focus for a running app.",
             json!({"surface":text,"action":text,"tab":text,"bundle":text,"element":text,"observe":{"enum":["read","snapshot"]}}),
         ),
         tool("gmail", "Connected mailbox. Use help for actions and write requirements.", json!({"action":text})),
@@ -149,6 +149,7 @@ fn selects_option(a: &Value) -> bool {
 /// Each browser and Mac action reads differently in the timeline.
 fn screen_title(surface: &str, action: &str) -> &'static str {
     match (surface, action) {
+        ("browser" | "mac", "sample") => "Read screen colors",
         ("mac", "click") => "Click in a Mac app",
         ("mac", "type") => "Type in a Mac app",
         ("mac", "key") => "Press a key in a Mac app",
