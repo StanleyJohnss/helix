@@ -78,8 +78,10 @@ impl Index {
                 let mut bytes = vec![0; count * 8];
                 file.read_exact_at(&mut bytes, start as u64 * 8)?;
                 Ok(bytes
-                    .chunks_exact(8)
-                    .map(|v| u64::from_ne_bytes(v.try_into().unwrap()))
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|&v| u64::from_ne_bytes(v))
                     .collect())
             }
         }

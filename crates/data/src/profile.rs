@@ -130,7 +130,7 @@ impl Profile {
             for start in (0..values.len()).step_by(8192) {
                 check(cancel)?;
                 let chunk = values.slice(start, (values.len() - start).min(8192))?;
-                for pair in chunk.chunks_exact(2) {
+                for pair in chunk.as_chunks::<2>().0 {
                     let x = f64::from_bits(pair[0]);
                     let span = max - min;
                     let position = if span == 0.0 {
