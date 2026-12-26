@@ -1,7 +1,7 @@
 import Foundation
 
 /// Hidden WebKit pages can defer the first paint of a canvas and freeze CSS
-/// transitions. Observe them on demand without a timer in idle tabs.
+/// effects. Observe them on demand without a timer in idle tabs.
 enum HelixWebFrames {
     private static let event = "helix-frame-" + UUID().uuidString
     static let advance = "if (document.hidden) window.dispatchEvent(new Event('\(event)'));"
@@ -41,22 +41,24 @@ enum HelixWebFrames {
     })();
     """
 
-    // Unlike the frame callbacks, the transition clock can stay entirely
+    // Unlike the frame callbacks, the CSS clock can stay entirely
     // in the isolated world, independent of the page's JavaScript globals.
-    static let transitions = """
+    static let css = """
     (() => {
         // WebKit can freeze the document timeline even as performance.now()
-        // advances. Only carry a running CSS transition across an interval
-        // when neither it nor its clock moved. Leave page animations alone.
+        // advances. Carry a finite CSS effect across an interval only when
+        // neither it nor its clock moved. Leave script-driven timelines alone.
         let samples = new WeakMap();
-        const sampleTransitions = () => {
+        const sample = () => {
             if (!document.hidden) return;
             const now = performance.now(), clock = document.timeline.currentTime;
             for (const effect of document.getAnimations()) {
-                if (!(effect instanceof CSSTransition) || effect.timeline !== document.timeline) continue;
+                if (effect.timeline !== document.timeline) continue;
+                if (!(effect instanceof CSSTransition) && !(effect instanceof CSSAnimation)) continue;
                 const time = effect.currentTime, rate = effect.playbackRate;
                 const before = samples.get(effect);
-                if (effect.playState !== "running" || time === null || rate <= 0) {
+                if (effect.playState !== "running" || time === null || rate <= 0 ||
+                    !Number.isFinite(effect.effect?.getComputedTiming().endTime)) {
                     samples.delete(effect);
                     continue;
                 }
@@ -67,9 +69,9 @@ enum HelixWebFrames {
         };
         document.addEventListener("visibilitychange", () => { samples = new WeakMap(); });
         window.addEventListener("click", () => {
-            if (document.hidden) queueMicrotask(sampleTransitions);
+            if (document.hidden) queueMicrotask(sample);
         });
-        window.addEventListener("\(event)", sampleTransitions);
+        window.addEventListener("\(event)", sample);
     })();
     """
 }

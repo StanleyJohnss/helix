@@ -489,7 +489,13 @@ struct BrowserChecks {
         _ = try await scriptResult("""
             const frame = document.createElement("canvas");
             frame.style = "position:fixed;left:10px;top:30px;z-index:10;background:blue;transition:transform 80ms";
-            frame.onclick = () => { frame.style.transform = "rotate(180deg)"; };
+            const style = document.createElement("style");
+            style.textContent = "@keyframes mark { from { background: blue } to { background: lime } }";
+            document.head.append(style);
+            frame.onclick = () => {
+                frame.style.transform = "rotate(180deg)";
+                frame.style.animation = "mark 80ms both";
+            };
             frame.width = frame.height = 24;
             document.body.append(frame);
             const ctx = frame.getContext("2d");
@@ -509,10 +515,12 @@ struct BrowserChecks {
             return pixel
         }
         try require(try await sample().redComponent > 0.9, "A hidden snapshot missed the page’s animation frame")
-        // A delivered click can leave the CSS transition at time zero on a hidden page.
+        // A click can start a transition and a keyframe animation on a frozen timeline.
         _ = await run("click", ["tab": target["tab"]!, "x": 22, "y": 42])
         try await Task.sleep(for: .milliseconds(160))
-        try require(try await sample().blueComponent > 0.9, "A hidden snapshot missed the rotated canvas")
+        let rotated = try await sample()
+        try require(rotated.redComponent < 0.1, "A hidden snapshot missed the rotated canvas")
+        try require(rotated.greenComponent > 0.9, "A hidden snapshot missed the animated mark")
         // A tab selection must never stand in for choosing an option in a form.
         _ = try await scriptResult("""
             const guests = document.createElement("select");

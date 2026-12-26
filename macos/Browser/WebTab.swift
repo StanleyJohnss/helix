@@ -109,7 +109,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
                                                                          forMainFrameOnly: true, in: world))
                 config.userContentController.addUserScript(WKUserScript(source: HelixWebFrames.script,
                     injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
-                config.userContentController.addUserScript(WKUserScript(source: HelixWebFrames.transitions,
+                config.userContentController.addUserScript(WKUserScript(source: HelixWebFrames.css,
                     injectionTime: .atDocumentStart, forMainFrameOnly: true, in: world))
                 // The page may replace a button with an autofocused input on
                 // click. Bind the original mouse target in the isolated world.
