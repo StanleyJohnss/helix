@@ -45,5 +45,16 @@ import AppKit
         precondition(again && after?.rows("threads").count == 2)
         precondition(after?.rows("runs").first?.string("model") == "gpt-6.3-astra")
         print("Quick Entry preserved the draft and required a deliberate resend after a change.")
+
+        // Simulate a shortcut that began copying files under another account.
+        var earlier = session.shortcutTarget
+        earlier.account += "-previous"
+        do {
+            _ = try await session.startChat(message, project: nil, files: [], target: earlier)
+            preconditionFailure("A shortcut followed an account switch.")
+        } catch HelixIntentError.changedTarget {}
+        let final = try await session.transport.send("snapshot") as? HelixObject
+        precondition(final?.rows("threads").count == 2)
+        print("A shortcut kept its message out of the newly selected account.")
     }
 }
