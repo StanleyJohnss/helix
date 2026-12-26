@@ -19,7 +19,13 @@ scripts/build.sh --fixture --release
 /usr/bin/python3 -B scripts/tool_profile.py
 ```
 
-With `HELIX_PAYLOAD_DUMP` set, the fixture service writes each request body after the provider's own preparation, in the form that would go to the network. Release builds do not contain this code. `payload_audit.py` starts a separate service and home for each of 23 scenarios, splits every last request by component, compares consecutive requests, looks for text of 160 or more characters or JSON data that occurs twice, and checks run totals against the request ledger. It also counts requests that change the model, effort or another setting. The exit code covers the ledger only. `--save DIR` keeps the bodies. Name scenarios to run only those.
+With `HELIX_PAYLOAD_DUMP` set, the fixture service writes the exact serialized request after provider preparation. Builds without the fixture feature omit this code. `payload_audit.py` gives each of 23 scenarios its own temporary home and service. Name scenarios on the command line to run a subset. Use `--save DIR` to keep request bodies in an existing directory.
+
+The audit is strict by default. Each JSON report keeps the raw prefix and settings counts and the final request’s size breakdown and `repeated_bytes`. Check `ledger` for accounting errors and `violations` for unexpected changes. Either kind of error makes the command fail.
+
+- Every model request, including each child’s, has a budget of 3,800 bytes of instructions and 6,200 bytes for the complete tools array, including namespace overhead. The first `short_chat` request must fit in 10,300 bytes including the envelope.
+- The previous prompt must remain a prefix of the next one. The audit checks each chat and child separately and compares the first requests of sibling agents. It permits only the scripted changes [listed below](#where-the-prefix-changes) and rechecks the rest of the prefix. Any change to the model, effort or other request settings fails.
+- The audit checks every input for repeated text of at least 160 characters, repeated images and duplicate JSON data. The [allowlist](../scripts/payload_audit.py) caps each known source and destination separately. It covers overlapping file reads, repeated attachments and selections, user messages that contain the fixture’s own tool arguments and the working note that the fixture asks to save.
 
 The wire sorts JSON keys, so `input` comes first there. The comparison uses prompt order instead: tools, instructions, input. That order is an assumption about the provider.
 
@@ -44,6 +50,8 @@ The wire sorts JSON keys, so `input` comes first there. The comparison uses prom
 | `AGENTS.md` edited | `input[0]`, byte 265 | 96% in a short chat, but all history follows it | Kept. New instructions must apply |
 | First video attached | `tools[0]`, byte 2 | 2 of 10,904 bytes | Reported. The `video_read` tool precedes `web_search`. Placing it last would save about 5.8 KB of tool definitions once per chat, and only a live request can show whether the route accepts and caches that |
 
+The current `thresholds` fixture also raises the configured context window in its first turn. This changes the instruction from 400,000 to 1,050,000 tokens, the reference model window. The audit allows that specific substitution on the first transition.
+
 ### One short request
 
 The original audit measured about 8.3 KB, including 2,143 bytes of instructions and 5,788 bytes of tool definitions.
@@ -52,6 +60,7 @@ With the [updated behavior instructions](../src/behavior.md), the first request 
 
 ## Fixed here
 
+- **False successes in the audit.** All eight scripted code edits used an unsupported patch format and both spreadsheet reads had invalid addresses. The scripts now check the resulting file after every unified diff and require both reads to return the actual value of B249.
 - **MCP results sent twice.** When a text part is the same JSON as the structured content, the model receives the text without its layout whitespace, and `[Same as text]` in place of the structured copy. The text keeps the server's key order, exact numbers and repeated keys, which parsing loses. Both copies still go out when the text matches only a part of the structured content, for example data wrapped as `{"result": […]}`, when the two print a number differently, such as `1` and `1.0`, or when the marker would save nothing. Code Mode scripts receive the whole result. The timeline is unchanged and keeps up to 16 KiB.
 - **Long agent answers cut.** The result still includes the first 8 KiB. Beyond that the complete answer is archived with the agent's files and the result has a `source_id`, which the parent can pass to `memory read`. This also covers agents that fail or are stopped after answering.
 - **Browser check.** `check.py --access` did not compile, because it left out the file that defines `HelixDocumentAddress`.

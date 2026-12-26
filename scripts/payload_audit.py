@@ -3,7 +3,9 @@
 consecutive ones byte by byte. Makes no provider calls. See docs/token-audit.md.
 
 Every number printed here is a local proxy (JSON bytes). Provider tokens and
-cache hits can only come from the usage fields of a real response."""
+cache hits can only come from the usage fields of a real response.
+Unexpected prefix breaks, duplicates, settings changes, size overruns and
+usage accounting errors fail the audit by default."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -359,11 +361,15 @@ def code_dialogue(chats):
     thread = chats.thread(project)
     runs = []
     for i in range(8):
-        patch = (f"*** Begin Patch\n*** Update File: steps.py\n@@\n-    return value * {i} + {i * 7 % 13}\n"
-                 f"+    return value * {i} + {i * 7 % 13 + 1}\n*** End Patch")
+        line = 3 * i + 2
+        before = f"    return value * {i} + {i * 7 % 13}"
+        after = f"    return value * {i} + {i * 7 % 13 + 1}"
+        patch = f"--- a/steps.py\n+++ b/steps.py\n@@ -{line} +{line} @@\n-{before}\n+{after}\n"
         runs.append(chats.ask(thread, [bash(f"sed -n '{i * 30 + 1},{i * 30 + 60}p' steps.py")],
                               [tool("workspace", op="patch", patch=patch)],
                               [bash("python3 -c 'import steps; print(steps.step_2(3))'")], [f"Changed step {i}."]))
+        if (folder / "steps.py").read_text().splitlines()[line - 1] != after:
+            raise RuntimeError(f"The scripted patch to step {i} did not land")
     return runs
 
 
@@ -412,11 +418,14 @@ def cells(chats):
     project, folder = chats.project("Cells")
     (folder / "costs.csv").write_text("step,ms\n" + "".join(f"s{i},{i * 37 % 911}\n" for i in range(400)))
     thread = chats.thread(project)
-    selection = [dict(path=str(folder / "costs.csv"), at="B249", quote="65")]
-    return [chats.ask(thread, [tool("document", op="read", path="costs.csv", at="A245:B252")], ["B249 is 65."],
-                      context=selection),
-            chats.ask(thread, [tool("document", op="read", path="costs.csv", at="A245:B252")], ["Same."],
-                      context=selection)]
+    selection = [dict(path=str(folder / "costs.csv"), at="cells=B249", quote="29")]
+    read = tool("document", op="read", path="costs.csv", at="cells=A245:B252")
+    runs = [chats.ask(thread, [read], [answer], context=selection) for answer in ("B249 is 29.", "Same.")]
+    last = [e["body"] for e in chats.bodies() if e["kind"] == "model"][-1]
+    reads = [json.loads(i["output"]) for i in last["input"] if i.get("type") == "function_call_output"]
+    if len(reads) != 2 or any("s247\t29\n" not in reply.get("text", "") for reply in reads):
+        raise RuntimeError("The range reads did not return the selected cell")
+    return runs
 
 
 def image(chats):
@@ -636,6 +645,100 @@ def ledger(chats):
     return problems
 
 
+# Bound the complete tools array (including its namespace), instructions and
+# the first short request. The last budget also covers envelope growth.
+BUDGETS = {"instructions": 3800, "tools": 6200}
+SHORT_REQUEST = 10300
+
+
+# The scripted user message itself contains the requested commands. Some
+# scenarios also ask for overlapping file ranges or the same attachment twice.
+# Bound individual source/destination pairs, never an entire scenario.
+ATTACHMENT = "input[0].content[1].text"
+REPEATS = {
+    "failing_command": {("input[0].content", "input[1].arguments"): 160},
+    "many_agents": {("input[4].content", "input[5].arguments"): 160},
+    "working_memory": {("input[0].content", "input[1].arguments"): 800},
+    # Eight sed reads of 60 lines, advancing by 30 each time.
+    "code_dialogue": {(f"input[{i}].output", f"input[{i+8}].output"): 320 for i in range(3, 59, 8)},
+    "needle": {("input[2].output", "input[8].output"): 960},
+    "cells": {
+        (ATTACHMENT, "input[4].content[1].text"): 160,
+        ("input[2].output(json)", "input[6].output(json)"): 560,
+        ("input[2].output", "input[6].output"): 480,
+    },
+    "image_tool": {("input[2].output[1].image_url", "input[6].output[1].image_url"): 307726},
+    "text_twice": {(ATTACHMENT, "input[2].output"): 5120, (ATTACHMENT, "input[4].content[1].text"): 5120},
+    # The file is attached, read twice, attached again, edited and read once more.
+    "document": {
+        (ATTACHMENT, "input[2].output"): 4800,
+        ("input[2].output(json)", "input[6].output(json)"): 5121,
+        ("input[2].output", "input[6].output"): 4960,
+        # Source IDs differ. The scanner can match 30 or 31 whole blocks.
+        (ATTACHMENT, "input[8].content[1].text"): 4960,
+        ("input[2].output", "input[12].output"): 800,
+        (ATTACHMENT, "input[12].output"): 4000,
+    },
+}
+
+
+def repeat_limit(name, body, source, path):
+    # The one requested note moves to the end of the input after each turn.
+    if name == "working_memory" and path == f"input[{len(body['input']) - 1}].content":
+        if component(body["input"][-1]) == "working memory":
+            return {"input[0].content": 640, "input[1].arguments": 160}.get(source, 0)
+    return REPEATS.get(name, {}).get((source, path), 0)
+
+
+def expected_change(name, index, old, new):
+    """Change only what this fixture intentionally replaced, then recheck the whole prefix."""
+    items = old["input"]
+    if not items:
+        return False
+    if name == "video" and index == 1:
+        old = dict(old, tools=[{"type": "video_read", "execution": "client"}, *old["tools"]])
+    elif name == "instructions" and index == 1 and component(items[0]) == "AGENTS.md and folders":
+        first = compact(items[0]).replace(b"Run the tests after each change.", b"Run the linter after each change.")
+        old = dict(old, input=[json.loads(first), *items[1:]])
+    elif name == "thresholds" and index == 0 and "within 400000 tokens" in old.get("instructions", ""):
+        # Raising the configured limit makes the reference model window effective.
+        old = dict(old, instructions=old["instructions"].replace("within 400000 tokens", "within 1050000 tokens"))
+    elif name == "working_memory" and component(items[-1]) == "working memory":
+        # The same note moves behind the new history on each request.
+        if len(new["input"]) <= len(items) or new["input"][-1] != items[-1]:
+            return False
+        old = dict(old, input=items[:-1])
+    elif name == "thresholds" and index == 4 and component(items[-1]) == "runtime notes":
+        old = dict(old, input=items[:-1])
+    else:
+        return False
+    return compare(old, new)["at"] is None
+
+
+def violations(name, key, group, pairs):
+    for index, (a, b) in enumerate(zip(group, group[1:])):
+        old, new = a["body"], b["body"]
+        at = pairs[index]["at"]
+        if at and not (key == "chat" and expected_change(name, index, old, new)):
+            yield f"{key} {index}->{index + 1}: broken prefix at {at}"
+        if settings(old) != settings(new):
+            yield f"{key} {index}->{index + 1}: settings changed"
+    if key == "siblings":
+        return  # These same bodies belong to the individual child groups.
+    for index, entry in enumerate(group):
+        body = entry["body"]
+        for field, limit in BUDGETS.items():
+            size = len(compact(body.get(field)))
+            if size > limit:
+                yield f"{key} {index}: {field} uses {size} bytes, budget {limit}"
+        if name == "short_chat" and index == 0 and len(entry["raw"]) > SHORT_REQUEST:
+            yield f"{key} {index}: short request uses {len(entry['raw'])} bytes, budget {SHORT_REQUEST}"
+        _, found = repeated(body)
+        for (source, path), count in found.items():
+            if key != "chat" or count > repeat_limit(name, body, source, path):
+                yield f"{key} {index}: {count} repeated bytes from {source} at {path}"
+
+
 def audit(name, details, save):
     lines = []
     with isolated() as chats:
@@ -662,8 +765,10 @@ def audit(name, details, save):
         size, found = repeated(last)
         report["repeated_bytes"] = size
         report["prefix"] = {}
+        report["violations"] = []
         for key, group in groups.items():
             pairs = [compare(a["body"], b["body"]) for a, b in zip(group, group[1:])]
+            report["violations"].extend(violations(name, key, group, pairs))
             if not pairs:
                 continue
             kept = [p["common"] / p["previous"] for p in pairs]
@@ -680,7 +785,7 @@ def audit(name, details, save):
             for (source, path), count in sorted(found.items(), key=lambda x: -x[1]):
                 lines.append(f"  {name} repeats {count} bytes of {source} at {path}")
     print("\n".join([json.dumps(report), *lines]), flush=True)
-    return not problems
+    return not problems and not report["violations"]
 
 
 def main():
@@ -696,7 +801,7 @@ def main():
     with ThreadPoolExecutor(4) as pool:
         good = list(pool.map(lambda name: audit(name, args.details, args.save), args.scenarios or SCENARIOS))
     if not all(good):
-        sys.exit("The usage ledger does not add up")
+        sys.exit("Payload audit failed. Check ledger and violations in the scenario reports.")
 
 
 if __name__ == "__main__":
