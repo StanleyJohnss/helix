@@ -167,6 +167,18 @@ impl<'a> Memory<'a> {
     /// Store all provider output in order, followed by all local call results.
     /// An incomplete pair is a service recovery obligation and cannot be hidden.
     pub fn exchange(&self, key: &str, output: &[Value], results: &[Value]) -> Result<String> {
+        self.exchange_with_meter(key, output, results, None)
+    }
+
+    /// A measured step ends with one stable, service-authored observation.
+    /// It is hidden and restored with the exchange, never with a single result.
+    pub fn exchange_with_meter(
+        &self,
+        key: &str,
+        output: &[Value],
+        results: &[Value],
+        meter: Option<&str>,
+    ) -> Result<String> {
         let mut open = std::collections::HashMap::new();
         for item in output {
             ensure!(
@@ -210,7 +222,12 @@ impl<'a> Memory<'a> {
             );
         }
         ensure!(open.is_empty(), "A tool call still needs a result.");
-        let items: Vec<_> = output.iter().chain(results).collect();
+        let observation = meter.map(|text| json!({"role":"assistant","content":text}));
+        let items: Vec<_> = output
+            .iter()
+            .chain(results)
+            .chain(observation.iter())
+            .collect();
         self.record(key, "exchange", &items)
     }
 

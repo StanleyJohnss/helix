@@ -690,7 +690,12 @@ async fn execute_turn(
         let output = one(db, "SELECT output FROM turns WHERE id=?", [turn])?;
         let TurnResults { results, observed, wait_note } = turn_results(db, turn)?;
         let output = output.as_array().context("Invalid output")?;
-        r.history(db, &app.root).exchange(turn, output, &results)?;
+        let meter = if results.is_empty() {
+            None
+        } else {
+            context_samples::meter(db, r, turn, &app.root)?
+        };
+        r.history(db, &app.root).exchange_with_meter(turn, output, &results, meter.as_deref())?;
         db.execute("DELETE FROM turns WHERE id=?", [turn])?;
         // The versioned archive now owns the payload. Keep only call identity and outcome.
         db.execute("UPDATE calls SET result=NULL,args='{}' WHERE turn=?", [turn])?;

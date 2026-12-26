@@ -161,8 +161,12 @@ pub fn context_state(db: &Connection, r: &Run, root: &Path) -> Result<Value> {
     Ok(stats)
 }
 
+#[cfg(test)]
 pub fn request(r: &Run, db: &Connection, app: &Service) -> Result<Value> {
-    let mut input = r.context(db, &app.root)?.input()?;
+    build_request(r, db, app, r.context(db, &app.root)?.input()?)
+}
+
+fn build_request(r: &Run, db: &Connection, app: &Service, mut input: Vec<Value>) -> Result<Value> {
     folders::context(db, r, &mut input)?;
     if let Some(message) = guidance::message(&app.home, &r.cwd, &r.instructions)? {
         input.insert(0, message);
@@ -395,12 +399,19 @@ pub(super) fn prepare_request(
     db: &Connection,
     r: &Run,
     app: &Service,
-) -> Result<(Value, Option<helix_memory::ReadPlan>)> {
+) -> Result<(
+    Value,
+    Option<helix_memory::ReadPlan>,
+    context_samples::Change,
+)> {
     runtime::receive(app, db, r)?;
-    let body = request(r, db, app)?;
+    let memory = r.context(db, &app.root)?;
+    let input = memory.input()?;
+    let change = context_samples::change(db, r, &app.root, memory.revision()?, &input)?;
+    let body = build_request(r, db, app, input)?;
     let input = body["input"].as_array().context("Missing replay")?;
     let recall = r.history(db, &app.root).prepare_auto_recall(input)?;
-    Ok((body, recall))
+    Ok((body, recall, change))
 }
 
 pub async fn respond(
@@ -420,14 +431,17 @@ pub async fn respond(
     let public = research.is_some();
     let (mut request, recall, base, started) = app.transaction(|db| {
         r.check(db)?;
-        let (body, recall) = match research {
-            Some(query) => (query, None),
+        let (body, recall, change) = match research {
+            Some(query) => (query, None, context_samples::Change::default()),
             None => prepare_request(db, r, app)?,
         };
         let base = r.history(db, &app.root).revision()?;
         ensure!(!cancel.is_cancelled(), "Cancelled");
         let started = chrono::Utc::now().timestamp_millis();
         db.execute("INSERT INTO requests(id,run,revision,kind,started_ms,status) VALUES(?,?,?,?,?,'pending')", params![turn, r.id, r.revision, if public { "search" } else { "model" }, started])?;
+        if !public {
+            context_samples::record(db, turn, base, change)?;
+        }
         Ok((body, recall, base, started))
     })?;
     let (sender, mut rx) = mpsc::channel::<Value>(64);

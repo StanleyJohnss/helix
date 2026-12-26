@@ -59,7 +59,35 @@ impl Batch {
 impl Memory<'_> {
     /// The service supplies measured counters separately from tool arguments.
     pub fn plan(&self, args: &Value, last: &Value, growth: Option<u64>) -> Result<Value> {
-        let rev = self.current()?;
+        self.plan_for(self.current()?, args, last, growth)
+    }
+
+    /// Replay the planner for the batch that actually disappeared. Both
+    /// selections see the same history, including the edit receipt itself.
+    pub fn selection_estimate(&self, prior: i64, input: Option<u64>) -> Result<Value> {
+        let before = self.version(Some(prior))?;
+        let after = self.current()?;
+        let hidden = &after.state.hidden;
+        if !before.state.hidden.is_subset(hidden) || before.state.hidden == *hidden {
+            return Ok(Value::Null);
+        }
+        let hide: Vec<_> = hidden.difference(&before.state.hidden).cloned().collect();
+        let plan = self.plan_for(
+            before,
+            &json!({"hide":hide}),
+            &json!({"input_tokens":input}),
+            None,
+        )?;
+        Ok(plan["preview"].clone())
+    }
+
+    fn plan_for(
+        &self,
+        rev: super::context::Revision,
+        args: &Value,
+        last: &Value,
+        growth: Option<u64>,
+    ) -> Result<Value> {
         let hidden = &rev.state.hidden;
         let mut chosen = ids(args, "hide")?;
         let explicit = !args["hide"].is_null();
