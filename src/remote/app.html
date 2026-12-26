@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="referrer" content="no-referrer">
+<meta name="referrer" content="same-origin">
 <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme:light)">
 <meta name="theme-color" content="#131417" media="(prefers-color-scheme:dark)">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -50,7 +50,14 @@ button, input, select, textarea {
   min-height: 44px; min-width: 0; max-width: 100%; border-radius: 12px; padding: 8px 12px;
 }
 input, select, textarea { width: 100%; accent-color: var(--accent) }
-textarea { resize: vertical; display: block; max-height: 24dvh }
+select, #filters select {
+  appearance: none; -webkit-appearance: none; padding-right: 34px;
+  background: linear-gradient(45deg, transparent 49%, var(--muted) 50% 68%, transparent 69%) right 17px center / 6px 6px no-repeat,
+              linear-gradient(-45deg, transparent 49%, var(--muted) 50% 68%, transparent 69%) right 12px center / 6px 6px no-repeat,
+              var(--pane);
+}
+textarea { resize: none; display: block; max-height: 24dvh }
+::placeholder { color: var(--muted); opacity: 1 }
 button {
   cursor: pointer; font-size: .94rem; font-weight: 550; letter-spacing: -.01em;
   color: var(--accent); background: transparent; border-color: transparent;
@@ -84,7 +91,7 @@ svg { width: 23px; height: 23px; display: block; stroke: currentColor; stroke-wi
 #notice button { color: inherit }
 #main { flex: 1; overflow-anchor: none; padding-bottom: max(16px, env(safe-area-inset-bottom)) }
 #filters { padding: 18px 16px 0 }
-#filters select { border: 0; background: var(--pane); padding-right: 6px }
+#filters select { border: 0 }
 #tabs { display: flex; gap: 6px; padding: 8px 0 2px; border-bottom: 1px solid var(--line) }
 #tabs button { color: var(--muted); border-radius: 0; padding-inline: 4px; flex: 1; white-space: nowrap }
 #tabs button[aria-pressed=true] { color: var(--ink); box-shadow: 0 2px var(--accent) }
@@ -135,10 +142,13 @@ footer { flex: none; border-top: 1px solid var(--line); padding: 6px 14px max(10
 #actions button, #questionBar button { padding: 6px 8px }
 #questionBar { color: var(--attention) }
 #questionBar strong { font-size: .9rem }
+#previous, #next { min-width: 44px; font-size: 1.25rem }
 #decision { min-height: 0; border: 0; margin: 0; padding: 0; min-width: 0 }
-#decisionBody { padding-bottom: 6px }
+#decisionBody { padding-bottom: 6px; gap: 8px }
+#decisionBody .stack { gap: 8px }
 #decisionBody .choice { color: var(--ink); background: var(--pane); text-align: left; overflow-wrap: anywhere }
 #decisionBody .choice[aria-pressed=true] { color: var(--accent); border-color: var(--accent); background: var(--tint) }
+#decisionBody .row .choice { flex: none }
 #decisionBody .choice small { display: block; color: var(--muted); font-weight: 400 }
 #decisionBody pre { white-space: pre-wrap; overflow-wrap: anywhere }
 #composer { align-items: flex-end; gap: 6px; padding: 6px 0 2px }
@@ -163,11 +173,11 @@ footer { flex: none; border-top: 1px solid var(--line); padding: 6px 14px max(10
         <input type="password" id="link" placeholder="Paste the link from your Mac" autocomplete="off" autocapitalize="none" spellcheck="false">
       </label>
       <label class="field">Device name
-        <input id="device" required autocomplete="off" placeholder="My iPhone">
+        <input id="device" required maxlength="100" autocomplete="off" placeholder="My iPhone">
       </label>
       <button class="primary" id="connect">Pair Device</button>
       <p class="error" role="alert" id="pairError"></p>
-      <small>This device will be able to read chats, approve actions and run tasks on your Mac.</small>
+      <small>This device can read chats, approve actions and start tasks with your Mac account’s access to files and apps.</small>
     </form>
   </section>
   <header id="header" class="row" hidden>
@@ -221,7 +231,7 @@ footer { flex: none; border-top: 1px solid var(--line); padding: 6px 14px max(10
   <footer id="dock" class="scroll" hidden>
     <div id="actions" hidden>
       <span id="status" class="grow" role="status"></span>
-      <button id="wake" hidden>Wake</button><button class="danger" id="cancel">Cancel</button>
+      <button id="wake" hidden>Wake</button><button class="danger" id="cancel">Cancel run</button>
     </div>
     <fieldset id="decision" hidden>
       <div class="row" id="questionBar">
@@ -422,10 +432,27 @@ function scheduleRetry() {
   retryTimer = setTimeout(refresh, delay);
   delay = Math.min(delay * 2, 15000);
 }
-function merged(a, b) {
-  const byId = new Map(a.map(event => [event.id, event]));
-  for (const event of b) byId.set(event.id, event);
-  return Array.from(byId.values()).sort((x, y) => x.id - y.id);
+// Replacements retain their original run order. List deltas can also
+// remove rows or change their ordering. Never merge across a service reset.
+function mergeById(previous, updates, removed = [], order) {
+  if (!updates.length && !removed.length) return previous;
+  const byId = new Map(previous.map(row => [row.id, row]));
+  for (const row of updates) byId.set(row.id, row);
+  for (const id of removed) byId.delete(id);
+  const rows = Array.from(byId.values());
+  return order ? rows.sort(order) : rows;
+}
+const eventOrder = (a, b) => a.id - b.id;
+function mergeSnapshot(fresh) {
+  if (!snapshot || fresh.unchanged) return;
+  if (fresh.lists_after != null && fresh.lists_after === snapshot.cursor) {
+    fresh.threads = mergeById(snapshot.threads, fresh.threads, fresh.threads_removed,
+      (a, b) => b.updated - a.updated || b.seq - a.seq);
+    fresh.projects = mergeById(snapshot.projects, fresh.projects, fresh.projects_removed,
+      (a, b) => a.created - b.created || a.seq - b.seq);
+  }
+  if (fresh.runs_after != null && fresh.runs_after === snapshot.cursor)
+    fresh.runs = mergeById(snapshot.runs, fresh.runs);
 }
 async function refresh() {
   if (document.hidden || !ui.pairPage.hidden) return;
@@ -435,11 +462,16 @@ async function refresh() {
   if (route.thread) query.set("thread", route.thread);
   if (snapshot) {
     query.set("cursor", snapshot.cursor);
-    if (page.length) query.set("after_event", page.at(-1).id);
+    query.set("lists_after", snapshot.cursor);
+    if (page.length) {
+      query.set("after_event", page.at(-1).id);
+      query.set("run_deltas", "true");
+    }
   }
   try {
     const fresh = await call("snapshot?" + query, null, request.signal);
     if (request !== reading) return;
+    mergeSnapshot(fresh);
     if (route.thread && !fresh.unchanged &&
         (fresh.thread !== route.thread || !fresh.threads.some(item => item.id === route.thread))) {
       navigate({view: "list"}, true);
@@ -450,7 +482,7 @@ async function refresh() {
     if (!ui.retry.hidden) notice();
     if (!fresh.unchanged) {
       if (fresh.events_after != null && fresh.events_after === page.at(-1)?.id) {
-        page = merged(page, fresh.events);
+        page = mergeById(page, fresh.events, [], eventOrder);
       } else {
         page = fresh.events ?? [];
         earlier = !!fresh.has_earlier;
@@ -483,6 +515,8 @@ function navigate(next, replace = false, fromHistory = false) {
   reading = null;
   dirty = false;
   decisionKey = null;
+  diffRequest?.abort();
+  diffScope = null;
   notice();
   ui.header.hidden = false;
   ui.brand.hidden = ui.newButton.hidden = route.view !== "list";
@@ -505,7 +539,6 @@ function navigate(next, replace = false, fromHistory = false) {
   ui.message.style.height = "auto";
   if (snapshot) render();
   if (next.view === "new" && !ui.project.value && ui.projectFilter.value) ui.project.value = ui.projectFilter.value;
-  if (next.view === "changes" && snapshot) loadChanges();
   refresh();
 }
 ui.dismiss.onclick = () => notice();
@@ -549,7 +582,13 @@ function render() {
   } else if (route.view === "changes") {
     ui.title.textContent = "Changes";
     ui.subtitle.textContent = thread().title;
-    if (first) loadChanges();
+    const owner = snapshot.projects.find(p => p.id === project);
+    const scope = JSON.stringify([project, owner?.path, owner?.folders, owner?.copy, owner?.trusted, thread().worktree]);
+    if (scope !== diffScope) {
+      diffScope = scope;
+      ui.folder.replaceChildren();
+      loadChanges();
+    }
   } else {
     ui.title.textContent = thread().title || "Untitled chat";
     ui.subtitle.textContent = projectName(project);
@@ -566,18 +605,26 @@ function showChats() {
   const project = ui.projectFilter.value;
   const rows = snapshot.threads.filter(t => (!project || t.project === project) &&
     (filter === 0 || (filter === 1 ? waiting.has(t.id) : active(t))));
-  const items = rows.map(t => {
+  const projects = new Map(snapshot.projects.map(p => [p.id, p.name]));
+  // Most invalidations update a running transcript without changing the
+  // list. Keep the existing tap targets and accessibility focus in place.
+  for (const [index, t] of rows.entries()) {
+    const name = projects.get(t.project) || "Standalone";
+    const previous = ui.chats.children[index];
+    const version = JSON.stringify([t.id, t.title, name, t.status, waiting.has(t.id), t.updated]);
+    if (previous?.version === version) continue;
     const row = button("", () => navigate({view: "chat", thread: t.id}), "chatLink");
+    row.version = version;
     row.append(element("b", "", t.title || "Untitled chat"));
     const label = waiting.has(t.id) ? ["attention", "Needs You"] : active(t)
       ? ["running", ({paused: "Paused", waiting: "Waiting", ready: "Queued"})[t.status] || "Running"]
       : ["meta", ({failed: "Failed", interrupted: "Interrupted", cancelled: "Stopped"})[t.status] || ""];
     row.append(element("span", "badge " + label[0], label[1]),
-      element("small", "cut", projectName(t.project)), when(t.updated));
-    return row;
-  });
-  if (!items.length) items.push(element("p", "empty", filter || project ? "No matching chats." : "Start your first chat with Astra."));
-  ui.chats.replaceChildren(...items);
+      element("small", "cut", name), when(t.updated));
+    if (previous) previous.replaceWith(row); else ui.chats.append(row);
+  }
+  while (ui.chats.children.length > rows.length) ui.chats.lastElementChild.remove();
+  if (!rows.length) ui.chats.append(element("p", "empty", filter || project ? "No matching chats." : "Start your first chat with Astra."));
 }
 ui.projectFilter.onchange = showChats;
 [...ui.tabs.children].forEach((tab, index) => {
@@ -734,7 +781,7 @@ ui.earlier.onclick = async () => {
     const result = await call("history?" + new URLSearchParams({thread: route.thread, before: first}));
     if (current !== epoch || result.thread !== route.thread || page[0]?.id !== first) return;
     const height = ui.main.scrollHeight;
-    page = merged(result.events, page);
+    page = mergeById(page, result.events, [], eventOrder);
     earlier = result.has_earlier;
     renderEvents();
     ui.main.scrollTop += ui.main.scrollHeight - height;
@@ -743,17 +790,24 @@ ui.earlier.onclick = async () => {
   } finally { ui.earlier.disabled = false; }
 };
 
-let diffRequest;
+let diffRequest, diffScope;
 async function loadChanges() {
   const project = snapshot.projects.find(p => p.id === thread().project);
   const current = epoch;
-  ui.files.replaceChildren();
-  if (!project) { ui.diffStatus.textContent = "This chat has no linked project."; return; }
-  const folders = [project.path, ...(project.folders ?? [])].filter(Boolean);
-  options(ui.folder, folders.map(path => [path, path]));
-  const query = new URLSearchParams({thread: route.thread, project: project.id});
-  if (ui.folder.value) query.set("folder", ui.folder.value);
   diffRequest?.abort();
+  diffRequest = null;
+  ui.files.replaceChildren();
+  // Managed folders have no working copy. Additional roots and a chat’s
+  // isolated worktree still have their own review targets.
+  const managed = project?.copy === false && project?.trusted === false && !thread().worktree;
+  const folders = [managed ? null : project?.path, ...(project?.folders ?? [])].filter(Boolean);
+  ui.folder.hidden = !folders.length;
+  if (!folders.length) {
+    ui.diffStatus.textContent = project ? "This folder has no working copy." : "This chat has no linked project.";
+    return;
+  }
+  options(ui.folder, folders.map(path => [path, path]));
+  const query = new URLSearchParams({thread: route.thread, project: project.id, folder: ui.folder.value});
   const request = diffRequest = new AbortController();
   ui.diffStatus.textContent = "Comparing files…";
   try {
@@ -834,17 +888,22 @@ function showDecision() {
     }, "primary");
     const complete = () => ticket.items.every(item => draft.get(item.id) === null || draft.get(item.id)?.trim());
     for (const item of ticket.items) {
+      const group = element("div", "stack");
+      group.setAttribute("role", "group");
+      group.setAttribute("aria-label", item.title);
       const title = element("strong", "", item.title);
       const input = element("textarea");
       input.placeholder = item.options?.length ? "Something else" : "Your answer";
       input.rows = 1;
       input.setAttribute("aria-label", item.title);
-      const choices = new Map();
+      const choices = new Map(), writeIn = element("div", "row");
+      writeIn.append(input);
       const update = () => {
         for (const [value, el] of choices) el.setAttribute("aria-pressed", String(draft.get(item.id) === value));
+        choices.get(null).disabled = !!input.value.trim();
         submit.disabled = !complete();
       };
-      ui.decisionBody.append(title);
+      group.append(title);
       for (const value of [...(item.options ?? []), null]) {
         const choice = button(value ?? "Skip", () => {
           draft.set(item.id, value);
@@ -853,12 +912,13 @@ function showDecision() {
         }, "choice");
         if (value && value === item.recommended) choice.append(element("small", "", "Recommended"));
         choices.set(value, choice);
-        ui.decisionBody.append(choice);
+        (value == null ? writeIn : group).append(choice);
       }
       const saved = draft.get(item.id);
       if (saved && !choices.has(saved)) input.value = saved;
       input.oninput = () => { draft.set(item.id, input.value); update(); };
-      ui.decisionBody.append(input);
+      group.append(writeIn);
+      ui.decisionBody.append(group);
       update();
     }
     ui.decisionBody.append(submit);
@@ -895,7 +955,7 @@ function progress(run) {
 }
 function controls() {
   const run = root(), running = active(run), locked = !!pending || !online;
-  ui.actions.hidden = !running || route.view !== "chat";
+  ui.actions.hidden = !running || route.view !== "chat" || (!ui.decision.hidden && !collapsed);
   if (running) {
     write(ui.status, progress(run));
     ui.wake.hidden = !canWake(run);
