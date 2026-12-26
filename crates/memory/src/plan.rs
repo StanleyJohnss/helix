@@ -14,13 +14,20 @@ const MISS_PREMIUM: u64 = 19;
 struct Batch {
     count: usize,
     saved: u64,
+    text_bytes: u64,
+    images: u64,
     tail: u64,
 }
 
 impl Batch {
-    fn add(&mut self, saved: u64, tail: u64) {
+    fn add(&mut self, saved: u64, tail: u64, images: usize) {
         self.count += 1;
         self.saved += saved;
+        if images == 0 {
+            self.text_bytes += saved;
+        } else {
+            self.images += images as u64;
+        }
         // A batch invalidates the suffix once at its earliest change.
         self.tail = self.tail.max(tail);
     }
@@ -29,7 +36,9 @@ impl Batch {
         if self.count == 0 {
             return Value::Null;
         }
-        let saved = self.saved.div_ceil(4);
+        // Match the service's rough fit estimate. A larger PNG does not
+        // consume more image tokens merely because it compresses poorly.
+        let saved = self.text_bytes.div_ceil(4) + 1000 * self.images;
         // Base64 and opaque reasoning bytes in a suffix need not correspond
         // to text tokens. A warm prefix cannot exceed the measured input.
         let retained = input.and_then(|n| n.checked_sub(saved));
@@ -115,8 +124,14 @@ impl Memory<'_> {
                 if slot.saved <= 0 {
                     continue;
                 }
-                let (tool, call, source, tail) = if let Some(output) = slot.output {
-                    (output.tool, output.call_id, output.source_id, output.tail)
+                let (tool, call, source, tail, images) = if let Some(output) = slot.output {
+                    (
+                        output.tool,
+                        output.call_id,
+                        output.source_id,
+                        output.tail,
+                        output.image_source_ids,
+                    )
                 } else if let Some(job) = job {
                     let Some((_, body)) = job.split_once('\n') else {
                         continue;
@@ -135,6 +150,7 @@ impl Memory<'_> {
                         data["job"].as_str().unwrap_or_default().into(),
                         data["source_id"].as_str().unwrap_or(owner).into(),
                         original,
+                        Vec::new(),
                     )
                 } else {
                     continue;
@@ -143,7 +159,7 @@ impl Memory<'_> {
                 // A dry run should not put a redundant index page into context.
                 if explicit {
                     if !masked && chosen.remove(&id) {
-                        batch.add(slot.saved as u64, tail);
+                        batch.add(slot.saved as u64, tail, images.len());
                     }
                     continue;
                 }
@@ -153,12 +169,14 @@ impl Memory<'_> {
                     }
                 } else if page.len() < PAGE {
                     if !masked {
-                        batch.add(slot.saved as u64, tail);
+                        batch.add(slot.saved as u64, tail, images.len());
                     }
-                    page.push(
-                        json!({"id":id,"tool":tool,"call_id":call,"source_id":source,
-                        "hidden":masked,"saved_bytes":slot.saved}),
-                    );
+                    let mut entry = json!({"id":id,"tool":tool,"call_id":call,"source_id":source,
+                        "hidden":masked,"saved_bytes":slot.saved});
+                    if !images.is_empty() {
+                        entry["image_source_ids"] = json!(images);
+                    }
+                    page.push(entry);
                 } else {
                     more = true;
                 }
@@ -189,7 +207,7 @@ impl Memory<'_> {
             "growth_tokens_per_request":growth,"estimated_requests_to_reserve":horizon,
             "selection":if explicit {"hide"} else {"visible on this page"},
             "steps":steps,"preview":batch.estimate(last["input_tokens"].as_u64(),steps,horizon),
-            "basis":"No changes. Estimate at 4 JSON bytes/token and 20:1 cold/warm input, assuming an otherwise warm prefix, stable answers and no compaction. Cold scenario loses the entire measured prefix. Payback at or beyond the projected reserve is uncertain. Not billing."
+            "basis":"No changes. Estimate 1,000 tokens per omitted image, 4 JSON bytes per text token and 20:1 cold/warm input. Assumes an otherwise warm prefix, stable answers and no compaction. Cold scenario loses the entire measured prefix. Payback at or beyond the projected reserve is uncertain. Not billing."
         }))
     }
 }

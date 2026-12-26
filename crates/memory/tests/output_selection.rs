@@ -4,6 +4,97 @@ use rusqlite::Connection;
 use serde_json::json;
 
 #[test]
+fn masking_screen_pixels_keeps_the_receipt_and_restores_every_image() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("history.sqlite3");
+    let db = Connection::open(&path)?;
+    init(&db)?;
+    let m = Memory::new(&db, dir.path(), "project", "thread", "task");
+    let png = include_bytes!("../../../docs/images/helix-icon.png");
+    let image = json!({"type":"input_image","image_url":format!("data:image/png;base64,{}", STANDARD.encode(png))});
+    let frame = |key| m.archive_bytes(key, png, "Screen capture", true);
+    let first = frame("screen")?;
+    let second = frame("code-1")?;
+    let third = frame("code-2")?;
+    let code = m.archive_bytes("code", b"done", "code", false)?;
+    let receipt = json!({"ok":true,"clicked":true,"source_id":first,"mime_type":"image/png",
+                         "scale_x":2,"rect":{"x":23,"y":17,"width":128,"height":128}});
+    let output = json!({"ok":true,"exit_code":0,"source_id":code,"preview":"done",
+                        "frames":[{"source_id":second,"mime_type":"image/png"},
+                                  {"source_id":third,"mime_type":"image/png"}]});
+    let owner = m.exchange(
+        "step",
+        &[
+            json!({"type":"function_call","name":"screen","call_id":"a","arguments":"{}"}),
+            json!({"type":"function_call","name":"workspace","call_id":"b","arguments":"{}"}),
+        ],
+        &[
+            json!({"type":"function_call_output","call_id":"a","output":[
+            {"type":"input_text","text":receipt.to_string()}, image]}),
+            json!({"type":"function_call_output","call_id":"b","output":[
+            {"type":"input_text","text":output.to_string()}, image, image]}),
+        ],
+    )?;
+    let original = m.input()?;
+    let plan = m.command(json!({"op":"plan"}))?;
+    let entries = plan["outputs"].as_array().unwrap();
+    assert_eq!(
+        entries.len(),
+        2,
+        "Both successful calls have archived screenshots"
+    );
+    let a = entries.iter().find(|x| x["call_id"] == "a").unwrap();
+    let b = entries.iter().find(|x| x["call_id"] == "b").unwrap();
+    assert_eq!(a["image_source_ids"], json!([first]));
+    assert_eq!(b["image_source_ids"], json!([second, third]));
+    let hidden = json!([a["id"], b["id"]]);
+    let estimate = m.command(json!({"op":"plan","hide":[b["id"]]}))?;
+    assert_eq!(estimate["preview"]["estimated_saved_tokens"], 2000);
+    assert_eq!(
+        m.input()?,
+        original,
+        "Planning must leave every image visible"
+    );
+    m.command(json!({"op":"edit","hide":[a["id"]]}))?;
+    let one = m.input()?;
+    assert_eq!(one[3], original[3]);
+    assert_eq!(one[2]["call_id"], "a");
+    let masked: serde_json::Value = serde_json::from_str(one[2]["output"].as_str().unwrap())?;
+    for (k, v) in receipt.as_object().unwrap() {
+        assert_eq!(masked[k], *v);
+    }
+    m.command(json!({"op":"edit","hide":hidden}))?;
+    drop(db);
+    let db = Connection::open(path)?;
+    init(&db)?;
+    let m = Memory::new(&db, dir.path(), "project", "thread", "followup");
+    let compact = m.input()?;
+    assert!(!serde_json::to_string(&compact)?.contains("base64"));
+    let saved = serde_json::to_vec(&original)?.len() - serde_json::to_vec(&compact)?.len();
+    assert_eq!(plan["preview"]["saved_bytes"], saved);
+    let projection: i64 = db.query_row(
+        "SELECT coalesce(length(compact),0)+length(slots) FROM memory_views WHERE owner=?",
+        [owner],
+        |row| row.get(0),
+    )?;
+    assert!(projection < png.len() as i64);
+    assert_eq!(
+        m.command(json!({"op":"image","id":second}))?["image_base64"],
+        STANDARD.encode(png)
+    );
+    m.command(json!({"op":"undo"}))?;
+    assert_eq!(m.input()?, one);
+    m.command(json!({"op":"edit","show":[a["id"]]}))?;
+    assert_eq!(m.input()?, original);
+    m.command(json!({"op":"restore","revision":2}))?;
+    assert_eq!(m.input()?, compact);
+    m.command(json!({"op":"restore","revision":0}))?;
+    assert_eq!(m.input()?, original);
+    Ok(())
+}
+
+#[test]
 fn masking_one_result_in_an_old_exchange_preserves_its_siblings_and_original() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("service.sqlite");

@@ -29,6 +29,8 @@ pub(super) struct Output {
     pub tool: String,
     pub call_id: String,
     pub source_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_source_ids: Vec<String>,
     // Bytes from the start of this result to the end of the original block.
     pub tail: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,10 +118,11 @@ pub(super) fn exchange_view(
     size: usize,
 ) -> Result<()> {
     let mut slots = Slots::new();
-    if !items
-        .iter()
-        .any(|v| v["type"] == "function_call_output" && v["output"].is_string())
-    {
+    if !items.iter().any(|v| {
+        v["type"] == "function_call_output" && v["output"].is_string()
+            || v["type"] == "function_call"
+                && matches!(v["name"].as_str(), Some("screen" | "workspace"))
+    }) {
         return insert_view(db, id, size, None, slots);
     }
     let seq = db.query_row("SELECT seq FROM memory_blocks WHERE id=?", [id], |r| {
@@ -131,7 +134,7 @@ pub(super) fn exchange_view(
     // Store just the markers for mixed-media or mostly unchanged responses.
     let reduced = if slots.is_empty() {
         None
-    } else if items
+    } else if view
         .iter()
         .any(|v| v["output"].is_array() || v["output"].is_object())
         || slots.values().map(|s| s.saved).sum::<i64>() < size as i64 / 2
@@ -166,6 +169,34 @@ fn encoded_len(item: &impl Serialize) -> Result<u64> {
     Ok(count.0)
 }
 
+/// Only the service's screen reply and a Code Mode list of printed captures
+/// identify each image with a retrievable source. Leave other media intact.
+fn snapshot_ids(tool: &str, data: &Value, images: &[Value]) -> Option<Vec<String>> {
+    let records = match tool {
+        "screen" => std::slice::from_ref(data),
+        "workspace" => data["frames"].as_array()?.as_slice(),
+        _ => return None,
+    };
+    if images.is_empty() || records.len() != images.len() || data["ok"] != true {
+        return None;
+    }
+    records
+        .iter()
+        .zip(images)
+        .map(|(record, image)| {
+            let id = record["source_id"].as_str()?;
+            let mime = record["mime_type"].as_str()?;
+            (!id.is_empty()
+                && matches!(mime, "image/png" | "image/jpeg")
+                && image["type"] == "input_image"
+                && image["image_url"]
+                    .as_str()?
+                    .starts_with(&format!("data:{mime};base64,")))
+            .then(|| id.to_owned())
+        })
+        .collect()
+}
+
 /// Only completed pairs reach this projection. Preserve provider items, IDs,
 /// order and adjacent results even when several calls share one response.
 fn outputs(owner: &str, seq: i64, items: &mut [Cow<'_, Value>], slots: &mut Slots) -> Result<()> {
@@ -185,12 +216,12 @@ fn outputs(owner: &str, seq: i64, items: &mut [Cow<'_, Value>], slots: &mut Slot
         .collect();
     let mut tail = 0;
     for (index, result) in results.iter_mut().enumerate().rev() {
-        tail += encoded_len(result)? + 1;
+        let original_bytes = encoded_len(result)?;
+        tail += original_bytes + 1;
         if result["type"] != "function_call_output" {
             continue;
         }
-        let (Some(call), Some(text)) = (result["call_id"].as_str(), result["output"].as_str())
-        else {
+        let Some(call) = result["call_id"].as_str() else {
             continue;
         };
         let Some(&tool) = names.get(call) else {
@@ -202,6 +233,14 @@ fn outputs(owner: &str, seq: i64, items: &mut [Cow<'_, Value>], slots: &mut Slot
         ) {
             continue;
         }
+        let (text, pictures) = match &result["output"] {
+            Value::String(text) => (text.as_str(), None),
+            Value::Array(parts) if parts.first().is_some_and(|p| p["type"] == "input_text") => (
+                parts[0]["text"].as_str().unwrap_or_default(),
+                Some(&parts[1..]),
+            ),
+            _ => continue,
+        };
         let mut data = serde_json::from_str::<Value>(text).unwrap_or_default();
         if !data["error"].is_null()
             || data["ok"] == false
@@ -216,14 +255,26 @@ fn outputs(owner: &str, seq: i64, items: &mut [Cow<'_, Value>], slots: &mut Slot
             continue;
         }
         let id = format!("o{seq}.{index}");
+        let image_source_ids = if let Some(pictures) = pictures {
+            let Some(ids) = snapshot_ids(tool, &data, pictures) else {
+                continue;
+            };
+            ids
+        } else {
+            Vec::new()
+        };
         let source_id = match tool {
+            "screen" if !image_source_ids.is_empty() => data["source_id"].as_str(),
             "workspace" | "research" => data["source_id"].as_str(),
             "memory" => data["source"]["id"].as_str(),
             _ => None,
         }
         .unwrap_or(owner)
         .to_owned();
-        let marker = if tool == "workspace" && data["preview"].is_string() {
+        let marker = if !image_source_ids.is_empty() {
+            data["images_omitted"] = json!({"id":id});
+            data.to_string()
+        } else if tool == "workspace" && data["preview"].is_string() {
             // Keep completion metadata, including exit status and the archive pointer.
             data["preview"] = json!(format!("[Helix omitted {id}]"));
             // The output of the owner's hook can be as long as the result.
@@ -234,7 +285,15 @@ fn outputs(owner: &str, seq: i64, items: &mut [Cow<'_, Value>], slots: &mut Slot
         } else {
             format!("[Helix omitted {id}. Source {source_id}]")
         };
-        let saved = encoded_len(&text)? as i64 - encoded_len(&marker)? as i64;
+        // Build the replacement without cloning the original image data.
+        let mut replacement = Value::Object(Default::default());
+        for (key, value) in result.as_object().unwrap() {
+            if key != "output" {
+                replacement[key] = value.clone();
+            }
+        }
+        replacement["output"] = Value::String(marker);
+        let saved = original_bytes as i64 - encoded_len(&replacement)? as i64;
         if saved > 0 {
             slots.insert(
                 id,
@@ -246,12 +305,13 @@ fn outputs(owner: &str, seq: i64, items: &mut [Cow<'_, Value>], slots: &mut Slot
                         tool: tool.into(),
                         call_id: call.into(),
                         source_id,
+                        image_source_ids,
                         tail,
                         marker: None,
                     }),
                 },
             );
-            result.to_mut()["output"] = Value::String(marker);
+            *result = Cow::Owned(replacement);
         }
     }
     Ok(())
