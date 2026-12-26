@@ -181,6 +181,19 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
     } else {
         None
     };
+    // A literal /compact consumes the same selected excerpts as the context
+    // command, but publishes them as a new run in the existing chat.
+    let compaction = if cmd == "send"
+        && a["text"].as_str().is_some_and(|s| s.trim() == "/compact")
+        && !attached
+        && a["context"].as_array().is_none_or(Vec::is_empty)
+    {
+        prepare_compaction(app, required(a, "thread")?, id)
+            .await
+            .map(Some)
+    } else {
+        Ok(None)
+    };
     let committed = app.transaction(|db| {
         let key = digest(format!("{cmd}:{a}"));
         if let Some(v) = find(db, "SELECT response FROM receipts WHERE id=? AND command=?", params![id, key])? {
@@ -230,7 +243,7 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
                 cleanup = Some(plan);
                 remove(app, db, a, project, &mut retired)?
             },
-            "send" => send(app, db, a, files, false, prepared.as_ref())?,
+            "send" => send_with_compaction(app, db, a, files, false, prepared.as_ref(), compaction?)?,
             "context.compact" => compact_context(app, db, a, &excerpts?)?,
             "memory.edit" | "memory.undo" => notes::command(app, db, cmd, a, &excerpts?)?,
             "followup.queue" => followups::queue(app, db, a, files, id)?,
@@ -742,6 +755,39 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
     )
 }
 
+async fn prepare_compaction(
+    app: &App,
+    thread: &str,
+    receipt: &str,
+) -> Result<(String, helix_memory::Excerpts)> {
+    let id = uuid();
+    let excerpts = helix_memory::Excerpts::default();
+    {
+        let db = app.db.lock();
+        if find(&db, "SELECT id FROM receipts WHERE id=?", [receipt])?.is_none()
+            && let Some(last) = find(
+                &db,
+                "SELECT id FROM runs WHERE thread=? AND parent IS NULL ORDER BY rowid DESC LIMIT 1",
+                [thread],
+            )?
+        {
+            // The lead's selection belongs to its thread. Bind the read to the
+            // future run ID and revalidate the project and access at commit.
+            let mut owner = Run::get(&db, &last)?;
+            owner.id.clone_from(&id);
+            owner.root_run.clone_from(&id);
+            owner
+                .context(&db, &app.root)?
+                .with_excerpts(&excerpts)
+                .prepare_note_excerpts(false)?;
+        }
+    }
+    Ok((
+        id,
+        sources::read_excerpts(excerpts, &CancellationToken::new()).await?,
+    ))
+}
+
 pub(super) fn send(
     app: &Service,
     db: &Connection,
@@ -749,6 +795,18 @@ pub(super) fn send(
     files: Result<Vec<uploads::Loaded>>,
     scheduled: bool,
     prepared: Option<&folders::Prepared>,
+) -> Result<Value> {
+    send_with_compaction(app, db, a, files, scheduled, prepared, None)
+}
+
+fn send_with_compaction(
+    app: &Service,
+    db: &Connection,
+    a: &Value,
+    files: Result<Vec<uploads::Loaded>>,
+    scheduled: bool,
+    prepared: Option<&folders::Prepared>,
+    compaction: Option<(String, helix_memory::Excerpts)>,
 ) -> Result<Value> {
     let thread = required(a, "thread")?;
     ensure!(
@@ -789,7 +847,7 @@ pub(super) fn send(
         a.get("project").is_none_or(|project| project == &scope[0]),
         "The selected project changed. Check the folder and send again."
     );
-    let id = uuid();
+    let (id, excerpts) = compaction.unwrap_or_else(|| (uuid(), helix_memory::Excerpts::default()));
     let prepared =
         prepared.context("The selected project changed. Check the folder and send again.")?;
     let (path, instructions) = if scope[0].is_null() {
@@ -855,7 +913,10 @@ pub(super) fn send(
     )?;
     let r = Run::get(db, &id)?;
     if text.trim() == "/compact" && files.is_empty() && selected.is_empty() {
-        let result = r.context(db, &app.root)?.command(json!({"op":"compact"}))?;
+        let result = r
+            .context(db, &app.root)?
+            .with_excerpts(&excerpts)
+            .command(json!({"op":"compact"}))?;
         event(db, &id, "user", text, json!({}))?;
         event(
             db,

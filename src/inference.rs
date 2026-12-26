@@ -505,6 +505,7 @@ pub(super) fn prepare_request(
     intake(
         db,
         r,
+        &app.root,
         RequestFiles::read(app, r, agents::project(db, r)?)?,
         r.context(db, &app.root)?.input()?,
     )
@@ -514,12 +515,13 @@ pub(super) fn prepare_request(
 fn intake(
     db: &Connection,
     r: &Run,
+    root: &Path,
     files: RequestFiles,
     input: Vec<Value>,
 ) -> Result<(Value, Option<helix_memory::ReadPlan>)> {
     let body = assemble(r, db, files, input)?;
     let input = body["input"].as_array().context("Missing replay")?;
-    let recall = r.history(db, &app.root).prepare_auto_recall(input)?;
+    let recall = r.history(db, root).prepare_auto_recall(input)?;
     Ok((body, recall))
 }
 
@@ -569,7 +571,7 @@ pub async fn respond(
                     let Some(input) = memory.input_after(|| runtime::receive_ready(app, db, r, &mut queued))? else {
                         return Ok(None);
                     };
-                    intake(db, r, files.context("Missing request inputs")?, input)?
+                    intake(db, r, &app.root, files.context("Missing request inputs")?, input)?
                 }
             };
             let base = r.history(db, &app.root).revision()?;
