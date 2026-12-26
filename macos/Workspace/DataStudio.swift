@@ -77,36 +77,65 @@ enum HelixDataSelection {
         guard columns.indices.contains(first), first <= last, last < columns.count,
               start == data.number("offset"), start >= 0, start <= end, end < data.number("total") else { return nil }
 
-        // Fit local sample rows and schema into the same 4,000 characters as other
-        // selections. Use JSON for values so delimiters and newlines stay unambiguous.
-        func clipped(_ value: String, _ limit: Int) -> String {
-            value.utf8.count <= limit ? value : String(decoding: value.utf8.prefix(limit), as: UTF8.self) + "…"
-        }
-        func describe(_ value: Any, _ limit: Int) -> String {
-            guard let json = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes])
-            else { return "" }
-            return clipped(String(decoding: json, as: UTF8.self), limit)
-        }
-        let selected = Array((first...last).prefix(10))
-        let schema = selected.map { [clipped(columns[$0], 60), types.indices.contains($0) ? types[$0] : ""] }
         let profiles = data.rows("profiles").map { profile in
             profile.filter { ["column", "type", "nulls", "distinct", "min", "max", "median"].contains($0.key) }
         }
         let view = query.filter { ["table", "header", "filter", "filters", "sort", "sql"].contains($0.key) }
-        let sample = rows.prefix(Int(min(5, end - start + 1))).map { row in
-            selected.map { i -> Any in
-                guard row.indices.contains(i), let string = row[i] as? String else { return NSNull() }
-                return clipped(string, 100)
+        let sourceHeader = data.flag("header") && view.keys.allSatisfy { $0 == "header" || $0 == "table" }
+        let base: Int64 = sourceHeader ? 2 : 1
+        let range = "rows \(start + base)–\(end + base), columns \(first + 1)–\(last + 1)"
+        var width = min(10, last - first + 1)
+        var height = min(rows.count, Int(min(5, end - start + 1)))
+        var length = 120
+
+        // Shorten values before encoding, never cut through UTF-8 or JSON.
+        // Prefer dropping trailing sample rows over losing selected fields.
+        while width > 0 {
+            var shortened = false
+            func compact(_ value: Any, limit: Int) -> Any {
+                if let string = value as? String {
+                    let prefix = string.unicodeScalars.prefix(limit)
+                    if prefix.endIndex == string.endIndex { return string }
+                    shortened = true
+                    return String(prefix) + "…"
+                }
+                if let object = value as? HelixObject {
+                    return object.mapValues { compact($0, limit: limit) }
+                }
+                if let list = value as? [Any] {
+                    if list.count > 10 { shortened = true }
+                    return list.prefix(10).map { compact($0, limit: limit) }
+                }
+                return value
             }
+            func describe(_ value: Any) -> String {
+                guard let json = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes])
+                else { return "null" }
+                return String(decoding: json, as: UTF8.self)
+            }
+            let selected = first..<(first + width)
+            let schema = selected.map { [columns[$0], types.indices.contains($0) ? types[$0] : ""] }
+            let sample = rows.prefix(height).map { row in
+                selected.map { i -> Any in row.indices.contains(i) ? row[i] : NSNull() }
+            }
+            var settings = view.filter { $0.key != "sql" }.mapValues { compact($0, limit: length) }
+            if let sql = view["sql"] { settings["sql"] = compact(sql, limit: length * 8) }
+            let details = [
+                "View \(describe(settings))",
+                "Fields (name, type) \(describe(compact(schema, limit: length)))",
+                "Column statistics across the result (zero-based) \(describe(compact(profiles, limit: length)))",
+                "Sample from the start of the selection \(describe(compact(sample, limit: length)))"
+            ]
+            let note = shortened ? " · shortened values" : ""
+            let summary = "Data Studio · \(range) · \(data.number("total")) data rows · first \(height) × \(width)\(note)"
+            let quote = ([summary] + details).joined(separator: "\n")
+            if quote.unicodeScalars.count <= HelixContext.quoteLimit {
+                return HelixContext(path: path, title: (path as NSString).lastPathComponent, at: "", quote: quote)
+            }
+            if height > 1 { height /= 2 }
+            else if length > 8 { length /= 2 }
+            else { width /= 2 }
         }
-        let lines = [
-            "Data Studio · rows \(start + 1)–\(end + 1) of \(data.number("total")), columns \(first + 1)–\(last + 1)",
-            "View \(describe(view, 900))",
-            "Fields (name, type) \(describe(schema, 560))",
-            "Column statistics across the result (zero-based) \(describe(profiles, 640))",
-            "Sample from the start of the selection \(describe(sample, 1500))"
-        ]
-        return HelixContext(path: path, title: (path as NSString).lastPathComponent, at: "",
-                            quote: lines.joined(separator: "\n"))
+        return nil
     }
 }

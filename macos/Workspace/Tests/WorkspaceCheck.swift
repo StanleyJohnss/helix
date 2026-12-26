@@ -250,6 +250,18 @@ private struct Failure: LocalizedError {
         delayed.resume?.resume(returning: reply)
         try await wait("the service kept profiling a closed tab") { delayed.cancelled != nil }
         try require(delayed.running == delayed.cancelled && !attached, "cancelled query delivered a selection")
+
+        // Trimming an encoded sample by byte count used to cut the last row and split UTF-8.
+        let value = String(repeating: "Я", count: 28)
+        let row = Array(repeating: value, count: 10)
+        let selection: HelixObject = ["revision": "r", "query": HelixObject(),
+                                      "selection": ["c1": 0, "c2": 9, "r1": 0, "r2": 4]]
+        let result: HelixObject = ["revision": "r", "columns": (0..<10).map { "field\($0)" },
+                                   "rows": Array(repeating: row, count: 5), "total": 5]
+        let quote = HelixDataSelection.context(path: tab.path, message: selection, data: result)?.quote ?? ""
+        let sample = quote.split(separator: "\n").last?.drop(while: { $0 != "[" }) ?? ""
+        let decoded = try JSONSerialization.jsonObject(with: Data(sample.utf8)) as? [[String]]
+        try require(decoded?.first == row && quote.count <= HelixContext.quoteLimit, "broken data selection in chat")
     }
 
     static func documents(_ folder: URL) async throws {
