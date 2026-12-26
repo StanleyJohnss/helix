@@ -60,6 +60,7 @@ impl Vault for Memory {
 struct Request {
     path: String,
     auth: String,
+    encoding: String,
     body: String,
 }
 
@@ -115,6 +116,7 @@ impl Server {
                 let path = header.split_ascii_whitespace().nth(1).unwrap().to_owned();
                 let mut size = 0;
                 let mut auth = String::new();
+                let mut encoding = String::new();
                 loop {
                     header.clear();
                     if stream.read_line(&mut header).await.unwrap_or(0) <= 2 {
@@ -123,6 +125,7 @@ impl Server {
                     let (name, value) = header.split_once(':').unwrap();
                     match name.to_ascii_lowercase().as_str() {
                         "authorization" => auth = value.trim().to_owned(),
+                        "accept-encoding" => encoding = value.trim().to_owned(),
                         "content-length" => size = value.trim().parse().unwrap(),
                         _ => {}
                     }
@@ -132,6 +135,7 @@ impl Server {
                 requests.lock().unwrap().push(Request {
                     path,
                     auth,
+                    encoding,
                     body: String::from_utf8(data).unwrap(),
                 });
                 let Reply {
@@ -147,11 +151,20 @@ impl Server {
                         headers: String::new(),
                         body: String::new(),
                     });
+                let streaming = headers.contains("Content-Type: text/event-stream");
+                let length = if streaming {
+                    String::new()
+                } else {
+                    format!("Content-Length: {}\r\n", body.len())
+                };
                 let reply = format!(
-                    "HTTP/1.1 {status} Fixture\r\n{headers}Content-Length: {}\r\nX-Request-ID: req_fixture\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
+                    "HTTP/1.1 {status} Fixture\r\n{headers}{length}X-Request-ID: req_fixture\r\nConnection: close\r\n\r\n{body}"
                 );
                 let _ = stream.get_mut().write_all(reply.as_bytes()).await;
+                if streaming {
+                    // Keep this response open until the client cancels.
+                    let _ = stream.read(&mut [0]).await;
+                }
             }
         });
         Self {
@@ -1054,10 +1067,13 @@ async fn sign_out_cancels_streams_and_keeps_registrations_separate() -> Result<(
         )
         .await?;
     server.models();
-    server.events(&vec![
-        json!({"type":"response.output_text.delta","delta":"x"});
-        8
-    ]);
+    let delta = json!({"type":"response.output_text.delta","delta":"x"});
+    server.push_headers(
+        200,
+        // Deliver one event before EOF, then fill the bounded channel.
+        format!("data: {delta}\r\n\r\n").repeat(8),
+        "Content-Type: text/event-stream\r\n".into(),
+    );
     server.discovery();
     server.push(400, json!({"error":"unknown"}));
     let (tx, mut rx) = mpsc::channel(1);
@@ -1076,7 +1092,12 @@ async fn sign_out_cancels_streams_and_keeps_registrations_separate() -> Result<(
             )
             .await
     });
-    assert!(rx.recv().await.is_some());
+    assert_eq!(rx.recv().await, Some(delta));
+    {
+        let calls = server.calls.lock().unwrap();
+        assert_eq!(calls[0].encoding, "gzip"); // /models
+        assert_eq!(calls[1].encoding, "identity"); // /responses
+    }
     let pending = attempts.snapshot();
     assert_eq!(pending["requests"], 1);
     assert_eq!(pending["incomplete"], 1);

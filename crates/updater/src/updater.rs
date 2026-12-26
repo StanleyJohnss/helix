@@ -51,6 +51,8 @@ impl Updater {
         manifest::private(&root)?;
         let service = if let Some(endpoint) = &info.feed {
             let http = reqwest::Client::builder()
+                // Keep the signed archive's original bytes and Content-Length.
+                .no_gzip()
                 .https_only(true)
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(10))

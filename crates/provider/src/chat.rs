@@ -1215,7 +1215,9 @@ impl Provider {
                 .post(format!("{}/responses", http.resource))
                 .bearer_auth(&credentials.access_token)
                 .json(&body)
-                .header("Accept", "text/event-stream");
+                .header("Accept", "text/event-stream")
+                // Avoid waiting for an intermediary to flush compressed deltas.
+                .header("Accept-Encoding", "identity");
             // A refresh or backoff can cross the native cutoff.
             ensure!(
                 prior.is_none_or(|end| end > Utc::now()),
