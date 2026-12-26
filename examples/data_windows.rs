@@ -27,7 +27,7 @@ fn timings(mut read: impl FnMut(usize) -> Result<()>, count: usize) -> Result<Va
 fn editor(path: &Path, count: usize) -> Result<Value> {
     let start = Instant::now();
     let mut book = Windows::open(path, fs::read(path)?)?;
-    let mut read = |offset| -> Result<()> {
+    let mut read = |offset: usize| -> Result<()> {
         // The editing grid includes the header and counts from one.
         let first = offset + 2;
         let page = book.rows("", first, first + LIMIT - 1)?;
