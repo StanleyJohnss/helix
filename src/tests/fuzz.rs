@@ -86,6 +86,7 @@ const COMMANDS: &[&str] = &[
     "send",
     "context.compact",
     "followup.queue",
+    "followup.edit",
     "followup.retract",
     "answer",
     "wake",

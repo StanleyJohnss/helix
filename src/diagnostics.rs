@@ -279,6 +279,7 @@ fn command(cmd: &str) -> &'static str {
         "activity.transcript",
         "usage.breakdown",
         "followup.queue",
+        "followup.edit",
         "followup.retract",
         "service.status",
         "stop",

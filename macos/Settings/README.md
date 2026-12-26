@@ -41,7 +41,9 @@ On your Mac, open **Settings → Background → Mobile Remote**. Remote access i
 3. Scan the QR code or choose **Copy One-Time Link** and open it on your device. Keep the link private. It works once and expires after five minutes. Enter a device name and tap **Pair Device**. To pair another device, choose **Pair Device** on the Mac.
 4. In Safari, use **Share → Add to Home Screen** for quick access. If the Home Screen app asks you to pair separately, paste a fresh link there.
 
-Use **Needs You** to find decisions. **Skip** leaves a question unanswered. Hide the card to write a separate message. **Wake & Send** resumes a waiting task on an awake Mac. **Changes** shows working-copy diffs for the chat’s project.
+Use **Needs You** to find decisions. **Skip** leaves a question unanswered. Hide the card to write a separate message. **Changes** shows working-copy diffs for the chat’s project.
+
+**Send** delivers your message at the next safe opportunity. **Wake & Send** resumes a waiting task on an awake Mac. To leave the current task or timer alone, type your message and tap **Send after this task**. The chat shows pending messages and their delivery status.
 
 Sessions last up to 30 days. **Revoke All Devices** invalidates every session and any unused code. Turning off remote access also closes the listener. Changing the network, address or port disconnects paired devices.
 

@@ -78,7 +78,8 @@ Existing links to `Helix` still work. The launcher forwards them to `helix-cli`.
 As in the app, tasks edit a [working copy](../macos/UI/README.md#working-copies-and-changes) until you trust the project. The command says so when it starts. Apply the changes in the app.
 
 - Ctrl-C or a closed terminal stops waiting. The task goes on.
-- A message to a running chat joins that task, as a message sent from the app does.
+- A message to a running chat reaches Astra at the next safe opportunity. Use `helix -c CHAT --after-turn "message"` to wait for the task to finish or its wait to end. In an idle chat, either command starts a task.
+- `helix status CHAT` shows pending messages by delivery stage. Add `--json` to see each message’s ID, status and delivery mode in `followups`.
 - Continuing a chat keeps its model, effort and speed unless you pass others.
 - Started below the project folder, the command names the subfolder in the task. It refuses to start in another repository or worktree nested in a project, because the task would run in the outer one.
 - Text on standard input must start arriving within three seconds when the task also has words. In a `while read` loop add `</dev/null`, or the first task takes the rest of the list.

@@ -482,7 +482,7 @@ struct HelixComposer: View {
     private func mainButton(stops: Bool) -> some View {
         let enabled = stops ? session.connected && !session.working.contains("control-" + (active?.recordID ?? "")) : canSend
         let title = stops ? "Stop task" : active == nil ? "Send message"
-            : sendingWakesRun ? "Wake and send" : "Queue message for the next step"
+            : sendingWakesRun ? "Wake and send" : "Send at Best Moment"
         return Button {
             if stops { if let active { session.stopTask(active) } } else { submit() }
         } label: {
@@ -509,13 +509,50 @@ struct HelixComposer: View {
         .disabled(!enabled)
         .accessibilityLabel(draft.sending && active == nil ? "Starting" : title)
         .help(stops ? "Stop task" : active == nil ? "Return to send. Shift-Return for a new line." : sendingWakesRun
-              ? "Send now and resume this task. Running commands keep going." : "Queue for the next step. Right-click to interrupt instead.")
+              ? "Return wakes this task and sends your message. Running commands keep going. Right-click for more options."
+              : "Return sends at the next safe moment without stopping work. Right-click for more options.")
         .questionControl(stops ? "stop" : "send")
         .contextMenu {
             if !stops, let run = active {
-                Button(sendingWakesRun ? "Wake & Send" : "Queue for Next Step") { submit() }
-                Button("Interrupt and Send", role: .destructive) { submit(interrupting: run) }
+                Button("Send at Best Moment") { submit(.nextSafe, to: run) }
+                Button("Queue After Current Task") { submit(.afterTurn, to: run) }
+                    .keyboardShortcut(.return, modifiers: [.command, .shift])
+                Divider()
+                Text("Stops current work and all subagents")
+                Button("Interrupt and Send", role: .destructive) { submit(.interrupt, to: run) }
             }
+        }
+        .background {
+            if !stops, enabled, let run = active {
+                QueueShortcut(controller: slash) { submit(.afterTurn, to: run) }
+            }
+        }
+    }
+
+    /// A shortcut in a closed context menu needs its own key equivalent.
+    /// Only the message editor can queue a draft, including during a wait.
+    private struct QueueShortcut: NSViewRepresentable {
+        let controller: HelixSlashController
+        let send: () -> Void
+
+        final class Key: NSView {
+            weak var controller: HelixSlashController?
+            var send: (() -> Void)?
+            override func hitTest(_ point: NSPoint) -> NSView? { nil }
+            override func performKeyEquivalent(with event: NSEvent) -> Bool {
+                guard event.type == .keyDown, event.keyCode == 36,
+                      event.modifierFlags.intersection([.command, .shift, .control, .option]) == [.command, .shift],
+                      let editor = controller?.editor, window?.firstResponder === editor,
+                      !editor.hasMarkedText(), let send else { return false }
+                if !event.isARepeat { send() }
+                return true
+            }
+        }
+
+        func makeNSView(context: Context) -> Key { Key() }
+        func updateNSView(_ key: Key, context: Context) {
+            key.controller = controller
+            key.send = send
         }
     }
 
@@ -528,18 +565,29 @@ struct HelixComposer: View {
             VStack(spacing: 4) {
                 ForEach(session.followups, id: \.recordID) { item in
                     HStack(spacing: 7) {
-                        Image(systemName: "text.append")
-                        Text("Next step").fontWeight(.medium)
+                        let later = item.string("delivery") == HelixDelivery.afterTurn.rawValue
+                        let accepted = item.string("status") == "accepted"
+                        let status = accepted ? "Steering Astra…" : later ? "After this task"
+                            : item.string("status") == "steering" ? "Sending to Astra…" : "Waiting for next step…"
+                        Text(status).fontWeight(.medium).lineLimit(1).layoutPriority(1)
                         let text = item.string("text")
                         let files = item.strings("files").map { ($0 as NSString).lastPathComponent }
                         let places = HelixSession.places(item).map { [$0.name, $0.place].filter { !$0.isEmpty }.joined(separator: " ") }
                         let label = ([text] + places + files).filter { !$0.isEmpty }.joined(separator: " · ")
                         Text(verbatim: label).lineLimit(1).help(label)
                         Spacer(minLength: 0)
-                        HelixIconButton("arrow.uturn.backward", "Return to draft", size: 23) {
-                            session.retract(item)
-                        }.disabled(session.working.contains(item.recordID))
+                        if !accepted {
+                            if later {
+                                Button("Send now") { session.sendNow(item) }
+                                    .buttonStyle(.link).fixedSize()
+                                    .help("Send at the next safe moment without stopping work.")
+                            }
+                            HelixIconButton("arrow.uturn.backward", "Return to draft", size: 23) {
+                                session.retract(item)
+                            }.disabled(draft.sending)
+                        }
                     }
+                    .disabled(session.working.contains(item.recordID) || !session.connected)
                 }
             }
         }
@@ -569,10 +617,11 @@ struct HelixComposer: View {
         }
     }
 
-    private func submit(interrupting run: HelixObject? = nil) {
+    private func submit(_ delivery: HelixDelivery = .nextSafe, to run: HelixObject? = nil) {
         guard canSend else { return }
+        let target = run ?? active
         Task {
-            do { try await session.submit(threadID, interrupting: run) }
+            do { try await session.submit(threadID, to: target, delivery: delivery) }
             catch { session.failure = error.localizedDescription }
         }
     }

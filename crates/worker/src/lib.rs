@@ -537,6 +537,7 @@ pub fn help() -> Value {
             "example": {"op":"code","script":"return {dir:bash('pwd').trim(), jobs:tool('jobs').jobs.length}"},
             "script":"QuickJS async body. Synchronous bash(command) returns combined text directly, e.g. return bash('cat \"$HELIX_SCRATCH/file\"'). Use .preview on the result of tool('workspace',{op:'bash',command}), never on bash(). patch(diff) returns an edit summary and tool(name,args={}) a JSON result. Use print(value) or return for selected output.",
             "errors":"bash and patch throw on failure. Check tool results for error, ok and retry_allowed. On dispatch exceptions, check error.operation_id before retrying. Edits persist.",
+            "messages":"In a foreground script, return at a safe point if a tool result has _user_message_pending: true so you can read the new message.",
             "wait":"sleep(ms) pauses this script between checks. Foreground tool('wait',args) registers a chat wait and returns immediately. In background code it suspends only the script and returns resumed_by and optional source. An answer event grants no permission."
         },
         "patch":"{op:'patch',patch:diff} edits one existing UTF-8 file. Use --- a/path, +++ b/path and ordered @@ -start,count +start,count @@ hunks. Match line numbers, counts and whitespace exactly. Create, rename or delete with Bash.",

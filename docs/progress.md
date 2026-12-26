@@ -6,6 +6,12 @@ Helix 0.3.0 is the current version of the [Rust service](../Cargo.toml) and the 
 
 The initial checkpoint was [`6085e890f`](https://github.com/StanleyJohnss/helix/commit/6085e890f6741cf113912069df3f8f967558e61b). The first integrated path was project creation, a test response, a real command, then a UI restart with the same service and saved result. The [Rust service](../src/main.rs) owns the inbox, SQLite, recovery, questions, calendar and execution. [Workspace crates](../crates/) implement providers, storage, tools, extensions and the updater. The [desktop launcher](../desktop/) links the [native macOS client](../macos/UI/README.md). The [GPUI trial](gpui.md) explains the accessibility finding and the additional Swift build step.
 
+## Mid-turn steering, 26 December 2026
+
+The [provider tests](../crates/provider/src/tests/steering.rs) use a private Unix socket to simulate Responses WebSocket and HTTP SSE. They cover automatic continuation, client tool input, failed and withdrawn offers, reconnects, plan refusals and the Persistent HTTP path. Service tests use a real SQLite inbox and a fixture model. They check the order of messages and tool results, a send racing completion, recovery, and a Code Mode script that receives a message during a nested tool call.
+
+The separate evaluation registration could not authorize Keychain access without interaction (OSStatus `-25293`). The fixed-effort `gpt-6.3-astra` check stopped before inference. Persistent uses the same registration and was not dispatched. There is no live result for WebSocket admission, `response.steer`, HTTP fallback or cache share from this check. See [transport behavior](openai.md#mid-turn-steering).
+
 ## Helix 0.2.0, 25 December 2026
 
 [The integration report](https://github.com/StanleyJohnss/helix/pull/81) covers the 65 pull requests since 0.1.0. The [versioned build](https://github.com/StanleyJohnss/helix/commit/7a7554cbd71e42f67708cc20a875f4d20de9c077) was checked separately on Apple silicon with macOS 27.3.1, Xcode 27.1 and Rust 1.98.0.

@@ -24,6 +24,7 @@ async fn read(data: &[u8], width: usize, limits: &PlanLimits) -> Result<Terminal
         &credentials(),
         MODEL,
         &Attempts::default(),
+        0,
     )
     .await
 }

@@ -115,7 +115,9 @@ fn matching_work(db: &Connection, r: &Run, condition: &str, after: Option<i64>) 
             UNION ALL SELECT 'answer','question:'||id FROM questions WHERE run=?1 AND revision=?2 AND status='open'
             UNION ALL SELECT 'interface','interface:'||operation FROM interface_waits WHERE run=?1 AND revision=?2 AND ?5 IS NOT NULL
             UNION ALL SELECT kind,source FROM inbox WHERE run=?1 AND ?4 IS NULL AND consumed=0
+                 AND (kind != 'followup' OR json_extract(payload,'$.delivery') IS NOT 'after_turn')
             UNION ALL SELECT kind,source FROM inbox WHERE run=?1 AND ?4 IS NOT NULL AND seq>?4
+                 AND (kind != 'followup' OR json_extract(payload,'$.delivery') IS NOT 'after_turn')
          ) SELECT EXISTS(SELECT 1 FROM work WHERE ?3='any' OR ?3=source OR ?3=kind
                         OR (?3='answer' AND kind='approval'))",
         params![r.id, r.revision, condition, after, r.job],
@@ -190,6 +192,7 @@ pub async fn background(
             run.check(&db)?;
             db.query_row(
                 "SELECT seq,kind,source FROM inbox WHERE run=?1 AND seq>?2
+                 AND (kind != 'followup' OR json_extract(payload,'$.delivery') IS NOT 'after_turn')
                  AND (?3='any' OR ?3=kind OR ?3=source OR (?3='answer' AND kind='approval'))
                  ORDER BY seq LIMIT 1",
                 params![run.id, *cursor, wait["waiting_for"].as_str()],

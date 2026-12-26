@@ -90,6 +90,10 @@ pub fn result(db: &Connection, thread: &str) -> Result<Value> {
           'error',r.error,'wake_at',iif(r.status='waiting',r.wake_at,NULL),
           'text',(SELECT e.text FROM events e WHERE e.run=r.id AND e.kind='assistant'
                   AND json_extract(e.data,'$.streaming') IS NOT 1 ORDER BY e.id DESC LIMIT 1),
+          'followups',json((SELECT json_group_array(json_object(
+              'id',json_extract(payload,'$.id'),'status',json_extract(payload,'$.status'),
+              'delivery',coalesce(json_extract(payload,'$.delivery'),'next_safe')) ORDER BY seq)
+              FROM inbox WHERE run=r.id AND kind='followup' AND consumed=0)),
           'questions',json((SELECT json_group_array(json_extract(item.value,'$.title'))
               FROM questions q JOIN runs a ON a.id=q.run JOIN json_each(q.items) item
               WHERE a.thread=t.id AND q.status='open')),

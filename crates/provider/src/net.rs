@@ -13,21 +13,26 @@ pub(crate) const SHORT: Duration = Duration::from_secs(25);
 
 pub(crate) struct Http {
     pub client: Client,
+    pub upgrade: Client,
     pub issuer: String,
     pub resource: String,
 }
 
 impl Http {
     pub fn production() -> Result<Self> {
-        Ok(Self {
-            client: Client::builder()
+        let client = || {
+            Client::builder()
                 .user_agent(concat!("Helix/", env!("CARGO_PKG_VERSION")))
                 .https_only(true)
                 .redirect(Policy::none())
                 .retry(reqwest::retry::never())
                 .connect_timeout(Duration::from_secs(15))
                 .read_timeout(Duration::from_secs(15 * 60))
-                .build()?,
+        };
+        Ok(Self {
+            client: client().build()?,
+            // A WebSocket upgrade needs HTTP/1.1, even when ALPN offers HTTP/2.
+            upgrade: client().http1_only().build()?,
             issuer: ISSUER.into(),
             resource: RESOURCE.into(),
         })
