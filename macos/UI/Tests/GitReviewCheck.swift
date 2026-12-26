@@ -36,6 +36,9 @@ import SwiftUI
         precondition(before.noNewline && after.noNewline && before.emphasis != nil)
         precondition(after.text == "++new 🦊" && before.text == "--old 🦊")
         let change = HelixPatchEdit.lines([after.offset, file.lines.last!.offset])
+        let copy: HelixObject = ["status": "copied", "path": "new", "from": "old"]
+        let rename: HelixObject = ["status": "renamed", "path": "after", "from": "before"]
+        precondition(HelixPatchEdit.filePaths([copy, rename]) == ["new", "after", "before"])
         let request = change.request(path: file.path.name, revision: "seen", staged: true)!
         precondition(request.0 == "unstage_lines" && request.1["lines"] as? [Int] == [7, 12])
         precondition(request.1.string("revision") == "seen" && request.1.string("path") == file.path.name)

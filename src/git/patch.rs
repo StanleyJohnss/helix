@@ -1,7 +1,42 @@
 //! The client selects rows from the diff it saw. Never take patch text from
 //! the client. Read it again, compare the revision and let Git apply it once.
 use super::*;
-use std::{collections::HashSet, fmt::Write};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write,
+};
+
+/// Two readers can verify the same patch before either writes. A second
+/// reverse apply can then match an unrelated hunk at an offset. Keep the
+/// whole verification and edit together, independently for each checkout.
+static EDITS: std::sync::LazyLock<Mutex<HashMap<PathBuf, &'static str>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
+pub(super) struct Editing<'a>(&'a Path);
+
+impl<'a> Editing<'a> {
+    pub(super) fn begin(root: &'a Path, op: &str) -> Result<Option<Self>> {
+        let action = match op {
+            "stage" | "stage_hunk" | "stage_lines" => "staging changes",
+            "unstage" | "unstage_hunk" | "unstage_lines" => "unstaging changes",
+            "discard_hunk" => "discarding a hunk",
+            "commit" => "committing changes",
+            _ => return Ok(None),
+        };
+        let mut active = EDITS.lock();
+        if let Some(ongoing) = active.get(root) {
+            bail!("Git is already {ongoing} in this worktree. Refresh when it finishes.");
+        }
+        active.insert(root.to_owned(), action);
+        Ok(Some(Self(root)))
+    }
+}
+
+impl Drop for Editing<'_> {
+    fn drop(&mut self) {
+        EDITS.lock().remove(self.0);
+    }
+}
 
 /// Explicit names and prefixes keep the patch consumable regardless of the
 /// owner's color, mnemonic prefix, blank-line and external diff settings.
@@ -36,7 +71,7 @@ struct Patch {
 
 impl Repo<'_> {
     pub(super) async fn diff(&self, a: &Value) -> Result<Value> {
-        let path = required(a, "path")?;
+        let path = s(&a["path"]);
         let staged = a["staged"]
             .as_bool()
             .context("Choose staged or unstaged changes")?;
@@ -72,15 +107,22 @@ impl Repo<'_> {
                 reason: Some("Stage this folder to review its files individually."),
             });
         }
+        let dash = status == "untracked" && path == "-";
         let mut args = diff_args("diff");
         if status == "untracked" {
-            args.extend(["--no-index", "--", "/dev/null", path]);
+            // Even after --, no-index interprets a bare dash as stdin.
+            args.extend([
+                "--no-index",
+                "--",
+                "/dev/null",
+                if dash { "./-" } else { path },
+            ]);
         } else {
             if staged {
                 args.push("--cached");
             }
             args.extend(["--", path]);
-            if let Some(old) = &from {
+            if let Some(old) = from.as_ref().filter(|_| status == "renamed") {
                 args.push(old);
             }
         }
@@ -88,12 +130,13 @@ impl Repo<'_> {
         // Keep the binary and missing-newline markers stable for the parser.
         command.env("LC_ALL", "C");
         let result = run(command, None, READ, &self.tools.stop).await?;
-        // --no-index always exits 1 when the two sides differ.
+        // A successful comparison can write a line-ending warning to stderr.
+        // Exit 1 means different. A fatal Git error must never yield a patch.
         ensure!(
             result.ok
                 || (status == "untracked"
-                    && result.out.starts_with(b"diff --git ")
-                    && result.err.is_empty()),
+                    && result.code == Some(1)
+                    && result.out.starts_with(b"diff --git ")),
             "{}",
             result.failure()
         );
@@ -139,8 +182,15 @@ impl Repo<'_> {
         } else {
             None
         };
+        let mut text = text.into_owned();
+        // Undo the explicit current directory in the generated paths, never
+        // in the owner's text. git apply rejects a ./ component.
+        if dash && let Some(start) = text.find("\n@@ ") {
+            let header = text[..start].replace("/./-", "/-");
+            text.replace_range(..start, &header);
+        }
         Ok(Patch {
-            text: text.into_owned(),
+            text,
             from,
             revision,
             binary,
@@ -151,7 +201,7 @@ impl Repo<'_> {
     pub(super) async fn edit(&self, op: &str, a: &Value) -> Result<()> {
         let staged = matches!(op, "unstage_hunk" | "unstage_lines");
         let discard = op == "discard_hunk";
-        let patch = self.patch(required(a, "path")?, staged).await?;
+        let patch = self.patch(s(&a["path"]), staged).await?;
         ensure!(
             patch.revision == required(a, "revision")?,
             "This change no longer matches your selection. Review it again"
@@ -172,7 +222,10 @@ impl Repo<'_> {
         } else {
             Selection::Hunk(a["hunk"].as_u64().context("Choose a hunk")? as usize)
         };
-        let chosen = select(&patch.text, selection, staged)?;
+        // Discard starts on the worktree side, just as unstage starts on
+        // the index side. Preserve its offsets even for skipped insertions.
+        let reverse = staged || discard;
+        let chosen = select(&patch.text, selection, reverse)?;
         let mut args = vec![
             "-c",
             "apply.ignoreWhitespace=no",
@@ -183,7 +236,7 @@ impl Repo<'_> {
         if !discard {
             args.push("--cached");
         }
-        if staged || discard {
+        if reverse {
             args.push("--reverse");
         }
         self.write(&args, Some(chosen.into_bytes())).await

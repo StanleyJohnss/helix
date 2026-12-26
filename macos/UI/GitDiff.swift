@@ -226,6 +226,15 @@ enum HelixPatchEdit: Equatable {
     case discard(Int)
     case lines(Set<Int>)
 
+    /// A copy leaves its source in place. Unstaging that source as well
+    /// could lose a separate version kept only in the index.
+    static func filePaths(_ files: [HelixObject]) -> [String] {
+        files.flatMap { file in
+            let path = file.string("path"), from = file.string("from")
+            return file.string("status") == "renamed" && !from.isEmpty ? [path, from] : [path]
+        }
+    }
+
     func request(path: String, revision: String, staged: Bool) -> (String, [String: Any])? {
         guard !path.isEmpty, !revision.isEmpty else { return nil }
         var args: [String: Any] = ["path": path, "revision": revision]

@@ -18,7 +18,7 @@ Deleting the project also leaves the checkouts and branches on disk. Use `git wo
 
 ## Review a change
 
-Click a file in **Files** for its diff. Double-click to open it in the workspace. **Review** uses the same diff viewer for the working copy. **Unified** shows old and new line numbers together. **Side by Side** aligns replacements and highlights the part of each line that changed. A narrow panel falls back to Unified. Widen the panel or choose **Expand diff** to see both columns. Use **Hide unchanged lines** to focus on edits or **Show patch headers** to inspect the original file metadata.
+Click a file in **Files** for its diff. Double-click to open it in the workspace. **Review** uses the same diff viewer for the working copy. Opening a file or asking about it there uses the reviewed copy, including files you haven’t applied. A deleted file opens from the original folder. **Unified** shows old and new line numbers together. **Side by Side** aligns replacements and highlights the part of each line that changed. A narrow panel falls back to Unified. Widen the panel or choose **Expand diff** to see both columns. Use **Hide unchanged lines** to focus on edits or **Show patch headers** to inspect the original file metadata.
 
 In a local Git diff, **Stage Hunk** moves one block into the index. Select changed lines with the checkboxes to stage just those lines, even across blocks. To stage a replacement, select both the removed line and its replacement. **Unstage** moves changes out of the index and leaves the file on disk alone. Refresh if the file or index changed since you opened it. Helix rejects overlapping stage, unstage, discard and commit operations in the same checkout. Separate worktrees can change independently.
 

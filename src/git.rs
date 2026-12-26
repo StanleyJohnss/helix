@@ -103,6 +103,7 @@ async fn act(tools: &Tools, op: &str, folder: &Path, a: &Value) -> Result<Value>
         ensure!(op == "status", "This folder is not a Git repository");
         return Ok(json!({"repo":false}));
     };
+    let edit = patch::Editing::begin(&repo.root, op)?;
     match op {
         "status" => {}
         "diff" => return repo.diff(a).await,
@@ -120,11 +121,13 @@ async fn act(tools: &Tools, op: &str, folder: &Path, a: &Value) -> Result<Value>
         "pr_create" => return repo.create_pull_request(a).await,
         _ => bail!("Unknown Git command"),
     }
+    drop(edit);
     Ok(repo.state().await?.view(&repo.root))
 }
 
 struct Finished {
     ok: bool,
+    code: Option<i32>,
     out: Vec<u8>,
     err: Vec<u8>,
 }
@@ -237,6 +240,7 @@ async fn run(
     );
     Ok(Finished {
         ok: status.success(),
+        code: status.code(),
         out,
         err,
     })

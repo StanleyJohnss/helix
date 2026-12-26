@@ -21,6 +21,9 @@ import SwiftUI
     @Published var copy = false
     @Published var trusted = false
     @Published var original = ""
+    /// The file under review may exist only in Helix's working copy.
+    @Published private(set) var workspace: String?
+    var reviewRoot: String { worktree?.path ?? workspace ?? folder }
     @Published var files: [File] = []
     @Published var truncated = false
     @Published var checked: Set<String> = []
@@ -34,7 +37,6 @@ import SwiftUI
     var project: String { scope.project }
     var folder: String { scope.folder }
     var worktree: HelixWorktree? { scope.worktree }
-    var root: String { worktree?.path ?? folder }
     private var target: HelixObject { scope.request }
 
     init(session: HelixSession, project: String, folder: String) {
@@ -63,6 +65,7 @@ import SwiftUI
             copy = result.flag("copy")
             trusted = result.flag("trusted")
             original = result.string("original")
+            workspace = result["workspace"] as? String
             truncated = result.flag("truncated")
             let old = files
             files = result.rows("files").map {
@@ -317,6 +320,7 @@ import SwiftUI
 
     private func row(_ file: HelixChangesModel.File) -> some View {
         let selected = model.selection == file.path
+        let canOpen = model.worktree == nil || file.status != "deleted"
         return HStack(alignment: .top, spacing: 8) {
             if model.worktree == nil {
                 Toggle("Apply \(file.path)", isOn: Binding(
@@ -344,10 +348,10 @@ import SwiftUI
         .padding(.horizontal, 12).padding(.vertical, 5)
         .background(selected ? Color.helixTint : .clear)
         .contentShape(Rectangle())
-        .onTapGesture(count: 2) { open(file) }
+        .onTapGesture(count: 2) { if canOpen { open(file) } }
         .onTapGesture { model.selection = file.path }
         .contextMenu {
-            Button("Open in Panel") { open(file) }
+            if canOpen { Button("Open in Panel") { open(file) } }
             if model.worktree == nil {
                 Divider()
                 Button("Discard…", role: .destructive) { discarding = file }
@@ -355,11 +359,14 @@ import SwiftUI
             }
         }
         .accessibilityElement(children: .contain)
-        .accessibilityAction(named: "Open in Panel") { open(file) }
+        .accessibilityActions {
+            if canOpen { Button("Open in Panel") { open(file) } }
+        }
     }
 
     private func open(_ file: HelixChangesModel.File) {
-        let path = (model.root as NSString).appendingPathComponent(file.path)
+        let root = file.status == "deleted" && model.worktree == nil ? model.folder : model.reviewRoot
+        let path = (root as NSString).appendingPathComponent(file.path)
         HelixBrowserBroker.shared.openDocument(HelixDocumentAddress(path: path))
     }
 
@@ -397,7 +404,7 @@ import SwiftUI
             }
             .padding(.horizontal, 12).padding(.vertical, 4)
             if let text = file.diff, !text.isEmpty {
-                let source = HelixDiffSource(root: model.root, label: model.worktree?.branch ?? "Working copy", revision: file.digest)
+                let source = HelixDiffSource(root: model.reviewRoot, label: model.worktree?.branch ?? "Working copy", revision: file.digest)
                 HelixWorkingDiff(session: session, source: source, path: file.path, patch: text)
                     .id([file.path, file.digest])
             } else {
