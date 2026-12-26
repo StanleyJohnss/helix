@@ -97,6 +97,54 @@ Three runs on arm64 macOS 27.0.1 with 12 logical cores used the optimized test b
 
 Each trial sampled 7–21 frames. At 20 tasks the per-trial p95 ranged from 44.36 to 52.27 ms. Before indexing questions per thread and skipping unchanged sidebar rows, three runs of the same workload measured 19.18 ms median and 54.64 ms p95 at 20 tasks. These short tests measure a full refresh including IPC. They cannot establish sustained frame rate or input latency during long conversations, network access or browsing.
 
+## Browser and Mac controls, 26 December 2026
+
+### Installed app and live model
+
+On an unlocked Apple silicon Mac running macOS 27.3.1, the signed Helix 0.2.1 app ran GPT-6.3 Astra at high effort through the ChatGPT plan. Each row uses two new chats with the same Russian prompt and the same local tour page. Only the loopback port and confirmation number varied in the task. Astra had to choose the first tour after a cutoff with room for three guests, fill three fields, submit once and report the receipt. The test runner checked the submitted values, the number of submissions and the receipt in the answer.
+
+| Version | Elapsed seconds | Model requests | Screen calls | Failed screen calls |
+| --- | ---: | ---: | ---: | ---: |
+| Installed baseline | 56, 57 | 12, 13 | 20, 20 | 3, 3 |
+| Dropdown options and IDs for unchanged fields | 54, 52 | 12, 12 | 11, 11 | 0, 0 |
+| Read after each action and a short wait after a click | 33, 33 | 8, 8 | 7, 7 | 0, 0 |
+| Grouped field edits | 26, 26 | 6, 6 | 5, 5 | 0, 0 |
+| Repeat with polling guidance | 26, 28 | 6, 6 | 5, 5 | 0, 0 |
+| Final build, browser on another Space | 30, 26 | 6, 6 | 5, 5 | 0, 0 |
+
+All runs in the table produced exactly one correct submission. The service clock has one-second resolution. Counts include screen calls from Code Mode. A call can perform more than one dispatch. For example, the service records each field in a form separately and asks the interface for a new view after the last edit. Timing depends on model decisions, the connection and service load.
+
+The [live checks](../macos/Browser/README.md#live-astra-checks) ran in four more chats with the browser window full screen on a separate macOS Space. The English form took 25.8 seconds, the canvas drag and click took 27.3, the moving light took 29.8 and the optional Cloudflare test widget took 34.9. All four pages reported hidden at submission. Each received one valid submission and the model returned each receipt. All 48 screen calls succeeded. The main window stayed on the current Space, Helix received no activation events and the system pointer ended at the same point. Opening pages in the user's own browser panel during the test did not pause the task.
+
+On the final build, the same four checks took 25.2, 30.3, 31.8 and 38.4 seconds respectively. They produced four correct receipts and 53 successful screen calls, with no failures. With the two final tour runs in the table, that makes six tasks and 63 screen calls while the browser stayed on another Space.
+
+On another moving-light task the model scored four hits on four different beats in each of three runs. It took 43 seconds with 60 small PNGs, 34 seconds with 214 calls to `sample` and 41 seconds with 25 calls to `sample` after adding a hint to wait between unchanged polls. Each sampling run needed only one PNG. The hint reduced polling in this trial. The timing varied even with the same task.
+
+On a separate visual task, the model initially saw five labels with no drawings on two consecutive images. After the CSS clock fix, it identified the shuffled shapes but first tried to reuse an expired ID. Providing a fresh empty field with the image cut that run from eight model requests to six and from 37 to 27 seconds. A later check with a different order took 31 seconds and also produced one correct receipt.
+
+In [I'm Not a Robot](https://neal.fun/not-a-robot/), the ninth level took 242 seconds. All 56 screen calls succeeded. The service recorded 237 seconds inside the model request path, including two requests of 65 and 76 seconds. Network and server times are combined. A separate local measurement of the first four images (5.22 MB of PNGs, 6.96 MB of image JSON) took a median 21 ms to parse and 5 ms to serialize over 11 trials. It excludes model processing and transmission.
+
+On level 11 the observer switched to the browser Space about nine seconds into the run and returned to the main window about 12 seconds later. The model succeeded on the first try. The run took 180 seconds, with 175 in model requests. Locally re-encoding two 3024 × 1720 PNGs from that run as quality 0.9 JPEGs kept the pixel dimensions and reduced 7.66 and 10.89 MB to 2.12 and 2.69 MB. On a text and shapes page a 132 kB PNG grew to 171 kB. JPEG can lose fine detail. It is optional and the size measurements do not predict end-to-end speed.
+
+On level 12, the installed app sent a 2000 × 1462 JPEG overview (372 kB), a 772 × 772 PNG detail (1.09 MB) and a 5.6 kB PNG of the next level's title. The model finished in 40 seconds, using 11 successful screen calls and one press of Verify. The next image showed level 13, Reverse. This level used different content from level 11, so its time cannot isolate a JPEG speedup.
+
+On the final build the model completed level 13 on its first try with the browser on another Space. All 15 screen calls succeeded in a 43-second run. A cropped snapshot showed level 14, Affirmations. Including this run, seven consecutive background tasks completed with 78 successful screen calls.
+
+### Foreground Mac form
+
+The [Mac check](../macos/Browser/README.md#live-astra-checks) asks the model to replace a field in a disposable AppKit form, press Preview once and return a random code. Initially, the model tried to read the window during focus and used `set_value`. Both were unsupported. The rejected edit also consumed the field ID. The model recovered, completing the task in 50.1 seconds with three failed screen calls out of 12. After adding observations to Mac actions and supporting explicit field replacement, two fresh chats took 15.2 and 16.2 seconds. Both used three screen calls with no errors. Each call returned a new view of the app after focus, typing or clicking. All three runs produced exactly one valid preview and a matching code.
+
+A separate form asked the model to identify a randomly placed green indicator and enter a Unicode label. The model reported the correct indicator and preview code in 13 seconds with `sample`. A variant asked for a cropped JPEG. Taking that snapshot initially invalidated the field ID. With the app, window and focus rechecked after capture, Helix kept the unused ID. That variant went from 38 seconds and seven calls (one rejected edit) to 21 seconds and four successful calls.
+
+Another form hid itself when Preview was pressed. The model received only the confirmed click and an observation error. The service recorded one focus, one edit and one click. The model stopped without reactivating the form or reading the next foreground app.
+
+### Isolated browser measurements
+
+- A local asynchronous form delayed its confirmation by 0, 5, 15, 30 or 100 ms, five trials per delay. Immediate click-and-read missed the confirmation on all 25 trials. A cancellable 180 ms pause after a confirmed click returned the correct number in all 25 initial reads. Median combined time increased from 6 to 196 ms. Plain clicks have no added delay. A slower page may still need another read.
+- A WebKit test on the same Mac checked actual pointer events on a canvas over four batches of 500 clicks and two batches of 40 drags. It showed the viewer behind other windows, hid it and hid the chat window during the run. The page recorded all 2,000 clicks and all 80 drag paths. The foreground app and system pointer were unchanged at the sample boundaries.
+- On a moving 4 × 4 indicator panel, ten scans using 16 separate 26 × 26 point images took a median 166 ms per scan. Forty calls to `sample` with those 16 positions each took a median 6 ms. Reading the colors and clicking the target took 11 ms median and 36 ms worst. The page recorded all 40 hits. This measured Code Mode with a scripted provider, the real service and the hidden WebKit view.
+- The optimized WebKit window check ran three batches of 300 reads in 0.485, 0.473 and 0.461 seconds, with no broker updates. Over 30 static snapshots, comparison skipped 29 images, reduced base64 traffic from 3,812,640 to 127,088 bytes and lowered median time from 28.47 to 16.44 ms. With 30 changing images it returned every frame and increased median time from 27.55 to 34.17 ms. The marker was in the right position in all delivered images.
+
 ## Computer Use experiments on PR #1
 
 These separate probes used release builds on Apple silicon with macOS 27.0.1, starting from `12e271f`. They measure local work with synthetic content. No requests went to a live model. The [browser checks](../macos/Browser/README.md#checks) cover the functional cases. The timings below came from temporary probes under varying machine load.
