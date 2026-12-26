@@ -272,8 +272,8 @@ private struct HelixSolidStrip: View {
     private var printing: some View {
         HStack(spacing: 10) {
             if model.checking { ProgressView().controlSize(.mini) }
-            swatch(Color(red: 0.93, green: 0.35, blue: 0.18), "Needs support")
-            swatch(Color(red: 0.98, green: 0.74, blue: 0.16), "Thin wall")
+            swatch(Color(nsColor: HelixTone.srgb(0xED592E)), "Needs support")
+            swatch(Color(nsColor: HelixTone.srgb(0xFABD29)), "Thin wall")
         }
     }
 
@@ -300,9 +300,9 @@ private struct HelixSolidStrip: View {
             if let strain = model.strain {
                 HStack(spacing: 6) {
                     Text("0")
-                    LinearGradient(colors: [Color(red: 0.17, green: 0.28, blue: 0.72), Color(red: 0.12, green: 0.63, blue: 0.75),
-                                            Color(red: 0.35, green: 0.75, blue: 0.35), Color(red: 0.98, green: 0.8, blue: 0.2),
-                                            Color(red: 0.85, green: 0.15, blue: 0.13)], startPoint: .leading, endPoint: .trailing)
+                    LinearGradient(colors: [Color(nsColor: HelixTone.srgb(0x2B47B8)), Color(nsColor: HelixTone.srgb(0x1FA1BF)),
+                                            Color(nsColor: HelixTone.srgb(0x59BF59)), Color(nsColor: HelixTone.srgb(0xFACC33)),
+                                            Color(nsColor: HelixTone.srgb(0xD92621))], startPoint: .leading, endPoint: .trailing)
                         .frame(width: 120, height: 8).clipShape(Capsule()).accessibilityHidden(true)
                     Text(HelixSolidFormat.number(strain.peak, 1) + " MPa")
                 }
@@ -381,12 +381,18 @@ private struct HelixSolidDrawer: View {
         }
     }
 
+    /// The swatch represents the model material, independent of the theme.
+    private func materialColor(_ rgb: SIMD3<Float>) -> Color {
+        func channel(_ value: Float) -> Int { Int((max(0, min(1, value)) * 255).rounded()) }
+        return Color(nsColor: HelixTone.srgb(channel(rgb.x) << 16 | channel(rgb.y) << 8 | channel(rgb.z)))
+    }
+
     private var parts: some View {
         ForEach(model.scene.parts) { part in
             let chosen = model.chosen.map { model.scene.parts[$0.part].id == part.id } == true, hidden = model.hidden.contains(part.id)
             HStack(spacing: 8) {
                 RoundedRectangle(cornerRadius: 3)
-                    .fill(Color(red: Double(part.color.x), green: Double(part.color.y), blue: Double(part.color.z)))
+                    .fill(materialColor(part.color))
                     .frame(width: 12, height: 12).accessibilityHidden(true)
                 Button { model.choose(part: part.id) } label: {
                     HStack {
