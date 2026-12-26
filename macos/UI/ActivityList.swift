@@ -170,19 +170,18 @@ struct HelixActivityItem: Identifiable {
     let session: HelixSession
     private let revision: UInt64?
     private let wakeDisabled: Bool
-    @State private var hot: String?
     @FocusState private var focus: String?
 
     init(session: HelixSession, hidden: Bool) {
         self.session = session
         revision = hidden ? nil : session.snapshotVersion
-        wakeDisabled = hidden || !session.connected || session.latestRoot.map {
+        wakeDisabled = hidden || !session.connected || (session.active ?? session.latestRoot).map {
             session.working.contains("control-" + $0.recordID)
         } == true
     }
 
     // Keep the mounted list's scroll position behind a transcript without
-    // rebuilding its map and rows every time a sibling sends an update.
+    // rebuilding the summary and rows every time a sibling sends an update.
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.session === rhs.session && lhs.revision == rhs.revision && lhs.wakeDisabled == rhs.wakeDisabled
     }
@@ -225,15 +224,9 @@ struct HelixActivityItem: Identifiable {
         let entries: [Entry] = [("Agents", agents), ("Commands", commands), ("Finished", finished)].flatMap { title, rows in
             rows.isEmpty ? [] : [Entry.header(title, rows.count)] + rows.map { Entry.row($0) }
         }
-        let root = session.latestRoot
-        let family = root.map { session.family(of: $0.recordID) } ?? []
+        let root = session.active ?? session.latestRoot
         VStack(alignment: .leading, spacing: 0) {
-            if let root, let map = HelixRunMap(session: session, run: root, family: family, items: all, hot: $hot, pick: { id in
-                if let item = items.first(where: { $0.id == id }) { Self.open(item, in: session) }
-            }) {
-                map.padding(.top, 6).padding(.bottom, 10)
-            }
-            if let root { timer(root) }
+            if let root { summary(root, items: all) }
             VStack(alignment: .leading, spacing: 1) {
                 ForEach(entries) { entry in
                     switch entry {
@@ -253,7 +246,7 @@ struct HelixActivityItem: Identifiable {
     }
 
     private func row(_ item: HelixActivityItem, root: HelixObject?) -> some View {
-        HelixActivityRow(session: session, item: item, hot: $hot, awaited: item.isAwaited(by: root)) {
+        HelixActivityRow(session: session, item: item, awaited: item.isAwaited(by: root)) {
             Self.open(item, in: session)
         }
         .focusable()
@@ -295,27 +288,65 @@ struct HelixActivityItem: Identifiable {
         .accessibilityAddTraits(.isHeader)
     }
 
-    /// The deadline of a wait, with the one action that ends it early.
-    @ViewBuilder private func timer(_ run: HelixObject) -> some View {
+    /// The activity snapshot includes background jobs outside the event page.
+    /// Match them to their launch events so a command contributes just once.
+    private func counts(_ run: HelixObject, items: [HelixActivityItem]) -> String {
+        let members = Set(session.family(of: run.recordID).map(\.recordID))
+        let agents = members.count - 1
+        var commands = Set(items.filter { $0.kind == .command && members.contains($0.run) }.map(\.id))
+        for event in session.events where event.string("kind") == "tool" && members.contains(event.string("run")) {
+            let data = event.object("data")
+            guard data.string("tool") == "workspace", ["bash", "code"].contains(data.string("op")) else { continue }
+            commands.insert(data.string("operation_id", "event-\(event.number("id"))"))
+        }
+        var labels: [String] = []
+        if agents > 0 { labels.append(agents == 1 ? "1 agent" : "\(agents) agents") }
+        if !commands.isEmpty {
+            // Older foreground commands may have left the loaded history.
+            let partial = session.hasEarlier && session.snapshot.rows("kept").contains { $0.string("run") == run.recordID }
+            let count = String(commands.count) + (partial ? "+" : "")
+            labels.append(count == "1" ? "1 command" : "\(count) commands")
+        }
+        return labels.joined(separator: " · ")
+    }
+
+    @ViewBuilder private func summary(_ run: HelixObject, items: [HelixActivityItem]) -> some View {
+        let labels = counts(run, items: items)
         let wait = HelixWait(run)
-        if run.string("status") == "waiting", wait.canWake, let time = wait.wakeTime {
-            let reason = wait.timerOnly ? "Helix resumes on this timer." : wait.reason + ", at the latest until then."
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(time).font(.system(size: 28, weight: .semibold)).monospacedDigit()
-                        .lineLimit(1).minimumScaleFactor(0.6)
-                    Text(reason + " If the Mac is asleep, Helix continues when it’s available.")
-                        .font(.system(size: 12)).foregroundStyle(Color.helixMuted)
-                        .fixedSize(horizontal: false, vertical: true)
+        let deadline = run.string("status") == "waiting" && wait.canWake ? wait.wakeTime : nil
+        if !labels.isEmpty || deadline != nil {
+            let state = wait.forAnswer ? HelixState.ask : HelixState(run.string("status"))
+            HStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    HelixStrand(state: state)
+                    if labels.isEmpty {
+                        Text(wait.title)
+                    } else {
+                        if run.isActive {
+                            HelixElapsed(started: run.number("started"))
+                        } else {
+                            Text(HelixFormat.elapsed(run.number("ended") - run.number("started")))
+                        }
+                        Text(verbatim: labels).foregroundStyle(Color.helixMuted).minimumScaleFactor(0.85)
+                    }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                Button("Wake") { session.wake(run) }
-                    .buttonStyle(HelixSoftButtonStyle(ink: .helixAccentText))
-                    .fixedSize()
-                    .disabled(wakeDisabled)
-                    .help("Continue now without stopping background work")
+                .accessibilityElement(children: .combine)
+                .accessibilityValue(state.label)
+                .accessibilityIdentifier("activity-summary")
+                Spacer(minLength: 0)
+                if let deadline {
+                    Button("Wake") { session.wake(run) }
+                        .buttonStyle(HelixSoftButtonStyle(ink: .helixAccentText))
+                        .fixedSize()
+                        .disabled(wakeDisabled)
+                        .help("Continue now without stopping background work. Timer ends at \(deadline).")
+                        .accessibilityHint(wait.title)
+                }
             }
-            .padding(.vertical, 10)
+            .lineLimit(1).font(.system(size: 12).monospacedDigit())
+            .foregroundStyle(Color.helixOutput)
+            .frame(minHeight: 30)
+            .padding(.bottom, 4)
         }
     }
 }
@@ -348,13 +379,12 @@ struct HelixActivityItem: Identifiable {
 @MainActor struct HelixActivityRow: View {
     @ObservedObject var session: HelixSession
     let item: HelixActivityItem
-    @Binding var hot: String?
+    @State private var hover = false
     var awaited = false
     let action: () -> Void
 
     var body: some View {
         let stoppable = HelixStopButton.available(item, in: session)
-        let hover = hot == item.id
         Button(action: action) {
             HStack(spacing: 12) {
                 HelixStrand(state: item.glyph, hue: item.hue)
@@ -371,11 +401,8 @@ struct HelixActivityItem: Identifiable {
         .overlay(alignment: .trailing) {
             if stoppable { HelixStopButton(session: session, item: item).padding(.trailing, 8).opacity(hover ? 1 : 0) }
         }
-        .onHover { inside in
-            if inside { hot = item.id }
-            else if hot == item.id { hot = nil }
-        }
-        .onDisappear { if hot == item.id { hot = nil } }
+        .onHover { hover = $0 }
+        .onDisappear { hover = false }
         .help(item.title)
         .accessibilityValue(item.state)
         .accessibilityHint(item.kind == .subagent ? "Read this agent’s conversation" : "Show command details")
