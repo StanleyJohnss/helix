@@ -458,8 +458,9 @@ async fn lifecycle(app: &App) -> Result<()> {
                FROM runs WHERE parent IS NULL AND status IN ('completed','failed','cancelled') AND ended>=?1
              UNION ALL
              SELECT json_array('needs_you',q.id,q.run,json_object('question',q.id,'title',e.text))
-               FROM questions q CROSS JOIN events e ON e.run=q.run AND e.kind='ask' AND json_extract(e.data,'$.question')=q.id
-               WHERE q.status='open' AND e.at>=?1",
+               FROM questions q CROSS JOIN runs r ON r.id=q.run
+               CROSS JOIN events e ON e.run=q.run AND e.kind='ask' AND json_extract(e.data,'$.question')=q.id
+               WHERE q.status='open' AND r.parent IS NULL AND e.at>=?1",
             [since],
         )?;
         (protected_mode(&db)?, found)
@@ -759,6 +760,35 @@ mod tests {
             texts(&app, &r.id)?
                 .iter()
                 .any(|t| t.contains("outcome is unknown"))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_subagent_question_does_not_run_the_owners_notification_hook() -> Result<()> {
+        let (_tmp, app, lead) = crate::tests::setup().await?;
+        set(&app, json!({"needs_you":[{"command":"true"}]}))?;
+        let child = uuid();
+        tools::execute(
+            &app,
+            &lead,
+            &child,
+            "agent",
+            json!({"task":"Read the sample."}),
+            &CancellationToken::new(),
+        )
+        .await?;
+        app.transaction(|db| {
+            db.execute("UPDATE runs SET status='running' WHERE id=?", [&child])?;
+            let agent = Run::get(db, &child)?;
+            store::ask(db, &agent, &json!([{"id":"scope","title":"Which period?"}]))?;
+            Ok(())
+        })?;
+        lifecycle(&app).await?;
+        assert!(statuses(&app)?.is_empty());
+        assert_eq!(
+            chats::result(&app.db.lock(), &lead.thread)?["questions"],
+            json!(["Which period?"])
         );
         Ok(())
     }

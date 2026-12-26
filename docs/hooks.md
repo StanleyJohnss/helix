@@ -16,7 +16,7 @@ Hooks run your own commands around Helix's work, for example to format files aft
 | `before_tool` | Before a tool call. Exit status 2 blocks the call, and Astra gets the text from stderr as the reason |
 | `after_tool` | After the result of a call that was not blocked is saved. Text on stdout is added to the result that Astra reads, as `hook` |
 | `run_finished` | When a task completes, fails or is stopped |
-| `needs_you` | When Astra asks a question |
+| `needs_you` | When the lead agent asks a question. Questions from subagents still appear in the chat |
 
 `command` runs in `/bin/sh` in the folder of the task, with the same environment as Bash and your normal access to the Mac. `tools` limits a tool hook to tools with these names, such as `workspace`, `document`, `gmail`, `screen` or `extensions`. Bash, file edits and Code Mode are all `workspace`; look at `args.op` to tell them apart. `timeout` is in seconds, from 1 to 600, and 30 if you leave it out. Changes to the file apply at once.
 
