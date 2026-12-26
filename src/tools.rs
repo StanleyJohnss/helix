@@ -1376,6 +1376,17 @@ async fn screen(
             "Use action:'key' with key or simultaneous keys and duration_ms. Helix releases them automatically."
         );
     }
+    if matches!(surface, "browser" | "personal") && action == "click" && !a["element"].is_null() {
+        // Both web adapters activate an element with a DOM click, ignoring pointer options.
+        let modifiers = &a["modifiers"];
+        ensure!(
+            (a["button"].is_null() || a["button"] == "left")
+                && (modifiers.is_null() || modifiers.as_array().is_some_and(Vec::is_empty))
+                && (a["count"].is_null() || a["count"].as_f64() == Some(1.0))
+                && (a["duration_ms"].is_null() || a["duration_ms"].as_f64() == Some(0.0)),
+            "An element ID supports only a single plain left click. For a right click, modifiers or a hold, use x,y without an ID in the Helix browser."
+        );
+    }
     let observation = screen_observation(&a)?;
     let may_submit = matches!(action, "click" | "key");
     if !app.broker.available()

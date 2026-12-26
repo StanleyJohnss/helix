@@ -1569,6 +1569,26 @@ async fn conflicting_screen_handles_never_reach_input() -> Result<()> {
 }
 
 #[tokio::test]
+async fn web_element_gestures_never_fall_back_to_a_plain_click() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let cancel = CancellationToken::new();
+    for mut args in [
+        json!({"surface":"browser","element":"e1","button":"right"}),
+        json!({"surface":"browser","id":"e1","modifiers":["shift"]}),
+        json!({"surface":"personal","id":"e1","count":2}),
+        json!({"surface":"personal","element":"e1","duration_ms":500}),
+    ] {
+        args["action"] = json!("click");
+        let error = tools::execute(&app, &r, &uuid(), "screen", args, &cancel)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("single plain left click"));
+    }
+    assert!(find(&app.db.lock(), "SELECT status FROM effects", [])?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn releasing_screen_control_cancels_undispatched_input_without_a_reply() -> Result<()> {
     let (_tmp, app, r) = setup().await?;
     app.broker.arrived(&app, &uuid())?;
