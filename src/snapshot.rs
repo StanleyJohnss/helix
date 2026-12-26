@@ -7,6 +7,7 @@ use rusqlite::OpenFlags;
 pub struct Reader {
     db: Option<Connection>,
     lists: Lists,
+    edits: (i64, i64),
 }
 
 #[derive(Default)]
@@ -43,7 +44,11 @@ impl Lists {
 // These versions are transactional. A rollback cannot invalidate a later read.
 pub fn track(db: &Connection) -> Result<()> {
     db.execute_batch(
-        "CREATE TEMP TABLE dirty(name TEXT PRIMARY KEY, version INTEGER NOT NULL) WITHOUT ROWID",
+        "CREATE TEMP TABLE dirty(name TEXT PRIMARY KEY, version INTEGER NOT NULL) WITHOUT ROWID;
+         INSERT INTO dirty VALUES('deleted_edits',0);
+         CREATE TEMP TRIGGER reset_edits AFTER DELETE ON event_edits BEGIN
+             UPDATE dirty SET version=version+1 WHERE name='deleted_edits';
+         END;",
     )?;
     for (name, tables) in [
         ("questions", "questions runs"),
@@ -82,7 +87,7 @@ pub async fn read(app: &App, args: Value) -> Result<Value> {
     let app = app.clone();
     tokio::task::spawn_blocking(move || {
         let mut reader = app.snapshots.lock();
-        let Reader { db, lists } = &mut *reader;
+        let Reader { db, lists, edits } = &mut *reader;
         if db.is_none() {
             let conn = Connection::open_with_flags(
                 app.root.join("history.sqlite3"),
@@ -115,12 +120,24 @@ pub async fn read(app: &App, args: Value) -> Result<Value> {
                 .filter(|n| (app.instance..=cursor).contains(n))
                 .unwrap_or(i64::MAX)
         };
+        // Mirror edits since the last successful read. A deletion can make
+        // SQLite reuse an event ID, so rebuild the mirror in that case.
+        let removed: i64 = writer.query_row(
+            "SELECT version FROM dirty WHERE name='deleted_edits'",
+            [],
+            |row| row.get(0),
+        )?;
+        let reset = removed != edits.1;
         let mut data = Vec::new();
         for (table, columns, cut) in [
             ("archive_size", "bytes", None),
             ("dirty", "name,version", None),
             ("stream_overlay", "event,tail", None),
-            ("event_edits", "event,cursor", None),
+            (
+                "event_edits",
+                "event,cursor",
+                Some(if reset { 0 } else { edits.0 }),
+            ),
             ("run_edits", "run,cursor", Some(after("cursor"))),
             ("list_edits", "kind,id,cursor", Some(after("lists_after"))),
         ] {
@@ -139,8 +156,10 @@ pub async fn read(app: &App, args: Value) -> Result<Value> {
         }
         drop(writer);
         for (table, columns, rows) in data {
-            tx.prepare_cached(&format!("DELETE FROM {table}"))?
-                .execute([])?;
+            if table != "event_edits" || reset {
+                tx.prepare_cached(&format!("DELETE FROM {table}"))?
+                    .execute([])?;
+            }
             if rows != "[]" {
                 let values = columns
                     .split(',')
@@ -149,13 +168,14 @@ pub async fn read(app: &App, args: Value) -> Result<Value> {
                     .collect::<Vec<_>>()
                     .join(",");
                 tx.prepare_cached(&format!(
-                    "INSERT INTO {table} SELECT {values} FROM json_each(?)"
+                    "INSERT OR REPLACE INTO {table} SELECT {values} FROM json_each(?)"
                 ))?
                 .execute([rows])?;
             }
         }
         let result = build(&app, &args, &tx, cursor, lists)?;
         tx.commit()?;
+        *edits = (cursor, removed);
         Ok(result)
     })
     .await?

@@ -227,10 +227,6 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
                     ensure!(project == calendar::TASK_FOLDER || find(db, "SELECT id FROM projects WHERE id=?", [project])?.is_some(), "Choose a current project or a task folder");
                     calendar::check_mode(app, db, op, a)?;
                 }
-                if op=="delete" && let Some(task)=a["id"].as_str()
-                    && find(db,"SELECT id FROM calendar_tasks WHERE id=?",[task])?.is_some() {
-                    cleanup.schedule(task);
-                }
                 let mut data = if op == "run_now" {
                     calendar::run_now(app, db, a, prepared.as_ref())?
                 } else {
@@ -549,14 +545,18 @@ fn remove(
     let owned = rows(
         db,
         &format!(
-            "SELECT json_array(r.id,r.status,t.project,r.parent) FROM runs r JOIN threads t ON t.id=r.thread WHERE {term}=?"
+            "SELECT json_array(r.id,r.status,t.project,r.parent,r.fork_pending) FROM runs r JOIN threads t ON t.id=r.thread WHERE {term}=?"
         ),
         [id],
     )?;
     for r in &owned {
         ensure!(
             matches!(s(&r[1]), "completed" | "failed" | "cancelled")
-                && !app.active.lock().contains_key(s(&r[0])),
+                && r[4] == 0
+                && !app.active.lock().contains_key(s(&r[0]))
+                && !app.jobs.lock().keys().any(|key| key
+                    .split_once(':')
+                    .is_some_and(|(owner, _)| owner == s(&r[0]))),
             "Stop active work first"
         );
     }

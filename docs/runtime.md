@@ -60,7 +60,7 @@ Once per UTC day, at the first opportunity, the service checks data from runs th
 
 ### Managed files and maintenance
 
-Deleting a project removes its internal workspace, bases and working copies, including unapplied changes. Linked original folders stay in place. Deleting a chat removes its private workspace. Schedule workspaces remain until the schedule and every chat using the folder are gone. The service checks ownership again after committing the deletion and detaches managed folders before removing their contents. Cleanup can leave files behind after a crash or an I/O error.
+Deleting a project removes its internal workspace, bases and working copies, including unapplied changes. Linked original folders stay in place. Deleting a chat removes its private workspace. Deleting a schedule by itself preserves its files. When you later delete the last chat referencing that schedule, Helix removes the task folder. The service checks ownership again after committing the deletion and detaches managed folders before removing their contents. Cleanup can leave files behind after a crash or an I/O error.
 
 Daily maintenance enables incremental vacuum, reclaims up to 2,048 free pages and requests a truncating WAL checkpoint. Older databases need a one-time SQLite rebuild with temporary disk space when no runs are ready or running. Missing documents retain versions, edits and comments. Their derived text and media caches expire after 30 days or when 64 more recently viewed missing files precede them. Old unowned command spools and unused temporary working-memory directories expire after 30 days.
 

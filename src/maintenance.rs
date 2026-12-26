@@ -1,7 +1,10 @@
 //! Retire only names allocated by Helix. A project path or a run's cwd is
 //! never itself a deletion target.
 use crate::*;
-use std::{fs, os::unix::fs::MetadataExt};
+use std::{
+    fs,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+};
 
 #[derive(Default)]
 pub struct Retired(Vec<(&'static str, String, String)>);
@@ -17,7 +20,7 @@ impl Retired {
         }
     }
 
-    pub fn schedule(&mut self, id: &str) {
+    fn schedule(&mut self, id: &str) {
         self.add("schedules", id);
     }
 
@@ -88,10 +91,43 @@ fn direct_dir(parent: &Path, child: &Path) -> bool {
         })
 }
 
+fn directory(path: &Path) -> Result<fs::File> {
+    Ok(fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY)
+        .open(path)?)
+}
+
+fn clear(dir: &fs::File, path: &Path) -> Result<()> {
+    let original = dir.metadata()?;
+    let verify = || -> Result<()> {
+        let current = directory(path)?.metadata()?;
+        ensure!(
+            current.dev() == original.dev() && current.ino() == original.ino(),
+            "Managed directory changed"
+        );
+        Ok(())
+    };
+    verify()?;
+    scratch::clear_directory(dir)?;
+    verify()?;
+    Ok(fs::remove_dir(path)?)
+}
+
+pub fn clear_cache(root: &Path, path: &Path) -> Result<()> {
+    let file = directory(path)?;
+    ensure!(
+        file.metadata()?.dev() == root.metadata()?.dev(),
+        "Cache volume changed"
+    );
+    clear(&file, path)
+}
+
 fn retire(app: &Service, category: &str, owner: &str, parent: &Path, leaf: &str) -> Result<()> {
     let base = app.root.join(category);
     let target = parent.join(leaf);
     let trash = app.root.join(format!(".retired-{}", uuid()));
+    let dir;
     {
         // A new chat can reuse a client-generated UUID. Check ownership
         // and detach the old directory in one critical section.
@@ -110,9 +146,10 @@ fn retire(app: &Service, category: &str, owner: &str, parent: &Path, leaf: &str)
         {
             return Ok(());
         }
+        dir = directory(&target)?;
         fs::rename(&target, &trash)?;
     }
-    fs::remove_dir_all(trash)?;
+    clear(&dir, &trash)?;
     Ok(())
 }
 
@@ -170,9 +207,9 @@ pub fn daily(app: &App) -> Result<()> {
                 && name.starts_with(".tmp")
                 && direct_dir(&base, &path)
             {
-                let file = fs::File::open(&path)?;
+                let file = directory(&path)?;
                 if file.try_lock().is_ok() {
-                    fs::remove_dir_all(path)?;
+                    clear(&file, &path)?;
                 }
             }
         }

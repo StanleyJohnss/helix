@@ -824,7 +824,7 @@ pub fn sweep(app: &Service) {
             && matches!(Path::new(&path).try_exists(), Ok(false))
         {
             for cache in ["text", "media"] {
-                let _ = fs::remove_dir_all(dir.join(cache));
+                let _ = maintenance::clear_cache(&app.root, &dir.join(cache));
             }
         }
     }
