@@ -1970,8 +1970,9 @@ async fn replacing_a_reviewed_copy_cannot_reuse_its_old_mcp_process() -> Result<
 #[tokio::test]
 async fn enabling_protected_mode_stops_unconfined_calls_and_applies_to_the_rest_of_a_turn()
 -> Result<()> {
-    let (_tmp, app, open) = setup().await?;
+    let (tmp, app, open) = setup().await?;
     assert!(!open.protected);
+    let (gate, command) = held_command(tmp.path())?;
     let running = {
         let (app, open) = (app.clone(), open.clone());
         tokio::spawn(async move {
@@ -1980,18 +1981,14 @@ async fn enabling_protected_mode_stops_unconfined_calls_and_applies_to_the_rest_
                 &open,
                 &uuid(),
                 "workspace",
-                json!({"op":"bash","command":"sleep 30; echo finished"}),
+                json!({"op":"bash","command":format!("{command}; echo finished")}),
                 &CancellationToken::new(),
             )
             .await
         })
     };
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while app.unconfined.lock().is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?;
+    let _held = tokio::time::timeout(Duration::from_secs(5), gate.accept()).await??;
+    assert!(!app.unconfined.lock().is_empty());
     commands::handle(&app, "protected.set", &json!({"enabled":true}), &uuid()).await?;
     let result = tokio::time::timeout(Duration::from_secs(10), running).await???;
     assert!(!result.to_string().contains("finished"), "{result}");
@@ -2187,6 +2184,7 @@ async fn decide(app: &App, receipt: &Value, decision: &str) -> Result<Value> {
 async fn job_done(app: &App, receipt: &Value) -> (String, String) {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
+            let moved = app.moved.notified();
             let (status, result): (String, Option<String>) = app
                 .db
                 .lock()
@@ -2199,7 +2197,7 @@ async fn job_done(app: &App, receipt: &Value) -> (String, String) {
             if !matches!(status.as_str(), "approval" | "queued" | "running") {
                 return (status, result.unwrap_or_default());
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            moved.await;
         }
     })
     .await
@@ -2473,6 +2471,18 @@ async fn open_requests_end_with_the_task_an_expiry_or_an_upgrade() -> Result<()>
     Ok(())
 }
 
+/// Subscribe before reading so a commit between the read and await wakes us.
+async fn wait_for_run(app: &App, id: &str, done: impl Fn(&str) -> bool) -> Result<Run> {
+    loop {
+        let moved = app.moved.notified();
+        let run = Run::get(&app.db.lock(), id)?;
+        if done(&run.status) {
+            return Ok(run);
+        }
+        moved.await;
+    }
+}
+
 /// Let the fixture model play `script`, one array of items per turn, until the
 /// task stops.
 async fn play(script: Value) -> Result<(tempfile::TempDir, App, Run)> {
@@ -2482,92 +2492,79 @@ async fn play(script: Value) -> Result<(tempfile::TempDir, App, Run)> {
     let started = commands::handle(&app, "chat.start", &args, &uuid()).await?;
     let id = required(&started, "run")?;
     let dispatch = tokio::spawn(runtime::dispatch(app.clone()));
-    let run = tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            let run = Run::get(&app.db.lock(), id)?;
-            if !matches!(run.status.as_str(), "ready" | "running" | "waiting") {
-                return Ok::<_, anyhow::Error>(run);
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .context("The task did not stop")??;
+    let stopped = wait_for_run(&app, id, |status| {
+        !matches!(status, "ready" | "running" | "waiting")
+    });
+    let run = tokio::time::timeout(Duration::from_secs(60), stopped)
+        .await
+        .context("The task did not stop")??;
     dispatch.abort();
     Ok((tmp, app, run))
 }
 
-/// Let `work` reach its end while the database refuses writes, as on a full disk.
-async fn finish_without_writes(app: &App, go: PathBuf, settled: impl Fn() -> bool) -> Result<()> {
-    app.db.lock().pragma_update(None, "query_only", true)?;
-    std::fs::write(go, b"")?;
-    let _ = tokio::time::timeout(Duration::from_millis(1500), async {
-        while !settled() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
-    app.db.lock().pragma_update(None, "query_only", false)?;
-    Ok(())
+/// The shell connects after it starts and waits until the test drops its end.
+fn held_command(tmp: &Path) -> Result<(tokio::net::UnixListener, String)> {
+    let socket = tmp.join("job.sock");
+    let gate = tokio::net::UnixListener::bind(&socket)?;
+    let path = socket.to_string_lossy().replace('\'', "'\\''");
+    Ok((gate, format!("/usr/bin/nc -dU '{path}'")))
 }
 
-const HELD: &str = "touch started; while [ ! -e go ]; do sleep 0.05; done; echo done";
-
-async fn exists(path: PathBuf) -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while !path.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .context("The command did not start")
+/// Release the command while the database refuses writes, as on a full disk.
+async fn finish_without_writes(
+    app: &App,
+    gate: tokio::net::UnixListener,
+    blocked: impl FnOnce(),
+) -> Result<()> {
+    let (command, _) = tokio::time::timeout(Duration::from_secs(20), gate.accept()).await??;
+    app.db.lock().pragma_update(None, "query_only", true)?;
+    drop(command);
+    tokio::time::timeout(Duration::from_secs(10), app.retrying_storage.notified())
+        .await
+        .context("No failed write to retry")?;
+    blocked();
+    app.db.lock().pragma_update(None, "query_only", false)?;
+    Ok(())
 }
 
 #[tokio::test]
 async fn a_run_settles_once_the_database_accepts_writes_again() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let app = Service::open(tmp.path().canonicalize()?, true).await?;
-    let script = json!([[{"name":"workspace","args":{"op":"bash","command":HELD}}]]);
+    let (gate, command) = held_command(tmp.path())?;
+    let script = json!([[{"name":"workspace","args":{"op":"bash","command":format!("{command}; echo done")}}]]);
     let args = json!({"thread":uuid(),"text":format!("fixture:{script}")});
     let started = commands::handle(&app, "chat.start", &args, &uuid()).await?;
     let run = Run::get(&app.db.lock(), required(&started, "run")?)?;
     let dispatch = tokio::spawn(runtime::dispatch(app.clone()));
-    exists(run.cwd.join("started")).await?;
-    let service = app.clone();
-    finish_without_writes(&app, run.cwd.join("go"), move || {
-        service.active.lock().is_empty()
+    finish_without_writes(&app, gate, || {
+        assert!(app.active.lock().contains_key(&run.id));
     })
     .await?;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while Run::get(&app.db.lock(), &run.id).unwrap().status == "running" {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .context("The run kept its slot without a driver")?;
-    assert_eq!(Run::get(&app.db.lock(), &run.id)?.status, "failed");
+    let stopped = wait_for_run(&app, &run.id, |status| status != "running");
+    let run = tokio::time::timeout(Duration::from_secs(10), stopped)
+        .await
+        .context("The run kept its slot without a driver")??;
+    assert_eq!(run.status, "failed");
     dispatch.abort();
     Ok(())
 }
 
 #[tokio::test]
 async fn a_background_result_is_stored_once_the_database_accepts_writes_again() -> Result<()> {
-    let (_tmp, app, r) = setup().await?;
+    let (tmp, app, r) = setup().await?;
+    let (gate, command) = held_command(tmp.path())?;
     let receipt = workspace(
         &app,
         &r,
-        json!({"op":"bash","command":HELD,"background":true}),
+        json!({"op":"bash","command":format!("{command}; echo done"),"background":true}),
     )
     .await?;
-    exists(r.cwd.join("started")).await?;
-    let (service, start) = (app.clone(), std::time::Instant::now());
-    finish_without_writes(&app, r.cwd.join("go"), move || {
-        let jobs = service.jobs.lock();
-        // Stopping jobs long after this one ended does not change its outcome.
-        if start.elapsed() > Duration::from_secs(1) {
-            jobs.values().for_each(|job| job.cancel());
-        }
-        jobs.is_empty()
+    finish_without_writes(&app, gate, || {
+        // Stopping a job after it ended must not change its recorded outcome.
+        let jobs = app.jobs.lock();
+        assert_eq!(jobs.len(), 1);
+        jobs.values().for_each(|job| job.cancel());
     })
     .await?;
     // Its output could not be saved, but whoever waits for it is told.
@@ -2597,15 +2594,17 @@ async fn pausing_and_resuming_during_a_response_keeps_it() -> Result<()> {
         )
     };
     tokio::time::timeout(Duration::from_secs(20), async {
-        while answers()?.is_empty() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        loop {
+            let moved = app.moved.notified();
+            if !answers()?.is_empty() {
+                break;
+            }
+            moved.await;
         }
         for command in ["pause", "resume"] {
             commands::handle(&app, command, &run, &uuid()).await?;
         }
-        while Run::get(&app.db.lock(), id)?.status != "completed" {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        wait_for_run(&app, id, |status| status == "completed").await?;
         Ok::<_, anyhow::Error>(())
     })
     .await??;
@@ -2910,13 +2909,8 @@ async fn calls_after_an_interrupted_one_return_to_the_model_after_a_restart() ->
 
     let app = Service::open(tmp.path().canonicalize()?, true).await?;
     let dispatch = tokio::spawn(runtime::dispatch(app.clone()));
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while Run::get(&app.db.lock(), &r.id)?.status != "completed" {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        Ok::<_, anyhow::Error>(())
-    })
-    .await??;
+    let complete = wait_for_run(&app, &r.id, |status| status == "completed");
+    tokio::time::timeout(Duration::from_secs(20), complete).await??;
     dispatch.abort();
     assert!(!marker.exists());
     let source = find(
@@ -2936,21 +2930,21 @@ async fn a_service_stop_during_a_call_skips_the_rest_of_its_batch() -> Result<()
     let tmp = tempfile::tempdir()?;
     let app = Service::open(tmp.path().canonicalize()?, true).await?;
     let bash = |command: &str| json!({"name":"workspace","args":{"op":"bash","command":command}});
-    let script = json!([[bash("touch first; sleep 30"), bash("touch second")]]);
+    let (gate, command) = held_command(tmp.path())?;
+    let script = json!([[bash(&command), bash("touch second")]]);
     let args = json!({"thread":uuid(),"text":format!("fixture:{script}")});
     let started = commands::handle(&app, "chat.start", &args, &uuid()).await?;
     let r = Run::get(&app.db.lock(), required(&started, "run")?)?;
     let dispatch = tokio::spawn(runtime::dispatch(app.clone()));
     tokio::time::timeout(Duration::from_secs(20), async {
-        while !r.cwd.join("first").exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let _held = gate.accept().await?;
         app.shutdown.cancel();
         while !app.active.lock().is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            app.schedule.notified().await;
         }
+        Ok::<_, std::io::Error>(())
     })
-    .await?;
+    .await??;
     dispatch.await?;
     let statuses = rows(
         &app.db.lock(),
@@ -3469,16 +3463,10 @@ async fn a_task_names_rules_in_subfolders_before_its_first_request_only() -> Res
         let args =
             json!({"thread":uuid(),"project":project["id"],"text":format!("fixture:{script}")});
         let started = commands::handle(&app, "chat.start", &args, &uuid()).await?;
-        let run = tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                let run = Run::get(&app.db.lock(), s(&started["run"]))?;
-                if !matches!(run.status.as_str(), "ready" | "running") {
-                    return Ok::<_, anyhow::Error>(run);
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await??;
+        let finished = wait_for_run(&app, s(&started["run"]), |status| {
+            !matches!(status, "ready" | "running")
+        });
+        let run = tokio::time::timeout(Duration::from_secs(30), finished).await??;
         assert_eq!((run.status.as_str(), run.turns), ("completed", 2));
         inputs.push(inference::request(&run, &app.db.lock(), &app)?["input"].to_string());
     }
@@ -3557,19 +3545,40 @@ async fn an_agent_uses_a_server_only_while_the_owner_is_signed_in() -> Result<()
 #[test]
 fn stopping_finishes_a_store_but_does_not_wait_for_a_prompt() {
     use std::{sync::mpsc, time::Instant};
-    let runtime = || tokio::runtime::Runtime::new().unwrap();
+    let now = Instant::now();
+    assert_eq!(stop_budget(now, now + STOP_WINDOW), STOP_WINDOW);
+    assert_eq!(stop_budget(now, now), Duration::from_secs(1));
+
+    // The blocking store can finish only after shutdown stops the worker.
+    let (stopping, stopped) = mpsc::channel();
+    let store = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .on_thread_stop(move || {
+            let _ = stopping.send(());
+        })
+        .build()
+        .unwrap();
+    let (entered, ready) = mpsc::channel();
+    let writing = entered.clone();
     let (stored, done) = mpsc::channel();
-    let store = runtime();
     store.spawn_blocking(move || {
-        std::thread::sleep(Duration::from_millis(1300));
+        writing.send(()).unwrap();
+        stopped.recv_timeout(STOP_WINDOW).unwrap();
         stored.send(())
     });
-    wind_down(store, Instant::now() + Duration::from_secs(5));
+    ready.recv_timeout(STOP_WINDOW).unwrap();
+    wind_down(store, Instant::now() + STOP_WINDOW);
     assert!(done.try_recv().is_ok());
 
     let (_answer, prompt) = mpsc::channel::<()>();
-    let waiting = runtime();
-    waiting.spawn_blocking(move || prompt.recv());
+    let waiting = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    waiting.spawn_blocking(move || {
+        entered.send(()).unwrap();
+        prompt.recv_timeout(STOP_WINDOW)
+    });
+    ready.recv_timeout(STOP_WINDOW).unwrap();
     let start = Instant::now();
     wind_down(waiting, start);
     assert!(start.elapsed() < Duration::from_secs(4));

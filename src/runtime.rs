@@ -38,6 +38,8 @@ pub async fn settle<T>(
         match app.transaction(&mut change) {
             Err(error) if storage_failure(&error) && !app.shutdown.is_cancelled() => {
                 eprintln!("Unable to save finished work, trying again: {error}");
+                #[cfg(test)]
+                app.retrying_storage.notify_one();
                 tokio::select! {
                     _ = app.shutdown.cancelled() => {},
                     _ = tokio::time::sleep(delay) => {},
