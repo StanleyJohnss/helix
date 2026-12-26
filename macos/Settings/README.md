@@ -45,6 +45,17 @@ Use **Needs You** to find decisions. **Skip** leaves a question unanswered. Hide
 
 Sessions last up to 30 days. **Revoke All Devices** invalidates every session and any unused code. Turning off remote access also closes the listener. Changing the network, address or port disconnects paired devices.
 
+## Voice input
+
+In **Settings → Background → Voice input**, choose **Apple Speech** or **Local Whisper**. Helix asks for the microphone when you start dictation. Apple Speech also asks for Speech Recognition. If access was denied, use the link beside the microphone to open **System Settings → Privacy & Security**.
+
+- **Apple Speech** runs on this Mac. **Auto** follows the current Russian or English keyboard, falling back to your preferred languages. Choose **RU** or **EN** to keep one language across keyboard changes. Names of open tabs, attached files and project folders and files help it recognize code. If the on-device language is missing, enable **System Settings → Keyboard → Dictation** for that language and wait for the download. Helix stops if local speech is unavailable.
+- **Local Whisper** needs a trusted [whisper.cpp](https://github.com/ggml-org/whisper.cpp) `whisper-cli` executable and a compatible model on your Mac, for example in `~/.helix/models/`. Choose a multilingual model for Russian and English. **Auto** lets Whisper detect the language. Helix passes a mono 16 kHz WAV to the program on standard input, leaves its default hardware acceleration enabled and reads the transcript from standard output. Metal and Core ML support depend on your local build and model. Helix includes no weights and downloads none.
+
+Under **Quick entry**, choose **Dictate from any app** to start dictation in the panel with a shortcut. Press the shortcut again to finish. It starts off and is separate from the shortcut for opening the panel without the microphone.
+
+Dictation writes text into the [message draft](../UI/README.md#dictating-a-message). Only the text you choose to send becomes part of your message. Attaching an audio file with **+** sends that file as an attachment.
+
 ## Usage limits
 
 The **Context** bar beside the model shows the last input reported for this chat as a share of the model’s context window. Click it for input tokens, the cached count and the cached share. The readings update as each model request reports its usage, even while the panel is open. Cached tokens are included in input. When the catalog omits Astra’s window, Helix labels its published size as a reference. If the reading or capacity is unknown, the bar stays empty.
