@@ -654,7 +654,10 @@ struct HelixThemeFile: Codable {
         func swatch(_ key: String, _ color: Color) -> String {
             let normal = rgba(color, dark), high = rgba(color, dark, contrast: true)
             if normal.alpha != 1 { alpha[key] = normal.alpha }
-            if normal.hex != high.hex || normal.alpha != high.alpha { contrast[key] = high.text }
+            // Equal colors can be an explicit override of the raised ink.
+            if normal.hex != high.hex || normal.alpha != high.alpha || ["output", "muted", "line", "frame"].contains(key) {
+                contrast[key] = high.text
+            }
             return normal.text
         }
         for (name, field, color) in Palette.fields { palette[keyPath: field] = swatch(name, colors[keyPath: color]) }
@@ -749,7 +752,9 @@ struct HelixThemeFile: Codable {
             // The built-in hairline is translucent. A partial palette must
             // not turn it into an opaque white border in dark mode.
             let inheritedLine = name == "composerLine" && (l.frame == nil || d.frame == nil)
-            guard inheritedLine || l.extra?[name] != nil || d.extra?[name] != nil else { continue }
+            guard inheritedLine || l.extra?[name] != nil || d.extra?[name] != nil ||
+                  l.alpha?[name] != nil || d.alpha?[name] != nil ||
+                  l.contrast?[name] != nil || d.contrast?[name] != nil else { continue }
             try override(name, field, defaultLight: inheritedLine && l.frame == nil, defaultDark: inheritedLine && d.frame == nil)
         }
         return result
