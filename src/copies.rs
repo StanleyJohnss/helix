@@ -79,7 +79,7 @@ pub fn folder_cwd(
             if copy::changes(&layout).is_ok_and(|(files, _)| files.is_empty())
                 && let Err(error) = copy::refresh(&layout)
             {
-                eprintln!("Unable to refresh a working copy: {error:#}");
+                app.diagnostics.error("copy.refresh", &error);
             }
         }
         Ok(_) => {}

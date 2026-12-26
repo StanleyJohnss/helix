@@ -92,8 +92,20 @@ The interface asks for `snapshot` with `windowed:true`, optionally a thread ID. 
 | `prompt.list`, `prompt.save`, `prompt.delete` | List (`project?`, `all?`), save (`name`, `body`, `description?`, `project?`, `previous?`, `version?`) or delete (`name`, `project?`, `version?`) [saved prompts](design/commands/README.md#saved-prompts). Repeating a save or delete is safe. No receipt is stored. |
 | `broker.next`, `broker.reply` | Transport polls for session-bound native requests and cancellation and returns only the matching response. A mutating action enters the effects journal at dispatch. An explicit refusal records `rejected`. Missing confirmation after dispatch records `unknown`. No UI means no desktop input. `broker.next` accepts `hold_ms`, how long to wait for work, up to 15,000 (default 2,250). A closed connection ends the wait. |
 | `update.check`, `update.install`, `update.cancel`, `update.healthy` | Check a signed channel, wait for a safe restart point, cancel a queued restart, or acknowledge that the replacement window has applied its first snapshot. The service reads the caller PID from the verified socket. [Update protocol](../crates/updater/README.md). |
+| `service.diagnostics` | Read [recent service timings and errors](#service-diagnostics) without changing the cursor or recording a receipt. No arguments. |
 | `service.status` | Return `{running}` for the current session. The interface probes the existing socket without starting a service, registering a login item or asking for account data. |
 | `stop` | Stop the user service after sending the reply. The interface separately disables registered services and suspends reconnect until an explicit start. |
+
+## Service diagnostics
+
+`service.diagnostics` reads memory only. Counters and the two lists start over on a service restart. Times in `at_ms` are Unix milliseconds. The response contains no prompts, tool arguments, account data, arbitrary command names or error text.
+
+- `slots` reports `in_use` and `capacity` for `models`, `processes`, `cpu`, `background_processes` and `background_cpu`.
+- `peak_us` reports the maximum wait for the database mutex (`db_wait`), time in a transaction after acquiring it (`transaction`) and command dispatch time (`ipc`), in microseconds. Dispatch excludes socket I/O, reply encoding and the intentional waits in `broker.next` and `snapshot.wait`.
+- `recent` contains up to 64 entries, oldest first. An interval above `slow_ms` (10 ms) includes `kind`, `at_ms`, `us` and the code location or operation. Errors use fixed labels and may include OS or SQLite error codes. `log_failures` counts failed writes to the diagnostic log.
+- `turns` holds up to 32 recent model and research requests, including failures and cancellations. Each has `run` and `turn` UUIDs, `kind`, `fixture`, `at_ms`, request `status`, model slot wait (`queue_ms`), input preparation (`context_ms`), `provider_ms` and `retries`. Each retry after an outage counts on the new request. Additional POSTs during that request also count. `ttfb_ms` measures from the first POST to the first nonempty successful response body chunk. `stream_ms` covers the rest of the stream. Both are null without streaming bytes, including on the test provider. `tool_count`, `tool_errors` and `tool_ms` accumulate as the turn's calls return while its entry is present.
+
+The service writes internal errors and panic locations with backtraces to `logs/service.log` under its private data folder. Each file is owner-only (0600). At 1 MiB the previous file becomes `service.log.1`, replacing the older backup. The log omits panic payloads and error messages. It is never returned over IPC.
 
 ## Documents
 

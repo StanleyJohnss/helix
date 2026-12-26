@@ -11,10 +11,10 @@ pub async fn dispatch(app: App) {
         // Expire approval requests even while the app is closed, so a
         // waiting task resumes with a failure instead of waiting forever.
         if let Err(e) = approvals::sweep(&app) {
-            eprintln!("Unable to expire approvals: {}", e);
+            app.diagnostics.error("approval.sweep", &e);
         }
         if let Err(e) = claim(&app) {
-            eprintln!("Unable to schedule work: {}", e);
+            app.diagnostics.error("run.claim", &e);
         }
         tokio::select! {
             _ = app.shutdown.cancelled() => break,
@@ -37,7 +37,7 @@ pub async fn settle<T>(
     loop {
         match app.transaction(&mut change) {
             Err(error) if storage_failure(&error) && !app.shutdown.is_cancelled() => {
-                eprintln!("Unable to save finished work, trying again: {error}");
+                app.diagnostics.error("run.settle", &error);
                 tokio::select! {
                     _ = app.shutdown.cancelled() => {},
                     _ = tokio::time::sleep(delay) => {},
@@ -135,6 +135,7 @@ fn claim(app: &App) -> Result<()> {
             if let Err(error) = result
                 && !token.is_cancelled()
             {
+                app.diagnostics.error("run.failed", &error);
                 let message = clip(&error.to_string(), 2048);
                 let _ = settle(&app, |db| {
                     let run = Run::get(db, &id)?;

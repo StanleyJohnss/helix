@@ -10,6 +10,16 @@ pub async fn handle(app: &App, cmd: &str, a: &Value, id: &str) -> Result<Value> 
 }
 
 pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
+    if cmd == "service.diagnostics" {
+        return Ok(app.diagnostics.snapshot(app));
+    }
+    let started = std::time::Instant::now();
+    let result = command(app, cmd, args, id).await;
+    app.diagnostics.ipc(cmd, started.elapsed(), &result);
+    result
+}
+
+async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
     let a = &args;
     if cmd == "service.status" {
         return Ok(json!({"running": !app.shutdown.is_cancelled()}));
@@ -24,7 +34,7 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
     availability::refresh_if_due(app);
     if cmd == "snapshot" {
         if let Err(e) = approvals::sweep(app) {
-            eprintln!("Unable to expire approvals: {e}");
+            app.diagnostics.error("approval.sweep", &e);
         }
         if app.updates.draining() {
             app.updates.command(app, "poll").await?;
@@ -247,7 +257,7 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         && committed.is_err()
         && let Err(e) = helix_memory::collect(&app.db.lock(), &app.root)
     {
-        eprintln!("Unable to remove unsent attachments: {e}");
+        app.diagnostics.error("uploads.unsent", &e);
     }
     let value = committed?;
     for run in cancel {
@@ -301,7 +311,7 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         if find(&db, "SELECT id FROM memory_unlink LIMIT 1", [])?.is_some() {
             // The command is committed. Startup cleans up what remains.
             if let Err(e) = helix_memory::collect(&db, &app.root) {
-                eprintln!("Unable to remove withdrawn attachments: {e}");
+                app.diagnostics.error("uploads.withdrawn", &e);
             }
         }
     }

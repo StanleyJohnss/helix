@@ -1,6 +1,8 @@
 //! Service-owned temporary files. The filesystem name is an opaque allocation
 //! token, never a model argument, chat ID, project path or retained attachment.
-use crate::{App, Connection, Duration, Mutex, Path, Result, ensure, now, params, uuid};
+use crate::{
+    App, Connection, Duration, Path, Result, diagnostics::Database, ensure, now, params, uuid,
+};
 use anyhow::Context;
 use helix_worker::{Scratch, Worker};
 use rusqlite::OptionalExtension;
@@ -118,7 +120,7 @@ pub async fn monitor(app: App) {
 }
 
 fn collect(
-    db: &Mutex<Connection>,
+    db: &Database,
     home: &Path,
     legacy: &Path,
     at: i64,
@@ -244,7 +246,7 @@ mod tests {
     const CHECK: i64 = 1_797_336_000; // 2026-12-15 UTC
     const OLD: i64 = CHECK - 31 * DAY;
 
-    fn setup() -> Result<(tempfile::TempDir, PathBuf, Mutex<Connection>)> {
+    fn setup() -> Result<(tempfile::TempDir, PathBuf, Database)> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
         let db = Connection::open_in_memory()?;
@@ -252,7 +254,8 @@ mod tests {
         db.execute_batch(include_str!("schema.sql"))?;
         db.execute("INSERT INTO projects VALUES('p','test','workspace',0)", [])?;
         init(&db)?;
-        Ok((temp, root, Mutex::new(db)))
+        let diagnostics = crate::diagnostics::Diagnostics::new(&root);
+        Ok((temp, root, Database::new(db, diagnostics)))
     }
 
     fn start(db: &Connection, root: &Path, id: &str, parent: Option<&str>) -> Result<PathBuf> {

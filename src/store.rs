@@ -15,10 +15,8 @@ impl Startup {
         for path in &self.archived {
             let _ = std::fs::remove_file(path);
         }
-        if helix_memory::collect(db, root).is_err() {
-            eprintln!(
-                "Some retired evidence files could not be removed. Helix will retry cleanup."
-            );
+        if let Err(error) = helix_memory::collect(db, root) {
+            diagnostics::startup_error(root, "archive.collect", &error);
         }
         Ok(())
     }

@@ -30,6 +30,7 @@ mod commands;
 mod config;
 mod connections;
 mod copies;
+mod diagnostics;
 mod documents;
 mod export;
 mod find;
@@ -96,10 +97,17 @@ fn digest(bytes: impl AsRef<[u8]>) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+const MODELS: usize = 5;
+const PROCESSES: usize = 8;
+const CPU: usize = 3;
+const BACKGROUND_PROCESSES: usize = 32;
+const BACKGROUND_CPU: usize = 3;
+
 struct Service {
     root: PathBuf,
     home: PathBuf,
-    db: Mutex<Connection>,
+    db: diagnostics::Database,
+    diagnostics: Arc<diagnostics::Diagnostics>,
     cursor: AtomicI64,
     /// Signalled after each cursor step.
     moved: Notify,
@@ -143,6 +151,9 @@ struct Service {
 
 impl Service {
     async fn open(root: PathBuf, fixture: bool) -> Result<App> {
+        let diagnostics = diagnostics::Diagnostics::new(&root);
+        #[cfg(not(test))]
+        diagnostics.install();
         config::init(&root)?;
         let mut db = Connection::open(root.join("history.sqlite3"))?;
         let startup = store::init(&mut db, &root)?;
@@ -190,7 +201,8 @@ impl Service {
         let app = Arc::new(Self {
             root,
             home,
-            db: Mutex::new(db),
+            db: diagnostics::Database::new(db, diagnostics.clone()),
+            diagnostics,
             cursor: AtomicI64::new(instance),
             moved: Notify::new(),
             instance,
@@ -219,11 +231,11 @@ impl Service {
             triggers: triggers::Changes::default(),
             dispatch: Notify::new(),
             job_events: waits::Listeners::default(),
-            models: Semaphore::new(5),
-            processes: Semaphore::new(8),
-            cpu: Semaphore::new(3),
-            background_processes: Semaphore::new(32),
-            background_cpu: Semaphore::new(3),
+            models: Semaphore::new(MODELS),
+            processes: Semaphore::new(PROCESSES),
+            cpu: Semaphore::new(CPU),
+            background_processes: Semaphore::new(BACKGROUND_PROCESSES),
+            background_cpu: Semaphore::new(BACKGROUND_CPU),
             power_lock: tokio::sync::Mutex::default(),
             fixture,
         });
@@ -255,8 +267,10 @@ impl Service {
         self.cursor.fetch_add(1, Ordering::Release);
         self.moved.notify_waiters();
     }
+    #[track_caller]
     fn transaction<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let mut db = self.db.lock();
+        let _timer = self.diagnostics.transaction();
         let before = db.total_changes();
         let tx = db.transaction()?;
         let inbox = self.job_events.before(&tx)?;
@@ -351,7 +365,9 @@ async fn serve() -> Result<Option<std::time::Instant>> {
     let Some((listener, _lease)) = ipc::listen(&root)? else {
         return Ok(None);
     };
-    let app = Service::open(root, fixture).await?;
+    let app = Service::open(root.clone(), fixture)
+        .await
+        .inspect_err(|error| diagnostics::startup_error(&root, "service.open", error))?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let calendar = tokio::spawn(calendar::run(app.clone()));
@@ -373,11 +389,15 @@ async fn serve() -> Result<Option<std::time::Instant>> {
                     // These pass, and running tasks go on. After any other
                     // error launchd starts the service again.
                     Err(error) if passing(&error) => {
-                        eprintln!("Unable to accept a connection: {error}");
+                        app.diagnostics.error("socket.accept", &error.into());
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         continue;
                     }
-                    Err(error) => return Err(error.into()),
+                    Err(error) => {
+                        let error = error.into();
+                        app.diagnostics.error("socket.accept", &error);
+                        return Err(error);
+                    }
                 };
                 if !ipc::authorized(&stream, app.fixture) {
                     continue;
