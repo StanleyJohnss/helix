@@ -27,6 +27,42 @@ pub(crate) fn init(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(super) struct Lease(File);
+
+impl Lease {
+    fn for_removal(path: &Path) -> Result<Self> {
+        let file = File::open(path)?;
+        file.try_lock()
+            .context("A Git operation is using this worktree")?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // A child forked on another thread can still hold this open file
+        // description until exec. Release the lock as the operation ends.
+        let _ = self.0.unlock();
+    }
+}
+
+#[test]
+fn an_inherited_descriptor_does_not_extend_a_removal() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let removal = Lease::for_removal(dir.path())?;
+    // A concurrent fork holds a duplicate until the child executes its program.
+    let inherited = removal.0.try_clone()?;
+    let panel = File::open(dir.path())?;
+    assert!(matches!(
+        panel.try_lock_shared(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    drop(removal);
+    panel.try_lock_shared()?;
+    drop(inherited);
+    Ok(())
+}
+
 struct Tree {
     id: String,
     project: String,
@@ -134,11 +170,11 @@ impl Tree {
     }
 
     /// A removal cannot overtake a Git panel operation, even a long push.
-    fn lease(&self) -> Result<File> {
-        let lease = File::open(&self.path)?;
-        lease
-            .try_lock_shared()
+    fn lease(&self) -> Result<Lease> {
+        let file = File::open(&self.path)?;
+        file.try_lock_shared()
             .context("The worktree is being removed")?;
+        let lease = Lease(file);
         self.verify()?;
         Ok(lease)
     }
@@ -285,7 +321,7 @@ fn selected(db: &Connection, args: &Value) -> Result<Option<Tree>> {
     Ok(tree)
 }
 
-pub(super) fn git_folder(db: &Connection, args: &Value) -> Result<(PathBuf, Option<File>)> {
+pub(super) fn git_folder(db: &Connection, args: &Value) -> Result<(PathBuf, Option<Lease>)> {
     match selected(db, args)? {
         None => Ok((folder(db, args)?, None)),
         Some(tree) => {
@@ -513,11 +549,7 @@ async fn remove(app: &App, tools: &Tools, a: &Value) -> Result<Value> {
         .lock_owned()
         .await;
     let _lease = if tree.path.try_exists()? {
-        let lease = File::open(&tree.path)?;
-        lease
-            .try_lock()
-            .context("A Git operation is using this worktree")?;
-        Some(lease)
+        Some(Lease::for_removal(&tree.path)?)
     } else {
         None
     };
