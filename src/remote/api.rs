@@ -176,7 +176,7 @@ pub(super) async fn action(app: &App, mut request: Value) -> Result<Value> {
     let fields: &[&str] = match cmd {
         "chat.start" => &["thread", "project", "account", "model", "text", "mode"],
         "send" => &[
-            "thread", "project", "account", "model", "text", "mode", "last_run",
+            "thread", "project", "account", "model", "text", "mode", "last_run", "worktree",
         ],
         "followup.queue" => &["thread", "run", "revision", "account", "text"],
         "cancel" => &["thread", "run", "revision", "account"],
@@ -186,7 +186,7 @@ pub(super) async fn action(app: &App, mut request: Value) -> Result<Value> {
         _ => bail!("This action is unavailable on a phone."),
     };
     let optional: &[&str] = match cmd {
-        "send" => &["effort", "speed", "worktree"],
+        "send" => &["effort", "speed"],
         "followup.queue" => &["wait_id"],
         _ => &[],
     };
