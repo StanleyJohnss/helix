@@ -1208,7 +1208,8 @@ async fn no_visible_astra_requires_an_explicit_visible_choice() -> Result<()> {
     run(
         &provider,
         &account,
-        json!({"input":[],"model":"other","reasoning":{"effort":"minimal"}}),
+        json!({"input":[],"model":"other","reasoning":{"effort":"minimal"},
+               "instructions":"## Communication\nReply briefly."}),
     )
     .await?;
     let status = provider.status();
@@ -1221,12 +1222,9 @@ async fn no_visible_astra_requires_an_explicit_visible_choice() -> Result<()> {
     let request = calls[1].json();
     assert_eq!(request["model"], "other");
     assert_eq!(request["reasoning"]["effort"], "minimal");
-    assert!(
-        request["instructions"]
-            .as_str()
-            .unwrap()
-            .contains("Other (model ID other)")
-    );
+    let instructions = request["instructions"].as_str().unwrap();
+    assert!(instructions.contains("Other (model ID other)"));
+    assert!(instructions.ends_with("\n\n## Communication\nReply briefly."));
     Ok(())
 }
 

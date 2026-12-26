@@ -160,7 +160,7 @@ fn prepare(mut body: Value, model: &Model) -> Result<Value> {
         .as_str()
         .unwrap_or("Follow the user's instructions.");
     body["instructions"] = json!(format!(
-        "You are OpenAI {name} (model ID {slug}), running in Helix, an independent macOS app connected through the user's ChatGPT plan. {role}"
+        "You are OpenAI {name} (model ID {slug}), running in Helix, an independent macOS app connected through the user's ChatGPT plan.\n\n{role}"
     ));
     body["model"] = json!(slug);
     body["store"] = json!(false);
