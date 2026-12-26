@@ -858,20 +858,26 @@ async fn work(
             r.check(db)?;
         }
         if !background && r.job.is_none() && matches!(args["op"].as_str(), Some("bash" | "code")) {
-            Ok(Some(r.context(db, &app.root)?.checkout()?))
+            Ok(Some(r.context(db, &app.root)?.plan_checkout()?))
         } else {
             Ok(None)
         }
     })?;
-    let worker = if let Some(notes) = &notes {
-        app.worker.with_context_dir(notes.path())?
-    } else {
-        app.worker.clone()
-    };
-    let worker = if helix_worker::needs_scratch(&args) {
-        scratch::worker(app, &r.id, &worker)?
-    } else {
-        worker
+    let (notes, worker) = {
+        let (app, run) = (app.clone(), r.id.clone());
+        let scratch = helix_worker::needs_scratch(&args);
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let notes = notes.map(helix_memory::CheckoutPlan::create).transpose()?;
+            let mut worker = app.worker.clone();
+            if let Some(checkout) = &notes {
+                worker = worker.with_context_dir(checkout.path())?;
+            }
+            if scratch {
+                worker = scratch::worker(&app, &run, &worker)?;
+            }
+            Ok((notes, worker))
+        })
+        .await??
     };
     // Register before reading the setting: enabling protected mode commits
     // first and then cancels every registered call, so an unconfined call
@@ -925,6 +931,11 @@ async fn work(
     } else {
         None
     };
+    let edits = if let Some(notes) = notes {
+        Some(tokio::task::spawn_blocking(move || notes.finish()).await?)
+    } else {
+        None
+    };
     let saved = app.transaction(|db| {
         let state = Run::get(db, &r.id)?;
         let history = state.context(db, &app.root)?;
@@ -932,16 +943,16 @@ async fn work(
             let label = if image { "Image" } else { &op };
             data["source_id"] = json!(file.finish(&history, id, label, !image && !r.scheduled)?);
         }
-        if let Some(notes) = notes
+        if let Some(edits) = edits
             && !cancel.is_cancelled()
             && state.revision == r.revision
         {
-            let read = if notes.edits_note() {
-                notes::seen(app, db, r)
-            } else {
-                Ok(())
-            };
-            match read.and_then(|()| history.apply(&notes)) {
+            match edits.and_then(|edit| {
+                if edit.edits_note() {
+                    notes::seen(app, db, r)?;
+                }
+                history.apply_checkout(edit)
+            }) {
                 Ok(change) => {
                     if change["changed"] == true {
                         data["memory"] = change;

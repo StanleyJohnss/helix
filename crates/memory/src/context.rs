@@ -101,11 +101,28 @@ pub enum Fit {
 pub struct Checkout {
     _lease: std::fs::File,
     temp: TempDir,
+    plan: CheckoutPlan,
+    abbreviated: bool,
+}
+
+/// Owned snapshot of the revision checked out inside the run transaction.
+pub struct CheckoutPlan {
+    root: std::path::PathBuf,
     project: String,
     thread: String,
     run: String,
     original: Revision,
-    abbreviated: bool,
+}
+
+pub struct CheckoutEdit {
+    plan: CheckoutPlan,
+    state: State,
+}
+
+impl CheckoutEdit {
+    pub fn edits_note(&self) -> bool {
+        self.state.note != self.plan.original.state.note
+    }
 }
 
 impl Checkout {
@@ -114,7 +131,7 @@ impl Checkout {
         let mut note = Vec::new();
         private_file(&self.path().join("memory.md"))
             .and_then(|file| Ok(file.take(NOTE_BYTES as u64 + 1).read_to_end(&mut note)?))
-            .is_ok_and(|_| note != self.original.state.note.as_bytes())
+            .is_ok_and(|_| note != self.plan.original.state.note.as_bytes())
     }
 
     pub fn path(&self) -> &Path {
@@ -616,8 +633,57 @@ impl Memory<'_> {
         Ok(state)
     }
 
+    pub fn plan_checkout(&self) -> Result<CheckoutPlan> {
+        Ok(CheckoutPlan {
+            root: self.root.to_owned(),
+            project: self.project.into(),
+            thread: self.thread.into(),
+            run: self.run.into(),
+            original: self.current()?,
+        })
+    }
+
     pub fn checkout(&self) -> Result<Checkout> {
-        let original = self.current()?;
+        self.plan_checkout()?.create()
+    }
+
+    pub fn apply(&self, checkout: &Checkout) -> Result<Value> {
+        self.apply_files(&checkout.plan, checkout.read()?)
+    }
+
+    pub fn apply_checkout(&self, edit: CheckoutEdit) -> Result<Value> {
+        self.apply_files(&edit.plan, edit.state)
+    }
+
+    fn apply_files(&self, checkout: &CheckoutPlan, state: State) -> Result<Value> {
+        ensure!(
+            checkout.project == self.project
+                && checkout.thread == self.thread
+                && checkout.run == self.run,
+            "This checkout belongs to a different run."
+        );
+        if state == checkout.original.state {
+            return Ok(json!({"changed":false}));
+        }
+        let current = self.current()?;
+        ensure!(
+            current.number == checkout.original.number && current.state == checkout.original.state,
+            "Memory changed. Reopen before applying edits."
+        );
+        self.commit(
+            &checkout.original,
+            "files",
+            checkout.original.number,
+            None,
+            state,
+        )
+    }
+}
+
+impl CheckoutPlan {
+    /// Materialize the files on a blocking worker without a database connection.
+    pub fn create(self) -> Result<Checkout> {
+        let original = &self.original;
         let mut selection = Selection {
             base: original.number,
             hidden: json!(original.state.hidden),
@@ -630,7 +696,7 @@ impl Memory<'_> {
             selection.hidden = summary(original.state.hidden.len());
             encoded = serde_json::to_vec_pretty(&selection)?;
         }
-        let temp = TempDir::new_in(directory(self.root, "working-memory")?)?;
+        let temp = TempDir::new_in(directory(&self.root, "working-memory")?)?;
         for (name, bytes) in [
             ("memory.md", original.state.note.as_bytes()),
             ("context.json", encoded.as_slice()),
@@ -647,29 +713,30 @@ impl Memory<'_> {
         Ok(Checkout {
             _lease: lease,
             temp,
-            project: self.project.into(),
-            thread: self.thread.into(),
-            run: self.run.into(),
-            original,
+            plan: self,
             abbreviated,
         })
     }
+}
 
-    /// The service invokes this only once a foreground command has completed.
-    pub fn apply(&self, checkout: &Checkout) -> Result<Value> {
+impl Checkout {
+    /// Read and discard the work area before committing any edits.
+    pub fn finish(self) -> Result<CheckoutEdit> {
+        let state = self.read()?;
+        Ok(CheckoutEdit {
+            plan: self.plan,
+            state,
+        })
+    }
+
+    fn read(&self) -> Result<State> {
         ensure!(
-            checkout.project == self.project
-                && checkout.thread == self.thread
-                && checkout.run == self.run,
-            "This checkout belongs to a different run."
-        );
-        ensure!(
-            checkout.path().symlink_metadata()?.is_dir(),
+            self.path().symlink_metadata()?.is_dir(),
             "Invalid checkout directory."
         );
         let read = |name: &str, max: usize| -> Result<String> {
             let mut value = String::new();
-            private_file(&checkout.path().join(name))?
+            private_file(&self.path().join(name))?
                 .take(max as u64 + 1)
                 .read_to_string(&mut value)?;
             ensure!(
@@ -680,15 +747,15 @@ impl Memory<'_> {
         };
         let selection: Selection = serde_json::from_str(&read("context.json", SELECTION_BYTES)?)?;
         ensure!(
-            selection.base == checkout.original.number,
+            selection.base == self.plan.original.number,
             "Do not change the revision number."
         );
-        let hidden = if checkout.abbreviated {
+        let hidden = if self.abbreviated {
             ensure!(
-                selection.hidden == summary(checkout.original.state.hidden.len()),
+                selection.hidden == summary(self.plan.original.state.hidden.len()),
                 "Use the memory tool to edit the full list of hidden IDs."
             );
-            checkout.original.state.hidden.clone()
+            self.plan.original.state.hidden.clone()
         } else {
             serde_json::from_value(selection.hidden).context("Expected a list of hidden IDs.")?
         };
@@ -697,15 +764,7 @@ impl Memory<'_> {
             hidden,
             evidence: selection.evidence,
         };
-        if state == checkout.original.state {
-            return Ok(json!({"changed":false}));
-        }
-        let current = self.current()?;
-        ensure!(
-            current.number == selection.base && current.state == checkout.original.state,
-            "Memory changed. Reopen before applying edits."
-        );
-        self.commit(&checkout.original, "files", selection.base, None, state)
+        Ok(state)
     }
 }
 
