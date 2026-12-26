@@ -35,3 +35,26 @@ A `profile` or list of `profiles` returns distinct and null counts, the five mos
 For `sql`, enter one read-only SELECT. Use the original table names for SQLite. Other formats expose a lazy virtual table named `data`, for example `SELECT city, SUM(amount) FROM data GROUP BY city`. The SQLite authorizer denies writes, attachment and changes to settings. A progress handler interrupts cancelled statements and enforces a 30-second SQL timeout. SQL results use an unnamed file so later pages see the same rows and the original database can release its locks. Set `refresh: true` on an explicit rerun.
 
 File identity, modification and change timestamps, size and SQLite WAL state determine cache validity. The engine budgets 96 MiB for retained metadata and indexes. Individual indexes above 16 MiB spill to temporary storage. Actual working memory also includes the current records, decoded pages, parser buffers and SQLite's query workspace. Send `document.data_cancel` with the request ID to stop a scan and `document.data_close` with the path to release its cache. The service also evicts idle entries.
+
+## Reproduce the checks
+
+Run from the repository root. Generate the files separately so the generator's allocations stay out of peak RSS.
+
+```sh
+cargo test --release --locked -p helix-data
+cargo test --release --locked -p helix --all-features --bin helix-service documents::data::
+cargo build --release --locked -p helix --example data_windows
+files=$(mktemp -d)
+cargo run --release --locked -p helix-data --example rows -- "$files"
+measure="${CARGO_TARGET_DIR:-target}/release/examples/data_windows"
+for mode in editor data queries; do
+  /usr/bin/time -l "$measure" "$mode" "$files/500k.csv" 500000
+  /usr/bin/time -l "$measure" "$mode" "$files/1m.csv" 1000000
+done
+/usr/bin/time -l "$measure" queries "$files/100k.parquet" 100000
+/usr/bin/time -l "$measure" queries "$files/damaged.csv" 1000000
+```
+
+The `editor` and `data` modes read the same four-column CSV, check the first 128 rows and sample 101 deterministic windows across the file. They time the Rust readers through construction of the JSON value, excluding version storage, transport, WebKit and painting. `first_ms` measures the first window. In Data Studio, `indexed_ms` also includes completing the index after that preview.
+
+The `queries` mode checks a case-insensitive search, a two-column sort of those results, a numeric profile and a SQL sum. Run it separately when comparing peak memory. Use the `maximum resident set size` line from macOS `time -l`, in bytes. The damaged CSV contains an unmatched quote halfway through. All one million rows should remain accessible.
