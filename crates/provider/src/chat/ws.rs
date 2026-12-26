@@ -236,6 +236,27 @@ enum Outcome {
     Http,
 }
 
+/// A steered response may close in the middle of building an item. Even
+/// output_item.done can describe an incomplete call. Check the item itself
+/// before handing the completed prefix to the normal response decoder.
+fn finish_steered(event: &mut Value, completed: &mut Completed) {
+    let response = &mut event["response"];
+    let mut items = std::mem::take(&mut completed.0);
+    if let Some(output) = response["output"].as_array_mut() {
+        for (index, item) in output.drain(..).enumerate() {
+            items.insert(index as u64, item);
+        }
+    }
+    response["output"] = Value::Array(
+        items
+            .into_values()
+            .filter(|v| v.get("status").is_none_or(|s| s == "completed"))
+            .collect(),
+    );
+    response["status"] = json!("completed");
+    event["type"] = json!("response.completed");
+}
+
 impl Turn<'_> {
     async fn availability(
         &self,
@@ -593,7 +614,11 @@ impl Turn<'_> {
                     ));
                     event["helix_id"] = json!(msg.id);
                     send(self.events, event).await?;
-                    replay.steers.push(json!({"id":msg.id,"index":replay.output.len()+output(&done.event["response"]).len(),"pending":true}));
+                    replay.steers.push(json!({
+                        "id":msg.id,
+                        "index":replay.output.len()+output(&done.event["response"]).len(),
+                        "pending":true
+                    }));
                 }
                 _ => {
                     let steered = event["type"] == "response.incomplete"
@@ -601,13 +626,7 @@ impl Turn<'_> {
                     if steered {
                         ensure!(sent.is_some() || !eligible, "Unexpected steered response.");
                         send(self.events, event.clone()).await?;
-                        event["type"] = json!("response.completed");
-                        event["response"]["status"] = json!("completed");
-                        if let Some(items) = event["response"]["output"].as_array_mut() {
-                            items.retain(|v| v.get("status").is_none_or(|s| s == "completed"));
-                        } else {
-                            event["response"]["output"] = json!([]);
-                        }
+                        finish_steered(&mut event, &mut completed);
                     }
                     let status = event["status"]
                         .as_u64()
@@ -620,6 +639,9 @@ impl Turn<'_> {
                         continue;
                     };
                     if let Some(error) = &mut done.failure {
+                        error.before_work = active.is_none()
+                            && done.usage.is_null()
+                            && done.event["type"] == "error";
                         match error.code.as_str() {
                             "previous_response_not_found"
                             | "websocket_connection_limit_reached"
@@ -627,16 +649,23 @@ impl Turn<'_> {
                                 recover = Outcome::Reconnect;
                                 break;
                             }
+                            // A refusal of a named optional tool, media or cache key
+                            // says nothing about WebSocket support. Use the normal
+                            // admission path to remember only that feature.
+                            UNSUPPORTED
+                                if error.before_work
+                                    && (error.media_refusal(body).is_some()
+                                        || error.optional_refusal(body).is_some()) =>
+                            {
+                                done.event = Value::Null;
+                            }
                             UNSUPPORTED | "steering_not_supported" | "invalid_stream_id"
                                 if done.usage.is_null() =>
                             {
                                 self.availability(Availability::Unavailable, None).await?;
                                 break;
                             }
-                            _ if active.is_none() && done.usage.is_null() => {
-                                error.before_work = true;
-                                done.event = Value::Null;
-                            }
+                            _ if error.before_work => done.event = Value::Null,
                             _ => {}
                         }
                         return Ok(Outcome::Reply(Box::new(done)));
@@ -677,7 +706,10 @@ impl Turn<'_> {
             }
         }
         if let Some(msg) = sent {
-            send(self.events,json!({"type":"response.steer.failed","helix_id":msg.id,"error":{"code":"connection_lost"}})).await?;
+            let event = json!({
+                "type":"response.steer.failed","helix_id":msg.id,"error":{"code":"connection_lost"}
+            });
+            send(self.events, event).await?;
         }
         if let Some(done) = terminal {
             // The complete predecessor can still run its client calls. Local

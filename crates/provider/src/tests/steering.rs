@@ -574,3 +574,62 @@ async fn completed_run_releases_its_connection_and_forgets_the_cursor() -> Resul
     };
     paired(server, client).await
 }
+
+#[tokio::test]
+async fn a_steered_incomplete_call_is_never_executed_or_replayed() -> Result<()> {
+    let fx = Fixture::open().await?;
+    let server = async {
+        let mut ws = fx.start_steer().await?;
+        emit(&mut ws, accepted()).await?;
+        emit(&mut ws,json!({"type":"response.output_item.done","output_index":0,"item":{
+            "type":"function_call","status":"incomplete","call_id":"never","name":"write","arguments":"{"}})).await?;
+        emit(&mut ws,json!({"type":"response.incomplete","response":{"id":"a","output":[],"incomplete_details":{"reason":"steered"}}})).await?;
+        emit(&mut ws, created("b")).await?;
+        emit(&mut ws, completed("b", json!([message("OK")]))).await
+    };
+    let (reply, events) = paired(server, fx.call(json!([initial()]), Some(true))).await?;
+    assert_eq!(reply["output"], json!([message("OK")]));
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "helix.steered" && e["output"] == json!([]))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn refusing_a_cache_key_does_not_disable_steering() -> Result<()> {
+    let fx = Fixture::open().await?;
+    fx.http.events(&[completed("b", json!([message("OK")]))]);
+    let server = async {
+        let mut ws = fx.peer().await?;
+        assert_eq!(read(&mut ws).await?["prompt_cache_key"], "chat");
+        emit(
+            &mut ws,
+            json!({"type":"error","status":400,"error":{
+                "code":"subscription_sharing_unsupported_capability","param":"prompt_cache_key"
+            }}),
+        )
+        .await
+    };
+    let (events, _rx) = mpsc::channel(1);
+    let (_tx, inbox) = mpsc::channel(1);
+    let task = fx.provider.respond_steered(
+        &fx.account.id,
+        json!({"model":MODEL,"input":[initial()],"prompt_cache_key":"chat"}),
+        events,
+        CancellationToken::new(),
+        Attempts::default(),
+        Steering {
+            run: "run".into(),
+            inbox,
+        },
+    );
+    paired(server, task).await?;
+    let post = fx.http.calls.lock().unwrap().last().unwrap().json();
+    assert!(post.get("prompt_cache_key").is_none());
+    let status = fx.provider.status();
+    assert_eq!(status["capabilities"]["prompt_cache_key"], "Unavailable");
+    assert_eq!(status["capabilities"]["websocket"], "Not tested");
+    Ok(())
+}
