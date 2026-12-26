@@ -12,7 +12,28 @@ from statistics import median
 
 
 def read(args):
-    with closing(sqlite3.connect(args.database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+    path = args.database.resolve()
+    uri = path.as_uri() + "?mode=ro"
+    # Apple's SQLite cannot open a closed WAL database read-only when
+    # its auxiliary files have been removed. Only use immutable mode for
+    # a checkpointed file and reject the sample if a writer appeared.
+    def checkpoint():
+        if any(Path(str(path) + suffix).exists() for suffix in ("-wal", "-journal", "-shm")):
+            return None
+        info = path.stat()
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    version = checkpoint()
+    if version is None:
+        return query(uri, args)
+    rows = query(uri + "&immutable=1", args)
+    if version != checkpoint():
+        raise sqlite3.OperationalError("The ledger changed during the read. Run the report again.")
+    return rows
+
+
+def query(uri, args):
+    with closing(sqlite3.connect(uri, uri=True)) as db:
         db.row_factory = sqlite3.Row
         db.execute("BEGIN")
         tracked = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='context_samples'").fetchone()
@@ -157,7 +178,7 @@ def main():
         parser.error("Choose a positive window and a nonnegative minimum step count.")
     try:
         print(json.dumps(report(read(args), args), indent=2))
-    except sqlite3.Error as error:
+    except (sqlite3.Error, OSError) as error:
         parser.error(f"Cannot read the Helix request ledger ({error})")
 
 
