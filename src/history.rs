@@ -144,7 +144,7 @@ pub fn snapshot(
         let events = rows(
             db,
             "SELECT json_object('id',e.id,'run',run,'at',at,'kind',kind,'text',text,'data',json(data))
-            FROM events e JOIN runs r ON e.run=r.id WHERE r.thread=?1 AND
+            FROM live_events e JOIN runs r ON e.run=r.id WHERE r.thread=?1 AND
             (e.id>?2 OR e.id IN (SELECT event FROM event_edits WHERE cursor>?3)) ORDER BY e.id",
             params![thread, after.unwrap_or(0), previous],
         )?;
@@ -267,7 +267,7 @@ fn page(
         "SELECT json_object('id',e.id,'run',e.run,'at',e.at,'kind',e.kind,'text',e.text,'data',json(e.data)),
           CASE WHEN a.id IS NOT NULL THEN json_object(
               'artifact_id',a.id,'run',a.run,'revision',a.revision,'manifest',json(a.manifest),'state',json(a.state)) END
-        FROM events e
+        FROM live_events e
         LEFT JOIN artifacts a ON e.kind='artifact' AND a.id=json_extract(e.data,'$.artifact_id') AND a.run=e.run
         WHERE e.id=?1",
     )?;

@@ -11,6 +11,9 @@ pub struct Startup {
 impl Startup {
     pub fn commit(&self, db: &Connection, root: &Path) -> Result<()> {
         db.execute_batch("COMMIT")?;
+        if let Err(error) = db.execute_batch("PRAGMA optimize") {
+            diagnostics::startup_error(root, "history.optimize", &error.into());
+        }
         // Keep raw transcripts until every archive reference is durable.
         for path in &self.archived {
             let _ = std::fs::remove_file(path);
@@ -23,9 +26,9 @@ impl Startup {
 }
 
 pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
-    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; PRAGMA busy_timeout=4000;")?;
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-32000; PRAGMA secure_delete=ON; PRAGMA busy_timeout=4000;")?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    ensure!(version <= 9, "This database needs a newer Helix version");
+    ensure!(version <= 10, "This database needs a newer Helix version");
     let mut tx = db.transaction()?;
     if version == 0 {
         tx.execute_batch(include_str!("schema.sql"))?;
@@ -70,6 +73,18 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
         tx.execute_batch(include_str!("migration_006_archive.sql"))?;
     }
     helix_calendar::init(&tx)?;
+    if version < 10 {
+        tx.execute_batch(include_str!("migration_010.sql"))?;
+        ensure!(
+            tx.query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))? == "ok",
+            "History integrity check failed"
+        );
+        ensure!(
+            !tx.prepare("PRAGMA foreign_key_check")?.exists([])?,
+            "Invalid history reference"
+        );
+    }
+    tx.execute_batch(include_str!("stream.sql"))?;
     find::init(&tx)?;
     folders::init(&tx)?;
     fit::init(&tx)?;

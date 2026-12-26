@@ -16,7 +16,7 @@ const AFTER: usize = 100;
 const AFTER_BYTES: usize = 1024 * 1024;
 
 pub fn init(db: &Connection) -> Result<()> {
-    // Messages are a small part of all events. The scan reads only them.
+    // Literal queries shorter than three characters still use the partial index.
     db.execute_batch(
         "CREATE INDEX IF NOT EXISTS said_events ON events(id) WHERE kind IN ('user','answer','assistant');",
     )?;
@@ -52,14 +52,61 @@ pub async fn search(app: &App, args: &Value) -> Result<Value> {
     .await?
 }
 
+// Use the same Unicode simple folds as the verifier. SQLite's own trigram
+// folding misses, for example, historical Cyrillic and Cherokee. One trigram
+// from each end bounds the expression independently of the query length.
+fn candidates(query: &str) -> Option<String> {
+    use regex_syntax::hir::{ClassUnicode, ClassUnicodeRange};
+    fn term(chars: &[char]) -> String {
+        let mut terms = vec![String::new()];
+        for &c in chars {
+            let mut class = ClassUnicode::new([ClassUnicodeRange::new(c, c)]);
+            class.case_fold_simple();
+            let mut expanded = Vec::new();
+            for range in class.iter() {
+                for variant in range.start()..=range.end() {
+                    for prefix in &terms {
+                        expanded.push(format!("{prefix}{variant}"));
+                    }
+                }
+            }
+            terms = expanded;
+        }
+        let alternatives = terms
+            .iter()
+            .map(|s| format!("\"{}\"", s.replace('"', "\"\"")))
+            .collect::<Vec<_>>();
+        format!("({})", alternatives.join(" OR "))
+    }
+    let chars: Vec<_> = query.chars().collect();
+    if chars.len() < 3 || query.contains('\0') {
+        return None;
+    }
+    let first = term(&chars[..3]);
+    let last = &chars[chars.len() - 3..];
+    Some(if last == &chars[..3] {
+        first
+    } else {
+        format!("{first} AND {}", term(last))
+    })
+}
+
 fn scan(db: &Connection, query: &str, cancelled: impl Fn() -> bool) -> Result<Value> {
     let pattern = regex::RegexBuilder::new(&regex::escape(query))
         .case_insensitive(true)
         .build()?;
-    let mut said = db.prepare(
+    let filter = candidates(query);
+    let mut said = db.prepare(if filter.is_some() {
+        "SELECT e.id,e.text FROM (
+            SELECT rowid AS id FROM message_fts(?1)
+            UNION SELECT id FROM events INDEXED BY message_nul
+              WHERE instr(text,char(0))>0 AND kind IN ('user','answer','assistant')
+         ) f CROSS JOIN events e ON e.id=f.id
+         ORDER BY e.id DESC"
+    } else {
         "SELECT id,text FROM events INDEXED BY said_events
-         WHERE kind IN ('user','answer','assistant') ORDER BY id DESC",
-    )?;
+         WHERE ?1 IS NULL AND kind IN ('user','answer','assistant') ORDER BY id DESC"
+    })?;
     // Subagents have their own transcript, and text still being written may
     // turn out to be a progress message.
     let mut place = db.prepare(
@@ -70,7 +117,7 @@ fn scan(db: &Connection, query: &str, cancelled: impl Fn() -> bool) -> Result<Va
     )?;
     let mut results = vec![];
     let mut more = false;
-    let mut events = said.query([])?;
+    let mut events = said.query([filter])?;
     while let Some(event) = events.next()? {
         ensure!(!cancelled(), "This search was replaced.");
         let text = event.get_ref(1)?.as_str()?;
@@ -169,7 +216,7 @@ fn later(db: &Connection, thread: &str, after: i64, count: usize, bytes: usize) 
         "SELECT json_object('id',e.id,'run',e.run,'at',e.at,'kind',e.kind,'text',e.text,'data',json(e.data)),
           CASE WHEN a.id IS NOT NULL THEN json_object(
               'artifact_id',a.id,'run',a.run,'revision',a.revision,'manifest',json(a.manifest),'state',json(a.state)) END
-         FROM events e
+         FROM live_events e
          LEFT JOIN artifacts a ON e.kind='artifact' AND a.id=json_extract(e.data,'$.artifact_id') AND a.run=e.run
          WHERE e.id=?",
     )?;
@@ -255,7 +302,8 @@ mod tests {
         );
         app.transaction(|db| {
             event(db, &run.id, "assistant", &long, json!({}))?;
-            event(db, &run.id, "answer", "fooXbar 100%", json!({}))?;
+            event(db, &run.id, "answer", "fooXbar 100% ᲀек ᎠᎡᎢ", json!({}))?;
+            event(db, &run.id, "answer", "a\0tail", json!({}))?;
             event(db, &run.id, "commentary", "foo_bar progress", json!({}))?;
             event(db, &run.id, "summary", "foo_bar thinking", json!({}))?;
             event(db, &run.id, "tool", "foo_bar", json!({"output":"foo_bar"}))?;
@@ -308,7 +356,9 @@ mod tests {
         );
         assert!(excerpt.iter().all(|text| text.chars().count() <= TRAIL + 1));
         assert!(find(&app, "foo.bar").await?.is_empty());
-        assert_eq!(find(&app, "100%").await?.len(), 1);
+        for query in ["100%", "век", "ꭰꭱꭲ", "tail", "Xb"] {
+            assert_eq!(find(&app, query).await?.len(), 1, "{query}");
+        }
         assert!(find(&app, "  ").await?.is_empty());
         assert!(find(&app, &"x".repeat(MAX_QUERY + 1)).await.is_err());
         Ok(())

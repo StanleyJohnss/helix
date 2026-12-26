@@ -298,6 +298,66 @@ struct Stream {
     ready_summaries: std::collections::BTreeMap<i64, String>,
 }
 
+// Each acknowledged delta reaches the WAL exactly once. The temporary tail
+// serves live readers. Fold it into the base at geometrically growing sizes
+// so a long response never rewrites its entire prefix every 50 ms.
+fn append(db: &Connection, r: &Run, source: &str, kind: &str, delta: &str) -> Result<()> {
+    let previous = db
+        .prepare_cached(
+            "SELECT e.id,length(CAST(e.text AS BLOB)),coalesce(length(CAST(o.tail AS BLOB)),0)
+         FROM events e LEFT JOIN stream_overlay o ON o.event=e.id WHERE e.run=? AND e.source=?",
+        )?
+        .query_row(params![r.id, source], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, usize>(1)?,
+                row.get::<_, usize>(2)?,
+            ))
+        })
+        .optional()?;
+    let Some((id, base, tail)) = previous else {
+        return event_once(
+            db,
+            &r.id,
+            kind,
+            delta,
+            json!({"streaming":true}),
+            Some(source),
+        );
+    };
+    if tail + delta.len() >= base.max(32 * 1024) {
+        db.execute(
+            "UPDATE events SET text=(SELECT text FROM live_events WHERE id=?1)||?2 WHERE id=?1",
+            params![id, delta],
+        )?;
+    } else {
+        db.prepare_cached("INSERT INTO stream_chunks VALUES(?,?)")?
+            .execute(params![id, delta])?;
+        db.prepare_cached("INSERT INTO stream_overlay VALUES(?,?) ON CONFLICT(event) DO UPDATE SET tail=tail||excluded.tail")?.execute(params![id,delta])?;
+        db.prepare_cached(
+            "INSERT INTO event_edits VALUES(?,-1) ON CONFLICT(event) DO UPDATE SET cursor=-1",
+        )?
+        .execute([id])?;
+    }
+    Ok(())
+}
+
+// Preserve the first fragment's time and revision when replacing it.
+fn finish(
+    db: &Connection,
+    r: &Run,
+    source: &str,
+    kind: &str,
+    text: &str,
+    data: Value,
+) -> Result<()> {
+    db.prepare_cached("INSERT INTO events(run,kind,at,revision,text,data,source)
+        SELECT id,?1,?2,revision,?3,?4,?5 FROM runs WHERE id=?6
+        ON CONFLICT(run,source) DO UPDATE SET kind=excluded.kind,text=excluded.text,data=excluded.data")?
+        .execute(params![kind,now(),text,data.to_string(),source,r.id])?;
+    Ok(())
+}
+
 impl Stream {
     fn push(&mut self, item: &Value) {
         let index = item["output_index"].as_i64().unwrap_or_default();
@@ -364,9 +424,9 @@ impl Stream {
                         record_summary(db, r, &source, &full)?;
                     } else {
                         // Some streams deliver only the summary deltas.
-                        event_once(db, &r.id, "summary", "", json!({}), Some(&source))?;
-                        db.execute("UPDATE events SET text=text||?,data='{}' WHERE run=? AND source=? AND kind='summary'",
-                            params![text, r.id, source])?;
+                        let mut full=find(db,"SELECT text FROM live_events WHERE run=? AND source=? AND kind='summary'",params![r.id, source])?.unwrap_or_default();
+                        full.push_str(&text);
+                        finish(db,r,&source,"summary",&full,json!({}))?;
                     }
                 } else {
                     let kind = if self.summaries.contains_key(&index) {
@@ -376,14 +436,7 @@ impl Stream {
                     } else {
                         "assistant"
                     };
-                    // An UPSERT would override record_edit's conflict policy
-                    // when the same timeline row receives another delta.
-                    let appended = db
-                        .prepare_cached("UPDATE events SET text=text||? WHERE run=? AND source=?")?
-                        .execute(params![text, r.id, source])?;
-                    if appended == 0 {
-                        event_once(db, &r.id, kind, &text, json!({"streaming":true}), Some(&source))?;
-                    }
+                    append(db,r,&source,kind,&text)?;
                 }
             }
             Ok(())
@@ -571,7 +624,7 @@ pub async fn respond(
         if result.is_err() || cancel.is_cancelled() {
             interrupt(db, Some(&r.id), Some(turn))?;
         } else if !stream.summaries.is_empty() {
-            db.execute("UPDATE events SET data='{}' WHERE run=? AND source LIKE ? AND kind='summary'",
+            db.execute("UPDATE events SET text=(SELECT text FROM live_events WHERE id=events.id),data='{}' WHERE run=? AND source LIKE ? AND kind='summary' AND json_extract(data,'$.streaming')=1",
                 params![r.id,format!("{turn}:%")])?;
         }
         Ok(())
@@ -590,7 +643,7 @@ pub fn interrupt(db: &Connection, run: Option<&str>, turn: Option<&str>) -> Resu
     } else {
         "?1 IS NULL"
     };
-    db.execute(&format!("UPDATE events SET kind=CASE WHEN kind='assistant' THEN 'commentary' ELSE kind END,
+    db.execute(&format!("UPDATE events SET text=(SELECT text FROM live_events WHERE id=events.id),kind=CASE WHEN kind='assistant' THEN 'commentary' ELSE kind END,
                 data=json_object('interrupted',json('true'))
                 WHERE {scope} AND (?2 IS NULL OR source LIKE ?2||':%')
                 AND kind IN ('assistant','commentary','summary') AND json_extract(data,'$.streaming')=1"),
@@ -619,11 +672,7 @@ fn summary(item: &Value) -> String {
 
 fn record_summary(db: &Connection, r: &Run, source: &str, text: &str) -> Result<()> {
     if !text.trim().is_empty() {
-        event_once(db, &r.id, "summary", text, json!({}), Some(source))?;
-        db.execute(
-            "UPDATE events SET text=?,data='{}' WHERE run=? AND source=? AND kind='summary'",
-            params![text, r.id, source],
-        )?;
+        finish(db, r, source, "summary", text, json!({}))?;
     }
     Ok(())
 }
@@ -644,12 +693,7 @@ fn record_search(
         (_, true) => "Searching the web",
         _ => "Searched the web",
     };
-    event_once(db, &r.id, "activity", label, data.clone(), Some(source))?;
-    db.execute(
-        "UPDATE events SET text=?,data=? WHERE run=? AND source=?",
-        params![label, data.to_string(), r.id, source],
-    )?;
-    Ok(())
+    finish(db, r, source, "activity", label, data)
 }
 
 pub fn safe_url(raw: &str) -> bool {
@@ -712,11 +756,7 @@ pub fn record(db: &Connection, r: &Run, turn: &str, response: &Value, public: bo
                 // The first streamed fragment already has its own event time.
                 let data = json!({"citations":citations,"phase":item["phase"],
                     "public_research":public,"completed_at":now()});
-                event_once(db, &r.id, kind, &text, data.clone(), Some(&source))?;
-                db.execute(
-                    "UPDATE events SET kind=?,text=?,data=? WHERE run=? AND source=?",
-                    params![kind, text, data.to_string(), r.id, source],
-                )?;
+                finish(db, r, &source, kind, &text, data)?;
             }
             "web_search_call" => {
                 record_search(db, r, &source, response, item)?;
@@ -734,6 +774,39 @@ pub fn record(db: &Connection, r: &Run, turn: &str, response: &Value, public: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn acknowledged_tail_survives_restart_as_interrupted_commentary() -> Result<()> {
+        let (tmp, app, r) = crate::tests::setup().await?;
+        let mut text = String::new();
+        for delta in ["first", &"λ".repeat(18000), " second", " third"] {
+            app.transaction(|db| append(db, &r, "turn:0", "assistant", delta))?;
+            text.push_str(delta);
+            assert_eq!(
+                find(
+                    &app.db.lock(),
+                    "SELECT text FROM live_events WHERE source='turn:0'",
+                    []
+                )?,
+                Some(text.clone())
+            );
+        }
+        let root = app.root.clone();
+        drop(app);
+        let mut db = Connection::open(root.join("history.sqlite3"))?;
+        store::init(&mut db, &root)?.commit(&db, &root)?;
+        assert_eq!(
+            find(
+                &db,
+                "SELECT text FROM events WHERE source='turn:0' AND kind='commentary' AND json_extract(data,'$.interrupted')",
+                []
+            )?,
+            Some(text)
+        );
+        assert!(!db.prepare("SELECT 1 FROM stream_chunks")?.exists([])?);
+        drop(tmp);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn a_public_summary_finishes_before_search_and_never_exposes_other_reasoning()
@@ -757,7 +830,7 @@ mod tests {
         let visible = || {
             one(
                 &app.db.lock(),
-                "SELECT json_array(text,json(data)) FROM events WHERE source=? AND kind='summary'",
+                "SELECT json_array(text,json(data)) FROM live_events WHERE source=? AND kind='summary'",
                 [&source],
             )
         };

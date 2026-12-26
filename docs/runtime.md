@@ -94,6 +94,12 @@ The diagram assigns responsibilities. The implementation determines how many Rus
 
 ## Data and recovery guarantees
 
+Schema 10 adds a contentless FTS5 trigram index of completed messages. Search checks candidates against the original text with Unicode simple case folding. Short queries scan the message index. Changing or deleting a message updates the index in the same transaction. The migration checks database integrity and foreign keys before commit. Older services refuse the upgraded schema.
+
+Streaming keeps a temporary tail for readers and journals the fragments in SQLite. Checkpoints grow with the answer. Completion replaces the placeholder with the provider’s final text. Recovery folds in committed fragments and marks unfinished text as interrupted. Edit cursors expire when the service restarts.
+
+The writer uses WAL with `synchronous=NORMAL`, in-memory temporary tables and a 32,000 KiB page cache target. A service crash preserves committed transactions. After power loss or an OS crash, recent transactions, including action receipts, may be lost before the next WAL sync. Check external results before retrying after such a failure.
+
 [Archive reads](../src/sources.rs) start by fetching metadata. Content verification and search run on a blocking thread outside the SQLite mutex. Before returning results, the service rechecks ownership and accessible sources. Searches can be cancelled. Each `rg` invocation has a 30-second limit. To save output, the service reserves a name, copies and verifies the file on a blocking thread, then links the finished result to the job in a transaction. The original copy remains available for recovery until commit. The service verifies and reads the full command text in one pass.
 
 The proposed local storage design uses SQLite with migrations, short transactions and a single writer. Stream large outputs to files. Link a file to its event once the data is durable and flag any interruption or lack of disk space. Persist stable IDs for projects, threads, runs, calls and revisions. After a crash, restore the links and check unfinished operations separately.
