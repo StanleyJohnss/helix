@@ -101,6 +101,8 @@ Each trial sampled 7–21 frames. At 20 tasks the per-trial p95 ranged from 44.3
 
 ### Installed app and live model
 
+The measurements recorded in `decd827` cover several Computer Use builds. The last of those builds described additional actions in every request. The integrated build keeps the original tool definitions and provides those details in [screen help](../macos/Browser/help.json) on demand. The live timings below may differ when Astra needs a help call.
+
 On an unlocked Apple silicon Mac running macOS 27.3.1, the signed Helix 0.2.1 app ran GPT-6.3 Astra at high effort through the ChatGPT plan. Each row uses two new chats with the same Russian prompt and the same local tour page. Only the loopback port and confirmation number varied in the task. Astra had to choose the first tour after a cutoff with room for three guests, fill three fields, submit once and report the receipt. The test runner checked the submitted values, the number of submissions and the receipt in the answer.
 
 | Version | Elapsed seconds | Model requests | Screen calls | Failed screen calls |

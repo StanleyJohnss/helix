@@ -1299,7 +1299,27 @@ async fn screen_advertises_the_fields_required_by_the_mac_broker() -> Result<()>
     let fields = &screen["parameters"]["properties"];
     assert_eq!(fields["surface"]["type"], "string");
     assert_eq!(fields["action"]["type"], "string");
-    assert_eq!(fields["element"]["type"], "string");
+    // Keep optional control arguments in the selected help topic. The
+    // model can still pass them directly without loading that topic first.
+    assert_eq!(screen["parameters"]["additionalProperties"], true);
+    assert_eq!(fields.as_object().unwrap().len(), 4);
+    let browser = tools::execute(
+        &app,
+        &run,
+        &uuid(),
+        "help",
+        json!({"name":"screen","topic":"browser"}),
+        &CancellationToken::new(),
+    )
+    .await?;
+    for (section, field) in [
+        ("actions", "element"),
+        ("web", "fill"),
+        ("browser", "observe"),
+        ("snapshot", "sample"),
+    ] {
+        assert!(s(&browser[section]).contains(field), "missing {field}");
+    }
 
     let chrome = tools::execute(
         &app,
