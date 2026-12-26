@@ -1057,6 +1057,37 @@ fn activity(tool: &str, args: &Value) -> &'static str {
 mod tests {
     use super::*;
 
+    #[test]
+    fn browser_actions_read_differently_in_the_timeline() {
+        let titles: std::collections::HashSet<_> = ["open", "click", "type", "read", "snapshot"]
+            .map(|action| tools::title("screen", &json!({"surface":"browser","action":action})))
+            .into();
+        assert_eq!(titles.len(), 5);
+    }
+
+    #[test]
+    fn replay_keeps_image_bytes_while_repetition_tracks_content() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE calls(turn,call_id,result,name,args,id);")?;
+        hooks::init(&db)?;
+        let capture = |id: &str, bytes: &str| -> Result<TurnResults> {
+            let result = json!({"image_base64":bytes,"mime_type":"image/png","source_id":id});
+            db.execute(
+                "INSERT INTO calls VALUES(?1, 'call', ?2, 'screen', '{}', ?1)",
+                params![id, result.to_string()],
+            )?;
+            turn_results(&db, id)
+        };
+        let first = capture("one", "AQ==")?;
+        let output = &first.results[0]["output"];
+        assert_eq!(output[1]["image_url"], "data:image/png;base64,AQ==");
+        let meta: Value = serde_json::from_str(s(&output[0]["text"]))?;
+        assert_eq!(meta, json!({"source_id":"one","mime_type":"image/png"}));
+        assert_eq!(first.observed, capture("two", "AQ==")?.observed);
+        assert_ne!(first.observed, capture("three", "Ag==")?.observed);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn code_mode_returns_printed_snapshots_as_images_in_the_next_request() -> Result<()> {
         let (_tmp, app, r) = crate::tests::setup().await?;
@@ -1126,37 +1157,6 @@ mod tests {
             parts[1]["image_url"],
             format!("data:image/png;base64,{image}")
         );
-        Ok(())
-    }
-
-    #[test]
-    fn browser_actions_read_differently_in_the_timeline() {
-        let titles: std::collections::HashSet<_> = ["open", "click", "type", "read", "snapshot"]
-            .map(|action| tools::title("screen", &json!({"surface":"browser","action":action})))
-            .into();
-        assert_eq!(titles.len(), 5);
-    }
-
-    #[test]
-    fn replay_keeps_image_bytes_while_repetition_tracks_content() -> Result<()> {
-        let db = Connection::open_in_memory()?;
-        db.execute_batch("CREATE TABLE calls(turn,call_id,result,name,args,id);")?;
-        hooks::init(&db)?;
-        let capture = |id: &str, bytes: &str| -> Result<TurnResults> {
-            let result = json!({"image_base64":bytes,"mime_type":"image/png","source_id":id});
-            db.execute(
-                "INSERT INTO calls VALUES(?1, 'call', ?2, 'screen', '{}', ?1)",
-                params![id, result.to_string()],
-            )?;
-            turn_results(&db, id)
-        };
-        let first = capture("one", "AQ==")?;
-        let output = &first.results[0]["output"];
-        assert_eq!(output[1]["image_url"], "data:image/png;base64,AQ==");
-        let meta: Value = serde_json::from_str(s(&output[0]["text"]))?;
-        assert_eq!(meta, json!({"source_id":"one","mime_type":"image/png"}));
-        assert_eq!(first.observed, capture("two", "AQ==")?.observed);
-        assert_ne!(first.observed, capture("three", "Ag==")?.observed);
         Ok(())
     }
 
