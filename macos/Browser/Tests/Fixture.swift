@@ -956,6 +956,11 @@ struct BrowserChecks {
               items[0]["value"] as? String == "Original", let id = items[0]["id"] as? String else {
             throw HelixBrowserError("Point inspection missed the first field")
         }
+        if capture {
+            let area = ["x": 10, "y": firstHeight - 165, "width": 280, "height": 32]
+            let photo = try await run("snapshot", ["format": "jpeg", "rect": area])
+            try require(photo["mime_type"] as? String == "image/jpeg", "No JPEG of the focused field")
+        }
         let changed = try await run("type", ["element": id, "text": "Ada"])
         try require(changed["matches"] as? Bool == true, "Actual AX change not confirmed")
         let controls = try await run("read")["elements"] as? [[String: Any]]
@@ -973,6 +978,10 @@ struct BrowserChecks {
         let retry = try await run("click", ["element": checkboxID])
         try require(retry["ok"] as? Bool == false, "Accepted an outdated checkbox state")
         let stale = try await field("Ada")
+        if capture {
+            let sample = try await run("sample", ["points": [["x": 20, "y": 50]]])
+            try require(sample["rgb"] != nil, "No colors from the first window")
+        }
         try Data().write(to: scratch.appendingPathComponent("switch"))
         try await Task.sleep(for: .milliseconds(400))
         let wrong = try await run("type", ["element": stale, "text": "Wrong field"])

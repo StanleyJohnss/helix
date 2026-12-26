@@ -506,7 +506,6 @@ final class HelixMacControl {
             return try await activate(bundle, launch: action == "activate", active: active)
         }
         if action == "snapshot" || action == "sample" {
-            selections.removeAll()
             return try await snapshot(bundle, request: request, sampling: action == "sample", active: active)
         }
         // A failed foreground check must also consume the previous one-use IDs.
@@ -615,6 +614,10 @@ final class HelixMacControl {
 
     private func snapshot(_ bundle: String, request: [String: Any], sampling: Bool,
                           active: () -> Bool) async throws -> [String: Any] {
+        // A failed capture must expire the IDs. On success keep the one-use
+        // handles from the same AX read only while its focus still matches.
+        let previous = selections
+        selections = [:]
         guard active() else { throw CancellationError() }
         guard let target = frontWindow(bundle) else {
             if Self.foregroundPID(bundle) == nil { throw inactiveApp }
@@ -641,7 +644,13 @@ final class HelixMacControl {
         let shotResult = try await HelixSnapshotComparison.capture(image, rect: rect, source: target,
             token: exact ? request["compare"] as? String : nil, previous: comparison, format: format,
             sample: sample, active: active)
+        let keepHandles = previous.values.first.map { selection in
+            let focus = selection.focus
+            return focus.bundle == bundle && focus.pid == target.pid && active()
+                && (try? self.target(bundle)) == focus && (try? frame(of: focus.window)) == target.frame
+        } ?? false
         guard current() else { throw focusError }
+        if keepHandles { selections = previous }
         comparison = shotResult.comparison
         var result = shotResult.result
         observed = nil
