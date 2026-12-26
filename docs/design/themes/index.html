@@ -9,9 +9,9 @@
 body{background:#2a2b2f;color:#eee;font:13px/1.45 -apple-system,BlinkMacSystemFont,sans-serif;padding:14px}
 button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
 .bar{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:12px}
-.bar button{padding:5px 11px;border-radius:7px;background:#3a3c42}
+.bar button{padding:5px 8px;border-radius:7px;background:#3a3c42}
 .bar button[aria-pressed=true]{background:#eee;color:#111}
-.bar .gap{width:14px}
+.bar .gap{width:8px}
 .bar button:disabled{opacity:.35;cursor:default}
 #note{margin:0 0 10px;color:#b9bbc2}
 
@@ -70,17 +70,17 @@ pre{background:var(--well);border:var(--bw) solid var(--line);border-radius:var(
 .item small{display:block;color:var(--muted)}
 
 /* ---------- settings view ---------- */
-.settings{left:256px;right:0;top:0;bottom:0;padding:54px 40px;overflow:hidden;display:none}
+.settings{left:256px;right:0;top:0;bottom:0;padding:42px 40px;overflow:auto;display:none}
 .win[data-view=settings] .main,.win[data-view=settings] .activity{display:none}
 .win[data-view=settings] .settings{display:block}
 .settings h2{font:700 22px var(--head);letter-spacing:var(--track,0);text-transform:var(--case,none);margin-bottom:18px}
-.minis{display:grid;grid-template-columns:repeat(3,200px);gap:16px;margin-bottom:22px}
+.minis{display:grid;grid-template-columns:repeat(4,188px);gap:16px;margin-bottom:22px}
 .mini{height:92px;border-radius:var(--rrow);border:1px solid var(--line);display:flex;overflow:hidden;margin-bottom:6px}
 .mini.on{border:2px solid var(--mint)}
 .mini .a{width:52px}.mini .b{flex:1;padding:10px;display:flex;flex-direction:column;gap:5px}
-.mini span{display:block;height:4px;border-radius:4px}
+.mini .b span{display:block;height:4px;border-radius:4px}
 .cap{display:flex;justify-content:space-between;font-size:12px}.cap em{font-style:normal;color:var(--muted)}
-.card{background:var(--surface);border:var(--bw) solid var(--line);border-radius:var(--r);padding:4px 16px;max-width:632px;box-shadow:var(--paneshadow,none)}
+.card{background:var(--surface);border:var(--bw) solid var(--line);border-radius:var(--r);padding:4px 16px;max-width:800px;box-shadow:var(--paneshadow,none)}
 .set{display:flex;justify-content:space-between;align-items:center;padding:11px 0}
 .set+.set{border-top:var(--bw) solid var(--line)}
 .seg{display:flex;gap:2px;padding:2px;background:var(--tint);border-radius:var(--rrow)}
@@ -140,6 +140,45 @@ pre{background:var(--well);border:var(--bw) solid var(--line);border-radius:var(
 .win[data-theme=ledger] .user{align-self:stretch;max-width:none;padding:0 0 12px;border-bottom:1px solid var(--line);font:italic 19px/1.4 var(--head)}
 .win[data-theme=ledger] .thread{font-size:15px}
 .win[data-theme=ledger] .live path,.win[data-theme=ledger] .live g{animation-duration:4s}
+
+/* Vellum, glass and geometric print. Use each palette in both the window and its preview. */
+.win:is([data-theme=night-shift],[data-theme=phosphor],[data-theme=washi],[data-theme=notebook],[data-theme=botanical],[data-theme=bauhaus]){
+  --composer:var(--surface);--tint:color-mix(in srgb,var(--ink) 7%,transparent);--knob:var(--surface)}
+.win[data-theme=night-shift]{--font:"Avenir Next",sans-serif;--head:Palatino,serif;--mono:Menlo,monospace;--r:15px;--rc:25px;--rrow:12px;--bubbler:24px}
+.win[data-theme=night-shift] .tex{--tex:radial-gradient(ellipse at center,transparent 38%,rgb(5 2 8/.42))}
+.win[data-theme=night-shift] .live :is(path,g){animation-duration:2.45s}
+.win[data-theme=phosphor]{--font:"PT Sans",sans-serif;--head:"PT Mono",Menlo,monospace;--mono:var(--head);--case:uppercase;--track:.06em;--r:2px;--rc:4px;--rrow:2px;--bubbler:4px;--sendr:3px;--glow:drop-shadow(0 0 2px var(--mint))}
+.win[data-theme=phosphor] .tex{--tex:repeating-linear-gradient(transparent 0 2px,rgb(255 218 153/.04) 2px 3px),radial-gradient(ellipse,transparent 38%,rgb(5 2 8/.42))}
+.win[data-theme=phosphor] :is(pre,.composer){position:relative}
+.win[data-theme=phosphor] :is(pre,.composer)::after{content:"";position:absolute;inset:0;pointer-events:none;--corner:linear-gradient(var(--mint) 0 0);
+  background:var(--corner) left top,var(--corner) right top,var(--corner) left bottom,var(--corner) right bottom,
+    var(--corner) left top,var(--corner) right top,var(--corner) left bottom,var(--corner) right bottom;
+  background-size:12px 2px,12px 2px,12px 2px,12px 2px,2px 12px,2px 12px,2px 12px,2px 12px;background-repeat:no-repeat}
+.win[data-theme=phosphor] .kw{color:var(--mint)}.win[data-theme=phosphor] .fn{color:#ffdf99}
+.win[data-theme=washi]{--font:Charter,serif;--head:Athelas,serif;--mono:"PT Mono",Menlo,monospace;--r:7px;--rc:11px;--rrow:5px;--bubbler:10px;--sendr:6px;--strand:1.25}
+.win[data-theme=washi] .live :is(path,g){animation-duration:2.8s}
+.win[data-theme=washi] .tex{--tex:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.04 .68' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='180' height='180' filter='url(%23n)'/%3E%3C/svg%3E");--texo:.12}
+.win:is([data-theme=washi],[data-theme=botanical]) :is(pre,.composer){outline:3px double var(--compline);outline-offset:-6px}
+.win[data-theme=notebook]{--font:"PT Sans",sans-serif;--head:"American Typewriter",serif;--mono:"PT Mono",Menlo,monospace;--r:5px;--rc:8px;--rrow:4px;--bubbler:8px}
+.win[data-theme=notebook] .tex{--tex:radial-gradient(var(--ink) .75px,transparent 1px) 0 0/18px 18px;--texo:.16}
+.win[data-theme=botanical]{--font:"Avenir Next",sans-serif;--head:Baskerville,serif;--mono:"PT Mono",Menlo,monospace;--r:9px;--rc:15px;--rrow:8px;--bubbler:14px}
+.win[data-theme=botanical] .tex{--tex:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix type='saturate' values='0'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)'/%3E%3C/svg%3E");--texo:.12}
+.win[data-theme=botanical] .live :is(path,g){animation-duration:2.1s}
+.win[data-theme=bauhaus]{--font:"Helvetica Neue",sans-serif;--head:"Avenir Next",sans-serif;--mono:Menlo,monospace;--r:0px;--rc:0px;--rrow:0px;--bubbler:0px;--sendr:0px;--bw:1.5px;--strand:2;--case:uppercase;--compshadow:4px 4px 0 var(--press)}
+.win[data-theme=bauhaus] :is(pre,.composer){border-left:5px solid var(--sendbg)}
+.win[data-theme=bauhaus] .pane{border-color:var(--compline)}
+.win[data-theme=bauhaus][data-mode=light]{--press:#202124}.win[data-theme=bauhaus][data-mode=dark]{--press:#426cd6}
+@media (prefers-contrast:more),(prefers-reduced-transparency:reduce){.win .tex,.win .paint{display:none}}
+.win[data-theme=night-shift][data-mode=dark]{--canvas:#150d19;--side:#201625;--surface:#2b1e32;--well:#100b15;--ink:#f7eaf4;--output:#dcc7db;--muted:#b49ebf;--line:#392a43;--compline:#584361;--hover:#30213a;--sel:#4e3457;--selink:#ffeaf2;--bubble:#42273f;--mint:#ff8fa3;--azure:#99c7ff;--iris:#c9a2ff;--rose:#ffb876;--moss:#94dcbd;--amber:#f7c978;--sendbg:#ff8fa3;--sendink:#260d1b}
+.win[data-theme=phosphor][data-mode=dark]{--canvas:#0d0b08;--side:#17130d;--surface:#211b12;--well:#090805;--ink:#ffebc3;--output:#e2c69a;--muted:#baa47e;--line:#3e301d;--compline:#795a2b;--hover:#302512;--sel:#f2b449;--selink:#1a1103;--bubble:#362813;--mint:#f2b449;--azure:#88cbdc;--iris:#cfadff;--rose:#ff9684;--moss:#abcd7e;--amber:#ffd680;--sendbg:#f2b449;--sendink:#1a1103}
+.win[data-theme=washi][data-mode=light]{--canvas:#f6f1e6;--side:#ebe6d8;--surface:#fcf9f1;--well:#eee9dd;--ink:#242823;--output:#44463e;--muted:#626257;--line:#dad2c1;--compline:#b4ab96;--hover:#e1dbcb;--sel:#333b34;--selink:#faf5e8;--bubble:#e8dfcb;--mint:#a3301d;--azure:#255982;--iris:#69438e;--rose:#913865;--moss:#35613f;--amber:#7b4d06;--sendbg:#ab3220;--sendink:#fff8ec}
+.win[data-theme=washi][data-mode=dark]{--canvas:#161914;--side:#1e221d;--surface:#272a22;--well:#10130f;--ink:#f1ecdd;--output:#d1cdbe;--muted:#aaa99b;--line:#363c33;--compline:#615f4e;--hover:#2b3027;--sel:#ddd4bc;--selink:#20231c;--bubble:#363a2f;--mint:#ff8b66;--azure:#8ac3e7;--iris:#c5a9ea;--rose:#f796ba;--moss:#92d1a3;--amber:#f1c276;--sendbg:#e45f42;--sendink:#130b06}
+.win[data-theme=notebook][data-mode=light]{--canvas:#fef9ed;--side:#f0ede2;--surface:#fffdf6;--well:#f1ede2;--ink:#202d46;--output:#38476a;--muted:#58647a;--line:#d4d5ce;--compline:#92a4ac;--hover:#e3e5df;--sel:#364587;--selink:#fffdf7;--bubble:#dcebe4;--mint:#354397;--azure:#006964;--iris:#744198;--rose:#a22758;--moss:#4e611a;--amber:#784a0d;--sendbg:#07665f;--sendink:#f7fff8}
+.win[data-theme=notebook][data-mode=dark]{--canvas:#19212e;--side:#141b26;--surface:#232e3e;--well:#111825;--ink:#f3f4ef;--output:#ccdae6;--muted:#a8b6cd;--line:#344256;--compline:#617693;--hover:#27354a;--sel:#aebeff;--selink:#151c34;--bubble:#223f47;--mint:#adbcff;--azure:#6de0cb;--iris:#d8a1ff;--rose:#ff9db4;--moss:#bfd780;--amber:#f2bf6f;--sendbg:#6de0cb;--sendink:#0c292e}
+.win[data-theme=botanical][data-mode=light]{--canvas:#f2f5e9;--side:#dfeadb;--surface:#fafcf1;--well:#e3ebdd;--ink:#18372c;--output:#385344;--muted:#526556;--line:#c0d0bf;--compline:#91a58c;--hover:#d2e1ce;--sel:#e4cd92;--selink:#2a331c;--bubble:#dfebd5;--mint:#146049;--azure:#1f587e;--iris:#69418b;--rose:#90344b;--moss:#51600b;--amber:#745013;--sendbg:#775315;--sendink:#fffae7}
+.win[data-theme=botanical][data-mode=dark]{--canvas:#0a201c;--side:#0f2a22;--surface:#16352c;--well:#071a16;--ink:#eaf2dd;--output:#bfd7c4;--muted:#a6bfa8;--line:#29463b;--compline:#597962;--hover:#1d4035;--sel:#d8bb73;--selink:#12271e;--bubble:#254638;--mint:#71ddb7;--azure:#8fc8f3;--iris:#cea7f9;--rose:#ffa0aa;--moss:#bddc76;--amber:#e8c97d;--sendbg:#dcbd70;--sendink:#12271e}
+.win[data-theme=bauhaus][data-mode=light]{--canvas:#f7f6f0;--side:#ecebe6;--surface:#ffffff;--well:#e7e7e2;--ink:#17181b;--output:#373a3f;--muted:#595a5f;--line:#c4c4bf;--compline:#212226;--hover:#dddedd;--sel:#ffd437;--selink:#131415;--bubble:#dbe4f9;--mint:#1242c5;--azure:#00685b;--iris:#66329b;--rose:#b31d10;--moss:#546000;--amber:#784900;--sendbg:#c32316;--sendink:#ffffff}
+.win[data-theme=bauhaus][data-mode=dark]{--canvas:#17181a;--side:#202124;--surface:#2a2b2e;--well:#101113;--ink:#faf9f2;--output:#d6d7dc;--muted:#acaeb5;--line:#494b50;--compline:#ebeae2;--hover:#35363c;--sel:#fad336;--selink:#131415;--bubble:#243a69;--mint:#80abff;--azure:#49dcbc;--iris:#d3a0ff;--rose:#ff8063;--moss:#c6df50;--amber:#ffcd30;--sendbg:#ff6649;--sendink:#120d0b}
 
 .row.sel .hx{color:currentColor}
 .paint{inset:0;pointer-events:none;display:none}
@@ -243,23 +282,29 @@ pre{background:var(--well);border:var(--bw) solid var(--line);border-radius:var(
     <div class="minis" id="minis"></div>
     <div class="card">
       <div class="set">Mode<span class="seg" id="seg"></span></div>
-      <div class="set">Chat font<span class="seg"><span class="on">Theme</span><span>Inter</span><span>System</span></span></div>
+      <div class="set">Chat font<span class="seg"><span class="on">Theme</span><span>System</span></span></div>
       <div class="set">Size<span>14 pt</span></div>
     </div>
   </section>
 </div>
 <script>
 const THEMES = [
-  {id:'instrument',name:'Instrument',modes:['light','dark'],note:'The current default. Cool neutrals, mint Astra, rounded floating panes.'},
+  {id:'instrument',name:'Instrument',modes:['light','dark'],note:'The default theme. Cool neutrals and rounded corners keep the focus on the conversation.'},
   {id:'gouache',name:'Gouache',modes:['light','dark'],note:'Opaque matte paint on cold-press paper: ultramarine selection, vermilion send, uneven painted corners, hard offset shadows, serif text.'},
   {id:'cyber',name:'Cyberpunk',modes:['dark'],note:'Dark only. Cut corners, cyan structure, magenta state, acid selection, condensed caps, static scanlines, glowing strands.'},
   {id:'blue',name:'Blueprint',modes:['light','dark'],note:'A drafting sheet: 24 pt grid, dashed strands and rails, square corners, registration ticks, DIN lettering.'},
   {id:'zine',name:'Zine',modes:['light'],note:'Light only. Two-ink print: navy and pink, heavy outlines, offset shadows, halftone in the corners, slab headings.'},
-  {id:'ledger',name:'Ledger',modes:['light','dark'],note:'An edited page: serif everywhere, hairlines instead of panes, the prompt as a headline, very slow strand.'}
+  {id:'ledger',name:'Ledger',modes:['light','dark'],note:'An edited page: serif everywhere, hairlines instead of panes, the prompt as a headline, very slow strand.'},
+  {id:'night-shift',name:'Night Shift',modes:['dark'],note:'A warm reading lamp. Plum velvet, rose actions and Palatino headings. Dark only.'},
+  {id:'phosphor',name:'Phosphor',modes:['dark'],note:'Amber glass, fine scanlines and terminal corners. Dark only.'},
+  {id:'washi',name:'Washi',modes:['light','dark'],note:'Sumi ink on hand-laid paper, a vermilion seal and a double rule.'},
+  {id:'notebook',name:'Notebook',modes:['light','dark'],note:'A dotted sketchbook with indigo headings and teal details.'},
+  {id:'botanical',name:'Botanical',modes:['light','dark'],note:'A herbarium label on eucalyptus vellum, lined with brass.'},
+  {id:'bauhaus',name:'Bauhaus',modes:['light','dark'],note:'A geometric poster with flat primaries, crisp corners and a hard shadow.'}
 ];
 /* the default is a value like any other */
 const style = document.createElement('style');
-style.textContent = `.win[data-theme=instrument][data-mode=light]{--canvas:#fff;--side:#f5f6f8;--surface:#fff;--composer:#fff;--well:#eef0f3;--ink:#17191d;--output:#4a4e57;--muted:#656a74;--line:rgb(20 26 40/.08);--compline:rgb(20 26 40/.14);--hover:rgb(20 26 40/.04);--sel:rgb(20 26 40/.085);--tint:rgb(20 26 40/.05);--bubble:rgb(20 26 40/.05);--mint:#00846a;--azure:#1f6fd6;--iris:#6552dc;--rose:#bf3a82;--moss:#527d12}
+style.textContent = `.win[data-theme=instrument][data-mode=light]{--canvas:#fff;--side:#f5f6f8;--surface:#fff;--composer:#fff;--well:#eef0f3;--ink:#17191d;--output:#4a4e57;--muted:#656a74;--line:rgb(20 26 40/.08);--compline:rgb(20 26 40/.14);--hover:rgb(20 26 40/.04);--sel:rgb(20 26 40/.085);--tint:rgb(20 26 40/.05);--bubble:rgb(20 26 40/.05);--mint:#007b63;--azure:#1e6acd;--iris:#6552dc;--rose:#bb3980;--moss:#4e7811}
 .win[data-theme=instrument][data-mode=dark]{--canvas:#131417;--side:#1b1d21;--surface:#212328;--composer:#212328;--well:#0e0f11;--ink:#eeeff2;--output:#b4b7bf;--muted:#9195a0;--line:rgb(255 255 255/.07);--compline:rgb(255 255 255/.12);--hover:rgb(255 255 255/.045);--sel:rgb(255 255 255/.11);--tint:rgb(255 255 255/.06);--bubble:rgb(255 255 255/.06);--mint:#4fe0bf;--azure:#6db3ff;--iris:#aa9dff;--rose:#ff8fc6;--moss:#b6d968}`;
 document.head.append(style);
 
@@ -274,7 +319,8 @@ function btn(label, on, act, off) {
   const b = document.createElement('button'); b.textContent = label; b.setAttribute('aria-pressed', on); b.disabled = !!off; b.onclick = act; bar.append(b);
 }
 function render() {
-  const t = THEMES.find(x => x.id === theme);
+  const t = THEMES.find(x => x.id === theme) || THEMES[0];
+  theme = t.id;
   const shown = t.modes.includes(mode) ? mode : t.modes[0];
   Object.assign(win.dataset, {theme, mode:shown, view});
   win.style.zoom = Math.min(1, (innerWidth - 28) / 1200);
@@ -288,8 +334,11 @@ function render() {
   document.getElementById('seg').innerHTML = ['System','Light','Dark'].map(s => `<span class="${s.toLowerCase() === shown ? 'on' : ''}">${s}</span>`).join('');
   document.getElementById('minis').innerHTML = THEMES.map(x => {
     const m = x.modes.includes(shown) ? shown : x.modes[0];
-    return `<div><div class="win-mini" data-t="${x.id}" data-m="${m}"></div><div class="cap">${x.name}<em>${x.modes.length === 1 ? x.modes[0] + ' only' : ''}</em></div></div>`;
+    return `<button data-choice="${x.id}" aria-pressed="${x.id === theme}"><span class="win-mini" data-t="${x.id}" data-m="${m}"></span><span class="cap">${x.name}<em>${x.modes.length === 1 ? x.modes[0] + ' only' : ''}</em></span></button>`;
   }).join('');
+  document.querySelectorAll('[data-choice]').forEach(b => {
+    b.onclick = () => { theme = b.dataset.choice; render(); };
+  });
   /* each miniature reads its own theme's values */
   document.querySelectorAll('.win-mini').forEach(el => {
     const probe = document.createElement('div'); probe.className = 'win'; probe.dataset.theme = el.dataset.t; probe.dataset.mode = el.dataset.m;
@@ -297,7 +346,7 @@ function render() {
     const c = getComputedStyle(probe), v = n => c.getPropertyValue(n);
     el.className = 'mini' + (el.dataset.t === theme ? ' on' : '');
     el.style.background = v('--canvas'); el.style.borderRadius = v('--rrow');
-    el.innerHTML = `<div class="a" style="background:${v('--side')};border-right:1px solid ${v('--line')}"></div><div class="b"><span style="width:50px;height:11px;align-self:flex-end;background:${v('--bubble') === 'transparent' ? v('--line') : v('--bubble')}"></span><span style="background:${v('--ink')}"></span><span style="width:60%;background:${v('--muted')}"></span><span style="width:40%;background:${v('--mint')}"></span><span style="margin-top:auto;height:15px;border:1px solid ${v('--compline')};background:${v('--composer')};border-radius:${v('--rrow')}"></span></div>`;
+    el.innerHTML = `<span class="a" style="background:${v('--side')};border-right:1px solid ${v('--line')}"></span><span class="b"><span style="width:50px;height:11px;align-self:flex-end;background:${v('--bubble') === 'transparent' ? v('--line') : v('--bubble')}"></span><span style="background:${v('--ink')}"></span><span style="width:60%;background:${v('--muted')}"></span><span style="width:40%;background:${v('--mint')}"></span><span style="margin-top:auto;height:15px;border:1px solid ${v('--compline')};background:${v('--composer')};border-radius:${v('--rrow')}"></span></span>`;
     probe.remove();
   });
 }

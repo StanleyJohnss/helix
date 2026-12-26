@@ -186,6 +186,7 @@ struct ThemeCheck {
                     check("\(textName) on well", text, on: surfaces[3].1)
                 }
                 check("bubble text", colors.ink, on: over(value(colors.bubble), canvas))
+                check("selected Quick Open detail", colors.output, on: over(value(colors.selection), value(colors.popover)))
                 check("selected row", colors.rowSelectionInk,
                       on: over(value(colors.rowSelection), surfaces[1].1))
                 check("selected row marks", colors.rowSelectionMark,
@@ -235,13 +236,28 @@ struct ThemeCheck {
             pair.follow(NSAppearance(named: name)!)
             let dark = name == .darkAqua || name == .accessibilityHighContrastDarkAqua
             expect(pair.style == (dark ? .nightShift : .zine) && HelixStyle.current == pair.style, "wrong theme for \(name)")
-            expect(pair.selection.appearance == nil && pair.availableModes == .both, "a one-mode member locked the system pair")
+            expect(pair.displayed.appearance == nil && pair.availableModes == .both, "a one-mode member locked the system pair")
         }
         pair.theme = .light
-        expect(pair.style == .zine && pair.selection.appearance?.bestMatch(from: [.aqua, .darkAqua]) == .aqua,
+        expect(pair.style == .zine && pair.displayed.appearance?.bestMatch(from: [.aqua, .darkAqua]) == .aqua,
                "Light did not pin the daytime theme")
         pair.theme = .system
         expect(pair.style == .nightShift, "System did not resume following macOS")
+        pair.editing = { true }
+        pair.follow(NSAppearance(named: .aqua)!)
+        expect(pair.style == .nightShift && HelixStyle.current == .nightShift, "matching replaced an active sheet")
+        pair.selection.light = HelixStyle.notebook.id
+        pair.unsavedForm = true
+        pair.editing = { false }
+        pair.resumeIfNeeded()
+        expect(pair.style == .nightShift, "releasing the sheet replaced a form that still held unsaved text")
+        pair.unsavedForm = false
+        expect(pair.style == .notebook && HelixStyle.current == .notebook, "the latest pending theme was not applied")
+        pair.theme = .light
+        pair.style = .phosphor
+        pair.selection.matchSystem(true)
+        expect(pair.theme == .system && pair.style == .notebook, "a fixed theme prevented enabling the system pair")
+        pair.selection.light = HelixStyle.zine.id
         pair.style = .washi
         pair.save(to: defaults)
         fresh.load(from: defaults)

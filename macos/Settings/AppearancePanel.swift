@@ -20,8 +20,10 @@ struct AppearancePanel: View {
         let style = appearance.style
         VStack(alignment: .leading, spacing: 10) {
             Text("Theme").font(.headline).accessibilityAddTraits(.isHeader)
-            if appearance.theme == .system || appearance.selection.paired {
-                Toggle("Match System with Separate Themes", isOn: $appearance.selection.paired)
+            if appearance.theme == .system || appearance.selection.paired || style.modes != .both {
+                Toggle("Match System with Separate Themes", isOn: Binding(
+                    get: { appearance.selection.paired },
+                    set: { appearance.selection.matchSystem($0) }))
                     .toggleStyle(.switch)
                 if appearance.selection.paired {
                     ViewThatFits(in: .horizontal) {
@@ -55,10 +57,10 @@ struct AppearancePanel: View {
                     ThemeChoice(theme: theme, selected: selected) {
                         appearance.theme = theme
                     }
+                    .disabled(appearance.availableModes != .both && theme != .system)
+                    .opacity(appearance.availableModes == .both || theme == .system ? 1 : 0.5)
                 }
             }
-            .disabled(appearance.availableModes != .both)
-            .opacity(appearance.availableModes == .both ? 1 : 0.5)
             if appearance.availableModes != .both {
                 Text("\(style.name) is \(style.modeNote). Your mode choice applies to other themes.")
                     .font(.callout).foregroundStyle(.secondary)

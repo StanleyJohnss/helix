@@ -69,9 +69,9 @@ Ask a “what if” question and Astra can reply with a [chart, simulation or sm
 
 ### Choose a look
 
-Six [themes](docs/design/themes/README.md) change type, shapes, textures and colors together. You can also arrange the sidebar sections and panel tabs.
+Choose from twelve [themes](docs/design/themes/README.md) in **View → Theme** or press ⇧⌘K and type a theme name. In **Settings → Appearance**, pair a light theme with a dark one and Helix switches when your Mac does. You can also arrange the sidebar sections and panel tabs.
 
-[![The same chat in the Instrument, Blueprint, Cyberpunk, Gouache, Ledger and Zine themes.](docs/images/themes.png)](docs/images/themes.png)
+[![The same Orbit chat in all twelve Helix themes, from Instrument to Bauhaus.](docs/images/themes.png)](docs/images/themes.png)
 
 The screenshots show sample data.
 

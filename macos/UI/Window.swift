@@ -209,6 +209,10 @@ struct HelixWindow: View {
         .modifier(HelixInks())
         // A new theme redraws everything, AppKit text and layers included.
         .id(HelixStyle.current.renderID)
+        .onPreferenceChange(HelixUnsavedForm.self) { session.appearance.unsavedForm = $0 }
+        .onChange(of: quickOpen.presented) { _, open in
+            if !open { session.appearance.resumeIfNeeded() }
+        }
         .sheet(item: $session.dialog) { HelixProjectDialog(session: session, dialog: $0) }
         .environment(\.openURL, OpenURLAction { url in
             if let address = HelixDocumentAddress(url: url) {

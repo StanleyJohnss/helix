@@ -685,6 +685,12 @@ struct HelixMessageEditor: NSViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
+    static func rememberSelection(in window: NSWindow?) {
+        guard let text = window?.firstResponder as? NSTextView,
+              let editor = text.delegate as? Coordinator, text.string == editor.parent.draft.text else { return }
+        editor.parent.draft.themeSelection = text.selectedRange()
+    }
+
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = HelixDraftTextView.scrollableTextView()
         scroll.drawsBackground = false
@@ -711,6 +717,10 @@ struct HelixMessageEditor: NSViewRepresentable {
         text.textColor = NSColor(Color.helixConversation)
         text.insertionPointColor = NSColor(Color.helixMint)
         text.string = draft.text
+        if let selection = draft.themeSelection {
+            draft.themeSelection = nil
+            text.setSelectedRange(selection)
+        }
         text.setAccessibilityLabel("Message Helix")
         text.delegate = context.coordinator
         slash.editor = text

@@ -58,6 +58,7 @@ enum HelixRestartError: LocalizedError {
     private var appearanceChanges: AnyCancellable?
     private var iconChanges: AnyCancellable?
     private var themeChanges: AnyCancellable?
+    private var savedThemes: AnyCancellable?
     private var systemAppearance: NSKeyValueObservation?
     private let themes = NSMenu(title: "Theme")
     /// A link that starts the app arrives before the window is set up.
@@ -94,6 +95,7 @@ enum HelixRestartError: LocalizedError {
         if HelixTypography.sizes.contains(points) { session.typography.size = CGFloat(points) }
         session.typography.system = defaults.bool(forKey: "SystemChatFont")
         session.appearance.load(from: defaults)
+        savedThemes = session.appearance.$selection.removeDuplicates().sink { $0.save(to: defaults) }
         #endif
         iconChanges = session.appearance.$icon.removeDuplicates().sink { icon in
             // Passing nil restores the signed bundle's original white icon.
@@ -102,23 +104,30 @@ enum HelixRestartError: LocalizedError {
             UserDefaults.standard.set(icon.rawValue, forKey: HelixAppearance.iconKey)
             #endif
         }
+        session.appearance.editing = { [weak self] in
+            guard let self, let main = self.main else { return false }
+            return main.attachedSheet != nil || self.session.dialog != nil || self.session.rewindTarget != nil ||
+                HelixQuickOpenState.shared.presented ||
+                (main.firstResponder as? NSTextView)?.hasMarkedText() == true ||
+                (self.quickEntry.panel?.firstResponder as? NSTextView)?.hasMarkedText() == true
+        }
         session.appearance.follow(NSApp.effectiveAppearance)
-        themeChanges = session.appearance.$selection.removeDuplicates()
-            .sink { [weak self] selection in
+        themeChanges = session.appearance.$displayed
+            .sink { [weak self] display in
                 guard let self else { return }
-                // Published values arrive before they are stored.
-                let style = selection.style
-                HelixStyle.current = style
-                NSApp.appearance = selection.appearance
+                let style = display.style
+                // Published still holds the previous value here.
+                if style != self.session.appearance.displayed.style {
+                    HelixMessageEditor.rememberSelection(in: self.main)
+                    HelixMessageEditor.rememberSelection(in: self.quickEntry.panel)
+                }
+                NSApp.appearance = display.appearance
                 self.main?.backgroundColor = NSColor(Color.helixCanvas)
                 self.main?.invalidateShadow()
                 self.session.objectWillChange.send()
                 let face = NSApp.mainMenu?.items.lazy.compactMap { $0.submenu?.item(withTitle: "Chat Font")?.submenu }.first?.items.first
                 face?.title = style.textFace ?? "Inter"
                 face?.isEnabled = HelixTypography.available || style.textFace != nil
-                #if !HELIX_UI_TESTING
-                selection.save(to: UserDefaults.standard)
-                #endif
             }
         systemAppearance = NSApp.observe(\.effectiveAppearance, options: [.initial, .new]) { [weak self] _, _ in
             // Assigning NSApp.appearance can itself trigger this observation
@@ -131,7 +140,7 @@ enum HelixRestartError: LocalizedError {
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let appearance = self?.session.appearance else { return }
-                NSApp.appearance = appearance.selection.appearance
+                NSApp.appearance = appearance.displayed.appearance
             }
         }
         NSApp.mainMenu = mainMenu()
@@ -321,7 +330,14 @@ enum HelixRestartError: LocalizedError {
     }
 
     func windowDidUpdate(_ notification: Notification) {
-        if notification.object as? NSWindow === main { measureControls() }
+        if notification.object as? NSWindow === main {
+            measureControls()
+            session.appearance.resumeIfNeeded()
+        }
+    }
+
+    func windowDidEndSheet(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in self?.session.appearance.resumeIfNeeded() }
     }
 
     /// Measured before the window is shown and on every update, because a

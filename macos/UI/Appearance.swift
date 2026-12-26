@@ -1,6 +1,14 @@
 import AppKit
 import SwiftUI
 
+/// Only the presence of an unsaved inline edit crosses the view boundary.
+struct HelixUnsavedForm: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        value = value || nextValue()
+    }
+}
+
 /// Light, dark or following the Mac. A theme with one mode overrides it
 /// without changing the stored choice.
 enum HelixTheme: String, CaseIterable {
@@ -62,8 +70,10 @@ final class HelixAppearance: ObservableObject {
             return mode == .dark || (mode == .system && systemDark) ? .named(dark) : .named(light)
         }
 
-        /// Even a dark-only member must leave the app following macOS.
-        @MainActor var appearance: NSAppearance? { paired ? mode.appearance : mode.appearance(in: style) }
+        mutating func matchSystem(_ enabled: Bool) {
+            if enabled { mode = .system }
+            paired = enabled
+        }
 
         mutating func choose(_ choice: HelixStyle) {
             single = choice.id
@@ -79,6 +89,16 @@ final class HelixAppearance: ObservableObject {
         }
     }
 
+    /// Freeze the style itself. The catalog can change while an editor is open.
+    struct Display: Equatable {
+        var style = HelixStyle.instrument
+        var mode = HelixTheme.system
+        var paired = false
+
+        /// Even a dark-only member must leave the app following macOS.
+        var appearance: NSAppearance? { paired ? mode.appearance : mode.appearance(in: style) }
+    }
+
     private var themeFolder: URL?
     private var files: [URL: ThemeFile] = [:]
     private var watches: [ThemeWatch] = []
@@ -88,14 +108,35 @@ final class HelixAppearance: ObservableObject {
     @Published var icon = HelixDockIcon.white
     @Published var typography = HelixTypography()
     @Published var selection = Selection() {
-        didSet { HelixStyle.current = selection.style }
+        didSet { applySelection() }
     }
+    @Published private(set) var displayed = Display()
+    var editing: () -> Bool = { false }
+    var unsavedForm = false {
+        didSet { if !unsavedForm { resumeIfNeeded() } }
+    }
+    private var pending = false
+
+    func resumeIfNeeded() {
+        if pending { applySelection() }
+    }
+
+    private func applySelection() {
+        let next = Display(style: selection.style, mode: selection.mode, paired: selection.paired)
+        // A new style rebuilds the AppKit views. Keep the old one mounted
+        // while a sheet or input method owns text, and apply only the last choice.
+        pending = next.style != displayed.style && (unsavedForm || editing())
+        guard !pending else { return }
+        HelixStyle.current = next.style
+        if displayed != next { displayed = next }
+    }
+
     var theme: HelixTheme {
         get { selection.mode }
         set { selection.mode = newValue }
     }
     var style: HelixStyle {
-        get { selection.style }
+        get { displayed.style }
         set { selection.choose(newValue) }
     }
     var availableModes: HelixStyle.Modes { selection.paired ? .both : style.modes }
