@@ -214,7 +214,7 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
     } else {
         Ok(None)
     };
-    let committed = app.transaction(|db| {
+    let committed = commit(app, cmd, a, id, prepared.as_ref(), |db, folder| {
         let key = digest(format!("{cmd}:{a}"));
         if let Some(v) = find(db, "SELECT response FROM receipts WHERE id=? AND command=?", params![id, key])? {
             if cmd == "claude.set" {
@@ -257,7 +257,7 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
                 // First send and its thread are one transaction. A rejected
                 // submission leaves the original draft entirely in the UI.
                 chats::insert(db, required(a, "thread")?, &a["project"], "New Chat")?;
-                send(app, db, a, files, false, prepared.as_ref())?
+                send(app, db, a, files, false, folder)?
             }
             "thread.assign" => chats::assign(app, db, a)?,
             "thread.pin" => chats::pin(db, a)?,
@@ -269,10 +269,11 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
                 cleanup = Some(plan);
                 remove(app, db, a, project, &mut retired)?
             },
-            "send" => send_with_compaction(app, db, a, files, false, prepared.as_ref(), compaction?)?,
+            "send" => send_with_compaction(app, db, a, files, false, folder, compaction?)?,
             "context.compact" => compact_context(app, db, a, &excerpts?)?,
             "memory.edit" | "memory.undo" => notes::command(app, db, cmd, a, &excerpts?)?,
-            "followup.queue" => followups::queue(app, db, a, files, id)?,
+            "followup.queue" => followups::queue(app, db, a, files, id, folder)?,
+            "followup.edit" => followups::edit(db, a)?,
             "followup.retract" => followups::retract(db, a)?,
             "answer" => {
                 answer(db, a)?;
@@ -310,7 +311,7 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
                     calendar::check_mode(app, db, op, a)?;
                 }
                 let mut data = if op == "run_now" {
-                    calendar::run_now(app, db, a, prepared.as_ref())?
+                    calendar::run_now(app, db, a, folder)?
                 } else {
                     helix_calendar::command(db, op, a.clone(), now())?
                 };
@@ -348,7 +349,7 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
             db.execute("INSERT INTO receipts VALUES(?,?,?)", params![id, key, receipt.to_string()])?;
         }
         Ok(result)
-    });
+    }).await;
     drop(chat_lease);
     drop(prepared);
     // A transaction that failed may have left an archive copy that no row owns.
@@ -360,6 +361,9 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
         }
     }
     let value = committed?;
+    if matches!(cmd, "followup.queue" | "followup.retract" | "followup.edit") {
+        app.followup_changed.notify_waiters();
+    }
     for run in cancel {
         app.cancel_tasks(&run);
     }
@@ -432,6 +436,21 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
     }
     app.dispatch.notify_one();
     Ok(value)
+}
+
+async fn commit(
+    app: &App,
+    cmd: &str,
+    args: &Value,
+    id: &str,
+    folder: Option<&folders::Prepared>,
+    apply: impl FnOnce(&Connection, Option<&folders::Prepared>) -> Result<Value>,
+) -> Result<Value> {
+    if cmd == "followup.queue" {
+        followups::submit(app, args, id, apply).await
+    } else {
+        app.transaction(|db| apply(db, folder))
+    }
 }
 
 async fn account(app: &App, kind: &str, op: &str, a: &Value) -> Result<Value> {

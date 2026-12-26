@@ -179,6 +179,10 @@ fn recover(tx: &Connection, root: &Path) -> Result<Vec<PathBuf>> {
     tx.execute_batch(
         "UPDATE workspace_forks SET agent=NULL WHERE agent IS NOT NULL AND NOT EXISTS(SELECT 1 FROM runs WHERE id=workspace_forks.agent);
         UPDATE runs SET status='ready' WHERE status='running';
+        UPDATE inbox SET payload=json_set(payload,'$.status','queued')
+          WHERE consumed=0 AND kind='followup' AND (
+            json_extract(payload,'$.status')='steering' OR
+            (json_extract(payload,'$.status')='accepted' AND NOT EXISTS(SELECT 1 FROM turns WHERE run=inbox.run)));
         UPDATE runs SET missing=missing+(SELECT count(*) FROM requests q WHERE q.run=runs.id AND q.status='pending')
           WHERE id IN (SELECT run FROM requests WHERE status='pending');
         UPDATE requests SET status='interrupted',stage=NULL WHERE status='pending';
@@ -354,6 +358,7 @@ pub fn notify(db: &Connection, run: &str, source: &str, kind: &str, payload: &Va
         "INSERT OR IGNORE INTO inbox(run,source,kind,payload) VALUES(?,?,?,?)",
         params![run, source, kind, payload.to_string()],
     )? == 1
+        && !(kind == "followup" && payload["delivery"] == "after_turn")
     {
         db.execute("UPDATE runs SET status='ready' WHERE id=? AND status='waiting' AND (wait_for IS NULL OR wait_for='any' OR wait_for=? OR wait_for=? OR ? IN ('answer','steer','approval','followup','wake'))", params![run, source, kind, kind])?;
     }
@@ -369,6 +374,7 @@ pub fn pending_signal(db: &Connection, run: &str) -> Result<Option<String>> {
         db,
         "SELECT i.kind
          FROM inbox i JOIN runs r ON i.run=r.id WHERE i.run=? AND consumed=0
+        AND (i.kind != 'followup' OR json_extract(i.payload,'$.delivery') IS NOT 'after_turn')
         AND (r.wait_for IS NULL OR r.wait_for='any' OR r.wait_for=i.source OR r.wait_for=i.kind OR i.kind IN ('answer','steer','approval','followup','wake'))
         ORDER BY i.seq LIMIT 1",
         [run],
