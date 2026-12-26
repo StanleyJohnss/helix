@@ -25,11 +25,17 @@ function helixPage(request) {
             if (element.localName === "select" && owner.contains(element))
                 name = name.replace(element.innerText, "").trim();
         }
+        if (!name && element.localName === "input" && /^(button|submit|reset)$/.test(element.type))
+            name = element.value;
+        if (!name && element instanceof SVGElement)
+            name = element.querySelector("title,text")?.textContent;
         return cut((name || element.getAttribute("alt") ||
             element.getAttribute("title") || element.getAttribute("placeholder") ||
             (content ?? element.innerText) || element.getAttribute("name") || "").trim(), 180);
     };
-    const selector = "a[href],button,input:not([type=hidden]),textarea,select,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[contenteditable]:not([contenteditable=false])";
+    const selector = "a[href],button,input:not([type=hidden]),textarea,select,summary,[contenteditable]:not([contenteditable=false])," +
+        "[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=switch],[role=combobox],[role=option]," +
+        "[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],[role=treeitem]";
     const hidden = "[hidden],[inert],[aria-hidden=true]";
     const omitText = hidden + ",textarea,script,style,noscript,template,[contenteditable]";
     const visibleStyle = element => {
@@ -39,6 +45,29 @@ function helixPage(request) {
         return style.visibility === "visible" && style.display !== "none" && style.opacity !== "0" ? style : null;
     };
     const controlStyle = el => el.isConnected && !el.closest(hidden) && visibleStyle(el);
+    const toggle = el => el.localName === "input" && (el.type === "checkbox" || el.type === "radio");
+    const targetStyle = el => {
+        const style = controlStyle(el);
+        if (style || !toggle(el)) return style;
+        // Styled checkboxes and radios often expose only their label.
+        for (const owner of el.labels) {
+            const visible = controlStyle(owner);
+            if (visible) return visible;
+        }
+    };
+    const ariaStates = ["checked", "pressed", "selected", "expanded"];
+    const states = (el, flags = {}) => {
+        for (const name of ariaStates) {
+            const value = el.getAttribute("aria-" + name);
+            if (value === "true" || value === "false") flags[name] = value === "true";
+            else if (value === "mixed") flags[name] = value;
+        }
+        if (toggle(el)) {
+            flags.checked = el.checked;
+            if (el.indeterminate) flags.indeterminate = true;
+        }
+        return flags;
+    };
     const sensitive = (element, style) => element.type === "password" ||
         /^(current-password|new-password|one-time-code|cc-number|cc-csc)$/.test(element.autocomplete) ||
         /disc|circle|square/.test(style.webkitTextSecurity);
@@ -54,10 +83,19 @@ function helixPage(request) {
         return choice;
     };
     const sameChoice = (a, b) => a.value === b.value && a.label === b.label && a.group === b.group;
-    const signature = (el, name, value) => JSON.stringify([el.tagName, el.id, el.type, el.form?.action,
+    const href = link => {
+        if (!link || typeof link.href === "string") return link?.href;
+        // SVG anchors expose the relative string separately from the page base.
+        const raw = link.getAttribute("href");
+        try { return new URL(raw, link.baseURI).href; } catch { return raw; }
+    };
+    const signature = (el, name, value, flags = states(el)) => JSON.stringify([el.tagName, el.id, el.type, el.form?.action,
         el.form?.method, el.hasAttribute("formaction") ? el.formAction : null, el.getAttribute("formmethod"),
-        el.name, el.closest("a[href]")?.href,
-        el.getAttribute("role"), name, el.getAttribute("aria-checked"), el.disabled, el.readOnly, el.checked,
+        el.name, href(el.closest("a[href]")),
+        el.getAttribute("role"), name, el.disabled, el.readOnly, el.getAttribute("aria-checked"),
+        flags.checked, flags.indeterminate, flags.selected, flags.pressed,
+        // Focusing an editable combobox can open its suggestion list.
+        flags.expanded != null && !editableText(el) ? flags.expanded : null,
         typeof value === "string" ? value : null,
         el.localName === "select" ? Array.from(el.selectedOptions, choiceOf) : null]);
     const state = globalThis.__helixBindings;
@@ -110,7 +148,7 @@ function helixPage(request) {
         let truncated = false;
         for (const el of controls) {
             if (++scanned > 1200 || elements.length >= limit) { truncated = true; break; }
-            const style = controlStyle(el);
+            const style = targetStyle(el);
             if (!style) continue;
             if (blanks) {
                 if (!editableText(el) || el.value || el.readOnly || disabled(el) || sensitive(el, style)) continue;
@@ -127,9 +165,10 @@ function helixPage(request) {
             const value = el.value;
             const content = editor(el) ? el.innerText : null;
             const role = cut((el.getAttribute("role") || el.type || (content !== null ? "textbox" : el.tagName)).toLowerCase(), 40);
-            const item = {role, label: label(el, content), disabled: disabled(el)};
+            const item = states(el, {role, label: label(el, content), disabled: disabled(el)});
             const input = el.localName === "input";
-            if (input && (el.type === "checkbox" || el.type === "radio")) item.checked = !!el.checked;
+            if (el.readOnly) item.readonly = true;
+            if (el.required) item.required = true;
             if ((input && el.type !== "file" && el.type !== "submit") || el.localName === "select" || el.localName === "textarea")
                 item.value = cut(value, 1000);
             // Collapsed dropdowns have no visible option text in a WebKit
@@ -154,7 +193,7 @@ function helixPage(request) {
             }
             if (el.localName === "a" && el.hasAttribute("href")) {
                 try {
-                    const url = new URL(el.href);
+                    const url = new URL(href(el));
                     if (/^https?:$/.test(url.protocol) && !url.username && !url.password)
                         item.destination = (url.origin + url.pathname).slice(0, 500);
                 } catch {}
@@ -164,7 +203,7 @@ function helixPage(request) {
             } else if (!item.disabled) {
                 const offset = handles.size * 32;
                 item.id = ids.slice(offset, offset + 32);
-                handles.set(item.id, {el, signature: signature(el, item.label, content ?? value),
+                handles.set(item.id, {el, signature: signature(el, item.label, content ?? value, item),
                     options: item.options, truncated: item.options_truncated});
             }
             elements.push(item);
@@ -232,7 +271,7 @@ function helixPage(request) {
     }
     const el = saved.el;
     const usable = () => {
-        const style = controlStyle(el);
+        const style = targetStyle(el);
         if (!style || sensitive(el, style) || disabled(el) || state.href !== location.href ||
             (atCursor && document.activeElement !== el)) return false;
         const value = el.value;
@@ -244,12 +283,12 @@ function helixPage(request) {
     el.scrollIntoView({block: "nearest", inline: "nearest", behavior: "instant"});
     // A wrapped link has multiple boxes and a sticky header can cover the
     // center. Only accept points whose topmost control is the saved element.
-    const reachable = () => {
+    const reachable = (target = el) => {
         const hitPoint = (x, y) => {
             const hit = document.elementFromPoint(x, y);
-            return hit === el || hit?.closest(selector) === el ? {x, y} : null;
+            return hit === target || hit?.closest(target === el ? selector : selector + ",label") === target ? {x, y} : null;
         };
-        for (const box of el.getClientRects()) {
+        for (const box of target.getClientRects()) {
             const left = Math.max(box.left, 0), right = Math.min(box.right, innerWidth);
             const top = Math.max(box.top, 0), bottom = Math.min(box.bottom, innerHeight);
             if (right <= left || bottom <= top) continue;
@@ -261,7 +300,16 @@ function helixPage(request) {
         }
         return null;
     };
-    let point = reachable();
+    let point = toggle(el) && !controlStyle(el) ? null : reachable();
+    let clickTarget = el;
+    if (!point && action === "click" && toggle(el)) {
+        for (const owner of el.labels) {
+            if (owner.control !== el || !controlStyle(owner)) continue;
+            owner.scrollIntoView({block: "nearest", inline: "nearest", behavior: "instant"});
+            point = reachable(owner);
+            if (point) { clickTarget = owner; break; }
+        }
+    }
     if (!point || !usable()) return fail("The control is covered or out of view.");
     const success = data => {
         // A form can be filled from one read. Consume the edited field,
@@ -293,8 +341,16 @@ function helixPage(request) {
     if (action === "click") {
         if (el.matches("input[type=file]") || el.closest("label")?.control?.type === "file")
             return fail("Use upload to let the user choose a file.");
+        const click = () => {
+            if (typeof clickTarget.click === "function") return clickTarget.click();
+            // SVG controls have no HTMLElement.click() in WebKit.
+            clickTarget.dispatchEvent(new MouseEvent("click", {
+                bubbles: true, cancelable: true, composed: true, view: window, detail: 1,
+                clientX: point.x, clientY: point.y
+            }));
+        };
         const link = el.closest("a[href]");
-        const destination = link?.href ||
+        const destination = href(link) ||
             (["submit", "image"].includes(el.type) && el.form ? (el.getAttribute("formaction") || el.form.action) : "");
         if (destination) {
             let url;
@@ -304,7 +360,7 @@ function helixPage(request) {
                 // Bind the pending click to the selected anchor in the same isolated world.
                 if (link && request.kind === "webkit") {
                     globalThis.__helixSelectedContact = link;
-                    try { el.click(); } finally { globalThis.__helixSelectedContact = null; }
+                    try { click(); } finally { globalThis.__helixSelectedContact = null; }
                     return success({clicked: true});
                 }
             } else if (url.protocol !== "javascript:" && !/^https?:$/.test(url.protocol)) {
@@ -313,7 +369,7 @@ function helixPage(request) {
         }
         if (request.kind === "webkit" && editableText(el) && !focus())
             return fail("The control did not take focus. Read the tab again.");
-        el.click();
+        click();
         rememberFocus(el);
         return success({clicked: true});
     }
