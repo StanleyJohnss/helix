@@ -268,7 +268,7 @@ pub fn help() -> Value {
         "plan":"{op:'plan',before?:cursor,hide?:[output IDs],steps?:positive integer} lists this chat's removable text outputs, newest first. Pass next as before. Preview a batch with hide and estimated remaining requests with steps. No edits. Use source_id for recall, id for edit. An early change can invalidate the cached suffix and reasoning. Batch related edits.",
         "recall":"{op:'recall',id,query?,offset?:0,limit?:2048} reads up to 32768 UTF-8 bytes around the first literal match at or after offset, or forward from offset. Continue with next as offset without query. A miss returns empty text.",
         "image":"{op:'image',id} opens an archived image or screenshot for visual inspection. Use the source_id returned by a tool or a subagent as id.",
-        "stats":"{op:'stats'} reports archive bytes, history_bytes_before_edits and active history_bytes, hidden payloads, revision, last model token counts and cache share, elapsed seconds, active jobs and agents.",
+        "stats":"{op:'stats'} reports archive bytes, history_bytes_before_edits and active history_bytes, hidden payloads, revision, last model token counts and cache share, last_edit replay prefix and estimates, elapsed seconds, active jobs and agents.",
         "read":"{op:'read',id,start?,end?} exact inclusive lines starting at 1. Defaults to 40 lines. A page stops at EOF or 500 lines. Pass next as start to continue.",
         "bytes":"{op:'bytes',id,offset?:0,limit?:16384} base64 byte range from an archived file.",
         "search":"{op:'search',query,regex?:boolean,before?:cursor} searches archived text including project chats and research. Literal by default. Set regex:true for ripgrep regular expressions. Pass next as before to continue.",

@@ -145,6 +145,16 @@ pub fn context_state(db: &Connection, r: &Run, root: &Path) -> Result<Value> {
                 'cache_share',CASE WHEN input>0 AND missing=0 AND cached<=input THEN cached*1.0/input END,
                 'missing',missing)) FROM runs WHERE id=?2",
         params![now(),r.id])?;
+    stats["last_edit"] = db.query_row(
+        "SELECT json_object('revision',c.revision,'operation',c.operation,
+          'before_bytes',before_bytes,'after_bytes',after_bytes,'common_prefix_bytes',common_prefix_bytes,
+          'estimated_saved_tokens',estimated_saved_tokens,'estimated_reprocessed_tokens',estimated_reprocessed_tokens,
+          'break_even_requests',break_even_requests,'input_tokens',q.input,'cached_tokens',q.cached)
+         FROM requests q JOIN context_samples c ON c.request_id=q.id
+         WHERE q.run=? AND q.revision=? AND q.kind='model' AND q.status='completed'
+           AND q.attempts=1 AND c.operation IS NOT NULL ORDER BY q.rowid DESC LIMIT 1",
+        params![r.id,r.revision], |row|row.get::<_,String>(0),
+    ).optional()?.map(|raw|serde_json::from_str(&raw)).transpose()?.unwrap_or(Value::Null);
     stats["elapsed_seconds"] = run["elapsed_seconds"].clone();
     stats["run_usage"] = run["usage"].clone();
     stats["active_jobs"] = Value::Array(rows(db,
