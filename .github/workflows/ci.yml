@@ -41,11 +41,7 @@ jobs:
       - name: Check formatting, Clippy and all workspace tests
         run: scripts/check.sh --rust
       - name: Exercise every seeded target
-        env:
-          HELIX_FUZZ_SEEDS: 200
-          # Reuse the workspace test profile for this short run.
-          CARGO_PROFILE_TEST_OPT_LEVEL: 0
-        run: scripts/fuzz.sh
+        run: scripts/check.sh --smoke
 
   supply-chain:
     name: RustSec, licenses, sources and duplicate versions
@@ -64,7 +60,7 @@ jobs:
           tar xzf deny.tar.gz "$package/cargo-deny"
           echo "$RUNNER_TEMP/$package" >> "$GITHUB_PATH"
       - name: Check the locked workspace
-        run: cargo deny --workspace --locked check -W unmaintained --hide-inclusion-graph --show-stats
+        run: scripts/check.sh --deny
 
   native:
     name: Swift, Node, Python and documentation
