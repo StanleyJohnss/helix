@@ -13,6 +13,7 @@ import subprocess
 import time
 
 from load import BUNDLE, wait_for
+from load_baseline import Baseline, parse_args
 from payload_audit import bash, isolated, tool
 
 
@@ -281,14 +282,19 @@ CHECKS = {f.__name__: f for f in (short, projects, output, cancellation, code_mo
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checks", nargs="*", choices=[[], *CHECKS], default=[])
-    args = parser.parse_args()
+    args = parse_args(parser)
+    checks = args.checks or list(CHECKS)
+    baseline = Baseline(args, "tool_profile", checks=checks)
     with (BUNDLE / "Contents/Info.plist").open("rb") as f:
         if plistlib.load(f).get("HelixFixture") is not True:
             raise SystemExit("Build the fixture bundle first")
     # One at a time, because these are timings.
-    for name in args.checks or CHECKS:
+    for name in checks:
         with isolated() as chats:
-            print(json.dumps({name: CHECKS[name](chats)}), flush=True)
+            result = CHECKS[name](chats)
+            print(json.dumps({name: result}), flush=True)
+            baseline.record(name, result)
+    baseline.finish()
 
 
 if __name__ == "__main__":

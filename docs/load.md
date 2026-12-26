@@ -112,3 +112,27 @@ These separate probes used release builds on Apple silicon with macOS 27.0.1, st
 A QuickJS worker with simulated screen replies performed `inspect → click → inspect` in one Code Mode invocation. It stopped after one callback for a disabled control and two for a rejected or uncertain click. Ten runs per case took about 5 ms each including worker startup. The existing [Code Mode callback interface](../crates/worker/README.md#helix-tools-in-code-mode) already supports dependent steps. Each tool call still gets its own task and cancellation checks in the service.
 
 A two-second synthetic scroll at 1440 × 900 and 20 fps took 582,046 bytes as H.264 using VideoToolbox at a target of 5 Mbit/s, versus 8,286,785 bytes as 40 FFmpeg PNGs. A 150 ms warning was present in three decoded frames. Sampling at 2 fps caught it at 3 of 10 possible starting offsets, versus both offsets at 10 fps. This measures local storage and sampling only. The [client-side video tool](https://developers.openai.com/api/docs/guides/tools-video-understanding) requests selected frames. The encoded file size does not predict model input size. No background recording or video upload was enabled.
+
+## Comparing fixture runs with a baseline
+
+Use the same Mac and workload with no builds running. After building a release fixture, save one JSON file per script. For example, measure five trials of the same seeded history, rebuild the fixture on the branch under test and compare the results.
+
+```sh
+/usr/bin/python3 -B scripts/scale_load.py --pairs 5 --save-baseline target/scale.json
+# After rebuilding with scripts/build.sh --fixture --release
+/usr/bin/python3 -B scripts/scale_load.py --pairs 5 --baseline target/scale.json --check-thresholds
+```
+
+The same flags work with [long_load.py](../scripts/long_load.py) and [tool_profile.py](../scripts/tool_profile.py). Keep the same choices of `--parallel`, tool checks and scale options. The baseline identifies bundles by their position in `--bundle`, so keep the order even when paths change. Each bundle gets the median across its trials. Long histories keep a separate result for each wave.
+
+`--baseline FILE` reports the old value, new value and limit on stderr. The usual JSON lines stay on stdout. A different workload, missing metric or invalid baseline fails the run. Add `--check-thresholds` to fail on regressions. A value must rise by more than 50% and exceed the corresponding absolute increase in the table. These tolerances allow for scheduling noise and rounding near zero. Check the raw distribution when investigating a change since the comparison uses medians and excludes maxima and tail percentiles.
+
+| Measurement | Minimum increase |
+| --- | ---: |
+| Median latency or mean CPU time per operation | 5 ms |
+| Single timing or whole phase | 100 ms |
+| Memory or database size | 4 MiB |
+| Median reply size | 1,024 bytes |
+| Idle wakeups, CPU time or energy per minute | 10 wakeups, 100 ms or 100 mJ |
+
+Use at least 60 seconds for `--idle` to reduce noise from the per-minute conversion.
