@@ -146,15 +146,18 @@ import simd
 
     private func build() async {
         if renderer == nil {
-            guard let gpu = await HelixSolidDevice.shared.value else {
+            let device = await HelixSolidDevice.shared.value
+            guard !closed else { return }
+            guard let device else {
                 tab?.fail("This Mac can’t draw 3D models: Metal is not available.")
                 return
             }
-            renderer = HelixSolidRenderer(gpu)
+            renderer = HelixSolidRenderer(device)
         }
         guard let renderer else { return }
         do {
             let reply = try await send("document.solid", args())
+            guard !closed else { return }
             let next = try await HelixSolidScene.load(reply, known: meshes, device: renderer.gpu.device)
             guard !closed else { return }
             failure = nil
@@ -207,6 +210,7 @@ import simd
     func close() {
         closed = true
         for task in [loading, check, strained, moving] { task?.cancel() }
+        view?.release()
         view = nil
         renderer = nil
         meshes = [:]
@@ -410,20 +414,26 @@ import simd
         run += 1
         let run = run
         moving = Task { [weak self] in
-            await self?.simulate(play)
+            let suspended = await self?.simulate(play) == true
             // A run that was stopped must not end the one after it.
             guard let self, self.run == run else { return }
-            (self.moving, self.playing) = (nil, false)
+            self.moving = nil
+            if suspended { self.resumeIfVisible() } else { self.playing = false }
         }
     }
 
-    /// The loop asks for one step after another and ends when everything rests.
-    private func simulate(_ play: Bool) async {
+    /// A hidden tab holds the last pose without a task polling the window.
+    func resumeIfVisible() {
+        if playing, moving == nil, !closed, view?.canAnimate == true { startMotion() }
+    }
+
+    /// True when the view needs to resume the current simulation later.
+    private func simulate(_ play: Bool) async -> Bool {
         do {
             let asked = generation
             if poses == nil {
                 let reply = try await send("document.motion", args(["op": "start"]))
-                guard asked == generation, mode == .physics, !Task.isCancelled else { return }
+                guard asked == generation, mode == .physics, !Task.isCancelled else { return false }
                 motion = Self.steadiness(reply)
                 _ = apply(reply)
             }
@@ -433,12 +443,7 @@ import simd
             var last = CACurrentMediaTime()
             var still = 0
             while playing, mode == .physics, asked == generation, !closed, !Task.isCancelled {
-                if view?.window?.isVisible != true {
-                    // Nobody sees it, behind another tab or in the Dock.
-                    try await Task.sleep(for: .milliseconds(200))
-                    last = CACurrentMediaTime()
-                    continue
-                }
+                guard view?.canAnimate == true else { return true }
                 let acts = pending
                 pending = []
                 for act in acts { _ = try await send("document.motion", args(act)) }
@@ -447,7 +452,7 @@ import simd
                 last = now
                 if held, let pull { step["to"] = Self.numbers(pull) }
                 let reply = try await send("document.motion", args(step))
-                guard asked == generation, mode == .physics, !Task.isCancelled else { return }
+                guard asked == generation, mode == .physics, !Task.isCancelled else { return false }
                 still = apply(reply) || held || !pending.isEmpty ? 0 : still + 1
                 if still > 20 { break }
                 let left = 1.0 / Double(view?.preferredFramesPerSecond ?? 60) - (CACurrentMediaTime() - now)
@@ -457,6 +462,7 @@ import simd
             // A stopped run ends with whatever its last request made of that.
             if !closed, !Task.isCancelled { note = error.localizedDescription }
         }
+        return false
     }
 
     private static func numbers(_ v: SIMD3<Float>) -> [Double] { [Double(v.x), Double(v.y), Double(v.z)] }

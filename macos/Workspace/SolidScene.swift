@@ -188,16 +188,22 @@ struct HelixSolidScene {
         }
         let folder = URL(fileURLWithPath: reply.string("folder"), isDirectory: true)
         let wanted = Set(scene.parts.map(\.file)).subtracting(known.keys)
-        let loaded = try await Task.detached(priority: .userInitiated) {
-            var meshes: [String: HelixSolidMesh] = [:]
-            for file in wanted { meshes[file] = try Self.mesh(folder, file, device) }
-            return meshes
-        }.value
+        let loaded = try await readMeshes(wanted, in: folder, device: device)
         for index in scene.parts.indices {
             let file = scene.parts[index].file
             scene.parts[index].mesh = known[file] ?? loaded[file]
         }
         return scene
+    }
+
+    /// Closing a document cancels the load, including any remaining mesh uploads.
+    @concurrent private static func readMeshes(_ files: Set<String>, in folder: URL, device: MTLDevice) async throws -> [String: HelixSolidMesh] {
+        var meshes: [String: HelixSolidMesh] = [:]
+        for file in files {
+            try Task.checkCancellation()
+            meshes[file] = try mesh(folder, file, device)
+        }
+        return meshes
     }
 
     static func mesh(_ folder: URL, _ file: String, _ device: MTLDevice) throws -> HelixSolidMesh {
