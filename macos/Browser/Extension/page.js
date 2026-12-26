@@ -25,11 +25,17 @@ function helixPage(request) {
             if (element.localName === "select" && owner.contains(element))
                 name = name.replace(element.innerText, "").trim();
         }
+        if (!name && element.localName === "input" && /^(button|submit|reset)$/.test(element.type))
+            name = element.value;
+        if (!name && element instanceof SVGElement)
+            name = element.querySelector("title,text")?.textContent;
         return cut((name || element.getAttribute("alt") ||
             element.getAttribute("title") || element.getAttribute("placeholder") ||
             (content ?? element.innerText) || element.getAttribute("name") || "").trim(), 180);
     };
-    const selector = "a[href],button,input:not([type=hidden]),textarea,select,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[contenteditable]:not([contenteditable=false])";
+    const selector = "a[href],button,input:not([type=hidden]),textarea,select,summary,[contenteditable]:not([contenteditable=false])," +
+        "[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=switch],[role=combobox],[role=option]," +
+        "[role=menuitem],[role=menuitemcheckbox],[role=menuitemradio],[role=treeitem]";
     const hidden = "[hidden],[inert],[aria-hidden=true]";
     const omitText = hidden + ",textarea,script,style,noscript,template,[contenteditable]";
     const visibleStyle = element => {
@@ -39,17 +45,59 @@ function helixPage(request) {
         return style.visibility === "visible" && style.display !== "none" && style.opacity !== "0" ? style : null;
     };
     const controlStyle = el => el.isConnected && !el.closest(hidden) && visibleStyle(el);
+    const toggle = el => el.localName === "input" && (el.type === "checkbox" || el.type === "radio");
+    const targetStyle = el => {
+        const style = controlStyle(el);
+        if (style || !toggle(el)) return style;
+        // Styled checkboxes and radios often expose only their label.
+        for (const owner of el.labels) {
+            const visible = controlStyle(owner);
+            if (visible) return visible;
+        }
+    };
+    const ariaStates = ["checked", "pressed", "selected", "expanded"];
+    const states = (el, flags = {}) => {
+        for (const name of ariaStates) {
+            const value = el.getAttribute("aria-" + name);
+            if (value === "true" || value === "false") flags[name] = value === "true";
+            else if (value === "mixed") flags[name] = value;
+        }
+        if (toggle(el)) {
+            flags.checked = el.checked;
+            if (el.indeterminate) flags.indeterminate = true;
+        }
+        return flags;
+    };
     const sensitive = (element, style) => element.type === "password" ||
         /^(current-password|new-password|one-time-code|cc-number|cc-csc)$/.test(element.autocomplete) ||
         /disc|circle|square/.test(style.webkitTextSecurity);
     const editor = el => el.hasAttribute("contenteditable") && el.isContentEditable;
     const disabled = el => !!el.disabled || el.matches(":disabled") || el.getAttribute("aria-disabled") === "true";
     const oversized = value => typeof value === "string" && value.length > 8192;
-    const signature = (el, name, value) => JSON.stringify([el.tagName, el.id, el.type, el.form?.action,
+    const choiceOf = option => {
+        const choice = {value: option.value};
+        if (option.label !== choice.value) choice.label = option.label;
+        const parent = option.parentElement;
+        if (parent?.localName === "optgroup" && parent.label) choice.group = parent.label;
+        if (option.matches(":disabled")) choice.disabled = true;
+        return choice;
+    };
+    const sameChoice = (a, b) => a.value === b.value && a.label === b.label && a.group === b.group;
+    const href = link => {
+        if (!link || typeof link.href === "string") return link?.href;
+        // SVG anchors expose the relative string separately from the page base.
+        const raw = link.getAttribute("href");
+        try { return new URL(raw, link.baseURI).href; } catch { return raw; }
+    };
+    const signature = (el, name, value, flags = states(el)) => JSON.stringify([el.tagName, el.id, el.type, el.form?.action,
         el.form?.method, el.hasAttribute("formaction") ? el.formAction : null, el.getAttribute("formmethod"),
-        el.name, el.closest("a[href]")?.href,
-        el.getAttribute("role"), name, el.getAttribute("aria-checked"), el.disabled, el.readOnly, el.checked,
-        typeof value === "string" ? value : null]);
+        el.name, href(el.closest("a[href]")),
+        el.getAttribute("role"), name, el.disabled, el.readOnly, el.getAttribute("aria-checked"),
+        flags.checked, flags.indeterminate, flags.selected, flags.pressed,
+        // Focusing an editable combobox can open its suggestion list.
+        flags.expanded != null && !editableText(el) ? flags.expanded : null,
+        typeof value === "string" ? value : null,
+        el.localName === "select" ? Array.from(el.selectedOptions, choiceOf) : null]);
     const state = globalThis.__helixBindings;
     const action = request.action;
     const editableText = el => editor(el) || (el.matches("textarea,input") &&
@@ -75,11 +123,37 @@ function helixPage(request) {
         return {ok: true};
     }
     if (action === "scroll") {
-        if (!Number.isFinite(request.dy)) return fail("Specify the scroll distance.");
+        const dx = request.dx ?? 0, dy = request.dy ?? 0;
+        if ((request.dx == null && request.dy == null) || !Number.isFinite(dx) || !Number.isFinite(dy))
+            return fail("Specify the scroll distance.");
+        let target = window;
+        if (request.x != null || request.y != null) {
+            const {x, y, viewport} = request;
+            if (!viewport || !Number.isFinite(x) || !Number.isFinite(y) ||
+                x < 0 || y < 0 || x >= viewport.width || y >= viewport.height)
+                return fail("Specify x and y inside the viewport.");
+            const hit = document.elementFromPoint(x / viewport.zoom, y / viewport.zoom);
+            if (!hit) return fail("The scroll point is outside the page.");
+            // Pick one scrollport and stay in it at the edge. A repeated
+            // scroll at the same point must not displace the outer page.
+            const allows = overflow => /^(auto|scroll|overlay)$/.test(overflow);
+            for (let el = hit; el && el !== document.scrollingElement; el = el.parentElement) {
+                const style = getComputedStyle(el);
+                if ((dy && allows(style.overflowY) && el.scrollHeight > el.clientHeight) ||
+                    (dx && allows(style.overflowX) && el.scrollWidth > el.clientWidth)) {
+                    target = el;
+                    break;
+                }
+            }
+        }
         globalThis.__helixBindings = null;
         globalThis.__helixPointer?.dismiss();
-        window.scrollBy({top: Math.max(-8000, Math.min(8000, request.dy)), behavior: "instant"});
-        return {ok: true, y: window.scrollY};
+        const nested = target !== window;
+        const position = () => nested ? {x: target.scrollLeft, y: target.scrollTop} : {x: window.scrollX, y: window.scrollY};
+        const before = position();
+        target.scrollBy({left: dx, top: nested ? dy : Math.max(-8000, Math.min(8000, dy)), behavior: "instant"});
+        const {x, y} = position();
+        return {ok: true, y: window.scrollY, scroll: {nested, x, y, moved: x !== before.x || y !== before.y}};
     }
     if (action === "read") {
         // A full view after a click can include a fresh empty answer field.
@@ -91,16 +165,33 @@ function helixPage(request) {
         const readableControls = new Set();
         globalThis.__helixBindings = {handles, href: location.href, lease: request.lease,
             created: performance.now()};
-        // Draw the same 16 random bytes per ID in one call per read.
         const limit = 160;
-        const controls = document.querySelectorAll(blanks ? "input,textarea" : selector);
-        const bytes = crypto.getRandomValues(new Uint8Array(Math.min(limit, controls.length) * 16));
-        const ids = bytes.toHex ? bytes.toHex() : Array.from(bytes, n => n.toString(16).padStart(2, "0")).join("");
-        let scanned = 0, optionBudget = 30000;
+        const candidates = document.querySelectorAll(blanks ? "input,textarea" : selector);
+        const controls = [], offscreen = [];
+        const inView = el => {
+            const r = el.getBoundingClientRect();
+            return r.width >= 1 && r.height >= 1 && r.right > 0 && r.bottom > 0 &&
+                r.left < innerWidth && r.top < innerHeight;
+        };
+        // Looking up .labels on every checkbox scans the whole document
+        // repeatedly in WebKit. Resolve only labels inside the viewport.
+        let labeled;
+        const labelInView = el => {
+            if (!labeled) {
+                labeled = new Set();
+                for (const owner of document.querySelectorAll("label")) {
+                    if (inView(owner) && owner.control) labeled.add(owner.control);
+                }
+            }
+            return labeled.has(el);
+        };
         let truncated = false;
-        for (const el of controls) {
-            if (++scanned > 1200 || elements.length >= limit) { truncated = true; break; }
-            const style = controlStyle(el);
+        for (let i = 0; i < candidates.length; i++) {
+            if (controls.length === limit) { truncated = true; break; }
+            const el = candidates[i];
+            const visible = candidates.length <= limit || inView(el) || (!blanks && toggle(el) && labelInView(el));
+            if (!visible && (blanks || offscreen.length === limit)) { truncated = true; continue; }
+            const style = targetStyle(el);
             if (!style) continue;
             if (blanks) {
                 if (!editableText(el) || el.value || el.readOnly || disabled(el) || sensitive(el, style)) continue;
@@ -109,6 +200,21 @@ function helixPage(request) {
                 const y = (Math.max(0, box.top) + Math.min(innerHeight, box.bottom)) / 2;
                 if (document.elementFromPoint(x, y) !== el) continue;
             }
+            (visible ? controls : offscreen).push({el, style, i});
+        }
+        // Keep the current viewport reachable in long forms. Fill any
+        // remaining space with earlier controls, preserving document order.
+        if (offscreen.length) {
+            const room = limit - controls.length;
+            if (offscreen.length > room) truncated = true;
+            controls.push(...offscreen.slice(0, room));
+            controls.sort((a, b) => a.i - b.i);
+        }
+        // Draw the same 16 random bytes per ID in one call per read.
+        const bytes = crypto.getRandomValues(new Uint8Array(controls.length * 16));
+        const ids = bytes.toHex ? bytes.toHex() : Array.from(bytes, n => n.toString(16).padStart(2, "0")).join("");
+        let optionBudget = 30000;
+        for (const {el, style} of controls) {
             if (sensitive(el, style)) {
                 elements.push({role: "protected", label: "User input required"});
                 continue;
@@ -117,9 +223,10 @@ function helixPage(request) {
             const value = el.value;
             const content = editor(el) ? el.innerText : null;
             const role = cut((el.getAttribute("role") || el.type || (content !== null ? "textbox" : el.tagName)).toLowerCase(), 40);
-            const item = {role, label: label(el, content), disabled: disabled(el)};
+            const item = states(el, {role, label: label(el, content), disabled: disabled(el)});
             const input = el.localName === "input";
-            if (input && (el.type === "checkbox" || el.type === "radio")) item.checked = !!el.checked;
+            if (el.readOnly) item.readonly = true;
+            if (el.required) item.required = true;
             if ((input && el.type !== "file" && el.type !== "submit") || el.localName === "select" || el.localName === "textarea")
                 item.value = cut(value, 1000);
             // Collapsed dropdowns have no visible option text in a WebKit
@@ -127,9 +234,8 @@ function helixPage(request) {
             if (el.localName === "select") {
                 item.options = [];
                 for (const option of el.options) {
-                    const choice = {value: option.value};
-                    if (option.label !== choice.value) choice.label = option.label;
-                    if (option.matches(":disabled")) choice.disabled = true;
+                    const choice = choiceOf(option);
+                    if (el.multiple && option.selected) choice.selected = true;
                     const size = JSON.stringify(choice).length;
                     if (size > optionBudget) { item.options_truncated = true; break; }
                     optionBudget -= size;
@@ -145,7 +251,7 @@ function helixPage(request) {
             }
             if (el.localName === "a" && el.hasAttribute("href")) {
                 try {
-                    const url = new URL(el.href);
+                    const url = new URL(href(el));
                     if (/^https?:$/.test(url.protocol) && !url.username && !url.password)
                         item.destination = (url.origin + url.pathname).slice(0, 500);
                 } catch {}
@@ -155,7 +261,8 @@ function helixPage(request) {
             } else if (!item.disabled) {
                 const offset = handles.size * 32;
                 item.id = ids.slice(offset, offset + 32);
-                handles.set(item.id, {el, signature: signature(el, item.label, content ?? value)});
+                handles.set(item.id, {el, signature: signature(el, item.label, content ?? value, item),
+                    options: item.options, truncated: item.options_truncated});
             }
             elements.push(item);
         }
@@ -165,7 +272,7 @@ function helixPage(request) {
         // read. Always check text exclusions and revalidate before input.
         let previousParent, readable, previousContainer, excluded;
         let text = "", node;
-        scanned = 0;
+        let scanned = 0;
         while ((node = walker.nextNode())) {
             if (++scanned > 5000 || text.length >= 30000) { truncated = true; break; }
             const chunk = node.substringData(0, 2000).trim();
@@ -222,7 +329,7 @@ function helixPage(request) {
     }
     const el = saved.el;
     const usable = () => {
-        const style = controlStyle(el);
+        const style = targetStyle(el);
         if (!style || sensitive(el, style) || disabled(el) || state.href !== location.href ||
             (atCursor && document.activeElement !== el)) return false;
         const value = el.value;
@@ -234,12 +341,12 @@ function helixPage(request) {
     el.scrollIntoView({block: "nearest", inline: "nearest", behavior: "instant"});
     // A wrapped link has multiple boxes and a sticky header can cover the
     // center. Only accept points whose topmost control is the saved element.
-    const reachable = () => {
+    const reachable = (target = el) => {
         const hitPoint = (x, y) => {
             const hit = document.elementFromPoint(x, y);
-            return hit === el || hit?.closest(selector) === el ? {x, y} : null;
+            return hit === target || hit?.closest(target === el ? selector : selector + ",label") === target ? {x, y} : null;
         };
-        for (const box of el.getClientRects()) {
+        for (const box of target.getClientRects()) {
             const left = Math.max(box.left, 0), right = Math.min(box.right, innerWidth);
             const top = Math.max(box.top, 0), bottom = Math.min(box.bottom, innerHeight);
             if (right <= left || bottom <= top) continue;
@@ -251,7 +358,16 @@ function helixPage(request) {
         }
         return null;
     };
-    let point = reachable();
+    let point = toggle(el) && !controlStyle(el) ? null : reachable();
+    let clickTarget = el;
+    if (!point && action === "click" && toggle(el)) {
+        for (const owner of el.labels) {
+            if (owner.control !== el || !controlStyle(owner)) continue;
+            owner.scrollIntoView({block: "nearest", inline: "nearest", behavior: "instant"});
+            point = reachable(owner);
+            if (point) { clickTarget = owner; break; }
+        }
+    }
     if (!point || !usable()) return fail("The control is covered or out of view.");
     const success = data => {
         // A form can be filled from one read. Consume the edited field,
@@ -283,8 +399,16 @@ function helixPage(request) {
     if (action === "click") {
         if (el.matches("input[type=file]") || el.closest("label")?.control?.type === "file")
             return fail("Use upload to let the user choose a file.");
+        const click = () => {
+            if (typeof clickTarget.click === "function") return clickTarget.click();
+            // SVG controls have no HTMLElement.click() in WebKit.
+            clickTarget.dispatchEvent(new MouseEvent("click", {
+                bubbles: true, cancelable: true, composed: true, view: window, detail: 1,
+                clientX: point.x, clientY: point.y
+            }));
+        };
         const link = el.closest("a[href]");
-        const destination = link?.href ||
+        const destination = href(link) ||
             (["submit", "image"].includes(el.type) && el.form ? (el.getAttribute("formaction") || el.form.action) : "");
         if (destination) {
             let url;
@@ -294,7 +418,7 @@ function helixPage(request) {
                 // Bind the pending click to the selected anchor in the same isolated world.
                 if (link && request.kind === "webkit") {
                     globalThis.__helixSelectedContact = link;
-                    try { el.click(); } finally { globalThis.__helixSelectedContact = null; }
+                    try { click(); } finally { globalThis.__helixSelectedContact = null; }
                     return success({clicked: true});
                 }
             } else if (url.protocol !== "javascript:" && !/^https?:$/.test(url.protocol)) {
@@ -303,7 +427,7 @@ function helixPage(request) {
         }
         if (request.kind === "webkit" && editableText(el) && !focus())
             return fail("The control did not take focus. Read the tab again.");
-        el.click();
+        click();
         rememberFocus(el);
         return success({clicked: true});
     }
@@ -314,13 +438,22 @@ function helixPage(request) {
     if (action === "type" || action === "select") {
         const pick = action === "select";
         if (pick && !el.matches("select")) return fail("Select requires a dropdown. Use type for a text field.");
-        const text = pick ? request.value ?? request.text : request.text;
+        let text = pick ? request.value ?? request.text : request.text;
         if (pick && request.text != null && request.text !== text)
             return fail("Pass one option value.");
-        const field = el.matches("textarea,select,input") &&
-            /^(textarea|text|search|url|tel|email|number|date|select-one|select-multiple)$/.test(el.type);
-        if (typeof text !== "string" || text.length > 32000 || el.readOnly || (!field && !editor(el))) {
+        const formatted = el.localName === "input" && /^(number|date|time|datetime-local|month|week)$/.test(el.type);
+        if (typeof text !== "string" || text.length > 32000 || el.readOnly ||
+            (!formatted && !editableText(el) && !el.matches("select"))) {
             return fail("Choose an editable text field or a selection.");
+        }
+        if (formatted && text && !atCursor) {
+            // Invalid assignments silently clear these controls. Check the
+            // browser's own conversion before touching an autosaving form.
+            const candidate = document.createElement("input");
+            candidate.type = el.type;
+            candidate.value = text;
+            if (!candidate.value) return fail("Invalid " + el.type + " value. The field was not changed.");
+            text = candidate.value;
         }
         if (!focus()) return fail("Focus changed. Read the tab again.");
         if (atCursor) {
@@ -340,17 +473,26 @@ function helixPage(request) {
             const typed = el.innerText;
             return success({matches: el.isConnected && (typed === text || typed === text + "\n")});
         }
+        let chosen;
         if (el.matches("select")) {
             // Setting .value picks the first match, even in a disabled group.
-            const option = Array.from(el.options).find(item => item.value === text);
+            const option = Array.prototype.find.call(el.options, item => item.value === text);
             if (!option || option.matches(":disabled") || (pick && request.label != null && option.label !== request.label))
                 return fail("This option is unavailable. Check the dropdown’s values.");
+            // Dependent menus can reuse a value for a different choice after
+            // a previous edit. Check the option the agent actually saw.
+            const prior = saved.options.find(item => item.value === text);
+            chosen = choiceOf(option);
+            if (prior ? prior.disabled || !sameChoice(prior, chosen) : !saved.truncated)
+                return fail("This option changed. Read the dropdown again before choosing.");
         }
         el.value = text;
         el.dispatchEvent(new Event("input", {bubbles:true, composed:true}));
         if (el.isConnected && state.href === location.href)
             el.dispatchEvent(new Event("change", {bubbles:true}));
-        return success({matches: el.isConnected && el.value === text});
+        const matches = el.isConnected && el.value === text && (!chosen ||
+            (el.selectedOptions.length === 1 && sameChoice(chosen, choiceOf(el.selectedOptions[0]))));
+        return success({matches});
     }
     return fail("Unsupported action for this control.");
 

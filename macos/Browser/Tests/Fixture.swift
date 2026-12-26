@@ -330,6 +330,80 @@ struct BrowserChecks {
         try require(openedCard as? String == "yes", "The visible card did not receive the click")
         let wrapped = try await action("click", extra: ["element": handle("Wrapped")])
         try require(wrapped["ok"] as? Bool == true, "Missed a link wrapping across two lines")
+        _ = try await tab.web.evaluateJavaScript("""
+            const shift = document.createElement('select');
+            shift.ariaLabel = 'Shift';
+            shift.innerHTML = '<option>Choose</option><option value="1">Morning</option>';
+            document.body.append(shift);
+            """)
+        let oldChoice = try await handle("Shift")
+        _ = try await tab.web.evaluateJavaScript("shift.options[1].text = 'Evening'")
+        let changedChoice = try await action("type", extra: ["element": oldChoice, "text": "1"])
+        let untouched = try await tab.web.evaluateJavaScript("shift.selectedIndex")
+        try require(changedChoice["ok"] as? Bool == false && untouched as? Int == 0,
+                    "Selected a different shift under a reused option value")
+        let newChoice = try await action("select", extra: ["element": handle("Shift"), "value": "1"])
+        try require(newChoice["matches"] as? Bool == true, "A fresh ID did not select the new shift")
+        _ = try await tab.web.evaluateJavaScript("shift.remove()")
+        _ = try await tab.web.evaluateJavaScript("""
+            const day = document.createElement('input');
+            day.type = 'date';
+            day.ariaLabel = 'Date';
+            day.value = '2027-01-02';
+            day.oninput = () => day.dataset.changed = 'yes';
+            document.body.append(day);
+            """)
+        let invalidDate = try await action("type", extra: ["element": handle("Date"), "text": "Tomorrow"])
+        let originalDate = try await tab.web.evaluateJavaScript("day.value === '2027-01-02' && !day.dataset.changed")
+        try require(invalidDate["ok"] as? Bool == false && originalDate as? Bool == true,
+                    "Invalid input cleared an autosaving date field")
+        _ = try await tab.web.evaluateJavaScript("day.remove()")
+        _ = try await tab.web.evaluateJavaScript("""
+            const plan = document.createElement('div');
+            plan.innerHTML = '<div role="option" aria-selected="false">Daily</div>' +
+                '<label><input type="checkbox" style="display:none"><span>Reminders</span></label>';
+            document.body.append(plan);
+            """)
+        let plans = try await action("read")["elements"] as? [[String: Any]]
+        guard let daily = plans?.first(where: { $0["role"] as? String == "option" }),
+              daily["selected"] as? Bool == false, let optionID = daily["id"] as? String else {
+            throw HelixBrowserError("A custom option omitted its selection state")
+        }
+        _ = try await tab.web.evaluateJavaScript("plan.firstChild.ariaSelected = 'true'")
+        let staleSelection = try await action("click", extra: ["element": optionID])
+        try require(staleSelection["ok"] as? Bool == false, "Toggled a changed custom selection")
+        let reminders = try await action("click", extra: ["element": handle("Reminders")])
+        let enabled = try await tab.web.evaluateJavaScript("plan.querySelector('input').checked")
+        try require(reminders["ok"] as? Bool == true && enabled as? Bool == true,
+                    "A styled checkbox could not be clicked through its visible label")
+        _ = try await tab.web.evaluateJavaScript("""
+            plan.innerHTML = '<input type="submit" value="Send"><input type="submit" value="Save draft">' +
+                '<svg width="72" height="32"><g role="button"><title>Zoom</title><rect width="72" height="32"/></g></svg>';
+            plan.querySelector('g').addEventListener('click', () => plan.dataset.zoomed = 'yes');
+            """)
+        _ = try await handle("Save draft")
+        let zoom = try await action("click", extra: ["element": handle("Zoom")])
+        let zoomed = try await tab.web.evaluateJavaScript("plan.dataset.zoomed")
+        try require(zoom["clicked"] as? Bool == true && zoomed as? String == "yes", "A labeled SVG control missed its click")
+        _ = try await tab.web.evaluateJavaScript("""
+            plan.style.cssText = 'position:fixed;left:10px;top:20px;width:160px;height:80px;overflow:auto;z-index:5';
+            plan.innerHTML = '<div style="width:420px;height:350px">Pan here</div>';
+            const priorY = scrollY;
+            """)
+        let pan = try await action("scroll", extra: ["x": 30, "y": 50, "dx": 45, "dy": 90])
+        let scrolled = try await tab.web.evaluateJavaScript("plan.scrollLeft === 45 && plan.scrollTop === 90 && scrollY === priorY")
+        try require((pan["scroll"] as? [String: Any])?["moved"] as? Bool == true && scrolled as? Bool == true,
+                    "Scrolling a panel missed its target or moved the page")
+        _ = try await tab.web.evaluateJavaScript("""
+            plan.innerHTML = Array.from({length: 170}, (_, i) => '<button style="display:block">Row ' + i + '</button>').join('');
+            plan.scrollTop = plan.scrollHeight;
+            plan.onclick = e => plan.dataset.row = e.target.textContent;
+            void 0;
+            """)
+        _ = try await action("click", extra: ["element": handle("Row 169")])
+        let lastRow = try await tab.web.evaluateJavaScript("plan.dataset.row")
+        try require(lastRow as? String == "Row 169", "A long form kept returning only its first controls after a scroll")
+        _ = try await tab.web.evaluateJavaScript("plan.remove()")
         let details = try await handle("Details")
         _ = try await tab.web.evaluateJavaScript("document.querySelector('#details').value += 'y'; void 0")
         let expanded = try await action("type", extra: ["element": details, "text": "Wrong replacement"])
