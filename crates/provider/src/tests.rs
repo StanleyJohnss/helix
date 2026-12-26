@@ -216,7 +216,7 @@ impl Server {
     }
 }
 
-fn credentials() -> Credentials {
+pub(super) fn credentials() -> Credentials {
     Credentials {
         access_token: "test-access".into(),
         refresh_token: "test-refresh".into(),

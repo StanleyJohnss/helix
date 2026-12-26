@@ -1,5 +1,9 @@
 //! User and project skills and MCP servers for the current working directory.
 
+#[cfg(test)]
+#[path = "../../../scripts/fuzz.rs"]
+mod fuzz;
+
 mod config;
 mod http;
 mod mcp;

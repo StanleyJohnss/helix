@@ -1304,3 +1304,6 @@ impl Provider {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
