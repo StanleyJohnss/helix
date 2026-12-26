@@ -755,7 +755,8 @@ struct HelixMessageEditor: NSViewRepresentable {
         func updateFocus(_ text: NSTextView) {
             let draft = parent.draft
             let request = draft.focus
-            guard focus != request, let window = text.window, text.isEditable else { return }
+            guard focus != request, parent.slash.editor === text,
+                  let window = text.window, text.isEditable else { return }
             // A returning editor leaves search alone. A new explicit request
             // stays pending until the mounted editor actually takes focus.
             if draft.focusSeen == request, let responder = window.firstResponder as? NSTextView,
