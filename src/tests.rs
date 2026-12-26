@@ -2653,6 +2653,14 @@ async fn a_lost_connection_keeps_the_run_and_repeats_only_the_request() -> Resul
     ] {
         let (_tmp, app, run) = play(json!([[step], [drop, "Done."]])).await?;
         assert_eq!((run.status.as_str(), run.turns), (status, turns), "{drop}");
+        let samples = app.diagnostics.turns.snapshot();
+        let samples = samples.as_array().unwrap();
+        assert_eq!(samples[0]["tool_count"], 1);
+        assert_eq!(samples.len() as i64, turns + failed);
+        // Only the calls after the first tool and first lost response are retries.
+        for (index, sample) in samples.iter().enumerate() {
+            assert_eq!(sample["retries"], i64::from(index >= 2));
+        }
         assert_eq!(
             std::fs::read_to_string(run.cwd.join("count.txt"))?,
             "once\n"

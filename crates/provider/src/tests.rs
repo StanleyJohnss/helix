@@ -653,6 +653,10 @@ async fn limit_during_a_stream_pauses_the_account_across_restart() -> Result<()>
     assert!(!err.to_string().contains(&credentials().refresh_token));
     assert_eq!(rx.recv().await.unwrap()["delta"], "Привет");
     assert_eq!(rx.recv().await.unwrap()["type"], "response.failed");
+    assert!(matches!(
+        attempts.timings(std::time::Instant::now()),
+        (1, Some(_))
+    ));
     assert_eq!(
         attempts.snapshot(),
         json!({
