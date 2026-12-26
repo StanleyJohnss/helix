@@ -19,6 +19,9 @@ allow = [
     "MIT", "MIT-0", "Unicode-3.0", "Zlib",
 ]
 
+# Parquet uses zstd-sys. The app bundles both BSD notices from this crate.
+exceptions = [{ name = "zstd-sys", allow = ["BSD-2-Clause"] }]
+
 [bans]
 multiple-versions = "warn"
 
