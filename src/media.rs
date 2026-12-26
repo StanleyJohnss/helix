@@ -46,7 +46,7 @@ impl Attachments {
         self,
         db: &Connection,
         r: &Run,
-        root: &Path,
+        memory: &helix_memory::Memory<'_>,
         turn: &str,
         kind: &str,
     ) -> Result<bool> {
@@ -61,7 +61,6 @@ impl Attachments {
             return Ok(false);
         }
         r.check(db)?;
-        let memory = r.context(db, root)?;
         memory.command(json!({"op":"edit","hide":hide}))?;
         let notice = match kind {
             "audio" => {
@@ -206,7 +205,7 @@ async fn refused_media_keeps_the_chat_usable_and_the_other_modality_intact() -> 
                 .iter()
                 .any(|t| t["type"] == "video_read")
         );
-        assert!(attached.refused(db, &r, &app.root, "one", "video")?);
+        assert!(attached.refused(db, &r, &r.context(db, &app.root)?, "one", "video")?);
         let reduced = inference::request(&r, db, &app)?;
         assert!(
             !reduced["tools"]
@@ -217,7 +216,7 @@ async fn refused_media_keeps_the_chat_usable_and_the_other_modality_intact() -> 
         );
         let next = Attachments::from_input(reduced["input"].as_array().unwrap());
         assert!(!next.has_video() && next.audio.len() == 1);
-        assert!(!next.refused(db, &r, &app.root, "two", "video")?);
+        assert!(!next.refused(db, &r, &r.context(db, &app.root)?, "two", "video")?);
         assert!(reduced["input"].to_string().contains("Keep this message."));
         r.history(db, &app.root).prepare_video(&id)?;
         Ok(())

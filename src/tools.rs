@@ -383,19 +383,21 @@ pub async fn execute_with_preview(
                 inference::context_plan(&db, r, &app.root, &a, &settings)
             }
         }
-        "memory" => app.transaction(|db| {
-            r.check(db)?;
-            let replaces = match s(&a["op"]) {
-                "edit" | "compact" => !a["note"].is_null(),
-                "undo" | "restore" => true,
-                _ => false,
-            };
-            // With `base`, the memory compares the version itself.
-            if replaces && a["base"].is_null() {
-                notes::seen(app, db, r)?;
-            }
-            r.context(db, &app.root)?.command(a)
-        }),
+        "memory" => {
+            sources::edit(app, r, cancel, |db, memory| {
+                let replaces = match s(&a["op"]) {
+                    "edit" | "compact" => !a["note"].is_null(),
+                    "undo" | "restore" => true,
+                    _ => false,
+                };
+                // With `base`, the memory compares the version itself.
+                if replaces && a["base"].is_null() {
+                    notes::seen(app, db, r)?;
+                }
+                memory.command(a.clone())
+            })
+            .await
+        }
         "artifact" => app.transaction(|db| {
             r.check(db)?;
             let manifest = artifact::manifest(&a)?;
@@ -502,7 +504,10 @@ pub async fn execute_with_preview(
                 if path.metadata()?.len() == 0 {
                     return Ok(None);
                 }
-                let slot = r.history(&app.db.lock(), &app.root).reserve_file()?;
+                let slot = r
+                    .history(&app.db.lock(), &app.root)
+                    .reserve_file()?
+                    .on_discard(crate::store::discard_copy);
                 let stderr = path.clone();
                 let copy = tokio::task::spawn_blocking(move || slot.copy(&stderr)).await??;
                 app.transaction(|db| {
@@ -943,7 +948,22 @@ async fn work(
         None
     };
     let edits = if let Some(notes) = notes {
-        Some(tokio::task::spawn_blocking(move || notes.finish()).await?)
+        let edit = tokio::task::spawn_blocking(move || notes.finish()).await?;
+        Some(
+            async {
+                let edit = edit?;
+                let excerpts = helix_memory::Excerpts::default();
+                if edit.needs_excerpts() {
+                    let db = app.db.lock();
+                    r.check(&db)?;
+                    r.context(&db, &app.root)?
+                        .with_excerpts(&excerpts)
+                        .prepare_checkout_excerpts(&edit)?;
+                }
+                Ok::<_, anyhow::Error>((edit, sources::read_excerpts(excerpts, cancel).await?))
+            }
+            .await,
+        )
     } else {
         None
     };
@@ -958,11 +978,11 @@ async fn work(
             && !cancel.is_cancelled()
             && state.revision == r.revision
         {
-            match edits.and_then(|edit| {
+            match edits.and_then(|(edit, excerpts)| {
                 if edit.edits_note() {
                     notes::seen(app, db, r)?;
                 }
-                history.apply_checkout(edit)
+                history.with_excerpts(&excerpts).apply_checkout(edit)
             }) {
                 Ok(change) => {
                     if change["changed"] == true {

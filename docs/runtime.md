@@ -112,6 +112,8 @@ The writer uses WAL with `synchronous=NORMAL`, in-memory temporary tables and a 
 
 [Archive reads](../src/sources.rs) start by fetching metadata. Content verification and search run on a blocking thread outside the SQLite mutex. Before returning results, the service rechecks ownership and accessible sources. Searches can be cancelled. Each `rg` invocation has a 30-second limit. To save output, the service reserves a name, copies and verifies the file on a blocking thread, then links the finished result to the job in a transaction. The original copy remains available for recovery until commit. The service verifies and reads the full command text in one pass.
 
+The service stages attachment copies, selected excerpts, working notes, folder preparation and rewind records outside the writer. Before consuming prepared content it checks current ownership and revision. Rejected archive copies are unlinked on the blocking pool. The final atomic renames for settings and rewind records stay ordered with the cancellation check and the transaction that moves turns or pins snapshots, respectively.
+
 The proposed local storage design uses SQLite with migrations, short transactions and a single writer. Stream large outputs to files. Link a file to its event once the data is durable and flag any interruption or lack of disk space. Persist stable IDs for projects, threads, runs, calls and revisions. After a crash, restore the links and check unfinished operations separately.
 
 | Record | Minimum information for recovery |

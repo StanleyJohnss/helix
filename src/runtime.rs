@@ -175,7 +175,7 @@ fn claim(app: &App) -> Result<()> {
 pub(super) fn receive(app: &Service, db: &Connection, r: &Run) -> Result<()> {
     let mut intake = uploads::Intake::default();
     while !receive_ready(app, db, r, &mut intake)? {
-        intake = intake.read(&app.root);
+        intake = intake.read(&app.root, &CancellationToken::new())?;
     }
     Ok(())
 }
@@ -477,12 +477,11 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
                     return Ok(());
                 }
                 if let Some(kind) = helix_provider::rejected_media(&error)
-                    && app.transaction(|db| {
-                        r.check(db)?;
-                        let input = r.history(db, &app.root).input()?;
-                        media::Attachments::from_input(&input)
-                            .refused(db, &r, &app.root, &turn, kind)
-                    })?
+                    && sources::edit(app, &r, cancel, |db, memory| {
+                        let input = memory.replay_items()?;
+                        media::Attachments::from_input(&input).refused(db, &r, memory, &turn, kind)
+                    })
+                    .await?
                 {
                     continue;
                 }
@@ -741,7 +740,9 @@ async fn execute_turn(
         r.check(&db)?;
         let output = one(&db, "SELECT output FROM turns WHERE id=?", [turn])?;
         (
-            r.history(&db, &app.root).reserve_file()?,
+            r.history(&db, &app.root)
+                .reserve_file()?
+                .on_discard(crate::store::discard_copy),
             output,
             turn_results(&db, turn)?,
         )
@@ -812,7 +813,10 @@ async fn execute_turn(
 }
 
 async fn prepare_text(app: &App, r: &Run, text: String) -> Result<PreparedFile> {
-    let slot = r.history(&app.db.lock(), &app.root).reserve_file()?;
+    let slot = r
+        .history(&app.db.lock(), &app.root)
+        .reserve_file()?
+        .on_discard(crate::store::discard_copy);
     tokio::task::spawn_blocking(move || slot.bytes(text.as_bytes(), false)).await?
 }
 

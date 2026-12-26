@@ -103,7 +103,10 @@ pub async fn search(app: &App, r: &Run, cancel: &CancellationToken, args: &Value
     let prepared = match response {
         Err(e) => Err(e),
         Ok(response) => {
-            let slot = r.history(&app.db.lock(), &app.root).reserve_file()?;
+            let slot = r
+                .history(&app.db.lock(), &app.root)
+                .reserve_file()?
+                .on_discard(crate::store::discard_copy);
             let query = query.to_owned();
             Ok(tokio::task::spawn_blocking(move || -> Result<_> {
                 let output = response["output"].as_array().context("Missing output")?;
