@@ -85,8 +85,8 @@ a{color:var(--acc-tx)}
 const { glyph, icon, ICONS, STATE, Braid, mark, coilMark, appIcon, hydrate, reduce } = HX, $ = s => document.querySelector(s);
 hydrate(); $('#mk').outerHTML = mark;
 $('#marks').innerHTML = appIcon(128) + appIcon(128, true) + appIcon(32) + coilMark({ size: 18 });
-const note = { run: 'Two strands turn', wait: 'Flat, open end, still', done: 'Folds into a check', fail: 'The strand is broken', stop: 'Ends in a square', queue: 'Not started', ask: 'Your turn', sleep: 'The Mac sleeps' };
-$('#states').innerHTML = Object.keys(STATE).map((s, i) => `<div>${glyph(s, ['mint', 'mint', 'azure', 'iris', 'rose', 'moss', 'mint', 'iris'][i])}<span><b>${STATE[s]}</b><br><small>${note[s]}</small></span></div>`).join('') + `<div>${glyph('run', 'machine')}<span><b>Command</b><br><small>Straight, no hue</small></span></div>`;
+const note = { run: 'A rotating arc', wait: 'Flat, open end, still', done: 'Folds into a check', fail: 'The strand is broken', stop: 'Ends in a square', queue: 'Not started', ask: 'Your turn', sleep: 'The Mac sleeps' };
+$('#states').innerHTML = Object.keys(STATE).map((s, i) => `<div>${glyph(s, ['mint', 'mint', 'azure', 'iris', 'rose', 'moss', 'mint', 'iris'][i])}<span><b>${STATE[s]}</b><br><small>${note[s]}</small></span></div>`).join('') + `<div>${glyph('run', 'machine')}<span><b>Command</b><br><small>Short neutral dashes</small></span></div>`;
 $('#morph').innerHTML = ['mint', 'azure', 'iris', 'rose', 'moss', 'machine'].map(h => glyph('run', h, { lg: 1 })).join('') + '<span class="cap" id="ml">Working</span>';
 const order = ['run', 'wait', 'run', 'done', 'fail', 'stop']; let oi = 0;
 $('#cyc').onclick = () => { oi = (oi + 1) % order.length; document.querySelectorAll('#morph .hx').forEach((g, i) => setTimeout(() => { g.dataset.s = order[oi]; }, i * 45)); $('#ml').textContent = STATE[order[oi]]; };

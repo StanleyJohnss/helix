@@ -7,16 +7,16 @@ while nobody watches. The interface has one shape for all of that work: a strand
 
 | State | Shape | Moves |
 |---|---|---|
-| Working | two strands turning around each other | yes, the only state that loops |
+| Working | a rotating arc | yes, the only state that loops |
 | Waiting | the strand lies flat with an open end, no model requests | no |
 | Done | folds into a check | once |
 | Failed | the strand is broken, red only for commands | once |
 | Stopped | ends in a square, keeps its hue | once |
 | Needs an answer | a question mark | no |
-| Command | a straight dashed line with no hue | ticks while it runs |
+| Command | a neutral arc with three short dashes | rotates while it runs |
 
 Astra uses sky blue. Agents take cobalt, iris, rose and moss in order and keep
-that hue on every surface. Commands stay neutral.
+that hue on every surface. Commands stay neutral. The toolbar and Reduce Motion keep the arc still.
 
 ## Files
 
