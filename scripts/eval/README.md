@@ -56,7 +56,7 @@ Folder names and checkers are never shown to the model. Keep hints out of `files
 
 ## Limits
 
-- The tasks are small and synthetic. They don't cover browsing, Mac control, mail, media or work over days.
+- These tasks are small and synthetic. The [live browser checks](../../macos/Browser/README.md#live-astra-checks) use the installed app and its ChatGPT sign-in separately. This suite doesn't cover Mac control, mail, media or work over days.
 - The prompts and the live mode have not been run against Astra. Only the runner and the checkers are tested.
 - Earlier attempts stay beside the current one, so a model that looks outside its project folder can find them.
 - A live run needs the fixture bundle too, for the document reader, `rg` and the command worker.
