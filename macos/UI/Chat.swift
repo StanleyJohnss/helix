@@ -3,8 +3,10 @@ import SwiftUI
 
 struct HelixRow: Identifiable {
     enum Kind {
-        case user, said, step, asked, note, summary, answer, research, question, artifact, error, wake, halt, tail
-        case header(disclosure: Bool)
+        case user, said, step, asked, note, summary, answer, research, question, artifact, error, wake, halt
+        /// The line at the start of a turn: `tail` while it is live, `header` once
+        /// it has ended. Both share one row ID, so the line stays where it is.
+        case header(disclosure: Bool), tail(disclosure: Bool)
         case agent(HelixActivityItem)
         case returned(HelixActivityItem)
         case group(HelixOperationGroup)
@@ -28,7 +30,7 @@ struct HelixRow: Identifiable {
     func toggle(session: HelixSession, draft: HelixDraft, open: Bool? = nil) {
         let newState: Bool
         switch kind {
-        case .header:
+        case .header, .tail:
             newState = open ?? (draft.expanded[owner] != true)
             draft.expanded[owner] = newState
         case .group(let group):
@@ -159,7 +161,10 @@ struct HelixRow: Identifiable {
         // still needs normal receipt matching to find its first visible row.
         var assigned = Set<String>()
         var events: [String: [HelixObject]] = [:]
-        for event in session.shownEvents {
+        // A view from before the window goes with the turn's other views, below
+        // its steps. A lazy stack cannot scroll over tall views above many rows
+        // that it has not measured.
+        for event in session.keptEvents.filter({ $0.string("kind") != "artifact" }) + session.shownEvents {
             let run = event.string("run")
             if assigned.contains(run) {
                 switch event.string("kind") {
@@ -185,8 +190,9 @@ struct HelixRow: Identifiable {
             let run = runs[index]
             let id = run.recordID
             if passage || session.hasEarlier && !run.isActive, events[id] == nil && artifacts[id] == nil { continue }
-            // A live wait leaves the work in place until the same run resumes.
-            let visible = run.isActive || expanded[id] == true
+            // Steps stay under the turn's line until the reader opens them,
+            // while it works and after it ends.
+            let visible = expanded[id] == true
             let history = activity(events[id] ?? [])
             // A page can begin inside a task. A follow-up or a correction in it
             // is not the message that began the task.
@@ -264,7 +270,8 @@ struct HelixRow: Identifiable {
                     if first?.number("id") != event.number("id") { add(visible ? .said : .user, key, event) }
                 case "answer" where isRoot: add(visible ? .said : .user, key, event)
                 case "assistant" where isRoot: add(.answer, key, event)
-                case "error": add(.error, key, event, detail: !isRoot)
+                // An agent's error is news while the turn works, and a step after it.
+                case "error": add(.error, key, event, detail: !isRoot && !run.isActive)
                 case "ask":
                     let question = data.string("question", data.string("question_id"))
                     if let match = answers.first(where: { $0.recordID == question }) {
@@ -309,18 +316,9 @@ struct HelixRow: Identifiable {
             }
             if run.isActive {
                 if passage { continue }
-                // Streaming text and the editor's decision or wait control already show progress.
-                let streaming = run.string("stage") == "streaming" && history.reversed().contains {
-                    $0.string("run") == id && ["commentary", "assistant"].contains($0.string("kind"))
-                        && $0.object("data").flag("streaming") && !$0.string("text").isEmpty
-                }
-                let asking = run.string("status") == "waiting" && HelixWait(run).forAnswer && session.selectedQuestion != nil
-                if !session.connected || (!streaming && !asking && !HelixWait.showsCountdown(run, in: session)) {
-                    add(.tail, "tail-" + id, run)
-                }
-            } else if disclosure || ["failed", "cancelled"].contains(run.string("status")) {
-                let header = HelixRow(id: "run-" + id, kind: .header(disclosure: disclosure), record: run, owner: id)
-                rows.insert(header, at: start)
+                rows.insert(HelixRow(id: "run-" + id, kind: .tail(disclosure: disclosure), record: run, owner: id), at: start)
+            } else if disclosure || !history.isEmpty || ["failed", "cancelled"].contains(run.string("status")) {
+                rows.insert(HelixRow(id: "run-" + id, kind: .header(disclosure: disclosure), record: run, owner: id), at: start)
             }
         }
         return rows
@@ -427,6 +425,35 @@ struct HelixRowSpot {
         if monitor.bounds.height - reading.maxY <= 1, frame.minY > reading.minY + 1 { draft.pinned = true }
     }
 
+    /// The last click on a line, until the reader scrolls.
+    private var clicked: (number: Int, height: CGFloat, landed: Bool)?
+    private var clicks = 0
+
+    private var atEnd: Bool { monitor.map { $0.bounds.height - $0.reading.maxY <= 1 } ?? false }
+
+    func click() -> Int {
+        clicks += 1
+        clicked = (clicks, monitor?.bounds.height ?? 0, false)
+        return clicks
+    }
+
+    /// New heights left the chat at its end. Output may move the end away again
+    /// before the click settles.
+    func land() {
+        if let height = clicked?.height, let monitor, monitor.bounds.height != height, atEnd { clicked?.landed = true }
+    }
+
+    func scrolledByHand() { clicked = nil }
+
+    /// Follow the end again if the click left the chat there.
+    func follow(_ number: Int, in draft: HelixDraft) {
+        guard let clicked, clicked.number == number, let monitor else { return }
+        self.clicked = nil
+        guard clicked.landed || atEnd else { return }
+        draft.pinned = true
+        monitor.scroll(to: monitor.bounds.height - monitor.reading.height)
+    }
+
     /// The reader jumped to rows that a lazy stack has yet to lay out.
     private(set) var waiting = false
 
@@ -440,6 +467,15 @@ struct HelixRowSpot {
         draft.visibleSpot = spot
     }
 }
+
+#if HELIX_UI_TESTING
+extension Notification.Name { static let helixClickTurn = Notification.Name("helixClickTurn") }
+@MainActor final class HelixTurnClick {
+    var before: CGFloat?
+    var open = false
+    var place: () -> CGFloat? = { nil }
+}
+#endif
 
 @MainActor struct HelixChat: View {
     @Environment(\.helixType) private var type
@@ -597,10 +633,6 @@ struct HelixRowSpot {
                         proxy.frame(in: .named("chat")).maxY > height + 60
                     }, action: { scrolled in
                         away = scrolled
-                        // A small nudge should not keep the entire activity
-                        // history expanded after the run finishes.
-                        if scrolled, !draft.pinned, session.threadID == threadID, let active = session.active?.recordID,
-                           draft.expanded[active] == nil { draft.expanded[active] = true }
                     })
                 }
                 .helixCleanScroll()
@@ -617,6 +649,21 @@ struct HelixRowSpot {
                     draft.shelves.opened(by: places)
                 }
                 .onDisappear { draft.shelves.close(by: places) }
+                #if HELIX_UI_TESTING
+                // A click on a turn's line, for checks that cannot use the mouse.
+                .onReceive(NotificationCenter.default.publisher(for: .helixClickTurn)) { note in
+                    guard let click = note.object as? HelixTurnClick,
+                          let row = rows.last(where: { $0.id.hasPrefix("run-") }) else { return }
+                    let place = { [places] () -> CGFloat? in
+                        guard let frame = places.frames[row.id], let reading = places.monitor?.reading else { return nil }
+                        return frame.minY - reading.minY
+                    }
+                    click.before = place()
+                    click.place = place
+                    click.open = expanded[row.owner] == true
+                    toggle(row)
+                }
+                #endif
                 .onChange(of: session.locating) { _, row in
                     if let row {
                         locate(row, in: rows, lazy: lazy, with: proxy)
@@ -786,14 +833,41 @@ struct HelixRowSpot {
     }
 
     private func arrives(_ row: HelixRow) -> Bool {
-        if case .header = row.kind { return false }
+        switch row.kind {
+        case .header, .tail: return false
+        default: break
+        }
         return Date.now.timeIntervalSince(unfolded) < 0.4
             || abs(Date.now.timeIntervalSince1970 - Double(row.record.number("at"))) < 2.5
     }
 
     private func toggle(_ row: HelixRow) {
         unfolded = .now
+        keep(row)
         row.toggle(session: session, draft: draft)
+    }
+
+    /// The line the user clicked stays where it is. A chat that follows its end
+    /// would otherwise scroll there and take the line off the screen.
+    private func keep(_ row: HelixRow) {
+        guard let frame = places.frames[row.id], let reading = places.monitor?.reading else { return }
+        let spot = HelixRowSpot(offset: reading.minY - frame.minY, row: frame.size, viewport: reading.height)
+        draft.pinned = false
+        draft.visibleRow = row.id
+        draft.visibleSpot = spot
+        let click = places.click()
+        places.hold(spot, in: row.id)
+        session.locating = row.id
+        // It follows the end again if that is where the new height leaves it.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak draft, weak session, places] in
+            if let draft, session?.reading == nil { places.follow(click, in: draft) }
+        }
+    }
+
+    /// A queued message is recorded on delivery, but was sent earlier.
+    static func sentAt(_ item: HelixObject) -> Int64 {
+        let at = item.object("data").number("sent_at")
+        return at > 0 ? at : item.number("at")
     }
 
     private static func sent(_ item: HelixObject) -> [HelixSentFile] {
@@ -806,8 +880,8 @@ struct HelixRowSpot {
         switch row.kind {
         case .user:
             HelixUserMessage(text: item.string("text"), files: Self.sent(item),
-                             places: HelixSession.places(item))
-                .modifier(HelixRewindAction(session: session, row: row))
+                             places: HelixSession.places(item), at: Self.sentAt(item),
+                             rewind: HelixRewindAction.handler(session: session, row: row))
         case .header(let disclosure):
             if disclosure {
                 let open = expanded[row.owner] == true
@@ -821,8 +895,9 @@ struct HelixRowSpot {
             } else {
                 HelixRunHeader(run: item)
             }
-        case .tail:
-            HelixWorkingStatus(session: session, run: item)
+        case .tail(let disclosure):
+            HelixWorkingStatus(session: session, run: item,
+                               open: disclosure ? expanded[row.owner] == true : nil) { toggle(row) }
         case .halt:
             let cut = session.runs.lazy.filter { $0.string("parent") == item.recordID && $0.string("status") == "cancelled" }.count
             HelixStepLine(icon: .stop, title: "Run stopped",
@@ -830,7 +905,7 @@ struct HelixRowSpot {
         case .said:
             VStack(alignment: .leading, spacing: 6) {
                 HelixStepLine(icon: .goal, title: item.string("kind") == "answer" ? "Your answer" : "Your message joined this run",
-                              ink: .helixConversation, at: item.number("at"))
+                              ink: .helixConversation, at: Self.sentAt(item))
                 HelixSaid(text: item.string("text"), files: Self.sent(item),
                           places: HelixSession.places(item))
             }
@@ -868,11 +943,13 @@ struct HelixRowSpot {
             }
         case .command(let operation):
             HelixCommandRow(session: session, operation: operation, open: expanded[row.id] == true) {
+                keep(row)
                 row.toggle(session: session, draft: draft)
             }
         case .step:
             HelixToolRow(session: session, event: item, title: prefix(child, item) + stepTitle(item),
                          expanded: expanded[row.id] == true) {
+                keep(row)
                 row.toggle(session: session, draft: draft)
             }
         case .summary:
@@ -1181,14 +1258,12 @@ private struct HelixUserMessage: View {
     let text: String
     let files: [HelixSentFile]
     let places: [HelixContext]
+    let at: Int64
+    var rewind: (() -> Void)?
     @State private var hover = false
 
     var body: some View {
-        HStack(alignment: .bottom, spacing: 8) {
-            if !text.isEmpty {
-                HelixCopyButton(text: text, label: "Copy message", visible: hover)
-                    .padding(.bottom, 8)
-            }
+        VStack(alignment: .trailing, spacing: 3) {
             VStack(alignment: .leading, spacing: 7) {
                 HelixSentItems(places: places, files: files)
                 if !text.isEmpty {
@@ -1203,15 +1278,37 @@ private struct HelixUserMessage: View {
             .background(Color.helixBubble, in: HelixShape(18, .continuous))
             .contextMenu {
                 if !text.isEmpty { Button("Copy Message") { HelixFormat.copy(text) } }
+                if let rewind { Button("Rewind…", action: rewind) }
             }
+            meta
         }
         .foregroundStyle(Color.helixConversation)
         .contentShape(Rectangle())
         .onHover { hover = $0 }
+        .accessibilityActions { if let rewind { Button("Rewind…", action: rewind) } }
         .frame(maxWidth: 548, alignment: .trailing)
         .padding(.leading, 10)
         .frame(maxWidth: .infinity, alignment: .trailing)
-        .padding(.vertical, 12)
+        .padding(.top, 12).padding(.bottom, 4)
+    }
+
+    /// The actions keep their places while hidden, so nothing moves on hover.
+    /// The time stays flush with the bubble's edge.
+    private var meta: some View {
+        HStack(spacing: 8) {
+            if let rewind { HelixRewindButton(visible: hover, action: rewind) }
+            if !text.isEmpty {
+                HelixCopyButton(text: text, label: "Copy message", visible: hover, size: 20)
+            }
+            if at > 0 {
+                Text(Date(timeIntervalSince1970: Double(at)), style: .time)
+                    .font(.system(size: 11.5)).monospacedDigit()
+                    .foregroundStyle(Color.helixMuted)
+                    .help(HelixFormat.date(at))
+            }
+        }
+        .frame(minHeight: 20)
+        .padding(.trailing, 4)
     }
 }
 
@@ -1287,6 +1384,7 @@ struct HelixScrollMonitor: NSViewRepresentable {
         var onScroll: ((Bool) -> Void)?
         var moved: (() -> Void)?
         weak var shelves: HelixShelves?
+        weak var places: HelixRowPlaces?
         private var lastVisible: CGRect?
         private var lastDocument: CGSize?
         private var windowSize = CGSize.zero
@@ -1311,6 +1409,12 @@ struct HelixScrollMonitor: NSViewRepresentable {
             defer { placing = before }
             scroll.contentView.scroll(to: origin)
             scroll.reflectScrolledClipView(scroll.contentView)
+        }
+
+        /// The rows take their new height after the scroll view has told of its own.
+        override func setFrameSize(_ size: NSSize) {
+            super.setFrameSize(size)
+            places?.land()
         }
 
         override func viewDidMoveToWindow() {
@@ -1373,6 +1477,10 @@ struct HelixScrollMonitor: NSViewRepresentable {
             // Another view of this chat may have been updated last, on its way out.
             shelves?.monitor = self
             shelves?.moved()
+            if notification.name != NSView.frameDidChangeNotification, placing < .infinity, byHand {
+                places?.scrolledByHand()
+            }
+            places?.land()
             if let shelves, shelves.measuring {
                 // Only the height changed under a reader who was at the end.
                 let grown = notification.name == NSView.frameDidChangeNotification && lastVisible.flatMap { seen in
@@ -1458,6 +1566,7 @@ struct HelixScrollMonitor: NSViewRepresentable {
         view.onScroll = onScroll
         view.moved = moved
         places?.monitor = view
+        view.places = places
         view.shelves = shelves
         shelves?.monitor = view
     }

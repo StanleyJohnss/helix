@@ -399,12 +399,13 @@ struct HelixCopyButton: View {
     let label: String
     /// Keyboard focus and VoiceOver reach a button that shows only on hover.
     var visible = true
+    var size: CGFloat = 24
     @FocusState private var focused: Bool
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @State private var copied = false
 
     var body: some View {
-        HelixIconButton(copied ? "checkmark" : "doc.on.doc", copied ? "Copied" : label, size: 24) {
+        HelixIconButton(copied ? "checkmark" : "doc.on.doc", copied ? "Copied" : label, size: size) {
             HelixFormat.copy(text)
             copied = true
         }

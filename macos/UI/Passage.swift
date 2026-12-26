@@ -7,6 +7,8 @@ struct HelixPassage {
     let thread: String
     var events: [HelixObject]
     var artifacts: [HelixObject]
+    /// Messages of a partly loaded turn that are older than `events`.
+    var kept: [HelixObject]
     var earlier: Bool
 
     /// Refuse a page that would leave a hole or repeat an event.

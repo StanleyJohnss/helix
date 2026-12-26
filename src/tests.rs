@@ -898,6 +898,84 @@ fn failed_update_before_window_health_does_not_commit_a_new_schema() -> Result<(
 }
 
 #[tokio::test]
+async fn a_page_of_steps_still_carries_the_turns_messages() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    app.transaction(|db| {
+        event(db, &r.id, "assistant", "Starting", json!({}))?;
+        event(db, &r.id, "user", "Steer", json!({"followup_id":"f"}))?;
+        event(db, &r.id, "error", "A request failed", json!({}))?;
+        for i in 0..history::MAX_EVENTS * 2 {
+            event(db, &r.id, "commentary", &format!("Step {i}"), json!({}))?;
+        }
+        Ok(())
+    })?;
+    let ask = async |args: Value| {
+        let cmd = if args["before"].is_null() {
+            "snapshot"
+        } else {
+            "history.before"
+        };
+        commands::handle(&app, cmd, &args, &uuid()).await
+    };
+    let shown = |page: &Value| -> Vec<String> {
+        page["kept"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| s(&e["kind"]).to_owned())
+            .collect()
+    };
+    let current = ask(json!({"thread":r.thread,"windowed":true})).await?;
+    assert_eq!(current["has_earlier"], true);
+    assert_eq!(shown(&current), ["user", "assistant", "user", "error"]);
+    let older = ask(json!({"thread":r.thread,"before":current["events"][0]["id"]})).await?;
+    assert_eq!(older["has_earlier"], true);
+    // The reader holds this turn's messages. Paging does not read them again.
+    assert!(shown(&older).is_empty());
+    let found = commands::handle(
+        &app,
+        "history.around",
+        &json!({"thread":r.thread,"event":current["events"][0]["id"]}),
+        &uuid(),
+    )
+    .await?;
+    assert_eq!(shown(&found), shown(&current));
+    let first = ask(json!({"thread":r.thread,"before":older["events"][0]["id"]})).await?;
+    assert_eq!(first["has_earlier"], false);
+    assert!(shown(&first).is_empty());
+    // Loaded events and kept ones never overlap, and an update sends neither again.
+    assert!(
+        current["kept"].as_array().unwrap().last().unwrap()["id"].as_i64()
+            < current["events"][0]["id"].as_i64()
+    );
+    let last = current["events"].as_array().unwrap().last().unwrap()["id"].clone();
+    let delta = ask(json!({"thread":r.thread,"windowed":true,"after_event":last,
+        "cursor":current["cursor"]}))
+    .await?;
+    assert!(delta["kept"].as_array().is_none_or(Vec::is_empty));
+    // A page that reaches back into another turn brings that turn's messages.
+    app.transaction(|db| {
+        db.execute("UPDATE runs SET status='completed' WHERE id=?", [&r.id])?;
+        Ok(())
+    })?;
+    let next = commands::handle(
+        &app,
+        "send",
+        &json!({"thread":r.thread,"text":"Next"}),
+        &uuid(),
+    )
+    .await?;
+    let boundary: i64 = app.db.lock().query_row(
+        "SELECT min(id) FROM events WHERE run=?",
+        [s(&next["run"])],
+        |row| row.get(0),
+    )?;
+    let crossed = ask(json!({"thread":r.thread,"before":boundary})).await?;
+    assert_eq!(shown(&crossed), shown(&current));
+    Ok(())
+}
+
+#[tokio::test]
 async fn long_histories_reopen_without_skipping_or_repeating_large_events() -> Result<()> {
     let (_tmp, app, r) = setup().await?;
     let block = "x".repeat(110_000);

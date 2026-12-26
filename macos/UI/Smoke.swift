@@ -519,6 +519,55 @@ import WebKit
                     outcome = try await HelixSmokeProbe(session, window).run(step)
                 case "history":
                     outcome = try history(session, step)
+                case "turnStatus":
+                    // Wait for the live line of the latest turn to say this. Stages can be short.
+                    let finish = ContinuousClock.now.advanced(by: .seconds(20))
+                    var seen = ""
+                    repeat {
+                        try await Task.sleep(for: .milliseconds(40))
+                        await session.refresh()
+                        let draft = session.threadID.map { session.draft($0) }
+                        let rows = HelixRow.make(session, expanded: draft?.expanded ?? [:])
+                        let line = rows.last { row in
+                            switch row.kind {
+                            case .header, .tail: true
+                            default: false
+                            }
+                        }
+                        if let line, case .tail = line.kind { seen = HelixRunStatus(line.record, in: session).progress.label }
+                        else { seen = line == nil ? "" : "header" }
+                        if seen == step.string("label") { break }
+                    } while ContinuousClock.now < finish
+                    guard seen == step.string("label") else {
+                        throw Failure("Expected the status \(step.string("label")). Last was \(seen).")
+                    }
+                    outcome = ["turn_status": seen]
+                case "clickTurn":
+                    let click = HelixTurnClick()
+                    NotificationCenter.default.post(name: .helixClickTurn, object: click)
+                    // New output while the clicked line is still held. The fixture's
+                    // own replies take too uneven a time to arrive within that.
+                    if step["grow"] as? Bool == true, let last = session.events.last {
+                        try await Task.sleep(for: .milliseconds(150))
+                        var output = last
+                        output["id"] = last.number("id") + 1
+                        output["kind"] = "user"
+                        output["text"] = String(repeating: "One more line.\n\n", count: 10)
+                        output["data"] = HelixObject()
+                        session.append(output)
+                    }
+                    try await Task.sleep(for: .milliseconds(900))
+                    guard let before = click.before, let after = click.place(), let id = session.threadID else {
+                        throw Failure("No turn line to click.")
+                    }
+                    outcome = ["before": before, "after": after, "open": click.open, "clicked": session.draft(id).pinned]
+                case "touch":
+                    // Lets a fixture command that waits for this file go on.
+                    try await Task.sleep(for: .seconds(step.number("after")))
+                    try Data().write(to: URL(fileURLWithPath: step.string("path")))
+                case "openMessage":
+                    guard let id = session.threadID else { throw Failure("Select a chat first.") }
+                    await session.openMessage(step.number("event"), in: id)
                 case "earlier":
                     guard session.hasEarlier else { throw Failure("Expected an earlier page.") }
                     await session.prependActivity()
@@ -658,7 +707,7 @@ import WebKit
                 default:
                     throw Failure("Unknown fixture command.")
                 }
-                if command != "stop" && !["measure", "capture", "probe"].contains(command) {
+                if command != "stop" && !["measure", "capture", "probe", "turnStatus"].contains(command) {
                     await settle(session)
                 }
                 report.append(outcome)
@@ -684,7 +733,7 @@ import WebKit
         let level = step.string("level", "turn")
         let rows = HelixRow.make(session, expanded: draft.expanded).filter { row in
             switch (level, row.kind) {
-            case ("turn", .header), ("group", .group), ("command", .command), ("step", .step), ("note", .note): return true
+            case ("turn", .header), ("turn", .tail(disclosure: true)), ("group", .group), ("command", .command), ("step", .step), ("note", .note): return true
             default: return false
             }
         }
@@ -709,6 +758,11 @@ import WebKit
         default: break
         }
         return response
+    }
+
+    private static func kind(_ row: HelixRow) -> String {
+        let name = String(describing: row.kind)
+        return String(name.prefix { $0 != "(" })
     }
 
     private static func views(_ view: NSView) -> [NSView] {
@@ -907,6 +961,16 @@ import WebKit
             case .tail: return HelixRunStatus(row.record, in: session).progress.label
             default: return nil
             }
+        }
+        report["row_kinds"] = rows.map(kind)
+        report["kept"] = session.keptEvents.count
+        report["running"] = HelixWorkingStatus.background(in: session)
+        // The line under each sent message, by the rules the view draws it with.
+        report["lines"] = rows.compactMap { row -> HelixObject? in
+            guard case .user = row.kind else { return nil }
+            return ["text": row.record.string("text"), "at": HelixChat.sentAt(row.record),
+                    "rewind": HelixRewindAction.handler(session: session, row: row) != nil,
+                    "copy": !row.record.string("text").isEmpty]
         }
         report["inline_details"] = rows.compactMap { row -> String? in
             guard case .step = row.kind, draft?.expanded[row.id] == true else { return nil }

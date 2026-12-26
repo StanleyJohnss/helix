@@ -1100,6 +1100,7 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
     reply["threads"] = Value::Array(threads);
     reply["runs"] = Value::Array(runs);
     reply["events"] = Value::Array(page.events);
+    reply["kept"] = Value::Array(page.kept);
     reply["context_state"] = context;
     reply["subagents"] = Value::Array(subagents);
     reply["background_commands"] = Value::Array(background_commands);

@@ -145,7 +145,8 @@ pub fn around(db: &Connection, args: &Value) -> Result<Value> {
         )?,
         "This message is no longer in the chat."
     );
-    let mut page = history::before(db, &json!({"thread":thread,"before":event + 1}))?;
+    // The page ends with the event itself, so the reader holds no turn of it yet.
+    let mut page = history::around(db, thread, event)?;
     let later = later(db, thread, event, AFTER, AFTER_BYTES)?;
     for key in ["events", "artifacts"] {
         let list = page[key].as_array_mut().context("Missing page")?;
