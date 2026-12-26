@@ -97,12 +97,13 @@ fn scan(db: &Connection, query: &str, cancelled: impl Fn() -> bool) -> Result<Va
         .build()?;
     let filter = candidates(query);
     let mut said = db.prepare(if filter.is_some() {
-        "SELECT e.id,e.text FROM (
-            SELECT rowid AS id FROM message_fts(?1)
-            UNION SELECT id FROM events INDEXED BY message_nul
-              WHERE instr(text,char(0))>0 AND kind IN ('user','answer','assistant')
-         ) f CROSS JOIN events e ON e.id=f.id
-         ORDER BY e.id DESC"
+        // Merge the descending scans. Sorting all matching text would defer
+        // cancellation and the 51-row cutoff until the entire scan finished.
+        "SELECT f.rowid,e.text FROM message_fts(?1) f CROSS JOIN events e ON e.id=f.rowid
+         WHERE instr(e.text,char(0))=0
+         UNION ALL SELECT id,text FROM events INDEXED BY message_nul
+           WHERE instr(text,char(0))>0 AND kind IN ('user','answer','assistant')
+         ORDER BY 1 DESC"
     } else {
         "SELECT id,text FROM events INDEXED BY said_events
          WHERE ?1 IS NULL AND kind IN ('user','answer','assistant') ORDER BY id DESC"
