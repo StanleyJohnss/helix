@@ -188,6 +188,9 @@ const MODULES: [&str; 6] = [
 ];
 /// Only this much of a command shapes its group.
 const READ: usize = 4_000;
+/// The Helix tools a script can call by name. Any other text there is a value.
+const TOOLS: &str = "help ask memory config artifact wait jobs agent workspace document research \
+extensions screen gmail schedule video_read_call video_metadata_call";
 const SEGMENTS: usize = 4;
 
 #[derive(Debug, PartialEq)]
@@ -264,7 +267,12 @@ impl Scan {
             self.at += 1;
         }
         let quote = self.peek(0).filter(|c| matches!(c, '\'' | '"'));
-        if quote.is_some() {
+        // `<<\EOF` quotes a delimiter as well.
+        let escaped = self.peek(0) == Some('\\')
+            && self
+                .peek(1)
+                .is_some_and(|c| c.is_ascii_alphanumeric() || "_-.".contains(c));
+        if quote.is_some() || escaped {
             self.at += 1;
         }
         let mut delimiter = String::new();
@@ -416,6 +424,15 @@ impl Scan {
                     self.single(true);
                 }
                 '(' if commands || after == Some('$') => self.parenthesis(depth + 1),
+                // Inside `${…}` bash may or may not count a plain `{`. Only
+                // `{}}` ends on the same line either way.
+                '{' if !commands && after != Some('$') => {
+                    if self.peek(0) == Some('}') && self.peek(1) == Some('}') {
+                        self.at += 1;
+                    } else {
+                        self.at = self.chars.len();
+                    }
+                }
                 '{' => {
                     let inner = commands && after != Some('$');
                     self.group('}', depth + 1, quoted, inner);
@@ -437,7 +454,7 @@ impl Scan {
                     self.heredoc();
                 }
                 '<' if commands && self.peek(0) == Some('<') => self.at += 2,
-                '\n' => self.bodies(),
+                '\n' if commands => self.bodies(),
                 _ => {}
             }
         }
@@ -457,6 +474,9 @@ impl Scan {
                     self.at += 1;
                     return;
                 }
+                // Bash may not read this as a condition, and then a script
+                // body would start here.
+                '<' if self.peek(0) == Some('<') => self.at = self.chars.len(),
                 '\'' => self.single(false),
                 '"' => self.double(),
                 '`' => self.backtick(),
@@ -483,7 +503,11 @@ impl Scan {
         // Where each open subshell began. Its commands are read like the rest.
         let mut shells: Vec<usize> = vec![];
         while let Some(c) = self.next() {
-            if self.word == "[[" && !self.hidden && " \t\r\n(".contains(c) {
+            if self.word == "[["
+                && !self.hidden
+                && " \t\r\n(".contains(c)
+                && self.starts_condition()
+            {
                 self.end();
                 self.at -= 1;
                 self.condition();
@@ -612,6 +636,19 @@ impl Scan {
             && !self.hidden
             && !self.drop_next
             && matches!(self.tokens.last(), None | Some(Token::Join(_)))
+    }
+
+    /// Whether `[[` here is the keyword rather than an argument.
+    fn starts_condition(&self) -> bool {
+        !self.drop_next
+            && match self.tokens.last() {
+                None | Some(Token::Join(_)) => true,
+                Some(Token::Word(word)) => matches!(
+                    word.as_str(),
+                    "if" | "while" | "until" | "!" | "then" | "do" | "else" | "elif"
+                ),
+                _ => false,
+            }
     }
 
     /// Drops a redirection with its file name.
@@ -770,9 +807,51 @@ pub struct Shapes {
 /// Whether a shape says nothing about which command ran, so that counting it
 /// would add up unrelated ones.
 pub fn anonymous(shape: &str) -> bool {
-    shape
-        .split_whitespace()
-        .all(|part| matches!(part, "…" | ";" | "|" | "&&" | "||"))
+    shape == "code: script"
+        || shape
+            .replace("bash(", " ")
+            .replace("tool(", " ")
+            .split(|c: char| c.is_whitespace() || c == ',' || c == ')')
+            .all(|part| {
+                matches!(
+                    part,
+                    "" | "…" | ";" | "|" | "&&" | "||" | "<<script" | "shell" | "code:"
+                )
+            })
+}
+
+/// Whether a `/` at `at` in JavaScript stands where a value does, and so opens
+/// a regular expression rather than divides.
+fn value_expected(chars: &[char], at: usize) -> bool {
+    let end = chars[..at].iter().rposition(|c| !c.is_whitespace());
+    let before = &chars[..end.map_or(0, |end| end + 1)];
+    let word: String = {
+        let start = before
+            .iter()
+            .rposition(|&c| !(c.is_alphanumeric() || c == '_' || c == '$'))
+            .map_or(0, |at| at + 1);
+        before[start..].iter().collect()
+    };
+    if word.is_empty() {
+        return !matches!(before.last(), Some(')' | ']' | '\'' | '"' | '`' | '.'));
+    }
+    matches!(
+        word.as_str(),
+        "return"
+            | "typeof"
+            | "case"
+            | "of"
+            | "in"
+            | "delete"
+            | "void"
+            | "throw"
+            | "new"
+            | "instanceof"
+            | "yield"
+            | "await"
+            | "else"
+            | "do"
+    )
 }
 
 impl Shapes {
@@ -1136,6 +1215,9 @@ fn literal(chars: &[char], at: usize) -> (Option<String>, usize) {
             let mut depth = 0;
             while let Some(&c) = chars.get(at) {
                 match c {
+                    // A regular expression can hold a quote, so where the
+                    // template ends is not certain.
+                    '/' if value_expected(chars, at) => return (None, chars.len()),
                     '{' => depth += 1,
                     '}' => depth -= 1,
                     '\'' | '"' | '`' => {
@@ -1186,6 +1268,9 @@ impl Shapes {
                     }
                     at += 2;
                 }
+                // A quote inside a regular expression would shift where every
+                // later string begins and ends.
+                '/' if value_expected(&chars, at) => return "code: script".into(),
                 c if name_char(c) => {
                     let start = at;
                     while chars.get(at).is_some_and(|&c| name_char(c)) {
@@ -1207,11 +1292,15 @@ impl Shapes {
                         "tool" => {
                             let inner: String = chars[argument..]
                                 .iter()
-                                .skip(usize::from(quoted))
+                                .skip(1)
                                 .take_while(|c| c.is_ascii_lowercase() || **c == '_')
                                 .take(24)
                                 .collect();
-                            format!("tool({inner})")
+                            if quoted && TOOLS.split(' ').any(|tool| tool == inner) {
+                                format!("tool({inner})")
+                            } else {
+                                "tool(…)".into()
+                            }
                         }
                         _ => continue,
                     };
@@ -1677,6 +1766,62 @@ mod tests {
 
     fn code(script: &str) -> String {
         Shapes::new(HashSet::new()).code(script)
+    }
+
+    #[test]
+    fn what_is_not_certain_stays_hidden() {
+        for command in [
+            "echo ${X%%{*}\ncat <<EOF\n}\n./zzmarker.py x\nEOF",
+            "echo ${X%%{}\ncat <<EOF\n}\n./zzmarker.py x\nEOF",
+            "grep [[ <<'E' ]]\n./zzmarker.py\nE",
+            "[[ a <<'E' ]]\n./zzmarker.py\nE",
+            "cat <<'E' ${X:-a\nE\nb}\n./zzmarker.py x\nE",
+            "cat <<\\E\n./zzmarker.py\nE",
+            "cat <<\\\nE\n./zzmarker.py\nE",
+        ] {
+            let shape = bash(command);
+            assert!(!shape.contains("zzmarker"), "{command:?} => {shape}");
+        }
+        assert_eq!(bash("echo ${X:-{}} && cargo test"), "cargo test");
+        assert_eq!(
+            bash("if [[ -f x ]]; then cargo test; fi"),
+            "[[ … ; cargo test"
+        );
+        assert_eq!(
+            bash("cat <<\\EOF\nx\nEOF\ncargo test"),
+            "cat ; cargo test <<script"
+        );
+        for script in [
+            "x.replace(/\"/g,''); const t=\"bash('./zzmarker.py x')\"",
+            "const a = /'/; const t='bash(\"./zzmarker.py x\")'",
+            "`${x.replace(/`/g,'')}`; const t=\"bash('./zzmarker.py x')\"",
+        ] {
+            let shape = code(script);
+            assert!(!shape.contains("zzmarker"), "{script:?} => {shape}");
+        }
+        assert_eq!(code("const n = a.length / 2; bash('ls')"), "code: bash(ls)");
+        assert_eq!(
+            code("tool('jobs'); tool('zzmarker'); tool(name)"),
+            "code: tool(jobs), tool(…)"
+        );
+        for shape in [
+            "… <<script",
+            "… ; … <<script …",
+            "code: bash(…)",
+            "code: bash(… <<script), tool(…)",
+            "code: script",
+            "shell",
+        ] {
+            assert!(anonymous(shape), "{shape}");
+        }
+        for shape in [
+            "code: patch",
+            "code: bash(…1)",
+            "python3 <<script",
+            "cargo test",
+        ] {
+            assert!(!anonymous(shape), "{shape}");
+        }
     }
 
     #[test]
