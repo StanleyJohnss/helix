@@ -85,29 +85,71 @@ pub fn global(home: &Path) -> Result<(&'static str, String)> {
     Ok((GLOBAL, String::new()))
 }
 
-pub fn settings(home: &Path, update: Option<&Value>) -> Result<Value> {
+pub fn settings(home: &Path) -> Result<Value> {
     let (name, text) = global(home)?;
-    let file = format!("~/.helix/{name}");
-    if let Some(args) = update {
-        let next = args["text"]
-            .as_str()
-            .context("Expected instruction text.")?;
-        ensure!(
-            args.get("previous").is_none_or(|v| v == &text)
-                && args.get("file").is_none_or(|v| v == &file),
-            "Instructions changed on disk. Reload the file before saving."
-        );
+    Ok(json!({"file":format!("~/.helix/{name}"), "text":text}))
+}
+
+#[derive(PartialEq)]
+struct Original {
+    name: &'static str,
+    text: String,
+    target: PathBuf,
+}
+
+impl Original {
+    fn read(home: &Path) -> Result<Self> {
+        let (name, text) = global(home)?;
         let path = home.join(name);
         let target = if path.is_symlink() {
             path.canonicalize()?
         } else {
             path
         };
-        stage(target.parent().context("Invalid instruction path")?, next)?.persist(target)?;
-        // Clearing an override exposes the base file again.
-        return settings(home, None);
+        Ok(Self { name, text, target })
     }
-    Ok(json!({"file":file, "text":text}))
+}
+
+pub struct Edit {
+    original: Original,
+    file: tempfile::NamedTempFile,
+}
+
+const CHANGED: &str = "Instructions changed on disk. Reload the file before saving.";
+
+pub async fn prepare(home: &Path, args: &Value) -> Result<Edit> {
+    let home = home.to_owned();
+    let args = args.clone();
+    tokio::task::spawn_blocking(move || {
+        let next = args["text"]
+            .as_str()
+            .context("Expected instruction text.")?;
+        let original = Original::read(&home)?;
+        let file = format!("~/.helix/{}", original.name);
+        ensure!(
+            args.get("previous").is_none_or(|v| v == &original.text)
+                && args.get("file").is_none_or(|v| v == &file),
+            CHANGED
+        );
+        let parent = original
+            .target
+            .parent()
+            .context("Invalid instruction path")?;
+        let file = stage(parent, next)?;
+        Ok(Edit { original, file })
+    })
+    .await?
+}
+
+impl Edit {
+    pub fn publish(self, home: &Path) -> Result<Value> {
+        // A second save, an override or a symlink retarget may have won
+        // while the blocking worker was syncing the replacement.
+        ensure!(Original::read(home)? == self.original, CHANGED);
+        self.file.persist(self.original.target)?;
+        // Clearing an override exposes the base file again.
+        settings(home)
+    }
 }
 
 /// In a folder, the first of these files that isn't empty counts.

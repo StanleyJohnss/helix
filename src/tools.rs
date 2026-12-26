@@ -359,7 +359,7 @@ pub async fn execute_with_preview(
             }
             _ => json!(definitions(r)),
         }),
-        "config" => config::tool(app, r, a),
+        "config" => config::tool(app, r, a).await,
         "research" => research::search(app, r, cancel, &a).await,
         "ask" => {
             app.transaction(|db| Ok(json!({"accepted":true,"question":ask(db,r,&a["questions"])?})))

@@ -44,6 +44,22 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
     if cmd == "snapshot.wait" {
         return wait_for_change(app, a).await;
     }
+    if matches!(
+        cmd,
+        "instructions.get" | "prompt.list" | "prompt.save" | "prompt.delete"
+    ) {
+        let app = app.clone();
+        let cmd = cmd.to_owned();
+        return tokio::task::spawn_blocking(move || {
+            let _activity = app.updates.activity()?;
+            if cmd == "instructions.get" {
+                guidance::settings(&app.home)
+            } else {
+                prompts::command(&app, &cmd, &args)
+            }
+        })
+        .await?;
+    }
     let _activity = if cmd == "broker.next" {
         None
     } else {
@@ -62,7 +78,6 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
         "broker.reply" => return app.broker.reply(args),
         "wake.refresh" => return calendar::refresh(app).await,
         "stop" => return Ok(json!({})),
-        "instructions.get" => return guidance::settings(&app.home, None),
         "claude.get" => return Ok(json!({"enabled":guidance::claude(&app.db.lock())?})),
         "protected.get" => return Ok(json!({"enabled":protected_mode(&app.db.lock())?})),
         "tip.get" => return tips::command(app, "get", a).await,
@@ -73,7 +88,6 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
         "history.after" => return find::after(&app.db.lock(), a),
         "history.before" => return history::before(&app.db.lock(), a),
         "usage.breakdown" => return usage::breakdown(app).await,
-        "prompt.list" | "prompt.save" | "prompt.delete" => return prompts::command(app, cmd, a),
         "chat.export" => return export::chat(app, a).await,
         "memory.history" => return sources::memory_history(app, a),
         "activity.transcript" => return activity::transcript(&app.db.lock(), a),
@@ -116,6 +130,13 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
     }
     // Disk access stays outside the transaction. Its error waits until a retried
     // command had the chance to return its receipt.
+    let instructions = if cmd == "instructions.set"
+        && find(&app.db.lock(), "SELECT id FROM receipts WHERE id=?", [id])?.is_none()
+    {
+        Some(guidance::prepare(&app.home, a).await)
+    } else {
+        None
+    };
     let mut task = Value::Null;
     let resolved = if matches!(cmd, "schedule.create" | "schedule.update") {
         task = a.clone();
@@ -145,7 +166,7 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
         let key = digest(format!("{cmd}:{a}"));
         if let Some(v) = find(db, "SELECT response FROM receipts WHERE id=? AND command=?", params![id, key])? {
             if cmd == "instructions.set" {
-                return guidance::settings(&app.home, None);
+                return guidance::settings(&app.home);
             }
             if cmd == "claude.set" {
                 return Ok(json!({"enabled":guidance::claude(db)?}));
@@ -164,7 +185,7 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
             return Err(error);
         }
         let result = match cmd {
-            "instructions.set" => guidance::settings(&app.home, Some(a))?,
+            "instructions.set" => instructions.context("Missing instruction edit")??.publish(&app.home)?,
             "claude.set" => {
                 let enabled = a["enabled"].as_bool().context("Expected enabled as a boolean.")?;
                 db.execute("UPDATE instruction_settings SET claude=? WHERE singleton=1", [enabled])?;
@@ -343,7 +364,7 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
     }
     if matches!(cmd, "thread.delete" | "project.delete") {
         rewind::prune(app)?;
-        tips::prune(app)?;
+        tips::prune(app).await?;
         helix_memory::collect(&app.db.lock(), &app.root)?;
     }
     if cmd.starts_with("schedule.")
