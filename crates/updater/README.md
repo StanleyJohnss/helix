@@ -12,9 +12,21 @@ scripts/build.sh --release --update
 
 The default source is `Updates/latest.json` next to the running application, typically `dist/Updates/latest.json`. A [user installation](../../desktop/README.md#install-one-copy-for-your-user) at `~/Applications/Helix.app` uses `~/Applications/.helix-update-feed.noindex/latest.json`. The service selects this fixed directory only when the signed app declares support for it and runs at that exact location. The build writes a versioned ZIP before atomically replacing the manifest. Run from a writable, stable location. The updater never asks for administrator access. It needs space for the compressed download, a prepared app and the copy retained for recovery.
 
-When an HTTPS channel is configured at build time, `HELIX_UPDATE_FEED` identifies the manifest instead. The service checks it about hourly and on request. The archive name is a fixed relative filename for this build and architecture. Credentials in URLs and redirects are refused. Local checks run about every seven seconds. No hosting, upload or background registration is part of the build. Fixture bundles are local only and use their own channel.
+Local checks run about every seven seconds. Fixture bundles are local only and use their own channel. For a custom HTTPS server, set `HELIX_UPDATE_FEED` to a direct manifest URL on every build. The updater resolves the signed archive filename beside that manifest. It rejects credentials in URLs and follows redirects only for the built-in GitHub Releases channel.
 
 The build stores the private signing seed outside the checkout, at `~/Library/Application Support/org.helix.signing/update/channel.key`, with mode 0600 under private directories. The test channel uses `org.helix.signing/update-fixture`. Each macOS user has one key per channel. Back up the `org.helix.signing/update` folder privately, along with the build counter in `.helix-local/update/last-build`. Other build records also stay in `.helix-local`, which belongs outside Git. New builds need the original key. Loss of the key requires a manual installation of a newly trusted build. Only a public key is embedded in Helix.
+
+## GitHub Releases
+
+Run `scripts/build.sh --github` in a clean checkout of the approved source on each supported Mac architecture. This builds an optimized distribution archive with **Developer ID Application** signing. Set `HELIX_SIGN_IDENTITY` to select a specific identity if needed. Leave `HELIX_UPDATE_FEED` unset. The command only prepares files. It leaves your installed copy and its update channel alone.
+
+Back up `~/Library/Application Support/org.helix.signing/update-github/` and `.helix-local/update-github/last-build` privately. Keep the same update key and Apple team for future builds of each architecture. Changing them requires a new installation, and macOS may ask for permissions again.
+
+1. In `dist/GitHub/`, find `latest-aarch64.json` for Apple silicon or `latest-x86_64.json` for Intel. Use the exact `Helix-<build>-<arch>.zip` named in its `release.file` field. The same ZIP works for first installs and updates.
+2. Complete the [distribution checks](../../CONTRIBUTING.md#before-the-first-public-release), including notarization. Verify the extracted app with `codesign --verify --deep --strict Helix.app`. Repacking the archive invalidates the signed digest.
+3. After release approval, sign and verify the tag as described in [AGENTS.md](../../AGENTS.md#release-signing). Use `gh release create --verify-tag` with the verified tag, matching source and both assets for each supported architecture. Keep their filenames intact. A source-only release marked **Latest** would hide the update files.
+
+The service checks [the latest release](https://github.com/StanleyJohnss/helix/releases/latest) about hourly and on request. It uses [GitHub’s direct asset links](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases) and follows HTTPS redirects to the tagged release and GitHub’s asset storage. The files must be public because the service sends no GitHub credentials. Install the first distribution build manually in a writable folder. Personal Apple Development builds continue to check their local channel.
 
 ## Activation and recovery
 

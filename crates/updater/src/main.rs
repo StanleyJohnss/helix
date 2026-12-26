@@ -9,6 +9,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [cmd] if cmd == "--apply" => helix_updater::apply()?,
+        [cmd] if cmd == "github-feed" => println!("{}", helix_updater::github_feed()),
         [cmd, dir] if cmd == "key" => println!("{}", helix_updater::public_key(Path::new(dir))?),
         [cmd, dir, app] if cmd == "check-user-build" => {
             println!(
@@ -19,7 +20,7 @@ fn main() -> Result<()> {
         [cmd, dir, app, feed] if cmd == "stage" => {
             helix_updater::stage(Path::new(dir), Path::new(app), Path::new(feed))?
         }
-        _ => bail!("Expected key, check-user-build or stage with local paths."),
+        _ => bail!("Expected github-feed, key, check-user-build or stage."),
     }
     Ok(())
 }

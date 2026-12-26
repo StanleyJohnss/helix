@@ -4,7 +4,7 @@ A new, empty profile opens **Set up Helix** once. Connect ChatGPT there or choos
 
 Your selected model and its subagents have tools by default in chats and scheduled tasks, including existing ones. A project sets the working directory. Commands run with your macOS account’s file and network access. The model can use conversation context to form web searches. Restarting, updating Helix or switching projects keeps the same tool access.
 
-Settings open in the main window, in place of the chat. Click the gear at the bottom of the sidebar, choose **Settings** in the account menu beside it, or press ⌘,. **Back** or Esc returns to the chat. Unsaved instructions and a sign-in in progress stay until you quit the interface.
+Settings open in the main window, in place of the chat. Press ⌘, or click your name at the bottom of the sidebar and choose **Settings**. **Back** or Esc returns to the chat. Unsaved instructions and a sign-in in progress stay until you quit the interface.
 
 **Settings → Appearance** changes the look of all Helix windows. **Theme** picks one of Instrument (default), Gouache, Cyberpunk, Blueprint, Zine or Ledger. **Mode** follows macOS by default; choose **Light** or **Dark** to override it on this Mac. Cyberpunk is dark only and Zine is light only, so **Mode** is unavailable with them and your choice returns with the next theme. **Dock icon** selects a white or black background for Coil while Helix runs. Helix remembers the choice on this Mac independently of theme and mode. The original white icon appears in Finder and in the Dock after you quit Helix. The chat preview reflects the same font and size as the View menu. New profiles use Inter at 14 points.
 
