@@ -50,8 +50,67 @@ import AppKit
 
     static func time<T>(_ phase: String, bytes: Int = 0, _ work: () throws -> T) rethrows -> T {
         let start = mark()
-        defer { end(phase, start, bytes: bytes) }
+        enter(phase)
+        defer { leave(); end(phase, start, bytes: bytes) }
         return try work()
+    }
+
+    /// The time of each phase without the phases inside it.
+    private(set) static var own: [String: Double] = [:]
+    private static var inside: [(phase: String, start: Double, inner: Double)] = []
+
+    static func enter(_ phase: String) { inside.append((phase, CACurrentMediaTime() * 1000, 0)) }
+    static func leave() {
+        guard let (phase, start, inner) = inside.popLast() else { return }
+        let whole = CACurrentMediaTime() * 1000 - start
+        own[phase, default: 0] += whole - inner
+        if !inside.isEmpty { inside[inside.count - 1].inner += whole }
+    }
+
+    /// What kinds of parts were given new contents since the last reset.
+    static var changed = Set<String>()
+    /// The kind of the SwiftUI part that is being made.
+    private static var hosting = "row"
+    static func hosting(_ kind: @autoclosure () -> String) { hosting = kind() }
+    static func label(_ view: NSView) {
+        changed.insert(hosting)
+        view.identifier = NSUserInterfaceItemIdentifier("helix " + hosting)
+        hosting = "row"
+        if hooked { hook(Swift.type(of: view), #selector(NSView.layout)) { "layout " + (($0 as? NSView)?.identifier?.rawValue.dropFirst(6) ?? "") } }
+    }
+
+    private static var hooked = false
+    private static var hooks = Set<String>()
+
+    /// Times a method without arguments as a phase of its own.
+    private static func hook(_ type: AnyClass, _ selector: Selector, _ name: @escaping (AnyObject) -> String) {
+        guard hooks.insert("\(ObjectIdentifier(type)) \(selector)").inserted, let method = class_getInstanceMethod(type, selector) else { return }
+        typealias Call = @convention(c) (AnyObject, Selector) -> Void
+        let original = unsafeBitCast(method_getImplementation(method), to: Call.self)
+        let block: @convention(block) (AnyObject) -> Void = { object in
+            MainActor.assumeIsolated {
+                enter(name(object))
+                original(object, selector)
+                leave()
+            }
+        }
+        if !class_addMethod(type, selector, imp_implementationWithBlock(block), method_getTypeEncoding(method)) {
+            method_setImplementation(method, imp_implementationWithBlock(block))
+        }
+    }
+
+    /// Splits what AppKit does after a change: constraints, layout and drawing.
+    static func watchWindow(_ window: NSWindow) {
+        hooked = true
+        hook(Swift.type(of: window), #selector(NSWindow.layoutIfNeeded)) { _ in "window layout" }
+        hook(Swift.type(of: window), #selector(NSWindow.updateConstraintsIfNeeded)) { _ in "constraints" }
+        hook(MarkdownTextView.self, #selector(NSView.layout)) { _ in "layout text" }
+        if let layer = NSClassFromString("_NSViewBackingLayer") ?? NSClassFromString("NSViewBackingLayer") {
+            hook(layer, #selector(CALayer.display)) { layer in
+                "draw " + ((layer as? CALayer)?.delegate.map { String(String(describing: Swift.type(of: $0)).prefix(28)) } ?? "")
+            }
+        }
+        hook(CALayer.self, #selector(CALayer.display)) { "draw " + String(String(describing: Swift.type(of: $0)).prefix(28)) }
     }
 
     static func snapshotApplied(_ thread: String) {
@@ -63,6 +122,8 @@ import AppKit
     static func reset() {
         totals = [:]
         viewLayouts = 0
+        own = [:]
+        changed = []
     }
 
     private static var counting = false
@@ -110,5 +171,7 @@ import AppKit
     @inline(__always) static func end(_ phase: String, _ mark: Mark, bytes: Int = 0) {}
     @inline(__always) static func time<T>(_ phase: String, bytes: Int = 0, _ work: () throws -> T) rethrows -> T { try work() }
     @inline(__always) static func snapshotApplied(_ thread: String) {}
+    @inline(__always) static func hosting(_ kind: @autoclosure () -> String) {}
+    @inline(__always) static func label(_ view: NSView) {}
 }
 #endif

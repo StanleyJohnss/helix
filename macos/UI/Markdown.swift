@@ -181,7 +181,10 @@ private struct MarkdownAnswer: View, Equatable {
             hasher.combine(segment.content)
             hasher.combine(drawn)
             return Piece(id: "\(index)", content: hasher.finalize(), height: segment.height,
-                         shown: .hosted { AnyView(section.equatable().textSelection(.enabled)) })
+                         shown: .hosted {
+                             HelixPerf.hosting(String(String(describing: section.block.kind).prefix { $0 != "(" }))
+                             return AnyView(section.equatable().textSelection(.enabled))
+                         })
         }
         let canCopy = !blocks.isEmpty && !commentary && !streaming
         let time = streaming || commentary || blocks.isEmpty ? 0 : answeredAt
@@ -192,7 +195,10 @@ private struct MarkdownAnswer: View, Equatable {
             for source in sources { hasher.combine(source.url); hasher.combine(source.title); hasher.combine(source.number) }
             let actions = MarkdownActions(text: canCopy ? text : nil, sources: sources, hover: hover, answeredAt: time)
             pieces.append(Piece(id: "actions", gap: 4, content: hasher.finalize(), height: 24,
-                                shown: .hosted { AnyView(actions.textSelection(.enabled)) }))
+                                shown: .hosted {
+                                    HelixPerf.hosting("actions")
+                                    return AnyView(actions.textSelection(.enabled))
+                                }))
         }
         return pieces
     }

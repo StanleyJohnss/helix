@@ -21,6 +21,9 @@ import SwiftUI
     private var passApplied = 0
     private var passTotals: [String: HelixPerf.Total] = [:]
     /// The slowest updates, with the time of each phase in them.
+    private var ownBefore: [String: Double] = [:]
+    /// Every pass that changed the chat: how long, what changed, and where the time went.
+    private var redraws: [HelixObject] = []
     private var slowest: [(ms: Double, phases: [String: Double])] = []
     private var passMegas: [Double] = []
     private var updatePasses: [Double] = []
@@ -62,6 +65,8 @@ import SwiftUI
             passStart = HelixPerf.mark()
             passApplied = HelixPerf.applied
             passTotals = HelixPerf.totals
+            ownBefore = HelixPerf.own
+            HelixPerf.changed = []
             return
         }
         guard let start = awake else { return }
@@ -74,6 +79,8 @@ import SwiftUI
         // Text parsed on another thread comes to the list in a later pass.
         if HelixPerf.applied != passApplied || HelixPerf.totals["list"]?.count != passTotals["list"]?.count {
             updatePasses.append(ms)
+            let own = HelixPerf.own.merging(ownBefore.mapValues { -$0 }) { $0 + $1 }.filter { $0.value > 0.05 }
+            redraws.append(["ms": ms, "kinds": HelixPerf.changed.sorted(), "own": own])
             updateMegas.append(megas)
             if slowest.count < 8 || ms > slowest[slowest.count - 1].ms {
                 let phases = HelixPerf.totals.compactMapValues { $0.ms }.merging(passTotals.mapValues { -$0.ms }) { $0 + $1 }.filter { $0.value > 0.3 }
@@ -135,6 +142,7 @@ import SwiftUI
         var latencies: [Double] = [], opened: [Double] = [], moved = 0, compared = 0
         var replies: [Double] = [], trees: [Double] = [], layouts: [Double] = [], rests: [Double] = [], openMegas: [Double] = []
         HelixPerf.watchLayout(of: window.contentView!)
+        HelixPerf.watchWindow(window)
         HelixPerf.reset()
 
         let link = window.contentView!.displayLink(target: self, selector: #selector(frame(_:)))
@@ -226,6 +234,7 @@ import SwiftUI
             "busy_over_8": stalls.filter { $0 > 8.33 }.count,
             "passes": Self.summary(passMegas), "update_ms": Self.summary(updatePasses), "update_mi": Self.summary(updateMegas),
             "slowest": slowest.map { ["ms": $0.ms.rounded(), "phases": $0.phases.mapValues { ($0 * 10).rounded() / 10 }] as HelixObject },
+            "redraws": redraws,
             "snapshots": HelixPerf.applied, "phases": Self.phases(), "view_layouts": HelixPerf.viewLayouts,
             "views": window.contentView.map { Self.views($0).count } ?? 0,
             "layers": window.contentView?.layer.map(Self.layers) ?? 0,

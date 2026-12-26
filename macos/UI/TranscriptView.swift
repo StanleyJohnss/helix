@@ -131,6 +131,7 @@ struct TranscriptPart {
         host.sizingOptions = []
         host.safeAreaRegions = []
         update()
+        HelixPerf.label(host.view)
         if #available(macOS 26.0, *) { host.view.layer?.preferredDynamicRange = .standard }
     }
 
@@ -145,6 +146,7 @@ struct TranscriptPart {
 
     func show(_ shown: AnyView, content: Int) {
         (self.shown, self.content) = (shown, content)
+        HelixPerf.label(host.view)
         update()
     }
 
