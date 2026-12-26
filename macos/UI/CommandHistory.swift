@@ -165,7 +165,7 @@ struct HelixOperationGroup {
     let running: Bool
     let open: Bool
 
-    init(first: HelixOperation, operations: [HelixOperation], choices: [String: Bool]) {
+    init(first: HelixOperation, operations: [HelixOperation], choices: [String: Bool], inline: Bool) {
         id = "group-" + first.id
         let current = operations.last { $0.status == "running" }
         kind = current?.kind ?? first.kind
@@ -173,6 +173,10 @@ struct HelixOperationGroup {
         let liveCount = operations.lazy.filter { $0.status == "running" }.count
         running = liveCount > 0
         open = choices[id] ?? operations.contains { choices[$0.id] == true }
+        if inline {
+            title = operations.count == 1 ? "1 step" : "\(operations.count) steps"
+            return
+        }
         var order: [String] = [], counts: [String: Int] = [:]
         for operation in operations {
             if counts[operation.activity] == nil { order.append(operation.activity) }

@@ -206,10 +206,15 @@ struct HelixRow: Identifiable {
             let run = runs[index]
             let id = run.recordID
             if passage || session.hasEarlier && !run.isActive, events[id] == nil && artifacts[id] == nil { continue }
-            // Steps stay under the turn's line until the reader opens them,
-            // while it works and after it ends.
-            let visible = expanded[id] == true
             let history = activity(events[id] ?? [])
+            // The composer owns the wait control. A live update belongs between
+            // the steps it describes, without opening the entire turn.
+            let waitingAtComposer = HelixWait.showsCountdown(run, in: session) && session.active?.recordID == id
+            let inline = waitingAtComposer || (run.string("status") == "running" && history.contains {
+                $0.string("kind") == "commentary" && $0.string("run") == id &&
+                    !$0.string("text").isEmpty && !$0.object("data").flag("public_research")
+            })
+            let visible = inline || expanded[id] == true
             // A page can begin inside a task. A follow-up or a correction in it
             // is not the message that began the task.
             let first = history.first {
@@ -240,21 +245,22 @@ struct HelixRow: Identifiable {
             // A compact wake control leaves the note in the transcript.
             let waitShownInStatus = HelixWait.isResting(run) ? 0 : run.number("wait_id")
             var bundle: [HelixOperation] = []
+            func addOperation(_ operation: HelixOperation, nested: Bool) {
+                let kind: Kind
+                if operation.activity == "summary" { kind = .summary }
+                else { kind = operation.usesToolRow ? .step : .command(operation) }
+                add(kind, operation.id, operation.event, nested: nested)
+            }
             func flushActions() {
                 guard let first = bundle.first else { return }
                 defer { bundle.removeAll(keepingCapacity: true) }
-                let nested = bundle.count > 1
+                let nested = inline || bundle.count > 1
                 if nested {
-                    let group = HelixOperationGroup(first: first, operations: bundle, choices: expanded)
+                    let group = HelixOperationGroup(first: first, operations: bundle, choices: expanded, inline: inline)
                     add(.group(group), group.id, first.event)
                     if !group.open { return }
                 }
-                for operation in bundle {
-                    let kind: Kind
-                    if operation.activity == "summary" { kind = .summary }
-                    else { kind = operation.usesToolRow ? .step : .command(operation) }
-                    add(kind, operation.id, operation.event, nested: nested)
-                }
+                for operation in bundle { addOperation(operation, nested: nested) }
             }
             for event in history {
                 let runID = event.string("run")
@@ -283,8 +289,14 @@ struct HelixRow: Identifiable {
                 if let operation = HelixOperation(event, runStatus: isRoot ? run.string("status") : session.run(id: runID)?.string("status") ?? "") {
                     disclosure = true
                     if !visible { continue }
-                    if let previous = bundle.last, previous.event.string("run") != runID { flushActions() }
-                    bundle.append(operation)
+                    // Leave running commands at their own positions until their receipts arrive.
+                    if inline && operation.status == "running" {
+                        flushActions()
+                        addOperation(operation, nested: false)
+                    } else {
+                        if let previous = bundle.last, previous.event.string("run") != runID { flushActions() }
+                        bundle.append(operation)
+                    }
                     continue
                 }
                 flushActions()
@@ -335,8 +347,8 @@ struct HelixRow: Identifiable {
                 add(.error, "failure-" + id, ["text": run.string("error")])
             }
             if run.isActive {
-                if passage { continue }
-                rows.insert(HelixRow(id: "run-" + id, kind: .tail(disclosure: disclosure), record: run, owner: id), at: start)
+                if passage || waitingAtComposer { continue }
+                rows.insert(HelixRow(id: "run-" + id, kind: .tail(disclosure: disclosure && !inline), record: run, owner: id), at: start)
             } else if disclosure || !history.isEmpty || ["failed", "cancelled"].contains(run.string("status")) {
                 rows.insert(HelixRow(id: "run-" + id, kind: .header(disclosure: disclosure), record: run, owner: id), at: start)
             }
@@ -550,7 +562,7 @@ struct HelixRow: Identifiable {
             DisclosureGroup {
                 HelixMarkdown(text: item.string("text"), citations: links).padding(.top, 8)
             } label: {
-                Label(links.count == 1 ? "Web research · 1 source" : "Web research · \(links.count) sources", systemImage: "globe")
+                Label("Web research", systemImage: "globe")
                     .foregroundStyle(.secondary)
             }
         case .question:
