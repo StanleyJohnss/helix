@@ -68,8 +68,11 @@ function helixPage(request) {
         }
         return flags;
     };
+    // The field purpose follows optional section and address tokens. A
+    // trailing webauthn token still belongs to the same protected field.
+    const privatePurpose = /(?:^|\s)(?:current-password|new-password|one-time-code|cc-number|cc-csc)(?:\s+webauthn)?\s*$/i;
     const sensitive = (element, style) => element.type === "password" ||
-        /^(current-password|new-password|one-time-code|cc-number|cc-csc)$/.test(element.autocomplete) ||
+        privatePurpose.test(element.autocomplete || element.getAttribute("autocomplete")) ||
         /disc|circle|square/.test(style.webkitTextSecurity);
     const editor = el => el.hasAttribute("contenteditable") && el.isContentEditable;
     const disabled = el => !!el.disabled || el.matches(":disabled") || el.getAttribute("aria-disabled") === "true";
