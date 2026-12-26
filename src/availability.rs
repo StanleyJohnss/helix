@@ -164,7 +164,7 @@ mod tests {
         refresh(&app, None, || denied);
         assert_eq!(next_reset(&app), Some(due + 5));
         tokio::time::timeout(Duration::ZERO, app.schedule.notified()).await?;
-        calendar::tick_at(&app, due)?;
+        calendar::tick_at(&app, due).await?;
         let delayed = helix_calendar::command(&app.db.lock(), "get", task.clone(), due)?;
         assert_eq!(delayed["pending"]["count"], 1);
         assert!(delayed["last"].is_null());
@@ -181,8 +181,8 @@ mod tests {
         assert!(snapshot["provider"]["notice"].is_null());
         assert_eq!(next_reset(&app), None);
         refresh(&app, Some(due + 16), || panic!("Repeated status read"));
-        calendar::tick_at(&app, due + 16)?;
-        calendar::tick_at(&app, due + 17)?;
+        calendar::tick_at(&app, due + 16).await?;
+        calendar::tick_at(&app, due + 17).await?;
         let db = app.db.lock();
         let history = helix_calendar::command(&db, "history", task, due + 17)?;
         assert_eq!(history.as_array().unwrap().len(), 1);

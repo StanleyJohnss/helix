@@ -152,29 +152,155 @@ pub fn retire(app: &Service, id: &str, path: &str, retired: &mut Vec<PathBuf>) {
     retired.push(PathBuf::from(path));
 }
 
-pub fn bind(app: &Service, db: &Connection, project: &str, run: &str) -> Result<()> {
-    for folder in paths(db, project)? {
-        let path = s(&folder);
-        let original = Path::new(path);
-        ensure!(
-            original.is_dir() && original.canonicalize()?.as_path() == original,
-            "Project folder has moved: {path}"
-        );
-        let cwd = copies::folder_cwd(app, db, project, &key(project, path), original)
-            .with_context(|| format!("Cannot prepare project folder {path}"))?;
-        helix_worker::project_root(&cwd, &app.root)?;
-        let guidance = guidance::project(db, app, original, &cwd)?;
-        db.execute(
-            "INSERT INTO run_folders(run,path,cwd,guidance) VALUES(?,?,?,?)",
-            params![
-                run,
-                path,
-                cwd.to_str().context("Choose a UTF-8 path")?,
-                guidance
-            ],
-        )?;
+/// Snapshot only the inputs needed by the blocking file work.
+struct Plan {
+    id: String,
+    path: String,
+    links: Vec<Value>,
+    names: Vec<&'static str>,
+    active: bool,
+}
+
+impl Plan {
+    fn read(db: &Connection, id: &str) -> Result<Self> {
+        Ok(Self {
+            id: id.to_owned(),
+            path: find(db, "SELECT path FROM projects WHERE id=?", [id])?
+                .context("Project no longer exists")?,
+            links: paths(db, id)?,
+            names: guidance::names(db)?,
+            active: copies::active(db, id)?,
+        })
     }
-    Ok(())
+
+    fn load(
+        self,
+        app: &Service,
+        lease: Option<tokio::sync::OwnedMutexGuard<()>>,
+    ) -> Result<Prepared> {
+        let trusted = copies::trusted(app, &self.id);
+        let open = |key: &str, path: &str| -> Result<(PathBuf, String)> {
+            let original = Path::new(path);
+            ensure!(
+                original.is_dir() && original.canonicalize()?.as_path() == original,
+                "Project folder has moved: {path}"
+            );
+            let cwd = copies::folder_cwd(app, key, original, trusted, self.active)?;
+            helix_worker::project_root(&cwd, &app.root)?;
+            let rules = guidance::read_project(app, original, &cwd, &self.names);
+            Ok((cwd, rules))
+        };
+        let (cwd, instructions) = open(&self.id, &self.path)?;
+        let mut extra = Vec::new();
+        for path in self.links.iter().map(s) {
+            extra.push(
+                open(&key(&self.id, path), path)
+                    .with_context(|| format!("Cannot prepare project folder {path}"))?,
+            );
+        }
+        Ok(Prepared {
+            plan: self,
+            trusted,
+            cwd,
+            instructions,
+            extra,
+            _lease: lease,
+        })
+    }
+}
+
+pub struct Prepared {
+    plan: Plan,
+    trusted: bool,
+    cwd: PathBuf,
+    instructions: String,
+    extra: Vec<(PathBuf, String)>,
+    _lease: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+pub async fn prepare(app: &App, id: &str) -> Result<Prepared> {
+    let lease = copies::lease(id).await;
+    let plan = Plan::read(&app.db.lock(), id)?;
+    let service = app.clone();
+    tokio::task::spawn_blocking(move || plan.load(&service, Some(lease))).await?
+}
+
+pub async fn for_command(
+    app: &App,
+    cmd: &str,
+    a: &Value,
+    request: &str,
+) -> Result<Option<Prepared>> {
+    if !matches!(cmd, "send" | "chat.start" | "schedule.run_now") {
+        return Ok(None);
+    }
+    let project = {
+        let db = app.db.lock();
+        if find(&db, "SELECT id FROM receipts WHERE id=?", [request])?.is_some() {
+            return Ok(None);
+        }
+        match cmd {
+            "chat.start" => a["project"].as_str().map(str::to_owned),
+            "send" => find(
+                &db,
+                "SELECT project FROM threads WHERE id=? AND project IS NOT NULL",
+                [required(a, "thread")?],
+            )?,
+            _ => find(
+                &db,
+                "SELECT project FROM calendar_tasks WHERE id=? AND revision=?",
+                params![required(a, "id")?, a["revision"].as_i64()],
+            )?
+            .filter(|id| id != calendar::TASK_FOLDER),
+        }
+    };
+    match project {
+        Some(id) => Ok(Some(prepare(app, &id).await?)),
+        None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+pub fn fixture(app: &Service, db: &Connection, a: &Value) -> Result<Option<Prepared>> {
+    find(
+        db,
+        "SELECT project FROM threads WHERE id=? AND project IS NOT NULL",
+        [required(a, "thread")?],
+    )?
+    .map(|id| Plan::read(db, &id)?.load(app, None))
+    .transpose()
+}
+
+impl Prepared {
+    pub fn bind(
+        &self,
+        app: &Service,
+        db: &Connection,
+        project: &str,
+        original: &str,
+        run: &str,
+    ) -> Result<(PathBuf, String)> {
+        ensure!(
+            project == self.plan.id
+                && original == self.plan.path
+                && paths(db, project)? == self.plan.links
+                && guidance::names(db)? == self.plan.names
+                && copies::trusted(app, project) == self.trusted,
+            "Project folders or instructions changed. Check the project and try again."
+        );
+        for (folder, (cwd, rules)) in self.plan.links.iter().zip(&self.extra) {
+            db.execute(
+                "INSERT INTO run_folders(run,path,cwd,guidance) VALUES(?,?,?,?)",
+                params![
+                    run,
+                    s(folder),
+                    cwd.to_str().context("Choose a UTF-8 path")?,
+                    rules
+                ],
+            )?;
+        }
+        Ok((self.cwd.clone(), self.instructions.clone()))
+    }
 }
 
 pub fn resolve(db: &Connection, run: &Run, folder: &str) -> Result<PathBuf> {

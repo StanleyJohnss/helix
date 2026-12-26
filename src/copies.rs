@@ -8,12 +8,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// One lock per project serializes creating, refreshing, applying and
-/// discarding its copy. Take the database lock first when both are needed.
-fn project_lock(id: &str) -> Arc<Mutex<()>> {
-    static LOCKS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, Arc<Mutex<()>>>>> =
+/// Acquire before taking the database lock. A preparation holds the lease
+/// until the new run is committed, including while its copies are on disk.
+pub async fn lease(id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    type Gate = tokio::sync::Mutex<()>;
+    static LOCKS: std::sync::LazyLock<Mutex<HashMap<String, Arc<Gate>>>> =
         std::sync::LazyLock::new(Mutex::default);
-    LOCKS.lock().entry(id.to_owned()).or_default().clone()
+    let gate = LOCKS.lock().entry(id.to_owned()).or_default().clone();
+    gate.lock_owned().await
 }
 
 fn project_dir(app: &Service, id: &str) -> PathBuf {
@@ -48,26 +50,25 @@ pub fn active(db: &Connection, id: &str) -> Result<bool> {
     .is_some())
 }
 
+#[cfg(test)]
+pub fn cwd(app: &Service, db: &Connection, id: &str, path: &Path) -> Result<PathBuf> {
+    folder_cwd(app, id, path, trusted(app, id), active(db, id)?)
+}
+
 /// The folder a new run in this project works in. Creates the copy on first
 /// use. When it holds no changes and no other task uses it, files the owner
 /// changed in the original are brought in; the copy's Git history stays.
-pub fn cwd(app: &Service, db: &Connection, id: &str, path: &Path) -> Result<PathBuf> {
-    folder_cwd(app, db, id, id, path)
-}
-
 pub fn folder_cwd(
     app: &Service,
-    db: &Connection,
-    id: &str,
     key: &str,
     path: &Path,
+    trusted: bool,
+    active: bool,
 ) -> Result<PathBuf> {
-    if !uses_copy(app, id, path) {
+    if trusted || path.starts_with(&app.root) {
         return Ok(path.to_owned());
     }
     let layout = layout(app, key, path);
-    let lock = project_lock(id);
-    let _guard = lock.lock();
     match layout.work.symlink_metadata() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             copy::create(&layout).context("Cannot create the project's working copy")?;
@@ -75,7 +76,7 @@ pub fn folder_cwd(
         // Any other failure must not replace a copy that may hold changes.
         Err(error) => return Err(error).context("Cannot open the project's working copy"),
         // A copy too large to compare is used as it is.
-        Ok(meta) if meta.is_dir() && !active(db, id)? => {
+        Ok(meta) if meta.is_dir() && !active => {
             if copy::changes(&layout).is_ok_and(|(files, _)| files.is_empty())
                 && let Err(error) = copy::refresh(&layout)
             {
@@ -152,10 +153,6 @@ async fn retire_copy(app: &Service, id: &str, layout: &Layout, discard: bool) ->
             }
             let pending = app.extensions.lock().drain_project(&layout.work);
             let Some(pending) = pending else {
-                // Hold the project lock before releasing the database so no
-                // task can start in the copy while it is replaced.
-                let lock = project_lock(id);
-                let _guard = lock.lock();
                 drop(db);
                 if discard {
                     copy::reset(layout)?;
@@ -196,6 +193,7 @@ fn skipped(list: Vec<(String, String)>) -> Vec<Value> {
 
 pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
     let id = required(a, "project")?.to_owned();
+    let _lease = lease(&id).await;
     let path = match a["folder"].as_str() {
         Some(path) => PathBuf::from(path),
         None => original(&app.db.lock(), &id)?,
@@ -230,9 +228,8 @@ pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
         "project.apply" => {
             ensure!(has_copy, "This project has no working copy");
             let files = reviewed(a)?;
-            let lock = project_lock(&id);
             let done = tokio::task::spawn_blocking(move || {
-                let _guard = lock.lock();
+                let _lease = _lease;
                 copy::apply(&layout, &files)
             })
             .await??;
@@ -241,8 +238,6 @@ pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
         "project.discard" if a["files"].is_array() => {
             ensure!(has_copy, "This project has no working copy");
             let files = reviewed(a)?;
-            // A running task must not have its files change underneath it, so
-            // take the project lock before releasing the database.
             let (service, project) = (app.clone(), id.clone());
             let done = tokio::task::spawn_blocking(move || {
                 let db = service.db.lock();
@@ -250,8 +245,7 @@ pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
                     !active(&db, &project)?,
                     "Stop the tasks in this project before discarding its changes"
                 );
-                let lock = project_lock(&project);
-                let _guard = lock.lock();
+                let _lease = _lease;
                 drop(db);
                 copy::discard(&layout, &files)
             })

@@ -127,6 +127,15 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
         Ok(Vec::new())
     };
     let attached = files.as_ref().is_ok_and(|files| !files.is_empty());
+    let _project = if matches!(cmd, "project.folders" | "project.delete") {
+        Some(copies::lease(required(a, "project")?).await)
+    } else {
+        None
+    };
+    let (prepared, failed) = match folders::for_command(app, cmd, a, id).await {
+        Ok(project) => (project, None),
+        Err(error) => (None, Some(error)),
+    };
     let committed = app.transaction(|db| {
         let key = digest(format!("{cmd}:{a}"));
         if let Some(v) = find(db, "SELECT response FROM receipts WHERE id=? AND command=?", params![id, key])? {
@@ -146,6 +155,9 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
             return Ok(receipt);
         }
         ensure!(find(db, "SELECT id FROM receipts WHERE id=?", [id])?.is_none(), "Command was already used for another action.");
+        if let Some(error) = failed {
+            return Err(error);
+        }
         let result = match cmd {
             "instructions.set" => guidance::settings(&app.home, Some(a))?,
             "claude.set" => {
@@ -165,7 +177,7 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
                 // First send and its thread are one transaction. A rejected
                 // submission leaves the original draft entirely in the UI.
                 chats::insert(db, required(a, "thread")?, &a["project"], "New Chat")?;
-                send(app, db, a, files, false)?
+                send(app, db, a, files, false, prepared.as_ref())?
             }
             "thread.assign" => chats::assign(app, db, a)?,
             "thread.pin" => chats::pin(db, a)?,
@@ -175,7 +187,7 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
                 cleanup.capture(db,required(a,if project {"project"} else {"thread"})?,project)?;
                 remove(app, db, a, project, &mut retired)?
             },
-            "send" => send(app, db, a, files, false)?,
+            "send" => send(app, db, a, files, false, prepared.as_ref())?,
             "context.compact" => compact_context(app, db, a)?,
             "memory.edit" | "memory.undo" => notes::command(app, db, cmd, a)?,
             "followup.queue" => followups::queue(app, db, a, files, id)?,
@@ -220,7 +232,7 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
                     cleanup.schedule(task);
                 }
                 let mut data = if op == "run_now" {
-                    calendar::run_now(app, db, a)?
+                    calendar::run_now(app, db, a, prepared.as_ref())?
                 } else {
                     helix_calendar::command(db, op, a.clone(), now())?
                 };
@@ -259,6 +271,7 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
         }
         Ok(result)
     });
+    drop(prepared);
     // A transaction that failed may have left an archive copy that no row owns.
     // Copies still being written keep their tickets locked, and nothing else
     // is inside a transaction while the database is locked here.
@@ -667,18 +680,26 @@ fn compact_context(app: &Service, db: &Connection, args: &Value) -> Result<Value
     Ok(json!({"revision":result["revision"],"prefix_changed":result["prefix_changed"]}))
 }
 
-/// Start a run for the service itself. The owner's messages go through
-/// [`command`], which reads their attachments before the database is locked.
+/// Test setup can insert a complete run in one fixture transaction.
+#[cfg(test)]
 pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Result<Value> {
-    send(app, db, a, uploads::load(&a["files"]), scheduled)
+    send(
+        app,
+        db,
+        a,
+        uploads::load(&a["files"]),
+        scheduled,
+        folders::fixture(app, db, a)?.as_ref(),
+    )
 }
 
-fn send(
+pub(super) fn send(
     app: &Service,
     db: &Connection,
     a: &Value,
     files: Result<Vec<uploads::Loaded>>,
     scheduled: bool,
+    prepared: Option<&folders::Prepared>,
 ) -> Result<Value> {
     let thread = required(a, "thread")?;
     ensure!(
@@ -719,22 +740,26 @@ fn send(
         a.get("project").is_none_or(|project| project == &scope[0]),
         "The selected project changed. Check the folder and send again."
     );
-    let path = if scope[0].is_null() {
+    let id = uuid();
+    let (path, instructions) = if scope[0].is_null() {
+        ensure!(
+            prepared.is_none(),
+            "The selected project changed. Check the folder and send again."
+        );
         let task = if scheduled {
             Some(required(a, "id")?)
         } else {
             None
         };
-        chats::workspace(db, &app.root, thread, task)?
+        let path = chats::workspace(db, &app.root, thread, task)?;
+        helix_worker::project_root(&path, &app.root)?;
+        let instructions = guidance::project(db, app, &path, &path)?;
+        (path, instructions)
     } else {
-        let original = PathBuf::from(scope[1].as_str().context("Project folder is unavailable")?);
-        ensure!(original.is_dir(), "Project folder has moved");
-        copies::cwd(app, db, s(&scope[0]), &original)?
+        prepared
+            .context("The selected project changed. Check the folder and send again.")?
+            .bind(app, db, s(&scope[0]), s(&scope[1]), &id)?
     };
-    ensure!(path.is_dir(), "Project folder has moved");
-    helix_worker::project_root(&path, &app.root)?;
-    let original = scope[1].as_str().map(Path::new).unwrap_or(&path);
-    let instructions = guidance::project(db, app, original, &path)?;
     for p in &prior {
         ensure!(
             p[0] == account,
@@ -760,12 +785,7 @@ fn send(
         })
         .map(str::to_owned);
     drop(profiles);
-    let id = uuid();
     let at = now();
-    // Bind before inserting this run so clean copies can refresh while idle.
-    if let Some(project) = scope[0].as_str() {
-        folders::bind(app, db, project, &id)?;
-    }
     db.execute(
         "INSERT INTO runs(id,thread,root_run,cwd,account,gmail,mode,effort,model,context_window,grants,status,started,budget,instructions,scheduled)
         VALUES(?,?,?,?,?,?,?,?,?,?,'[]','ready',?,2048,?,?)",

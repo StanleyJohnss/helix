@@ -111,7 +111,7 @@ pub fn settings(home: &Path, update: Option<&Value>) -> Result<Value> {
 }
 
 /// In a folder, the first of these files that isn't empty counts.
-fn names(db: &Connection) -> Result<Vec<&'static str>> {
+pub fn names(db: &Connection) -> Result<Vec<&'static str>> {
     let mut names = OVERRIDES.to_vec();
     names.extend(["AGENTS.md", "agents.md"]);
     if claude(db)? {
@@ -121,6 +121,10 @@ fn names(db: &Connection) -> Result<Vec<&'static str>> {
 }
 
 pub fn project(db: &Connection, app: &Service, original: &Path, cwd: &Path) -> Result<String> {
+    Ok(read_project(app, original, cwd, &names(db)?))
+}
+
+pub fn read_project(app: &Service, original: &Path, cwd: &Path, names: &[&str]) -> String {
     let mut dirs = vec![cwd];
     // A working copy may have its own .git. Locate the repository above
     // the selected folder using the original path, but read edits in the copy.
@@ -134,10 +138,9 @@ pub fn project(db: &Connection, app: &Service, original: &Path, cwd: &Path) -> R
                 .take_while(|dir| dir.starts_with(root)),
         );
     }
-    let names = names(db)?;
     let mut sections = Vec::new();
     for dir in dirs.into_iter().rev() {
-        for name in &names {
+        for name in names {
             let text = commands::project_guidance(&dir.join(name));
             if !text.trim().is_empty() {
                 sections.push(format!("## {}\n\n{text}", dir.join(name).display()));
@@ -145,7 +148,7 @@ pub fn project(db: &Connection, app: &Service, original: &Path, cwd: &Path) -> R
             }
         }
     }
-    Ok(sections.join("\n\n"))
+    sections.join("\n\n")
 }
 
 const NESTED: &str = "## Rules in subfolders\n\nThese files hold more rules for their own folders. Before you change something in or below such a folder, read its file. There it takes priority over the rules above.\n";
