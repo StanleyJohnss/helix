@@ -8,6 +8,7 @@ import SwiftUI
     let draft = HelixDraft()
     @Published var project: String?
     @Published var error: String?
+    @Published var choosingModel = false
     /// The chat the message will start. Kept until the service confirms it.
     var thread = UUID().uuidString.lowercased()
     /// The message last handed to the service under `thread`.
@@ -23,6 +24,10 @@ import SwiftUI
     func clear() {
         draft.text = ""
         draft.files = []
+        draft.model = ""
+        draft.effort = ""
+        draft.speed = ""
+        draft.speedReset = false
         error = nil
         attempted = nil
         thread = UUID().uuidString.lowercased()
@@ -95,6 +100,7 @@ import SwiftUI
         guard let panel else { return }
         self.panel = nil
         panel.delegate = nil
+        session.quick.choosingModel = false
         panel.orderOut(nil)
         // The view follows every snapshot, so it must not outlive the panel.
         panel.contentView = nil
@@ -102,7 +108,7 @@ import SwiftUI
 
     func windowDidResignKey(_ notification: Notification) {
         // A started message stays in view, for example while dragging a file to it.
-        if !choosing, session.quick.isEmpty { close() }
+        if !choosing, !session.quick.choosingModel, session.quick.isEmpty { close() }
     }
 
     private func chooseFiles() {
@@ -205,7 +211,7 @@ struct HelixQuickEntryView: View {
                         .frame(height: height)
                 }
                 .padding(.horizontal, 4)
-                if let message = state.error ?? blocker {
+                if let message = state.error ?? blocker ?? speedNotice {
                     Text(message).font(type.regular(12)).foregroundStyle(Color.helixMuted)
                         .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 4)
                 }
@@ -241,6 +247,41 @@ struct HelixQuickEntryView: View {
         .modifier(HelixInks())
         .id(HelixStyle.current.id)
         .onChange(of: draft.text) { state.error = nil }
+        .onChange(of: draft.model) { state.error = nil }
+        .onChange(of: draft.effort) { state.error = nil }
+    }
+
+    private var speedNotice: String? {
+        draft.speedReset && draft.mode == "local" ? "The selected speed is unavailable. Using Standard." : nil
+    }
+
+    private var modelButton: some View {
+        let model = session.quickEntryModel
+        let name = HelixFormat.modelName(model.string("display_name", model.string("slug")))
+        let effort = draft.effort.isEmpty ? model.string("default_effort") : draft.effort
+        let speed = draft.mode == "local" ? HelixSpeed.offered(by: model).first { $0.id == draft.speed } : nil
+        let summary = [name, HelixEffortPicker.label(effort), speed?.name].compactMap { $0 }.joined(separator: ", ")
+        return Button { state.choosingModel = true } label: {
+            HelixEffortLabel(model: name, effort: effort, levels: model.strings("effort_levels"),
+                             presented: state.choosingModel, speed: speed)
+        }
+        .buttonStyle(.plain)
+        .help("Choose a model and reasoning effort for this chat")
+        .accessibilityLabel("Model and reasoning effort")
+        .accessibilityValue(summary)
+        .overlay(alignment: .trailing) {
+            Color.clear.frame(width: HelixEffortLabel.anchorWidth).allowsHitTesting(false).accessibilityHidden(true)
+                .popover(isPresented: $state.choosingModel, arrowEdge: .bottom) {
+                    HelixEffortPicker(
+                        model: model, models: session.provider.rows("models"), selection: $draft.effort,
+                        speed: Binding(get: { draft.speed }, set: { draft.speed = $0; draft.speedReset = false }),
+                        chooseModel: session.selectQuickEntryModel
+                    )
+                }
+        }
+        .onChange(of: state.choosingModel) { _, open in
+            if open { session.refreshModels() } else { draft.focus += 1 }
+        }
     }
 
     private var controls: some View {
@@ -255,12 +296,12 @@ struct HelixQuickEntryView: View {
             } label: {
                 Label(project?.string("name") ?? "No project", systemImage: "folder").lineLimit(1).truncationMode(.middle)
             }
-            .menuStyle(.borderlessButton).fixedSize()
+            .menuStyle(.borderlessButton)
+            .frame(maxWidth: 225, alignment: .leading)
             .accessibilityLabel("Project, " + (project?.string("name") ?? "none"))
             .help(project?.folderHint ?? "Start the chat without a project")
             Spacer(minLength: 8)
-            Text(HelixFormat.modelName(session.quickEntryModel.string("display_name", session.quickEntryModel.string("slug"))))
-                .lineLimit(1).help("New chats start with your default model")
+            modelButton.layoutPriority(1)
             Button(action: send) {
                 HelixGlyph(.send)
                     .foregroundStyle(canSend ? Color.helixSendInk : .helixMuted)

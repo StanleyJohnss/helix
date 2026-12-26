@@ -429,6 +429,10 @@ extension Transport: HelixDocumentService {}
     var connected: Bool { !snapshot.isEmpty && !stopped && offline == nil }
     var selectedModel: HelixObject {
         let choice = active?.string("model") ?? threadID.flatMap { drafts[$0]?.model } ?? ""
+        return catalogModel(choice)
+    }
+
+    private func catalogModel(_ choice: String) -> HelixObject {
         let slug = choice.isEmpty ? provider.string("model", "gpt-6.3-astra") : choice
         if let row = provider.rows("models").first(where: { $0.string("slug") == slug }) {
             return row
@@ -454,10 +458,13 @@ extension Transport: HelixDocumentService {}
     }
 
     func selectModel(_ slug: String) {
-        guard let id = threadID, current, active == nil, !otherAccount,
+        guard let id = threadID, current, active == nil, !otherAccount else { return }
+        selectModel(slug, in: draft(id))
+    }
+
+    private func selectModel(_ slug: String, in draft: HelixDraft) {
+        guard !draft.sending, slug != catalogModel(draft.model).string("slug"),
               let model = provider.rows("models").first(where: { $0.string("slug") == slug }) else { return }
-        let draft = draft(id)
-        guard !draft.sending, slug != selectedModel.string("slug") else { return }
         let supported = draft.mode == "persistent"
             ? model["persistent_available"] as? Bool != false
             : model.strings("effort_levels").contains(draft.effort)
@@ -954,6 +961,9 @@ extension Transport: HelixDocumentService {}
             loadSelection(draft)
             if !draft.speed.isEmpty, !otherAccount, hasModel { dropSpeed(draft, for: selectedModel) }
         }
+        if !quick.draft.speed.isEmpty, !quickEntryModel.flag("unavailable") {
+            dropSpeed(quick.draft, for: quickEntryModel)
+        }
         collectPastes()
         markViewed()
         refreshMenu()
@@ -1341,10 +1351,11 @@ extension Transport: HelixDocumentService {}
 
     // MARK: Quick entry
 
-    /// New chats start with this model until the owner picks another.
-    var quickEntryModel: HelixObject {
-        let slug = provider.string("model", "gpt-6.3-astra")
-        return provider.rows("models").first { $0.string("slug") == slug } ?? ["slug": slug, "unavailable": true]
+    /// Quick Entry has its own draft, even when the current chat is running.
+    var quickEntryModel: HelixObject { catalogModel(quick.draft.model) }
+
+    func selectQuickEntryModel(_ slug: String) {
+        selectModel(slug, in: quick.draft)
     }
 
     /// Why a quick message can’t start now, in words for the panel.
@@ -1353,7 +1364,13 @@ extension Transport: HelixDocumentService {}
         if restarting || !connected { return "Helix is connecting…" }
         if !provider.flag("connected") || !provider.flag("plan_enabled") { return "Connect ChatGPT in Settings to start a chat." }
         if provider.flag("usage_limited") { return "Plan limit reached" }
-        if quickEntryModel.flag("unavailable") { return "Your default model isn’t available. Start the chat in Helix and choose another." }
+        let model = quickEntryModel
+        if model.flag("unavailable") { return "Choose an available model below." }
+        let effort = quick.draft.effort
+        if effort == "persistent" ? model["persistent_available"] as? Bool == false
+            : !effort.isEmpty && !model.strings("effort_levels").contains(effort) {
+            return "Choose an available reasoning effort below."
+        }
         return nil
     }
 
@@ -1369,6 +1386,9 @@ extension Transport: HelixDocumentService {}
         draft.sending = true
         defer { draft.sending = false }
         let message = quick.message
+        let account = provider.string("account")
+        let model = quickEntryModel
+        let mailbox = connectedMailbox
         if quick.attempted != nil {
             // The reply to the last try was lost. The chat may exist already.
             guard let now = try? await transport.send("snapshot", ["draft": true, "windowed": true]) as? HelixObject else {
@@ -1392,12 +1412,24 @@ extension Transport: HelixDocumentService {}
                 }
             }
         }
+        // A retry can wait on a snapshot. Never redirect the message to an
+        // account or model selected while the service was answering.
+        guard account == provider.string("account"), mailbox == connectedMailbox,
+              model.string("slug") == quickEntryModel.string("slug"), quickEntryBlocker == nil else {
+            quick.error = "The account or model changed. Check your selection and send again."
+            return false
+        }
         var args: HelixObject = [
-            "thread": quick.thread, "project": quick.project as Any? ?? NSNull(), "text": draft.text, "mode": "local",
-            "model": quickEntryModel.string("slug"), "files": draft.files, "auto_title": true
+            "thread": quick.thread, "project": quick.project as Any? ?? NSNull(), "text": draft.text, "mode": draft.mode,
+            "model": model.string("slug"), "files": draft.files, "auto_title": true
         ]
-        if !provider.string("account").isEmpty { args["account"] = provider.string("account") }
-        if let connectedMailbox { args["gmail"] = connectedMailbox }
+        if draft.mode == "local" {
+            if !draft.effort.isEmpty { args["effort"] = draft.effort }
+            dropSpeed(draft, for: model)
+            if !draft.speed.isEmpty { args["speed"] = draft.speed }
+        }
+        if !account.isEmpty { args["account"] = account }
+        if let mailbox { args["gmail"] = mailbox }
         quick.attempted = message
         do {
             _ = try await transport.send("chat.start", args)
@@ -1698,8 +1730,9 @@ extension HelixSession {
             // lost may have used this ID already, and that chat has its own draft.
             let taken = drafts[quick.thread] != nil || threads.contains { $0.recordID == quick.thread }
             saved[taken ? UUID().uuidString.lowercased() : quick.thread] = HelixRestartState.Draft(
-                text: quick.draft.text, files: quick.draft.files, mode: "local", row: nil, expanded: [:], question: nil,
-                effort: "", unsent: true, project: quick.project, model: nil, speed: "", context: nil
+                text: quick.draft.text, files: quick.draft.files, mode: quick.draft.mode, row: nil, expanded: [:], question: nil,
+                effort: quick.draft.effort, unsent: true, project: quick.project, model: quick.draft.model,
+                speed: quick.draft.speed, context: nil
             )
         }
         let pending = Set(questions.map(\.recordID))
