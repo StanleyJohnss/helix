@@ -101,12 +101,12 @@ fn damage_model(bytes: &[u8], random: &mut Random) -> Vec<u8> {
         let mut file = zip.by_index(i).unwrap();
         let mut data = vec![];
         file.read_to_end(&mut data).unwrap();
-        if file.name() != "[Content_Types].xml" && random.below(4) > 0 {
+        if file.name().unwrap() != "[Content_Types].xml" && random.below(4) > 0 {
             damage(&mut data, random);
         }
         let options = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored);
-        out.start_file(file.name(), options).unwrap();
+        out.start_file(file.name().unwrap(), options).unwrap();
         out.write_all(&data).unwrap();
     }
     out.finish().unwrap().into_inner()

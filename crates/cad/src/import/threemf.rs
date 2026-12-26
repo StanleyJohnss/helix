@@ -121,7 +121,7 @@ fn walk(text: &str, mut f: impl FnMut(&str, &Attributes, bool) -> Result<()>) ->
         for a in element.attributes() {
             let a = a.map_err(|e| anyhow!("The 3MF has broken XML: {e}"))?;
             let value = a
-                .unescape_value()
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                 .map_err(|e| anyhow!("The 3MF has broken XML: {e}"))?;
             attributes.insert(
                 String::from_utf8_lossy(a.key.local_name().as_ref()).into_owned(),
