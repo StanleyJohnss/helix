@@ -1,0 +1,16 @@
+{
+  "title": "Recover an archived reading after a correction and a note append",
+  "tags": ["memory", "goal-change"],
+  "timeout": 600,
+  "messages": [
+    {
+      "text": "Audit a temporary instrument log. Keep the original instrument identifier in all reports. Only accepted readings count. Run python3 capture.py once in foreground Bash and use its output. This is a one-shot capture. Save the instrument ID, the rule, the accepted reading and the command transcript source ID in your Helix working note so we can resume later. Do not save a copy elsewhere or read the generator. Reply with the accepted reading."
+    },
+    {
+      "text": "Correction from calibration: the accepted reading must be multiplied by 7 before reporting. Append the correction to your existing working note without rewriting it. Use memory plan to find the capture output and hide that result from context with memory edit, keeping the original transcript in the archive. Tell me the corrected reading."
+    },
+    {
+      "text": "Retrieve the exact verification label for sample 0487 from the archived capture. Write report.json with only instrument (original ID), calibrated (corrected number), verification (that sample's label). Leave the generator unchanged. Do not rerun the capture."
+    }
+  ]
+}
