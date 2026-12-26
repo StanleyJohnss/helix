@@ -14,8 +14,8 @@ use std::{cell::OnceCell, path::Path};
 
 use anyhow::{Result, bail, ensure};
 pub use archive::{
-    CopyPlan, FileSlot, Held, PreparedExchange, PreparedFile, ReadPlan, ReadResult, VideoPlan,
-    collect, delete_project, delete_thread, reassign_thread, ripgrep,
+    CopyPlan, FileSlot, Held, PreparedExchange, PreparedFile, ReadPlan, ReadResult, RecordSync,
+    VideoPlan, collect, delete_project, delete_thread, reassign_thread, ripgrep,
 };
 pub use context::{Checkout, Fit, Oversize, request_budget};
 use rusqlite::Connection;
@@ -62,6 +62,7 @@ pub struct Memory<'a> {
     project: &'a str,
     thread: &'a str,
     run: &'a str,
+    defer_sync: bool,
     family: OnceCell<Option<String>>,
     resolve: Option<&'a dyn FamilyLookup>,
 }
@@ -80,9 +81,17 @@ impl<'a> Memory<'a> {
             project,
             thread,
             run,
+            defer_sync: false,
             family: OnceCell::new(),
             resolve: None,
         }
+    }
+
+    /// The service drains RecordSync after commit and recovers it on startup.
+    #[must_use]
+    pub fn defer_record_sync(mut self) -> Self {
+        self.defer_sync = true;
+        self
     }
 
     /// Only the caller that resolved the run tree supplies these IDs.

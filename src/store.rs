@@ -22,6 +22,9 @@ impl Startup {
         if let Err(error) = helix_memory::collect(db, root) {
             diagnostics::startup_error(root, "archive.collect", &error);
         }
+        // Recovery scans cold archive pages. Use SQLite's small default cache
+        // until those scans finish, then give interactive work room to grow.
+        db.execute_batch("PRAGMA shrink_memory; PRAGMA cache_size=-32000")?;
         Ok(())
     }
 }
@@ -32,11 +35,14 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     if version == 0 {
         db.execute_batch("PRAGMA auto_vacuum=INCREMENTAL")?;
     }
-    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-32000; PRAGMA secure_delete=ON; PRAGMA busy_timeout=4000;")?;
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY; PRAGMA secure_delete=ON; PRAGMA busy_timeout=4000;")?;
     let mut tx = db.transaction()?;
-    tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS disk_maintenance(day INTEGER NOT NULL);
-        INSERT INTO disk_maintenance SELECT -1 WHERE NOT EXISTS (SELECT 1 FROM disk_maintenance)",
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS disk_maintenance(day INTEGER NOT NULL)")?;
+    // A brand-new database has nothing to reclaim. Avoid competing with
+    // its first snapshot for the writer and forcing another WAL sync.
+    tx.execute(
+        "INSERT INTO disk_maintenance SELECT ? WHERE NOT EXISTS (SELECT 1 FROM disk_maintenance)",
+        [if version == 0 { now() / 86400 } else { -1 }],
     )?;
     if version == 0 {
         tx.execute_batch(include_str!("schema.sql"))?;
@@ -77,6 +83,9 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
         tx.execute("UPDATE service_settings SET protected=0", [])?;
     }
     helix_memory::init(&tx)?;
+    if let Err(error) = helix_memory::RecordSync::recover(&tx, root) {
+        diagnostics::startup_error(root, "archive.recover", &error);
+    }
     if (1..6).contains(&version) {
         tx.execute_batch(include_str!("migration_006_archive.sql"))?;
     }
@@ -94,7 +103,6 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     }
     tx.execute_batch(include_str!("reader.sql"))?;
     tx.execute_batch(include_str!("stream.sql"))?;
-    snapshot::track(&tx)?;
     find::init(&tx)?;
     folders::init(&tx)?;
     fit::init(&tx)?;
@@ -120,6 +128,7 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     )?;
     let archived = recover(&tx, root)?;
     approvals::recover(&tx)?;
+    snapshot::track(&tx)?;
     history::init(&tx)?;
     hooks::init(&tx)?;
     // Defer posting the change until the independently launched UI has read
@@ -497,6 +506,7 @@ impl Run {
             },
             &self.id,
         )
+        .defer_record_sync()
     }
 }
 
@@ -758,4 +768,40 @@ pub fn answer(db: &Connection, a: &Value) -> Result<()> {
     event(db, run, "answer", &text.join("\n"), info.clone())?;
     notify(db, run, &format!("question:{id}"), "answer", &info)?;
     Ok(())
+}
+
+/// Drain committed text copies on demand. A failed sync stays queued for
+/// the next write or startup. Bookkeeping must not advance the UI cursor.
+pub async fn sync_records(app: App) {
+    if !app.updates.wait_for_window(&app.shutdown).await {
+        return;
+    }
+    loop {
+        let service = app.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<()> {
+            let _activity = service.updates.activity()?;
+            let records = helix_memory::RecordSync::batch(&service.db.lock())?;
+            for record in records {
+                if service.shutdown.is_cancelled() || service.updates.draining() {
+                    break;
+                }
+                let Some((items, digest)) = record.load(&service.db.lock())? else {
+                    continue;
+                };
+                match record.sync(&service.root, &items, &digest) {
+                    Ok(()) => record.finish(&service.db.lock())?,
+                    Err(error) => service.diagnostics.error("archive.sync", &error),
+                }
+            }
+            Ok(())
+        })
+        .await;
+        if let Err(error) = result.map_err(anyhow::Error::from).and_then(|r| r) {
+            app.diagnostics.error("archive.sync", &error);
+        }
+        tokio::select! {
+            _ = app.shutdown.cancelled() => break,
+            _ = app.record_sync.notified() => {}
+        }
+    }
 }

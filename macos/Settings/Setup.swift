@@ -7,7 +7,7 @@ import SwiftUI
 enum HelixFirstRun {
     private static var considered = false
 
-    static func claim(snapshot: [String: Any], directory: URL) -> Bool {
+    static func claim(snapshot: [String: Any], directory: URL) async -> Bool {
         guard snapshot["fixture"] as? Bool == false,
               let plan = snapshot["provider"] as? [String: Any],
               plan["connected"] as? Bool == false,
@@ -18,13 +18,15 @@ enum HelixFirstRun {
               mail["connected"] as? Bool == false,
               ["threads", "projects", "schedules"].allSatisfy({ (snapshot[$0] as? [Any])?.isEmpty == true })
         else { return false }
-        do {
-            try Data("1\n".utf8).write(to: directory.appendingPathComponent("setup-seen"), options: .withoutOverwriting)
-            return true
-        } catch {
-            // Never replace an existing marker. Setup is always available in Settings.
-            return false
-        }
+        return await Task.detached(priority: .userInitiated) {
+            do {
+                try Data("1\n".utf8).write(to: directory.appendingPathComponent("setup-seen"), options: .withoutOverwriting)
+                return true
+            } catch {
+                // Never replace an existing marker. Setup is always available in Settings.
+                return false
+            }
+        }.value
     }
 
     static func presentIfNeeded(in main: NSWindow, transport: Transport, snapshot: [String: Any],
@@ -34,8 +36,16 @@ enum HelixFirstRun {
               let mailState = snapshot["gmail"] as? [String: Any], mailState["loading"] as? Bool != true,
               !CommandLine.arguments.contains("--reopen-mac-controls") else { return }
         considered = true
-        guard claim(snapshot: snapshot, directory: Transport.root) else { return }
+        Task { [weak main] in
+            guard await claim(snapshot: snapshot, directory: Transport.root),
+                  let main, main.isVisible, main.attachedSheet == nil else { return }
+            present(in: main, transport: transport, snapshot: snapshot, onChange: onChange, openSettings: openSettings)
+        }
+        #endif
+    }
 
+    private static func present(in main: NSWindow, transport: Transport, snapshot: [String: Any],
+                                onChange: @escaping () -> Void, openSettings: @escaping (String) -> Void) {
         let plan = SettingsSession<PlanStatus>("provider", transport, onChange, initial: snapshot["provider"])
         let mail = SettingsSession<MailStatus>("gmail", transport, onChange, initial: snapshot["gmail"])
         let sheet = NSWindow(contentRect: NSRect(origin: .zero, size: HelixSetupView.size),
@@ -64,7 +74,6 @@ enum HelixFirstRun {
             }
             onChange()
         }
-        #endif
     }
 }
 

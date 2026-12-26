@@ -50,30 +50,38 @@ pub fn track(db: &Connection) -> Result<()> {
              UPDATE dirty SET version=version+1 WHERE name='deleted_edits';
          END;",
     )?;
-    for (name, tables) in [
-        ("questions", "questions runs"),
-        ("approvals", "approvals runs"),
-        ("followups", "inbox runs"),
-        ("jobs", "jobs events runs"),
-        ("subagents", "runs events stream_overlay"),
+    // Each table needs only one trigger per operation, even when a run
+    // invalidates several lists. Install them once after startup recovery.
+    db.execute_batch(
+        "INSERT INTO dirty VALUES ('questions',0),('approvals',0),('followups',0),
+                                  ('jobs',0),('subagents',0),('schedules',0);",
+    )?;
+    for (table, lists) in [
+        ("questions", "'questions'"),
+        ("approvals", "'approvals'"),
+        ("inbox", "'followups'"),
+        ("jobs", "'jobs'"),
         (
-            "schedules",
-            "calendar_tasks calendar_history calendar_triggers calendar_trigger_runs",
+            "runs",
+            "'questions','approvals','followups','jobs','subagents'",
         ),
+        ("events", "'jobs','subagents'"),
+        ("stream_overlay", "'subagents'"),
+        ("calendar_tasks", "'schedules'"),
+        ("calendar_history", "'schedules'"),
+        ("calendar_triggers", "'schedules'"),
+        ("calendar_trigger_runs", "'schedules'"),
     ] {
-        db.execute("INSERT INTO dirty VALUES(?,0)", [name])?;
-        for table in tables.split_whitespace() {
-            for op in ["INSERT", "UPDATE", "DELETE"] {
-                let schema = if table == "stream_overlay" {
-                    "temp"
-                } else {
-                    "main"
-                };
-                db.execute_batch(&format!(
-                    "CREATE TEMP TRIGGER dirty_{name}_{table}_{op} AFTER {op} ON {schema}.{table}
-                   BEGIN UPDATE dirty SET version=version+1 WHERE name='{name}'; END;"
-                ))?;
-            }
+        let schema = if table == "stream_overlay" {
+            "temp"
+        } else {
+            "main"
+        };
+        for op in ["INSERT", "UPDATE", "DELETE"] {
+            db.execute_batch(&format!(
+                "CREATE TEMP TRIGGER dirty_{table}_{op} AFTER {op} ON {schema}.{table}
+                 BEGIN UPDATE dirty SET version=version+1 WHERE name IN ({lists}); END;"
+            ))?;
         }
     }
     Ok(())

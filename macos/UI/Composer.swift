@@ -693,6 +693,9 @@ struct HelixMessageEditor: NSViewRepresentable {
         scroll.autohidesScrollers = true
         scroll.borderType = .noBorder
         guard let text = scroll.documentView as? HelixDraftTextView else { return scroll }
+        text.attached = { [weak coordinator = context.coordinator] view in
+            coordinator?.updateFocus(view)
+        }
         text.focusChanged = { [weak coordinator = context.coordinator] on in coordinator?.parent.focused = on }
         text.attach = { [weak coordinator = context.coordinator] urls in coordinator?.parent.attach(urls) }
         text.pasteImage = { [weak coordinator = context.coordinator] data in coordinator?.parent.paste(data) }
@@ -737,16 +740,8 @@ struct HelixMessageEditor: NSViewRepresentable {
             let slash = slash
             DispatchQueue.main.async { slash.update(text) }
         }
-        let needsFocus = coordinator.focus != draft.focus
-        let returned = coordinator.focus < 0 && draft.focusSeen == draft.focus
-        coordinator.focus = draft.focus
-        draft.focusSeen = draft.focus
         DispatchQueue.main.async {
-            // An editor that comes back on its own leaves a search field its keyboard.
-            let responder = text.window?.firstResponder as? NSTextView
-            if needsFocus, !(returned && responder != nil && (returning || responder?.isFieldEditor == true)) {
-                text.window?.makeFirstResponder(text)
-            }
+            coordinator.updateFocus(text)
             coordinator.measure(text)
         }
     }
@@ -757,6 +752,24 @@ struct HelixMessageEditor: NSViewRepresentable {
         var updating = false
 
         init(_ parent: HelixMessageEditor) { self.parent = parent }
+        func updateFocus(_ text: NSTextView) {
+            let draft = parent.draft
+            let request = draft.focus
+            guard focus != request, parent.slash.editor === text,
+                  let window = text.window, text.isEditable else { return }
+            // A returning editor leaves search alone. A new explicit request
+            // stays pending until the mounted editor actually takes focus.
+            if draft.focusSeen == request, let responder = window.firstResponder as? NSTextView,
+               parent.returning || responder.isFieldEditor {
+                focus = request
+                return
+            }
+            if window.makeFirstResponder(text), window.firstResponder === text {
+                focus = request
+                draft.focusSeen = request
+            }
+        }
+
         func textDidBeginEditing(_ notification: Notification) {
             parent.writing = true
         }
@@ -816,6 +829,17 @@ private final class HelixDraftTextView: NSTextView {
     var attach: (([URL]) -> Void)?
     var pasteImage: ((Data) -> Void)?
     var focusChanged: ((Bool) -> Void)?
+    var attached: ((NSTextView) -> Void)?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.attached?(self)
+        }
+    }
+
     private static let images: [NSPasteboard.PasteboardType] = [.png, .tiff, .init(UTType.jpeg.identifier)]
 
     override func becomeFirstResponder() -> Bool {

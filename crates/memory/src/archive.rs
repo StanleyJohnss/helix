@@ -42,6 +42,7 @@ struct Block {
     shared: bool,
     binary: bool,
     redacted: bool,
+    pending: Option<String>,
 }
 
 impl Block {
@@ -59,6 +60,7 @@ impl Block {
             shared: r.get("shared")?,
             binary: r.get("binary")?,
             redacted: r.get("redacted")?,
+            pending: r.get("pending")?,
         })
     }
 
@@ -88,6 +90,11 @@ impl Block {
         mut consume: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<File> {
         let path = object_path(root, &self.id)?;
+        if let Some(items) = &self.pending {
+            // A read can race the worker or even precede commit. Populate
+            // the reserved file under its own lock, without waiting for fsync.
+            fill_record(&path, items, &self.digest, false)?;
+        }
         let mut file =
             private_file(&path).context("Source unavailable. The archive is incomplete.")?;
         let mut digest = Sha256::new();
@@ -412,6 +419,22 @@ struct Writer<'a> {
     binary: bool,
 }
 
+impl Writer<'_> {
+    fn research<'a>(
+        &mut self,
+        query: &str,
+        cited: bool,
+        output: impl IntoIterator<Item = &'a Value>,
+    ) -> Result<()> {
+        writeln!(
+            self,
+            "Query: {query}\nCompleted search with citations: {cited}"
+        )?;
+        self.write_all(&searchable(output))?;
+        Ok(())
+    }
+}
+
 impl Write for Writer<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let n = self.file.write(buf)?;
@@ -458,6 +481,24 @@ impl Memory<'_> {
             } else {
                 file.insert(self, key, blob)?
             }
+        } else if self.defer_sync && !self.db.is_autocommit() && kind != "exchange" {
+            if let Some(id) = self.existing(key, &blob)? {
+                id
+            } else {
+                let bytes = searchable(items.iter().copied());
+                // Reserve the same protected name as a prepared exchange.
+                // Only SQLite holds the content until a reader or worker fills it.
+                let file = PreparedFile {
+                    slot: self.reserve()?,
+                    size: bytes.len() as u64,
+                    digest: format!("{:x}", Sha256::digest(&bytes)),
+                    binary: bytes.contains(&0),
+                };
+                let id = file.insert(self, key, blob)?;
+                self.db
+                    .execute("INSERT INTO memory_pending_sync VALUES (?)", [&id])?;
+                id
+            }
         } else {
             self.save(key, blob, |file| {
                 file.write_all(&searchable(items.iter().copied()))?;
@@ -472,8 +513,8 @@ impl Memory<'_> {
         Ok(id)
     }
 
-    /// Archive the research report independently of the caller's tool exchange.
-    /// This also makes a delegated research result addressable by its source ID.
+    /// Synchronous callers can save the report directly. The service uses
+    /// prepare_research and commit_research around its transaction.
     pub fn research(
         &self,
         key: &str,
@@ -487,14 +528,18 @@ impl Memory<'_> {
             shared: !self.project.starts_with("chat:"),
             items: None,
         };
-        self.save(key, blob, |to| {
-            writeln!(
-                to,
-                "Query: {query}\nCompleted search with citations: {cited}"
-            )?;
-            to.write_all(&searchable(output))?;
-            Ok(())
-        })
+        self.save(key, blob, |to| to.research(query, cited, output))
+    }
+
+    /// A delegated research report is discoverable in its project, but never
+    /// outside a standalone chat.
+    pub fn commit_research(&self, key: &str, report: PreparedFile) -> Result<String> {
+        report.finish(
+            self,
+            key,
+            "Web research",
+            !self.project.starts_with("chat:"),
+        )
     }
 
     /// Copy a completed transcript from a service-owned path. Only a trusted
@@ -642,6 +687,16 @@ impl FileSlot {
     pub fn prepare_exchange(self, output: &[Value], results: &[Value]) -> Result<PreparedExchange> {
         let bytes = searchable(output.iter().chain(results));
         Ok(PreparedExchange(self.bytes(&bytes, false)?))
+    }
+
+    /// Archive a research report independently of the caller's tool exchange.
+    pub fn prepare_research<'a>(
+        self,
+        query: &str,
+        cited: bool,
+        output: impl IntoIterator<Item = &'a Value>,
+    ) -> Result<PreparedFile> {
+        self.write(|to| to.research(query, cited, output))
     }
 
     fn new(db: &Connection, root: &Path, owner: Option<Owner>) -> Result<Self> {
@@ -935,7 +990,8 @@ impl Memory<'_> {
     fn block(&self, id: &str) -> Result<Block> {
         self.db
             .query_row(
-                &format!("SELECT seq,id,kind,label,thread,run,observed,bytes,digest,shared,binary,redacted
+                &format!("SELECT seq,id,kind,label,thread,run,observed,bytes,digest,shared,binary,redacted,
+                CASE WHEN id IN memory_pending_sync THEN items END AS pending
              FROM memory_blocks b WHERE project=?1 AND (thread=?2 OR shared=1 OR {FAMILY_BLOCK}) AND id=?4"),
                 params![self.project, self.thread, self.family()?, id],
                 Block::from_row,
@@ -1062,13 +1118,16 @@ impl Memory<'_> {
         let before = args["before"].as_i64().unwrap_or(i64::MAX);
         // Merge disjoint scans. A shared source from a relative must appear only once.
         let mut statement = self.db.prepare_cached(
-            &format!("SELECT seq,id,kind,label,thread,run,observed,bytes,digest,shared,binary,redacted
+            &format!("SELECT seq,id,kind,label,thread,run,observed,bytes,digest,shared,binary,redacted,
+                CASE WHEN NOT ?5 AND id IN memory_pending_sync THEN items END AS pending
              FROM memory_blocks WHERE project=?1 AND thread=?2 AND seq<?4 AND (binary=0 OR ?5)
              UNION ALL
-             SELECT seq,id,kind,label,thread,run,observed,bytes,digest,shared,binary,redacted
+             SELECT seq,id,kind,label,thread,run,observed,bytes,digest,shared,binary,redacted,
+                CASE WHEN NOT ?5 AND id IN memory_pending_sync THEN items END AS pending
              FROM memory_blocks WHERE project=?1 AND thread<>?2 AND shared=1 AND seq<?4 AND (binary=0 OR ?5)
              UNION ALL
-             SELECT seq,id,kind,label,thread,run,observed,bytes,digest,shared,binary,redacted
+             SELECT seq,id,kind,label,thread,run,observed,bytes,digest,shared,binary,redacted,
+                CASE WHEN NOT ?5 AND id IN memory_pending_sync THEN items END AS pending
              FROM memory_blocks b WHERE project=?1 AND thread<>?2 AND shared=0
                 AND {FAMILY_BLOCK} AND seq<?4 AND (binary=0 OR ?5)
              ORDER BY seq DESC LIMIT ?6"),
@@ -1537,6 +1596,114 @@ pub fn ripgrep() -> Result<PathBuf> {
         }
     }
     bail!("Search needs ripgrep. Install rg or add it to PATH.")
+}
+
+/// Only the derived search file for a message or signal may await sync.
+/// The ID and complete replay items commit in the same transaction.
+pub struct RecordSync(String);
+
+impl RecordSync {
+    pub fn pending(db: &Connection) -> Result<bool> {
+        Ok(db
+            .prepare_cached("SELECT 1 FROM memory_pending_sync LIMIT 1")?
+            .exists([])?)
+    }
+
+    pub fn batch(db: &Connection) -> Result<Vec<Self>> {
+        Ok(db
+            .prepare("SELECT id FROM memory_pending_sync")?
+            .query_map([], |r| Ok(Self(r.get(0)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn load(&self, db: &Connection) -> Result<Option<(String, String)>> {
+        Ok(db
+            .query_row(
+                "SELECT items,digest FROM memory_blocks WHERE id=? AND id IN memory_pending_sync AND kind IN ('user','signal')",
+                [&self.0],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// Called by the blocking worker without a database lock.
+    pub fn sync(&self, root: &Path, items: &str, digest: &str) -> Result<()> {
+        fill_record(&object_path(root, &self.0)?, items, digest, false)?.sync_all()?;
+        Ok(())
+    }
+
+    pub fn finish(&self, db: &Connection) -> Result<()> {
+        db.prepare_cached("DELETE FROM memory_pending_sync WHERE id=?")?
+            .execute([&self.0])?;
+        Ok(())
+    }
+
+    /// Only at startup under the single-writer lease. A crash can leave a
+    /// partially written or absent file. Never rebuild an acknowledged source.
+    pub fn recover(db: &Connection, root: &Path) -> Result<()> {
+        let mut result = Ok(());
+        for record in Self::batch(db)? {
+            // Keep the first error for diagnostics, but repair independent copies.
+            if let Err(error) = record.recover_one(db, root)
+                && result.is_ok()
+            {
+                result = Err(error);
+            }
+        }
+        result
+    }
+
+    fn recover_one(&self, db: &Connection, root: &Path) -> Result<()> {
+        if let Some((items, digest)) = self.load(db)? {
+            fill_record(&object_path(root, &self.0)?, &items, &digest, true)?.sync_all()?;
+        }
+        self.finish(db)
+    }
+}
+
+fn fill_record(path: &Path, items: &str, digest: &str, recover: bool) -> Result<File> {
+    // After deletion a late read or worker must never recreate the file.
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(recover)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    file.lock()?;
+    let metadata = file.metadata()?;
+    ensure!(
+        metadata.is_file() && metadata.nlink() == 1,
+        "Invalid evidence file."
+    );
+    if metadata.len() != 0 {
+        let mut hash = Sha256::new();
+        io::copy(&mut file, &mut hash)?;
+        if format!("{:x}", hash.finalize()) == digest {
+            file.unlock()?;
+            return Ok(file);
+        }
+        ensure!(recover, "Incomplete evidence file.");
+        file.rewind()?;
+    }
+    {
+        let items: Vec<Value> = serde_json::from_str(items)?;
+        let bytes = searchable(&items);
+        ensure!(
+            format!("{:x}", Sha256::digest(&bytes)) == digest,
+            "Cannot recover archive text."
+        );
+        if recover {
+            file.set_len(0)?;
+        }
+        if let Err(error) = file.write_all(&bytes) {
+            file.set_len(0)?;
+            return Err(error.into());
+        }
+    }
+    file.unlock()?;
+    Ok(file)
 }
 
 /// Settle interrupted writes and committed revocations. Run outside a transaction

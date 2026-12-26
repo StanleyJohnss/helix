@@ -101,16 +101,14 @@ fn read(root: &Path) -> Result<Config> {
     Ok(config)
 }
 
-pub fn tool(app: &App, r: &Run, mut args: Value) -> Result<Value> {
-    // Serialize partial updates with other calls and owner cancellation. Persist
-    // both fields in one rename, so a restart never sees a half-written file.
-    let db = app.db.lock();
-    r.check(&db)?;
-    let current = load(&app.root)?;
+pub async fn tool(app: &App, r: &Run, mut args: Value) -> Result<Value> {
+    // Keep partial updates ordered while readers use the last published file.
+    static WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    r.check(&app.db.lock())?;
     let fields = args.as_object_mut().context("Expected config fields")?;
     let op = fields.remove("op").unwrap_or(json!("get"));
     if op == "get" && fields.is_empty() {
-        return Ok(json!(current));
+        return Ok(json!(load(&app.root)?));
     }
     ensure!(
         op == "set" && !fields.is_empty(),
@@ -120,12 +118,25 @@ pub fn tool(app: &App, r: &Run, mut args: Value) -> Result<Value> {
         r.parent.is_none() && !r.scheduled,
         "Only the interactive lead can change Helix settings."
     );
-    let mut next = json!(current);
+    let _write = WRITES.lock().await;
+    let path = app.root.join(FILE);
+    let before = Stamp::read(&path);
+    let mut next = json!(load(&app.root)?);
     next.as_object_mut().unwrap().append(fields);
     let config: Config = serde_json::from_value(next)?;
     ensure!(config.context_window > 0, "context_window must be positive");
-    let temp = stage(&app.root, &config)?;
-    temp.persist(app.root.join(FILE))?;
+    let root = app.root.clone();
+    let (temp, config) =
+        tokio::task::spawn_blocking(move || -> Result<_> { Ok((stage(&root, &config)?, config)) })
+            .await??;
+    // Cancellation and the final atomic rename must be ordered together.
+    let db = app.db.lock();
+    r.check(&db)?;
+    ensure!(
+        Stamp::read(&path) == before,
+        "Settings changed on disk. Read them again before saving."
+    );
+    temp.persist(path)?;
     app.changed();
     Ok(json!(config))
 }
@@ -137,14 +148,20 @@ async fn partial_updates_change_the_live_window_without_overwriting_other_prefer
     let (_tmp, app, r) = crate::tests::setup().await?;
     let set = |args| tool(&app, &r, args);
     assert_eq!(
-        set(json!({}))?,
+        set(json!({})).await?,
         json!({"context_window":400000,"max_subagents":4})
     );
-    set(json!({"op":"set","max_subagents":7}))?;
-    set(json!({"op":"set","context_window":64000}))?;
-    assert!(set(json!({"op":"set","context_window":0,"max_subagents":1})).is_err());
+    tokio::try_join!(
+        set(json!({"op":"set","max_subagents":7})),
+        set(json!({"op":"set","context_window":64000}))
+    )?;
+    assert!(
+        set(json!({"op":"set","context_window":0,"max_subagents":1}))
+            .await
+            .is_err()
+    );
     assert_eq!(
-        set(json!({}))?,
+        set(json!({})).await?,
         json!({"context_window":64000,"max_subagents":7})
     );
     let db = app.db.lock();

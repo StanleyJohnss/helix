@@ -151,9 +151,15 @@ struct ConnectionTests {
                                     "threads": [], "projects": [], "schedules": []]
         var existing = fresh
         existing["provider"] = ["connected": false, "accounts": [["id": "previous"]]] as [String: Any]
-        precondition(!HelixFirstRun.claim(snapshot: existing, directory: root))
-        precondition(HelixFirstRun.claim(snapshot: fresh, directory: root))
-        precondition(!HelixFirstRun.claim(snapshot: fresh, directory: root))
+        func claim(_ snapshot: [String: Any]) -> Bool {
+            var result: Bool?
+            Task { result = await HelixFirstRun.claim(snapshot: snapshot, directory: root) }
+            until { result != nil }
+            return result == true
+        }
+        precondition(!claim(existing))
+        precondition(claim(fresh))
+        precondition(!claim(fresh))
 
         let transport = Transport()
         let plan = SettingsSession<PlanStatus>("provider", transport, {}, initial: provider)

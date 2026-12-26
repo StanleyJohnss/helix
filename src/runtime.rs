@@ -1,4 +1,6 @@
 use crate::*;
+use helix_memory::PreparedFile;
+use rusqlite::OptionalExtension;
 
 pub async fn dispatch(app: App) {
     if !app.updates.wait_for_window(&app.shutdown).await {
@@ -383,6 +385,7 @@ impl Outage {
 }
 
 async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
+    uploads::prepare_legacy(app, id, cancel).await?;
     let mut repeats = Repeats::default();
     let mut outage = Outage::default();
     let mut prepared = false;
@@ -504,6 +507,10 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
                 )
             })?;
         }
+        let answer = prepare_answer(app, &r, &turn, &response).await?;
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
         app.transaction(|db| {
             let state = Run::get(db, &r.id)?;
             // The owner may have paused, or paused and resumed, meanwhile.
@@ -520,7 +527,9 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
                 "No usable output from ChatGPT"
             );
             inference::record(db, &r, &turn, &response, false)?;
-            keep_long_answer(db, &r, &app.root)?;
+            if let Some((key, file)) = answer {
+                file.finish(&r.history(db, &app.root), &key, "answer", false)?;
+            }
             db.execute(
                 "INSERT INTO turns VALUES(?,?,?,?)",
                 params![turn, id, r.revision, response["output"].to_string()],
@@ -594,6 +603,14 @@ async fn execute_turn(
         let (id, name) = (id.as_str(), name.as_str());
         let parsed: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
         drop(args);
+        let command = if revision == r.revision {
+            prepare_command(app, r, &parsed).await?
+        } else {
+            None
+        };
+        if cancel.is_cancelled() {
+            return Ok(false);
+        }
         let now_ms = chrono::Utc::now().timestamp_millis();
         let active = app.transaction(|db| {
             r.check(db)?;
@@ -611,7 +628,7 @@ async fn execute_turn(
                 "UPDATE calls SET status='executing',started=? WHERE id=?",
                 params![now_ms, id],
             )?;
-            tool_started(db, r, &app.root, id, name, &parsed)?;
+            tool_started(db, r, &app.root, id, name, &parsed, command)?;
             Ok(true)
         })?;
         if !active {
@@ -771,17 +788,61 @@ async fn execute_turn(
     })
 }
 
-/// An agent's result carries the start of its last answer. Archive a longer one
-/// as a file, which its parent can read however the agent ends.
-fn keep_long_answer(db: &Connection, r: &Run, root: &Path) -> Result<()> {
-    if r.parent.is_some()
-        && let Some((answer, key)) = store::last_answer(db, &r.id)?
-        && answer.len() > store::SUMMARY
-    {
-        r.history(db, root)
-            .archive_bytes(&key, answer.as_bytes(), "answer", false)?;
+async fn prepare_text(app: &App, r: &Run, text: String) -> Result<PreparedFile> {
+    let slot = r.history(&app.db.lock(), &app.root).reserve_file()?;
+    tokio::task::spawn_blocking(move || slot.bytes(text.as_bytes(), false)).await?
+}
+
+/// The parent can read the latest answer even if its child stops after this
+/// turn. Match last_answer's event order: streamed messages keep their IDs,
+/// while any new messages will be inserted in output order.
+async fn prepare_answer(
+    app: &App,
+    r: &Run,
+    turn: &str,
+    response: &Value,
+) -> Result<Option<(String, PreparedFile)>> {
+    if r.parent.is_none() {
+        return Ok(None);
     }
-    Ok(())
+    let Some(output) = response["output"].as_array() else {
+        return Ok(None);
+    };
+    let mut messages = output
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, item)| item["type"] == "message" && item["phase"] != "commentary")
+        .map(|(i, item)| (format!("{turn}:{i}"), item));
+    let Some(mut last) = messages.next() else {
+        return Ok(None);
+    };
+    for other in messages {
+        let db = app.db.lock();
+        let mut statement = db.prepare_cached("SELECT id FROM events WHERE run=? AND source=?")?;
+        let mut id = |source: &str| {
+            statement
+                .query_row(params![r.id, source], |row| row.get::<_, i64>(0))
+                .optional()
+        };
+        let Some(current) = id(&last.0)? else { break };
+        if id(&other.0)?.is_none_or(|n| n > current) {
+            last = other;
+        }
+    }
+    let text: String = last.1["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(inference::fragment)
+        .collect();
+    if text.len() <= store::SUMMARY {
+        return Ok(None);
+    }
+    Ok(Some((
+        format!("answer:{}", last.0),
+        prepare_text(app, r, text).await?,
+    )))
 }
 
 struct TurnResults {
@@ -931,6 +992,24 @@ fn stop_repeating(
 }
 
 // Model calls and Code Mode callbacks share the same timeline records.
+fn command_text(parsed: &Value) -> Option<&str> {
+    parsed["command"]
+        .as_str()
+        .or(parsed["script"].as_str())
+        .or(parsed["patch"].as_str())
+}
+
+pub(crate) async fn prepare_command(
+    app: &App,
+    r: &Run,
+    parsed: &Value,
+) -> Result<Option<PreparedFile>> {
+    match command_text(parsed) {
+        Some(text) if text.len() > 16384 => Ok(Some(prepare_text(app, r, text.to_owned()).await?)),
+        _ => Ok(None),
+    }
+}
+
 pub(crate) fn tool_started(
     db: &Connection,
     r: &Run,
@@ -938,21 +1017,19 @@ pub(crate) fn tool_started(
     id: &str,
     name: &str,
     parsed: &Value,
+    prepared: Option<PreparedFile>,
 ) -> Result<()> {
-    let command = parsed["command"]
-        .as_str()
-        .or(parsed["script"].as_str())
-        .or(parsed["patch"].as_str());
-    let command_ref = if let Some(text) = command.filter(|text| text.len() > 16384) {
-        Some(r.history(db, root).archive_bytes(
-            &format!("command:{id}"),
-            text.as_bytes(),
-            "Command",
-            false,
-        )?)
-    } else {
-        None
-    };
+    let command = command_text(parsed);
+    let command_ref = prepared
+        .map(|file| {
+            file.finish(
+                &r.history(db, root),
+                &format!("command:{id}"),
+                "Command",
+                false,
+            )
+        })
+        .transpose()?;
     let summary = command.map(|v| clip(v, 16384));
     event(
         db,

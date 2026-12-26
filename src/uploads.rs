@@ -6,6 +6,7 @@ use helix_memory::{
     FileSlot, Held, PreparedFile,
     media::{self, mime},
 };
+use rusqlite::OptionalExtension;
 use std::os::unix::fs::OpenOptionsExt;
 
 const FILE_LIMIT: u64 = 12 * 1024 * 1024;
@@ -508,6 +509,58 @@ pub fn stage(db: &Connection, run: &str, source: &str, files: &mut [Upload]) -> 
     Ok(())
 }
 
+/// Old versions queued attachment bodies in SQLite. Convert one at a time
+/// when the run resumes, without touching the original path or consuming the message.
+pub async fn prepare_legacy(app: &App, run: &str, cancel: &CancellationToken) -> Result<()> {
+    while !cancel.is_cancelled() {
+        let pending = app
+            .db
+            .lock()
+            .prepare_cached(
+                "SELECT source,position,path,body,excerpt IS NULL FROM pending_uploads
+             WHERE run=? AND file IS NULL AND body IS NOT NULL LIMIT 1",
+            )?
+            .query_row([run], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Vec<u8>>(3)?,
+                    row.get::<_, bool>(4)?,
+                ))
+            })
+            .optional()?;
+        let Some((source, position, path, bytes, needs_excerpt)) = pending else {
+            break;
+        };
+        let slot = FileSlot::unowned(&app.db.lock(), &app.root)?;
+        let (prepared, preview) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let path = Path::new(&path);
+            let doc = document(path, &bytes).is_some();
+            // Intake reads only the header of held documents.
+            let preview = (doc && needs_excerpt).then(|| excerpt(path, &bytes));
+            Ok((slot.bytes(&bytes, mime(&bytes).is_some() || doc)?, preview))
+        })
+        .await??;
+        app.transaction(|db| {
+            // A withdrawal may have deleted this immutable inbox item.
+            if cancel.is_cancelled() || !db.prepare(
+                "SELECT 1 FROM pending_uploads WHERE run=? AND source=? AND position=? AND file IS NULL"
+            )?.exists(params![run, source, position])? {
+                return Ok(());
+            }
+            let held = prepared.hold(db)?;
+            db.execute(
+                "UPDATE pending_uploads SET file=?,size=?,digest=?,binary=?,body=NULL,excerpt=coalesce(excerpt,?)
+                 WHERE run=? AND source=? AND position=?",
+                params![held.id, held.size, held.digest, held.binary, preview, run, source, position],
+            )?;
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
 /// A waiting attachment as [`stage`] or an earlier version saved it.
 fn staged(root: &Path, row: &rusqlite::Row) -> Result<Upload> {
     let path = PathBuf::from(row.get::<_, String>("path")?);
@@ -573,6 +626,38 @@ pub fn include(
     seen(app, &r.thread, &files);
     discard(db, &r.id, source)?;
     Ok(id)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn legacy_attachment_survives_restart_before_intake() -> Result<()> {
+    let (tmp, app, r) = crate::tests::setup().await?;
+    let bytes = b"Original contents";
+    app.transaction(|db| {
+        notify(db, &r.id, "queued", "steer", &json!({"text":"Check this"}))?;
+        db.execute(
+            "INSERT INTO pending_uploads(run,source,position,path,body) VALUES(?,'queued',0,'report.txt',?)",
+            params![r.id, bytes.as_slice()],
+        )?;
+        Ok(())
+    })?;
+    prepare_legacy(&app, &r.id, &CancellationToken::new()).await?;
+    drop(app);
+    let app = Service::open(tmp.path().canonicalize()?, true).await?;
+    app.transaction(|db| {
+        ensure!(
+            db.prepare("SELECT 1 FROM pending_uploads WHERE body IS NULL AND file IS NOT NULL")?
+                .exists([])?
+        );
+        include(&app, db, &r, "queued", "Check this", &[])?;
+        let saved = find(
+            db,
+            "SELECT digest FROM memory_blocks WHERE event_key='upload:signal:queued:0'",
+            [],
+        )?;
+        assert_eq!(saved, Some(digest(bytes)));
+        Ok(())
+    })
 }
 
 #[cfg(test)]
