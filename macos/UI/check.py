@@ -645,16 +645,27 @@ def chat_shortcuts_and_paste(home):
         {"cmd": "toggleBrowser"}, shortcut("w"),
     ]
     for action in [{"cmd": "wake"}, shortcut("."), {"cmd": "pasteImage"}]:
-        tasks.extend([{"cmd": "compose", "text": timer}, {"cmd": "wait", "status": "waiting"}, action])
+        tasks.extend([{"cmd": "compose", "text": timer}, {"cmd": "wait", "status": "waiting"}])
+        if action["cmd"] == "wake":
+            tasks.extend([{"cmd": "editor", "text": "After the timer.", "focus": True},
+                          {"cmd": "keys", "keys": ["cmd+shift+return"]},
+                          {"cmd": "editor", "expect": ""},
+                          {"cmd": "snapshot", "args": {"thread": thread}}])
+        tasks.append(action)
         if action["cmd"] == "pasteImage":
             tasks.append({"cmd": "compose", "text": ""})
         tasks.append({"cmd": "wait", "status": "cancelled" if action["cmd"] == "shortcut" else "completed"})
-    states = [row for row in interface(home, tasks) if "editor" in row]
+    report = interface(home, tasks)
+    queued = next(row for row in report if isinstance(row.get("followups"), list))
+    assert queued["runs"][-1]["status"] == "waiting"
+    message, = queued["followups"]
+    assert (message["delivery"], message["text"]) == ("after_turn", "After the timer.")
+    states = [row for row in report if "editor" in row]
     assert len(states) == 1 and states[0]["thread"] == thread
     assert not list((home / "draft-images").glob("*/*.png"))
     with sqlite3.connect(home / "history.sqlite3") as db:
         assert db.execute("SELECT count(*) FROM memory_blocks WHERE label='Pasted image.png' AND binary=1").fetchone()[0] == 1
-    print("Passed window controls behind another app, Chat, Find, Close Tab, Stop, Wake and TIFF paste during a running task")
+    print("Passed window controls behind another app, Chat, Find, Close Tab, Stop, Queue After Current Task, Wake and TIFF paste")
 
 
 def main():

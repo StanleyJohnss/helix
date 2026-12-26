@@ -6,6 +6,10 @@ enum HelixPage: Equatable {
     case home, scheduled, chat(String)
 }
 
+enum HelixDelivery: String {
+    case nextSafe = "next_safe", afterTurn = "after_turn", interrupt
+}
+
 enum HelixMemoryPage: Equatable {
     case current, history, version(Int64)
 }
@@ -1539,28 +1543,41 @@ extension Transport: HelixDocumentService {}
         reload()
     }
 
+    private func pendingMessage(_ item: HelixObject) -> HelixObject? {
+        guard let run = active, run.recordID == item.string("run"),
+              run.number("revision") == item.number("revision"), run.string("account") == item.string("account"),
+              item.string("status") != "accepted" else { return nil }
+        return ["id": item.recordID, "run": run.recordID, "revision": run.number("revision"), "account": run.string("account")]
+    }
+
+    func sendNow(_ item: HelixObject) {
+        guard var args = pendingMessage(item) else { return }
+        args["delivery"] = HelixDelivery.nextSafe.rawValue
+        request("followup.edit", args, key: item.recordID)
+    }
+
     func retract(_ item: HelixObject) {
-        guard let id = threadID, let run = active, run.recordID == item.string("run") else { return }
-        let args: HelixObject = ["id": item.recordID, "run": run.recordID, "revision": run.number("revision"),
-                                "account": run.string("account")]
+        guard let id = threadID, let args = pendingMessage(item) else { return }
         request("followup.retract", args, key: item.recordID) { reply in
             let draft = self.draft(id)
-            if !draft.text.isEmpty && !item.string("text").isEmpty { draft.text += "\n" }
-            draft.text += item.string("text")
-            let returned = Self.places(reply as? HelixObject ?? [:])
-            for place in returned.isEmpty ? Self.places(item) : returned {
-                draft.context = HelixContext.adding(place, to: draft.context) ?? draft.context
-            }
-            // Comments named by the message are drafts again.
+            // Prefer the latest edit. A repeated receipt can contain just the ID.
+            let message = (reply as? HelixObject) ?? [:]
+            let text = message.string("text", item.string("text"))
+            if !draft.text.isEmpty && !text.isEmpty { draft.text += "\n" }
+            draft.text += text
+            // Keep every selection even when combining drafts exceeds the send limit.
+            draft.context += Self.places(message["context"] == nil ? item : message)
             HelixBrowserBroker.shared.workspace.refreshComments()
-            draft.attach(item.strings("files").map { URL(fileURLWithPath: $0) })
+            let files = message["files"] as? [String] ?? item.strings("files")
+            draft.attach(files.map { URL(fileURLWithPath: $0) })
             draft.focus += 1
         }
     }
 
     /// `places` sends draft comments on their own and leaves the typed message alone.
     @discardableResult
-    func submit(_ id: String, interrupting target: HelixObject? = nil, places: [HelixContext]? = nil) async throws -> Bool {
+    func submit(_ id: String, to target: HelixObject? = nil, delivery: HelixDelivery = .nextSafe,
+                places: [HelixContext]? = nil) async throws -> Bool {
         let draft = draft(id)
         let text = places == nil ? draft.text : ""
         let files = places == nil ? draft.files : []
@@ -1569,8 +1586,8 @@ extension Transport: HelixDocumentService {}
               !files.isEmpty || !context.isEmpty || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               current, threadID == id, connected else { return false }
         // The task can finish or change while its shortcut menu is open.
-        if let target {
-            guard let active, active.recordID == target.recordID,
+        if delivery == .interrupt {
+            guard let target, let active, active.recordID == target.recordID,
                   active.number("revision") == target.number("revision"),
                   active.string("account") == target.string("account") else {
                 failure = "The task changed or ended. Your message is still in the editor."
@@ -1579,13 +1596,19 @@ extension Transport: HelixDocumentService {}
         }
         draft.sending = true
         defer { draft.sending = false }
-        if let active {
+        if let run = target ?? active {
             var args: HelixObject = [
-                "run": active.recordID, "text": text, "files": files, "revision": active.number("revision"),
-                "account": active.string("account")
+                "run": run.recordID, "text": text, "files": files, "revision": run.number("revision"),
+                "account": run.string("account")
             ]
             if !context.isEmpty { args["context"] = context.map(\.wire) }
-            _ = try await transport.send(target == nil ? "followup.queue" : "steer", args)
+            if delivery == .interrupt {
+                _ = try await transport.send("steer", args)
+            } else {
+                args["thread"] = id
+                args["delivery"] = delivery.rawValue
+                _ = try await transport.send("followup.queue", args)
+            }
         } else {
             guard canStart else {
                 if needsModelSelection { failure = "Choose an available model next to the message field." }
@@ -1804,7 +1827,7 @@ extension Transport: HelixDocumentService {}
             return false
         }
         do {
-            return try await submit(id, interrupting: nil, places: places)
+            return try await submit(id, places: places)
         } catch {
             failure = error.localizedDescription
             return false
