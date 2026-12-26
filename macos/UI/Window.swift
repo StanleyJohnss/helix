@@ -381,11 +381,9 @@ struct HelixWindow: View {
             case .home:
                 HelixWelcome(session: session)
             case .chat(let id):
-                if session.current {
-                    HelixChat(session: session, threadID: id, draft: session.draft(id)).id(id)
-                } else {
-                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
+                // One view for every chat. Building the page and the composer again
+                // costs more than showing another chat in them.
+                HelixChat(session: session, threadID: id, draft: session.draft(id))
             case .scheduled:
                 ScheduledTasksView(
                     state: session.scheduleState, transport: session.transport, service: session.settings.service,
@@ -410,7 +408,7 @@ struct HelixEscapeKey: NSViewRepresentable {
             let front = window?.isKeyWindow == true
             #endif
             guard event.type == .keyDown, event.keyCode == 53, let action, let window, front,
-                  window.attachedSheet == nil, !(window.firstResponder is NSTextView),
+                  window.attachedSheet == nil, (window.firstResponder as? NSTextView)?.isEditable != true,
                   !HelixBrowserBroker.shared.hasBrowserFocus(in: window),
                   !HelixBrowserBroker.shared.workspace.hasFocus(in: window),
                   // Escape closes an open popover first.

@@ -265,6 +265,7 @@ struct HelixLogButton: View {
 @MainActor struct HelixCommandRow: View {
     @Environment(\.helixType) private var type
     @ObservedObject var session: HelixSession
+    @ObservedObject private var stream = HelixStream.shared
     let operation: HelixOperation
     let open: Bool
     var readOnly = false
@@ -299,6 +300,7 @@ struct HelixLogButton: View {
 @MainActor private struct HelixShell: View {
     @Environment(\.helixType) private var type
     @ObservedObject var session: HelixSession
+    @ObservedObject private var stream = HelixStream.shared
     let operation: HelixOperation
     let readOnly: Bool
     @State private var completeCommand: String?

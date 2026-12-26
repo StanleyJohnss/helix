@@ -3,6 +3,7 @@ import SwiftUI
 
 @MainActor struct HelixSidePanel: View {
     @ObservedObject var session: HelixSession
+    @ObservedObject private var stream = HelixStream.shared
     let inspector: HelixInspector
     var compact = false
     @ObservedObject private var layout = HelixLayout.shared
@@ -159,6 +160,7 @@ import SwiftUI
 
 @MainActor struct HelixUsageDetails: View {
     @ObservedObject var session: HelixSession
+    @ObservedObject private var stream = HelixStream.shared
     var height: CGFloat = 320
 
     var body: some View {
@@ -259,6 +261,7 @@ private struct HelixFigure: LabeledContentStyle {
 
 @MainActor struct HelixStep: View {
     @ObservedObject var session: HelixSession
+    @ObservedObject private var stream = HelixStream.shared
     let event: HelixObject
     var readOnly = false
     var attachmentsOnly = false
@@ -430,6 +433,7 @@ private struct HelixFigure: LabeledContentStyle {
 /// A selecting drag inside a detail must never toggle the enclosing row.
 @MainActor struct HelixToolRow: View {
     @ObservedObject var session: HelixSession
+    @ObservedObject private var stream = HelixStream.shared
     let event: HelixObject
     let title: String
     let expanded: Bool

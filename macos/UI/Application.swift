@@ -499,12 +499,16 @@ enum HelixRestartError: LocalizedError {
             statusSignature = []
         }
         let icon = status.button?.image
+        let titles = status.menu?.items.map(\.title) ?? []
+        session.pretendStopped()
+        let stopped = status.menu?.items.map(\.title) ?? []
+        session.start()
         return [
             "visible": status.isVisible,
             "template": icon?.isTemplate ?? false,
             "pixels": icon?.representations.map(\.pixelsWide) ?? [],
             "label": status.button?.accessibilityLabel() ?? "",
-            "titles": status.menu?.items.map(\.title) ?? []
+            "titles": titles, "stopped": stopped, "started": status.menu?.items.map(\.title) ?? []
         ]
     }
     #endif

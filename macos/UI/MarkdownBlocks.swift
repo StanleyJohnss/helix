@@ -40,7 +40,7 @@ final class MarkdownStream {
         previous = source
         let start = source.utf8.index(source.startIndex, offsetBy: stableBytes)
         let tail = String(source[start...])
-        guard tail.utf8.count >= 2048 else {
+        guard tail.utf8.count >= 768 else {
             return stable + HelixMarkdown.parse(tail, streaming: true)
         }
         var boundary = (bytes: 0, count: 0)
@@ -98,7 +98,7 @@ struct MarkdownBlock: Equatable {
     /// Roughly, before anything is laid out.
     var height: CGFloat {
         switch kind {
-        case .paragraph: HelixShelves.height(text) + 10
+        case .paragraph: Self.height(text) + 10
         case .heading: 52
         case .code: CGFloat(text.utf8.count { $0 == 10 }) * 19 + 80
         case .table(let table): CGFloat(table.rows.count) * 38 + 16
@@ -107,10 +107,30 @@ struct MarkdownBlock: Equatable {
         }
     }
 
+    /// About how tall a text is.
+    static func height(_ text: String) -> CGFloat {
+        var lines = 0, length = 0
+        for byte in text.utf8 {
+            if byte == 10 { lines += 1 + length / 96; length = 0 } else { length += 1 }
+        }
+        return CGFloat(lines + 1 + length / 96) * 21
+    }
+
     func sum(into hasher: inout Hasher) {
-        hasher.combine(text)
-        if case .table(let table) = kind {
-            for row in table.rows { hasher.combine(row.reduce(0) { $0 &+ ($1.key + 1) &* ($1.value.characters.count + 1) }) }
+        hasher.combine(content)
+        hasher.combine(nesting.quoteIDs.count)
+        hasher.combine(nesting.listDepth)
+        hasher.combine(nesting.marker)
+        hasher.combine(nesting.markerDigits)
+        hasher.combine(nesting.titled)
+        hasher.combine(nesting.callout.map { "\($0)" })
+        switch kind {
+        case .paragraph, .divider: break
+        case .heading(let level): hasher.combine(level)
+        case .code(let language): hasher.combine(language)
+        case .formula(let source): hasher.combine(source)
+        case .table(let table):
+            for row in table.rows { for column in row.keys.sorted() { hasher.combine(column); hasher.combine(row[column]) } }
         }
     }
 }

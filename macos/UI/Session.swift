@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 enum HelixPage: Equatable {
@@ -83,12 +84,9 @@ enum HelixDialog: Identifiable {
     @Published var questionID: String?
     @Published var questionFocus: UUID?
     var expanded: [String: Bool] = [:]
-    let shelves = HelixShelves()
-    var visibleRow: String? {
-        didSet { if visibleRow != oldValue { visibleSpot = nil } }
-    }
-    /// The place inside that row.
-    var visibleSpot: HelixRowSpot?
+    var visibleRow: String?
+    /// The place inside that row, if the reader has been there.
+    var place: TranscriptPlace?
     var pinned = true
 
     func attach(_ urls: [URL]) {
@@ -100,12 +98,44 @@ enum HelixDialog: Identifiable {
 
 extension Transport: HelixDocumentService {}
 
+/// A streamed reply changes only the events of the open chat. Such a snapshot
+/// reaches the views that observe this and leaves the rest of the window alone.
+/// A view that reads events has to observe it.
+@MainActor final class HelixStream: ObservableObject {
+    static let shared = HelixStream()
+    /// After such a snapshot was taken in, with the records that differ if they are
+    /// known. The chat's list draws it without SwiftUI.
+    let changed = PassthroughSubject<[HelixObject]?, Never>()
+}
+
 /// The service remains authoritative for all run state. Only navigation,
 /// drafts and view preferences are local to the interface.
 @MainActor final class HelixSession: ObservableObject {
     let transport = Transport()
-    @Published private(set) var snapshot: HelixObject = [:] {
+    /// The last snapshot changed nothing but events.
+    private var streamed = false
+    /// What a reply says has not changed, so that nothing compares it, and the only
+    /// records that did. For the next snapshot.
+    private var carried: Set<String> = [], revised: [HelixObject]?
+    private(set) var snapshot: HelixObject = [:] {
+        willSet {
+            streamed = Self.onlyEvents(change: snapshot, to: newValue, besides: carried)
+            if streamed { HelixStream.shared.objectWillChange.send() } else { objectWillChange.send() }
+        }
         didSet {
+            let began = HelixPerf.mark()
+            defer {
+                HelixPerf.end("derive", began)
+                let revised = revised
+                (carried, self.revised) = ([], nil)
+                if streamed { HelixStream.shared.changed.send(revised) }
+            }
+            if streamed {
+                // Everything else below follows from what is still the same.
+                events = snapshot.rows("events")
+                snapshotVersion &+= 1
+                return
+            }
             // Bridge the service arrays once. A single stream update can
             // otherwise walk all chats and questions for every sidebar row.
             projects = snapshot.rows("projects")
@@ -506,6 +536,13 @@ extension Transport: HelixDocumentService {}
         }
     }
 
+    /// The cursor and the delta marks differ in every reply and are read by no view.
+    private static func onlyEvents(change old: HelixObject, to new: HelixObject, besides carried: Set<String>) -> Bool {
+        let unread: Set<String> = ["events", "cursor", "bytes", "events_after", "runs_after", "lists_after"]
+        return !HelixPerf.publishAll && !old.isEmpty && Set(old.keys).union(new.keys).subtracting(unread).subtracting(carried)
+            .allSatisfy { old[$0] as? NSObject == new[$0] as? NSObject }
+    }
+
     func start() {
         connectWorkspace()
         cursor = nil
@@ -513,6 +550,8 @@ extension Transport: HelixDocumentService {}
         updateHealthy = false
         stopped = false
         offline = nil
+        // The first snapshot may bring nothing but events.
+        refreshMenu()
         transport.start()
         poller?.cancel()
         idleWait?.cancel()
@@ -550,6 +589,23 @@ extension Transport: HelixDocumentService {}
         Task { await refresh() }
     }
 
+    /// The service answers in a few milliseconds. Asking before the window
+    /// updates shows the chat in that update, with none for an empty page first.
+    private func reloadNow() {
+        cursor = nil
+        generation += 1
+        let args = snapshotArguments(force: false)
+        // A reply can tell the window to quit for an update, so none may be dropped then.
+        let updating = ["checking", "downloading", "deferred", "installing"].contains(update.string("status"))
+        if !stopped, !restarting, !updating, offline == nil, fetched,
+           let next = transport.sendNow("snapshot", args, within: .milliseconds(12)) as? HelixObject,
+           (try? take(next, args: args, force: false)) == true {
+            if let info = next["update"] as? HelixObject { receiveUpdate(info) }
+            return
+        }
+        Task { await refresh() }
+    }
+
     /// Never apply a reply to a thread selected after the request was sent.
     func refresh(force: Bool = false) async {
         guard !stopped && !restarting else { return }
@@ -563,105 +619,11 @@ extension Transport: HelixDocumentService {}
             }
         }
         let requestGeneration = generation
-        var args: HelixObject = ["windowed": true]
-        if let id = threadID { args["thread"] = id }
-        if composingNewChat { args["draft"] = true }
-        if !fetched, args["thread"] == nil,
-           let saved = try? String(contentsOf: selectionFile, encoding: .utf8) {
-            // Launch opens the last chat, so ask for it at once.
-            args["thread"] = saved
-        }
-        if !force, let listCursor { args["lists_after"] = listCursor }
-        if !force, let cursor {
-            args["cursor"] = cursor
-            if current, !composingNewChat, let last = events.last {
-                args["after_event"] = last.number("id")
-                args["run_deltas"] = true
-            }
-        }
+        let args = snapshotArguments(force: force)
         do {
             let value = try await transport.send("snapshot", args)
-            guard requestGeneration == generation, !stopped, var next = value as? HelixObject else { return }
-            if offline != nil { offline = nil }
-            cursor = next.number("cursor")
-            if next.flag("unchanged") { return }
-            guard next["projects"] is [HelixObject], next["threads"] is [HelixObject],
-                  next["runs"] is [HelixObject], next["events"] is [HelixObject] else {
-                cursor = nil
-                throw CocoaError(.coderReadCorrupt)
-            }
-            // The window below leaves out changes to events it does not hold.
-            revisePassage(next)
-            if let since = (next["lists_after"] as? NSNumber)?.int64Value {
-                guard since == listCursor else {
-                    listCursor = nil
-                    reload()
-                    return
-                }
-                next["projects"] = HelixListMerge.projects(
-                    projects, changed: next.rows("projects"), removed: next.strings("projects_removed"))
-                next["threads"] = HelixListMerge.threads(
-                    threads, changed: next.rows("threads"), removed: next.strings("threads_removed"))
-            }
-            if let boundary = (next["events_after"] as? NSNumber)?.int64Value {
-                guard current, threadID == next.string("thread"), !force,
-                      let merged = merge(next.rows("events"), after: boundary) else {
-                    reload()
-                    return
-                }
-                let edits = Dictionary(next.rows("events").map { ($0.number("id"), $0) }) { $1 }
-                next["kept"] = snapshot.rows("kept").map { edits[$0.number("id")] ?? $0 }
-                next["events"] = merged
-                next["has_earlier"] = hasEarlier
-                if next.rows("artifacts").isEmpty {
-                    next["artifacts"] = snapshot.rows("artifacts")
-                } else {
-                    let visible = Set((next.rows("kept") + merged).lazy.filter { $0.string("kind") == "artifact" }
-                        .map { $0.object("data").string("artifact_id") })
-                    next["artifacts"] = artifacts(snapshot, adding: next)
-                        .filter { visible.contains($0.string("artifact_id")) }
-                }
-            } else if current, threadID == next.string("thread"), next.flag("has_earlier"),
-                      let first = next.rows("events").first?.number("id") {
-                // Only retain a prefix if the pages have a known shared event.
-                // A connection gap larger than a page must not hide a hole.
-                let previous = events
-                if let overlap = previous.firstIndex(where: { $0.number("id") == first }) {
-                    next["events"] = Array(previous.prefix(overlap)) + next.rows("events")
-                    next["kept"] = snapshot.rows("kept")
-                    next["artifacts"] = artifacts(snapshot, adding: next)
-                    next["has_earlier"] = hasEarlier
-                }
-            }
-            if let since = (next["runs_after"] as? NSNumber)?.int64Value {
-                guard current, threadID == next.string("thread"),
-                      since == (args["cursor"] as? Int64), next["events_after"] is NSNumber else {
-                    reload()
-                    return
-                }
-                next["runs"] = mergeRuns(next.rows("runs"))
-            }
-            // While following a long run, move cold pages back behind Show
-            // earlier activity. Never drop a reader's anchor or an interactive
-            // document whose live page can contain unsaved state.
-            let pageSize = Int(next.number("page_events"))
-            if let id = threadID, current, next.string("thread") == id,
-               !loadingEarlier, locating == nil, drafts[id]?.pinned == true,
-               pageSize > 0, let merged = next["events"] as? [HelixObject],
-               merged.count / 2 >= pageSize, merged.last?.number("id") != events.last?.number("id"),
-               !merged.contains(where: { $0.string("kind") == "artifact" }) {
-                let window = Array(merged.suffix(pageSize))
-                next["kept"] = kept(next.rows("kept") + merged.dropLast(pageSize), of: next.rows("runs"),
-                                    in: window[0])
-                // Views of turns that left the window go with their records.
-                let views = Set(next.rows("kept").lazy.filter { $0.string("kind") == "artifact" }
-                    .map { $0.object("data").string("artifact_id") })
-                next["artifacts"] = next.rows("artifacts").filter { views.contains($0.string("artifact_id")) }
-                next["events"] = window
-                next["has_earlier"] = true
-            }
-            listCursor = next.number("cursor")
-            apply(next)
+            guard requestGeneration == generation, !stopped, let next = value as? HelixObject,
+                  try take(next, args: args, force: force) else { return }
             if !updateHealthy, next["update"] != nil {
                 _ = try await transport.send("update.healthy")
                 updateHealthy = true
@@ -687,6 +649,131 @@ extension Transport: HelixDocumentService {}
             offline = error.localizedDescription
             refreshMenu()
         }
+    }
+
+    private func snapshotArguments(force: Bool) -> HelixObject {
+        var args: HelixObject = ["windowed": true]
+        if let id = threadID { args["thread"] = id }
+        if composingNewChat { args["draft"] = true }
+        if !fetched, args["thread"] == nil,
+           let saved = try? String(contentsOf: selectionFile, encoding: .utf8) {
+            // Launch opens the last chat, so ask for it at once.
+            args["thread"] = saved
+        }
+        if !force, let listCursor { args["lists_after"] = listCursor }
+        if !force, let cursor {
+            args["cursor"] = cursor
+            if current, !composingNewChat, let last = events.last {
+                args["after_event"] = last.number("id")
+                args["run_deltas"] = true
+            }
+        }
+        return args
+    }
+
+    /// Applies a reply to `snapshot`. False if it brings nothing, or if only a
+    /// new request can tell what changed.
+    private func take(_ reply: HelixObject, args: HelixObject, force: Bool) throws -> Bool {
+        var next = reply
+        if offline != nil { offline = nil }
+        cursor = next.number("cursor")
+        if next.flag("unchanged") { return false }
+        guard next["projects"] is [HelixObject], next["threads"] is [HelixObject],
+              next["runs"] is [HelixObject], next["events"] is [HelixObject] else {
+            cursor = nil
+            throw CocoaError(.coderReadCorrupt)
+        }
+        let merging = HelixPerf.mark()
+        (carried, revised) = ([], nil)
+        // The window below leaves out changes to events it does not hold.
+        revisePassage(next)
+        if let since = (next["lists_after"] as? NSNumber)?.int64Value {
+            guard since == listCursor else {
+                listCursor = nil
+                reload()
+                return false
+            }
+            if ["projects", "projects_removed", "threads", "threads_removed"].allSatisfy({ (next[$0] as? [Any])?.isEmpty ?? true }) {
+                carried.formUnion(["projects", "threads"])
+            }
+            next["projects"] = HelixListMerge.projects(
+                projects, changed: next.rows("projects"), removed: next.strings("projects_removed"))
+            next["threads"] = HelixListMerge.threads(
+                threads, changed: next.rows("threads"), removed: next.strings("threads_removed"))
+        }
+        if let boundary = (next["events_after"] as? NSNumber)?.int64Value {
+            guard current, threadID == next.string("thread"), !force,
+                  let merged = merge(next.rows("events"), after: boundary) else {
+                reload()
+                return false
+            }
+            let edits = Dictionary(next.rows("events").map { ($0.number("id"), $0) }) { $1 }
+            revised = next.rows("events")
+            let kept = snapshot.rows("kept")
+            if kept.contains(where: { edits[$0.number("id")] != nil }) {
+                next["kept"] = kept.map { edits[$0.number("id")] ?? $0 }
+            } else {
+                next["kept"] = snapshot["kept"]
+                carried.insert("kept")
+            }
+            next["events"] = merged
+            next["has_earlier"] = hasEarlier
+            if next.rows("artifacts").isEmpty {
+                next["artifacts"] = snapshot["artifacts"]
+                carried.insert("artifacts")
+            } else {
+                let visible = Set((next.rows("kept") + merged).lazy.filter { $0.string("kind") == "artifact" }
+                    .map { $0.object("data").string("artifact_id") })
+                next["artifacts"] = artifacts(snapshot, adding: next)
+                    .filter { visible.contains($0.string("artifact_id")) }
+            }
+        } else if current, threadID == next.string("thread"), next.flag("has_earlier"),
+                  let first = next.rows("events").first?.number("id") {
+            // Only retain a prefix if the pages have a known shared event.
+            // A connection gap larger than a page must not hide a hole.
+            let previous = events
+            if let overlap = previous.firstIndex(where: { $0.number("id") == first }) {
+                next["events"] = Array(previous.prefix(overlap)) + next.rows("events")
+                next["kept"] = snapshot.rows("kept")
+                next["artifacts"] = artifacts(snapshot, adding: next)
+                next["has_earlier"] = hasEarlier
+            }
+        }
+        if let since = (next["runs_after"] as? NSNumber)?.int64Value {
+            guard current, threadID == next.string("thread"),
+                  since == (args["cursor"] as? Int64), next["events_after"] is NSNumber else {
+                reload()
+                return false
+            }
+            if next.rows("runs").isEmpty { carried.insert("runs") }
+            next["runs"] = mergeRuns(next.rows("runs"))
+        }
+        // While following a long run, move cold pages back behind Show
+        // earlier activity. Never drop a reader's anchor or an interactive
+        // document whose live page can contain unsaved state.
+        let pageSize = Int(next.number("page_events"))
+        if let id = threadID, current, next.string("thread") == id,
+           !loadingEarlier, locating == nil, drafts[id]?.pinned == true,
+           pageSize > 0, let merged = next["events"] as? [HelixObject],
+           merged.count / 2 >= pageSize, merged.last?.number("id") != events.last?.number("id"),
+           !merged.contains(where: { $0.string("kind") == "artifact" }) {
+            carried.subtract(["kept", "artifacts"])
+            revised = nil
+            let window = Array(merged.suffix(pageSize))
+            next["kept"] = kept(next.rows("kept") + merged.dropLast(pageSize), of: next.rows("runs"),
+                                in: window[0])
+            // Views of turns that left the window go with their records.
+            let views = Set(next.rows("kept").lazy.filter { $0.string("kind") == "artifact" }
+                .map { $0.object("data").string("artifact_id") })
+            next["artifacts"] = next.rows("artifacts").filter { views.contains($0.string("artifact_id")) }
+            next["events"] = window
+            next["has_earlier"] = true
+        }
+        listCursor = next.number("cursor")
+        apply(next)
+        HelixPerf.end("merge+apply", merging)
+        HelixPerf.snapshotApplied(next.string("thread"))
+        return true
     }
 
     // Service rows are in insertion order. An existing run keeps its slot,
@@ -770,6 +857,9 @@ extension Transport: HelixDocumentService {}
     #if HELIX_UI_TESTING
     /// Output that arrives at the exact moment a check needs it.
     func append(_ event: HelixObject) { snapshot["events"] = events + [event] }
+    func replace(_ event: HelixObject) {
+        snapshot["events"] = events.map { $0.number("id") == event.number("id") ? event : $0 }
+    }
     #endif
 
     func prependActivity() async {
@@ -789,11 +879,7 @@ extension Transport: HelixDocumentService {}
             let end = rows.lastIndex { shown.contains($0.id) } ?? rows.endIndex
             let older = rows[..<end].contains { !shown.contains($0.id) && $0.record.number("id") < previous }
             if showsEarlier && !older && pages < 10 { continue }
-            // A command group may absorb its neighbor at the page boundary.
-            // Avoid trying to page back to a row that no longer exists.
-            if let anchor = draft.visibleRow {
-                locating = rows.contains(where: { $0.id == anchor }) ? anchor : rows.first?.id
-            }
+            // The list holds what the reader sees while the page comes in above it.
             return
         }
     }
@@ -978,6 +1064,8 @@ extension Transport: HelixDocumentService {}
         listed = .now
         snapshot = new
         joinPassage()
+        // Only the open chat's events have changed.
+        if streamed, fetched, current { return markViewed() }
         let active = provider.flag("connected") && !provider.flag("pending_removal") && provider.flag("plan_enabled")
         UsageWebsite.shared.select(active ? provider["account"] as? String : nil)
         let stored = Set(threads.map(\.recordID))
@@ -1140,7 +1228,7 @@ extension Transport: HelixDocumentService {}
             }
             page = target
             if open, threadID != nil { openPanel() }
-            reload()
+            reloadNow()
         }
         openWindow()
         markViewed()
@@ -1505,7 +1593,7 @@ extension Transport: HelixDocumentService {}
         workspace.thread = { [weak self] in self?.threadID }
         workspace.composing = { [weak self] in
             guard let self, let id = self.threadID, self.drafts[id]?.text.isEmpty == false,
-                  let window = NSApp.mainWindow, window.firstResponder is NSTextView else { return false }
+                  let window = NSApp.mainWindow, (window.firstResponder as? NSTextView)?.isEditable == true else { return false }
             return !workspace.hasFocus(in: window)
         }
         workspace.ask = { [weak self] place, image in Task { await self?.ask(place, image: image) } }
@@ -1660,6 +1748,18 @@ extension Transport: HelixDocumentService {}
         }
     }
 }
+
+#if HELIX_UI_TESTING
+extension HelixSession {
+    /// As after Stop Helix Service, which asks first.
+    func pretendStopped() {
+        poller?.cancel()
+        generation += 1
+        stopped = true
+        refreshMenu()
+    }
+}
+#endif
 
 extension HelixSession {
     func checkUpdates(retry: Bool = false) {

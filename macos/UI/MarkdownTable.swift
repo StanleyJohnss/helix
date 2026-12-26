@@ -19,20 +19,9 @@ struct MarkdownTableView: View {
             }
         }
         .contextMenu {
-            Button("Copy Table") { HelixFormat.copy(text(separator: "\t")) }
-            Button("Copy as CSV") { HelixFormat.copy(text(separator: ",")) }
+            Button("Copy Table") { HelixFormat.copy(table.text(separator: "\t")) }
+            Button("Copy as CSV") { HelixFormat.copy(table.text(separator: ",")) }
         }
-    }
-
-    /// Tabs paste into cells in Numbers and Excel.
-    private func text(separator: String) -> String {
-        table.rows.map { row in
-            table.columns.indices.map { column in
-                let value = row[column].map { String($0.characters) } ?? ""
-                if separator == "\t" { return value.replacingOccurrences(of: "\n", with: " ") }
-                return value.contains(where: { ",\"\n".contains($0) }) ? "\"\(value.replacingOccurrences(of: "\"", with: "\"\""))\"" : value
-            }.joined(separator: separator)
-        }.joined(separator: "\n")
     }
 
     private func rows(_ columns: TableColumns) -> some View {
@@ -75,9 +64,26 @@ struct MarkdownTableView: View {
     }
 }
 
+extension MarkdownBlock.Table {
+    /// Tabs paste into cells in Numbers and Excel.
+    func text(separator: String) -> String {
+        rows.map { row in
+            columns.indices.map { column in
+                let value = row[column].map { String($0.characters) } ?? ""
+                if separator == "\t" { return value.replacingOccurrences(of: "\n", with: " ") }
+                return value.contains(where: { ",\"\n".contains($0) }) ? "\"\(value.replacingOccurrences(of: "\"", with: "\"\""))\"" : value
+            }.joined(separator: separator)
+        }.joined(separator: "\n")
+    }
+}
+
 /// Measure the columns once per table. Resolve them from the current layout
 /// proposal so the first frame already has the correct height and wrapping.
-private struct TableColumns {
+struct TableColumns {
+    /// The rows that decide the widths.
+    static let sampled = 48
+    static let least: CGFloat = 30
+
     let spacing: CGFloat = 18
     let preferred: CGFloat
     let minimum: CGFloat
@@ -85,16 +91,20 @@ private struct TableColumns {
     private let floors: [CGFloat]
 
     init(table: MarkdownBlock.Table, type: HelixTypography) {
-        let font = type.tableFont(header: false)
-        let header = type.tableFont(header: true)
-        var widths = Array(repeating: CGFloat(30), count: table.columns.count)
-        for i in table.rows.indices.prefix(48) {
-            for (j, cell) in table.rows[i] {
-                let sample = String(cell.characters.prefix(96)) as NSString
-                let width = ceil(sample.size(withAttributes: [.font: i == 0 ? header : font]).width) + 4
-                widths[j] = min(300, max(widths[j], width))
-            }
+        var widths = Array(repeating: Self.least, count: table.columns.count)
+        for i in table.rows.indices.prefix(Self.sampled) {
+            for (j, cell) in table.rows[i] { widths[j] = max(widths[j], Self.natural(cell, header: i == 0, type: type)) }
         }
+        self.init(natural: widths, type: type)
+    }
+
+    /// The width that one cell asks for.
+    static func natural(_ cell: AttributedString, header: Bool, type: HelixTypography) -> CGFloat {
+        let sample = String(cell.characters.prefix(96)) as NSString
+        return min(300, ceil(sample.size(withAttributes: [.font: type.tableFont(header: header)]).width) + 4)
+    }
+
+    init(natural widths: [CGFloat], type: HelixTypography) {
         natural = widths
         floors = widths.map { min(type.tableSize * 6.5, $0) }
         let gaps = CGFloat(max(0, widths.count - 1)) * spacing

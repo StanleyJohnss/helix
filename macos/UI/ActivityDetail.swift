@@ -4,6 +4,7 @@ import SwiftUI
 /// One agent or command: what it is, what came back and what can end it.
 @MainActor struct HelixActivityDetail: View {
     @ObservedObject var session: HelixSession
+    @ObservedObject private var stream = HelixStream.shared
     let item: HelixActivityItem
     var compact = false
     @State private var hot: String?
