@@ -515,7 +515,9 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             let source = viewport()
             let config = WKSnapshotConfiguration()
             config.rect = try HelixBrowserSafety.crop(for: request, bounds: source.bounds)
-            if hasAdapter && web.window?.occlusionState.contains(.visible) != true {
+            // AppKit can keep the visible occlusion bit after orderOut.
+            // The document's visibility is the clock WebKit actually uses.
+            if hasAdapter {
                 _ = try? await web.evaluateJavaScript(HelixWebFrames.advance, in: nil, contentWorld: world)
                 guard current(), viewport() == source else { throw HelixBrowserError("The page changed.") }
             }
