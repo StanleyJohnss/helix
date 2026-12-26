@@ -71,7 +71,8 @@ import SwiftUI
         let megas = passStart.map { Double(HelixPerf.instructions() &- $0.instructions) / 1e6 } ?? 0
         passMegas.append(megas)
         // A pass that applied a snapshot also updates and draws what it changed.
-        if HelixPerf.applied != passApplied {
+        // Text parsed on another thread comes to the list in a later pass.
+        if HelixPerf.applied != passApplied || HelixPerf.totals["list"]?.count != passTotals["list"]?.count {
             updatePasses.append(ms)
             updateMegas.append(megas)
             if slowest.count < 8 || ms > slowest[slowest.count - 1].ms {

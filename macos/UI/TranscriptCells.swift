@@ -229,7 +229,10 @@ private struct TranscriptHost: NSViewRepresentable {
         view.isHidden = rows.isEmpty
         if let place { return locate(place) }
         if draft.pinned != view.following, !next.passage { view.setFollowing(draft.pinned) }
-        if changed || dirty { view.show(HelixPerf.time("parts") { parts() }, holding: held) }
+        if changed || dirty {
+            let next = HelixPerf.time("parts") { parts() }
+            HelixPerf.time("list") { view.show(next, holding: held) }
+        }
         dirty = false
     }
 
