@@ -409,7 +409,10 @@ extension Transport: HelixDocumentService {}
     var reading: HelixPassage? { current && passage?.thread == threadID ? passage : nil }
     var shownEvents: [HelixObject] { reading?.events ?? events }
     /// Messages of a partly loaded turn that are older than `events`.
-    var keptEvents: [HelixObject] { reading == nil && hasEarlier ? snapshot.rows("kept") : [] }
+    var keptEvents: [HelixObject] {
+        if let reading { return reading.earlier ? reading.kept : [] }
+        return hasEarlier ? snapshot.rows("kept") : []
+    }
     var shownArtifacts: [HelixObject] { reading?.artifacts ?? snapshot.rows("artifacts") }
     var showsEarlier: Bool { reading?.earlier ?? hasEarlier }
     var followups: [HelixObject] { current && !composingNewChat ? snapshot.rows("followups") : [] }
@@ -646,10 +649,14 @@ extension Transport: HelixDocumentService {}
                !loadingEarlier, locating == nil, drafts[id]?.pinned == true,
                pageSize > 0, let merged = next["events"] as? [HelixObject],
                merged.count / 2 >= pageSize, merged.last?.number("id") != events.last?.number("id"),
-               next.rows("artifacts").isEmpty {
+               !merged.contains(where: { $0.string("kind") == "artifact" }) {
                 let window = Array(merged.suffix(pageSize))
                 next["kept"] = kept(next.rows("kept") + merged.dropLast(pageSize), of: next.rows("runs"),
                                     in: window[0])
+                // Views of turns that left the window go with their records.
+                let views = Set(next.rows("kept").lazy.filter { $0.string("kind") == "artifact" }
+                    .map { $0.object("data").string("artifact_id") })
+                next["artifacts"] = next.rows("artifacts").filter { views.contains($0.string("artifact_id")) }
                 next["events"] = window
                 next["has_earlier"] = true
             }
@@ -744,22 +751,44 @@ extension Transport: HelixDocumentService {}
         return unique.keys.filter { $0 < first }.sorted().compactMap { unique[$0] }
     }
 
+    /// A changed view keeps its place. Its order is the order it was shown in.
     private func artifacts(_ old: HelixObject, adding fresh: HelixObject) -> [HelixObject] {
-        let updates = fresh.rows("artifacts")
-        let replaced = Set(updates.map { $0.string("artifact_id") })
-        return old.rows("artifacts").filter { !replaced.contains($0.string("artifact_id")) } + updates
+        var result: [HelixObject] = []
+        var places: [String: Int] = [:]
+        for view in old.rows("artifacts") + fresh.rows("artifacts") {
+            let id = view.string("artifact_id")
+            if let place = places[id] {
+                result[place] = view
+            } else {
+                places[id] = result.count
+                result.append(view)
+            }
+        }
+        return result
     }
+
+    #if HELIX_UI_TESTING
+    /// Output that arrives at the exact moment a check needs it.
+    func append(_ event: HelixObject) { snapshot["events"] = events + [event] }
+    #endif
 
     func prependActivity() async {
         guard let id = threadID else { return }
         let draft = draft(id)
         draft.pinned = false
         let shown = Set(HelixRow.make(self, expanded: draft.expanded).map(\.id))
-        while await loadEarlier(), !draft.pinned, threadID == id {
+        guard let previous = shownEvents.first?.number("id") else { return }
+        // A page can hold nothing but steps of a closed turn. Go on until one
+        // has something older to show, though not through a whole huge turn at
+        // one click. Following the end again or leaving the chat stops it.
+        var pages = 0
+        while pages < 10, await loadEarlier(), !draft.pinned, threadID == id {
+            pages += 1
             let rows = HelixRow.make(self, expanded: draft.expanded)
-            // A page can hold nothing but steps of a closed turn. Go on until
-            // one has something to show.
-            if showsEarlier && rows.allSatisfy({ shown.contains($0.id) }) { continue }
+            // New output can arrive meanwhile. Only rows above what was here count.
+            let end = rows.lastIndex { shown.contains($0.id) } ?? rows.endIndex
+            let older = rows[..<end].contains { !shown.contains($0.id) && $0.record.number("id") < previous }
+            if showsEarlier && !older && pages < 10 { continue }
             // A command group may absorb its neighbor at the page boundary.
             // Avoid trying to page back to a row that no longer exists.
             if let anchor = draft.visibleRow {
@@ -782,16 +811,18 @@ extension Transport: HelixDocumentService {}
             guard !Task.isCancelled, current, threadID == id, !stopped, !restarting,
                   shownEvents.first?.number("id") == before else { return false }
             let page = try HelixPassage.page(response, of: id, before: before, flag: "has_earlier")
+            let older = (response as? HelixObject)?.rows("kept") ?? []
             if var part = reading {
                 part.events = page.events + part.events
-                part.artifacts = page.artifacts + part.artifacts
+                part.artifacts = artifacts(["artifacts": page.artifacts], adding: ["artifacts": part.artifacts])
+                part.kept = kept(older + part.kept, below: part.events)
                 part.earlier = page.more
                 passage = part
                 return true
             }
             var next = snapshot
             let events = page.events + self.events
-            next["kept"] = kept(((response as? HelixObject)?.rows("kept") ?? []) + snapshot.rows("kept"), below: events)
+            next["kept"] = kept(older + snapshot.rows("kept"), below: events)
             next["events"] = events
             next["artifacts"] = artifacts(["artifacts": page.artifacts], adding: snapshot)
             next["has_earlier"] = page.more
@@ -818,7 +849,8 @@ extension Transport: HelixDocumentService {}
                     guard page == from, !stopped, !restarting else { return }
                     let part = try HelixPassage.page(response, of: thread, flag: "has_earlier")
                     guard holds(part.events) else { throw CocoaError(.coderReadCorrupt) }
-                    passage = HelixPassage(thread: thread, events: part.events, artifacts: part.artifacts, earlier: part.more)
+                    passage = HelixPassage(thread: thread, events: part.events, artifacts: part.artifacts,
+                                           kept: (response as? HelixObject)?.rows("kept") ?? [], earlier: part.more)
                     joinPassage()
                 } catch {
                     if page == from { failure = error.localizedDescription }
@@ -871,6 +903,11 @@ extension Transport: HelixDocumentService {}
             part.events[index] = event
             changed = true
         }
+        for index in part.kept.indices {
+            guard let event = events[part.kept[index].number("id")] else { continue }
+            part.kept[index] = event
+            changed = true
+        }
         for index in part.artifacts.indices {
             guard let view = views[part.artifacts[index].string("artifact_id")] else { continue }
             part.artifacts[index] = view
@@ -891,7 +928,7 @@ extension Transport: HelixDocumentService {}
         let older = part.events.filter { $0.number("id") < first }
         if !older.isEmpty {
             var next = snapshot
-            next["kept"] = kept(snapshot.rows("kept"), below: older)
+            next["kept"] = kept(part.kept + snapshot.rows("kept"), below: older)
             next["events"] = older + events
             next["artifacts"] = artifacts(["artifacts": part.artifacts], adding: snapshot)
             next["has_earlier"] = part.earlier
