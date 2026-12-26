@@ -36,6 +36,9 @@ pub struct Broker {
     /// positive hint, but no reconnect may miss an outstanding wait.
     waiting: std::sync::atomic::AtomicUsize,
     pub connected: Notify,
+    // A hidden menu-bar client can still deliver actions. Only the balance
+    // monitor uses this hint. Order it by Mac uptime across UI restarts.
+    visibility: Mutex<Option<(u64, bool)>>,
     ready: Notify,
     input: tokio::sync::Mutex<()>,
 }
@@ -68,6 +71,22 @@ impl Broker {
         }
         self.waiting.fetch_add(1, Ordering::Release);
         true
+    }
+
+    pub fn visibility(&self, args: &Value) {
+        if let (Some(stamp), Some(visible)) =
+            (args["uptime_ns"].as_u64(), args["visible"].as_bool())
+        {
+            let mut last = self.visibility.lock();
+            if last.is_none_or(|(old, _)| stamp >= old) {
+                *last = Some((stamp, visible));
+                self.connected.notify_waiters();
+            }
+        }
+    }
+
+    pub fn visible(&self) -> bool {
+        self.available() && self.visibility.lock().is_none_or(|(_, visible)| visible)
     }
 
     pub fn available(&self) -> bool {

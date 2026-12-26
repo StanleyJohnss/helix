@@ -22,7 +22,7 @@ fn limits_account(provider: &Value) -> Option<&str> {
 // No timer at all for an idle service. Start refreshing a minute before a
 // scheduled launch or a chat timer, even if the interface never reconnects.
 fn demand(app: &App, at: i64) -> Result<Option<u64>> {
-    if app.broker.available() {
+    if app.broker.visible() {
         return Ok(Some(0));
     }
     let db = app.db.lock();
