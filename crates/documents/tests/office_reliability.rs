@@ -25,7 +25,7 @@ fn with(bytes: &[u8], parts: &[(&str, &str)]) -> Vec<u8> {
     let options = zip::write::SimpleFileOptions::default();
     for i in 0..source.len() {
         let file = source.by_index_raw(i).unwrap();
-        if parts.iter().all(|p| p.0 != file.name()) {
+        if parts.iter().all(|p| p.0 != file.name().unwrap()) {
             out.raw_copy_file(file).unwrap();
         }
     }
@@ -941,7 +941,7 @@ fn deleting_a_slide_leaves_no_dangling_link() {
     // A relationship nothing uses goes with the slide it pointed at.
     let mut zip = zip::ZipArchive::new(Cursor::new(&deck[..])).unwrap();
     let notes = (0..zip.len())
-        .map(|i| zip.by_index(i).unwrap().name().to_owned())
+        .map(|i| zip.by_index(i).unwrap().name().unwrap().into_owned())
         .filter(|n| n.starts_with("ppt/notesSlides/_rels/"))
         .find(|n| part(&deck, n).contains("slide2.xml"))
         .unwrap();

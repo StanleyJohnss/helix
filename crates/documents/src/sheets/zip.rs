@@ -30,7 +30,7 @@ impl<'a> Package<'a> {
                 entry.size() <= PART && total <= TOTAL,
                 "The workbook is too large when unpacked."
             );
-            names.insert(entry.name().to_ascii_lowercase(), index);
+            names.insert(entry.name()?.to_ascii_lowercase(), index);
         }
         Ok(Self { archive, names })
     }
@@ -65,7 +65,7 @@ impl<'a> Package<'a> {
             zip::CompressionMethod::Deflated => true,
             other => bail!("The workbook uses {other} compression."),
         };
-        let start = usize::try_from(entry.data_start())?;
+        let start = usize::try_from(entry.data_start().context("Missing ZIP part offset")?)?;
         let end = start.checked_add(usize::try_from(entry.compressed_size())?);
         Ok((start..end.context("A part is cut off.")?, packed))
     }
@@ -85,11 +85,11 @@ impl<'a> Package<'a> {
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
         for index in 0..self.archive.len() {
             let entry = self.archive.by_index_raw(index)?;
-            match changed.get(&entry.name().to_ascii_lowercase()) {
+            match changed.get(&entry.name()?.to_ascii_lowercase()) {
                 None => writer.raw_copy_file(entry)?,
                 Some(None) => {}
                 Some(Some(data)) => {
-                    writer.start_file(entry.name(), options(data.len()))?;
+                    writer.start_file(entry.name()?, options(data.len()))?;
                     writer.write_all(data)?;
                 }
             }

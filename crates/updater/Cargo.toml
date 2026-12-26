@@ -25,4 +25,4 @@ tokio.workspace = true
 url = "2"
 walkdir = "2"
 zeroize = "1"
-zip = { version = "4.6", default-features = false, features = ["deflate-flate2-zlib"] }
+zip.workspace = true

@@ -93,7 +93,7 @@ fn read_3mf(bytes: &[u8]) -> Model {
         let mut f = zip.by_index(i).unwrap();
         let mut text = String::new();
         f.read_to_string(&mut text).unwrap();
-        files.insert(f.name().to_owned(), text);
+        files.insert(f.name().unwrap().into_owned(), text);
     }
     assert!(files["[Content_Types].xml"].contains("3dmanufacturing-3dmodel+xml"));
     assert!(files["_rels/.rels"].contains("Target=\"/3D/3dmodel.model\""));
@@ -118,7 +118,9 @@ fn read_3mf(bytes: &[u8]) -> Model {
                 let a = a.unwrap();
                 (
                     String::from_utf8(a.key.as_ref().to_vec()).unwrap(),
-                    a.unescape_value().unwrap().into_owned(),
+                    a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                        .unwrap()
+                        .into_owned(),
                 )
             })
             .collect();
