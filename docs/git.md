@@ -1,6 +1,20 @@
 # Git panel
 
-Open **Changes** in the side panel and choose **Git**. It works on the project’s original folder, whose path is at the top, and shows the whole repository that contains it. Tasks in a project with a working copy edit the copy, so apply their changes in **Review** before you commit.
+Open **Changes** in the side panel and choose **Git**. The path at the top tells you which checkout you’re looking at. For a regular chat this is the project’s original folder. If tasks edit a working copy, apply their changes in **Review** before you commit.
+
+## Give a chat its own branch
+
+In a new chat, choose a project whose primary folder is in a Git repository. Click **New Worktree** above the message field. Keep the suggested branch or enter a new name. **Start from** accepts a branch, tag or commit. Click **Create Worktree**. Git checks out the selected commit in a separate folder under `~/.helix/worktrees/<project ID>/<worktree ID>`. Uncommitted files in the original checkout stay there.
+
+The branch badge shows a dot for local edits and an up arrow for commits ahead of the base. Astra’s commands and subagents start in this checkout. A project rooted in a subfolder opens at the same subfolder in the new tree. Additional linked folders keep their existing working-copy or trust settings.
+
+- **Review** shows changes since the starting commit, including later commits, staged and unstaged edits and untracked files. There is no copy-back step.
+- **Git** stages, commits and pushes this chat’s branch. A new pull request targets the base branch when one was selected. Check the base field if you started from a tag or commit.
+- Click the badge or open **Project Folders… → Git Worktrees…** to find a checkout, open its chat or draft, show the folder in Finder or copy the path. Starting another project chat leaves isolated drafts available here.
+
+Archiving or deleting a chat keeps the worktree and branch. A deleted chat leaves a checkout with no linked chat. **Remove Worktree** is available when the checkout is idle and clean, has no ignored files and its commits are merged or published. Helix checks local Git references without fetching. The branch stays in Git. Further messages in a detached chat use the project’s normal folder settings. If you moved the worktree yourself, **Detach** only clears Helix’s link to the old path.
+
+Deleting the project also leaves the checkouts and branches on disk. Use `git worktree list` in the repository to find them.
 
 ## Review a change
 

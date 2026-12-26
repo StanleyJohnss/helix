@@ -405,7 +405,12 @@ extension Transport: HelixDocumentService {}
     var canAssignProject: Bool {
         current && connected && !assigningProject && active == nil && thread?.flag("can_assign") == true && worktree == nil
     }
-    var worktree: HelixWorktree? { thread.flatMap { HelixWorktree($0.object("worktree")) } }
+    var worktree: HelixWorktree? {
+        guard let thread, let row = thread["worktree"] as? HelixObject,
+              let tree = HelixWorktree(row), tree.thread == thread.recordID, tree.project == thread.string("project")
+        else { return nil }
+        return tree
+    }
     var current: Bool { composingNewChat || threadID != nil && snapshot.string("thread") == threadID }
     var hasEarlier: Bool { current && !composingNewChat && snapshot.flag("has_earlier") }
     var runs: [HelixObject] { current && !composingNewChat ? currentRuns : [] }

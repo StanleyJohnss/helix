@@ -215,11 +215,12 @@ import SwiftUI
 
     var body: some View {
         let status = latest?.id == tree.id ? latest : nil
-        let label = [tree.branch, status?.summary].compactMap { $0 }.joined(separator: ", ")
+        let branch = status?.checkedOut ?? tree.branch
+        let label = [branch, status?.summary].compactMap { $0 }.joined(separator: ", ")
         Button { session.dialog = .worktrees(project, draft: nil) } label: {
             HStack(spacing: 4) {
                 HelixGlyph(.split, size: 13)
-                Text(verbatim: tree.branch).font(type.code(11)).lineLimit(1).truncationMode(.middle)
+                Text(verbatim: branch).font(type.code(11)).lineLimit(1).truncationMode(.middle)
                 if let status {
                     if !status.error.isEmpty {
                         Image(systemName: "exclamationmark.triangle").foregroundStyle(Color.helixAmber)

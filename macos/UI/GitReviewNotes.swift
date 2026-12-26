@@ -63,12 +63,26 @@ struct HelixDiffScope: Hashable {
     let project: String
     let folder: String
     let thread: String?
+    let worktree: HelixWorktree?
+    private let primary: Bool
 
     @MainActor init(_ session: HelixSession, project: String, folder: String) {
         account = session.provider.string("account")
         self.project = project
         self.folder = folder
-        thread = session.project?.recordID == project ? session.threadID : nil
+        let linked = session.project?.recordID == project
+        thread = linked ? session.threadID : nil
+        primary = linked && session.project?.string("path") == folder
+        worktree = primary ? session.worktree : nil
+    }
+
+    /// The selected folder stays a project path. The service resolves the
+    /// checkout and rejects a stale binding, including one just created.
+    var request: HelixObject {
+        var args: HelixObject = ["project": project, "folder": folder]
+        if let thread { args["thread"] = thread }
+        if primary { args["worktree"] = worktree?.id as Any? ?? NSNull() }
+        return args
     }
 }
 

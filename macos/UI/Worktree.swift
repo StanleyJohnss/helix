@@ -12,12 +12,13 @@ struct HelixWorktree: Hashable, Identifiable {
     let path: String
 
     init?(_ row: HelixObject) {
+        let created = row.string("created_branch", row.string("branch"))
         guard !row.recordID.isEmpty, !row.string("project").isEmpty,
-              !row.string("branch").isEmpty, row.string("path").hasPrefix("/") else { return nil }
+              !created.isEmpty, row.string("path").hasPrefix("/") else { return nil }
         id = row.recordID
         project = row.string("project")
         thread = row["thread"] as? String
-        branch = row.string("branch")
+        branch = created
         base = row.string("base")
         prBase = row["pr_base"] as? String
         path = row.string("path")
@@ -50,6 +51,8 @@ struct HelixWorktree: Hashable, Identifiable {
         let draft: Bool
         let ignored: Bool
         let active: Bool
+        let missing: Bool
+        let checkedOut: String
         let removable: Bool
         let error: String
         let reason: String
@@ -62,6 +65,8 @@ struct HelixWorktree: Hashable, Identifiable {
             draft = row.flag("draft")
             ignored = row.flag("ignored")
             active = row.flag("active")
+            missing = row.flag("missing")
+            checkedOut = row.string("branch", "Detached HEAD")
             removable = row.flag("removable")
             error = row.string("error")
             reason = row.string("reason")

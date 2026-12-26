@@ -98,7 +98,7 @@ import SwiftUI
                     .foregroundStyle(Color.helixAmber)
             }
         }
-        .disabled(busy)
+        .disabled(busy || !loaded)
     }
 
     private var worktrees: some View {
@@ -124,8 +124,8 @@ import SwiftUI
         let chat = session.threads.first { $0.recordID == tree.thread }
         return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 4) {
-                Text(verbatim: tree.branch).font(type.code(13)).lineLimit(1).truncationMode(.middle)
-                    .help(tree.branch)
+                Text(verbatim: item.checkedOut).font(type.code(13)).lineLimit(1).truncationMode(.middle)
+                    .help(item.checkedOut)
                 Spacer(minLength: 0)
                 HelixIconButton("folder", "Show in Finder", size: 24) {
                     if !NSWorkspace.shared.open(URL(fileURLWithPath: tree.path, isDirectory: true)) {
@@ -160,10 +160,10 @@ import SwiftUI
                     Text("No linked chat").font(.caption).foregroundStyle(Color.helixMuted)
                 }
                 Spacer(minLength: 0)
-                Button("Remove Worktree") { Task { await remove(item) } }
+                Button(item.missing ? "Detach" : "Remove Worktree") { Task { await remove(item) } }
                     .buttonStyle(.helixSoft).controlSize(.small).fixedSize()
                     .disabled(!item.removable)
-                    .help(item.removable ? "Remove this checkout and keep the branch" : item.reason)
+                    .help(item.removable ? (item.missing ? "Forget the missing path" : "Remove this checkout and keep the branch") : item.reason)
             }
             .disabled(!session.connected || busy || loading)
         }
@@ -176,15 +176,20 @@ import SwiftUI
         defer { loading = false }
         error = nil
         do {
-            let value = try await session.transport.send("git.worktree_list", ["project": project.recordID])
+            let args: HelixObject = ["project": project.recordID, "branches_only": draft != nil]
+            let value = try await session.transport.send("git.worktree_list", args)
             guard !Task.isCancelled, let reply = value as? HelixObject else { return }
-            if reply["repo"] as? Bool == false {
-                error = "The primary folder isn’t a Git repository."
+            if reply.flag("protected") {
+                error = "Git is off in Protected Mode."
                 return
             }
             items = reply.rows("worktrees").compactMap(HelixWorktree.Status.init)
+            if reply["repo"] as? Bool == false, draft != nil || items.isEmpty {
+                error = "The primary folder isn’t a Git repository."
+                return
+            }
             branches = reply.strings("branches")
-            if !loaded { base = reply.string("current").isEmpty ? "HEAD" : reply.string("current") }
+            if base.isEmpty { base = reply.string("current").isEmpty ? "HEAD" : reply.string("current") }
             loaded = true
         } catch {
             if !Task.isCancelled { self.error = error.localizedDescription }
@@ -208,10 +213,11 @@ import SwiftUI
                                  "branch": branch, "base": base.isEmpty ? "HEAD" : base]
         do {
             let response = try await session.transport.send("git.worktree_create", args)
-            guard let row = (response as? HelixObject)?.object("worktree"), let tree = HelixWorktree(row),
+            guard let reply = response as? HelixObject, let tree = HelixWorktree(reply.object("worktree")),
                   tree.thread == thread, tree.project == project.recordID else { throw CocoaError(.coderReadCorrupt) }
             session.setWorktree(tree, for: thread, project: project.recordID, replacing: nil)
             session.dialog = nil
+            if let warning = reply["warning"] as? String { session.failure = warning }
         } catch {
             self.error = error.localizedDescription
         }
@@ -232,7 +238,7 @@ import SwiftUI
                 session.setWorktree(nil, for: thread, project: project.recordID, replacing: tree.id)
             }
             items.removeAll { $0.id == tree.id }
-            notice = "Removed the checkout. Git kept the branch \(tree.branch)."
+            notice = item.missing ? "Detached the missing worktree." : "Removed the checkout. Git kept the branch \(tree.branch)."
         } catch {
             await refresh()
             self.error = error.localizedDescription

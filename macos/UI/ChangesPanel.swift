@@ -29,20 +29,23 @@ import SwiftUI
     @Published var error: String?
     @Published var skipped: [(path: String, reason: String)] = []
 
-    let project: String
     private let session: HelixSession
-    let folder: String
-    private var target: HelixObject { ["project": project, "folder": folder] }
+    private let scope: HelixDiffScope
+    var project: String { scope.project }
+    var folder: String { scope.folder }
+    var worktree: HelixWorktree? { scope.worktree }
+    var root: String { worktree?.path ?? folder }
+    private var target: HelixObject { scope.request }
 
     init(session: HelixSession, project: String, folder: String) {
         self.session = session
-        self.project = project
-        self.folder = folder
+        self.scope = HelixDiffScope(session, project: project, folder: folder)
     }
 
     /// Helix created this project's folder, so tasks edit it directly and the
     /// service refuses to compare it.
     var stored: Bool {
+        if worktree != nil { return false }
         let root = Transport.root.resolvingSymlinksInPath().path + "/"
         return URL(fileURLWithPath: folder).resolvingSymlinksInPath().path.hasPrefix(root)
     }
@@ -54,6 +57,9 @@ import SwiftUI
         do {
             let value = try await session.transport.send("project.changes", target)
             guard let result = value as? HelixObject else { return }
+            guard (result["worktree"] as? HelixObject)?.recordID == worktree?.id else {
+                throw CocoaError(.coderReadCorrupt)
+            }
             copy = result.flag("copy")
             trusted = result.flag("trusted")
             original = result.string("original")
@@ -73,6 +79,9 @@ import SwiftUI
             if selection == nil { selection = files.first?.path }
             loaded = true
             error = nil
+            if let worktree {
+                NotificationCenter.default.post(name: .helixWorktreeChanged, object: worktree.id)
+            }
         } catch {
             self.error = error.localizedDescription
         }
@@ -81,6 +90,7 @@ import SwiftUI
     /// Sends the digest received with the diff on screen, so the service applies
     /// exactly the version that was reviewed.
     func apply() async {
+        guard copy, worktree == nil else { return }
         let chosen = files.filter { checked.contains($0.path) }
         guard !chosen.isEmpty else { return }
         loading = true
@@ -101,6 +111,7 @@ import SwiftUI
     }
 
     func discard() async {
+        guard copy, worktree == nil else { return }
         loading = true
         do {
             _ = try await session.transport.send("project.discard", target)
@@ -117,6 +128,7 @@ import SwiftUI
     /// Drops one file's changes from the working copy, only if it still is the
     /// version on screen.
     func discard(_ file: File) async {
+        guard copy, worktree == nil else { return }
         loading = true
         message = nil
         var failed: String?
@@ -151,7 +163,8 @@ import SwiftUI
                 if paths.count > 1 {
                     Picker("Folder", selection: Binding(get: { folder }, set: { selection = $0 })) {
                         ForEach(paths, id: \.self) { path in
-                            Text(verbatim: path).tag(path)
+                            Text(verbatim: path == record.string("path") && session.project?.recordID == project
+                                 ? session.worktree?.path ?? path : path).tag(path)
                         }
                     }
                     .lineLimit(1).truncationMode(.middle)
@@ -204,6 +217,9 @@ import SwiftUI
         // A trust change or a new copy alters what is reviewable; follow the snapshot.
         .onChange(of: snapshotCopy) { Task { await model.refresh() } }
         .onChange(of: snapshotTrusted) { Task { await model.refresh() } }
+        .onChange(of: session.active == nil) { _, idle in
+            if idle, model.worktree != nil { Task { await model.refresh() } }
+        }
         .confirmationDialog("Discard all changes?", isPresented: $confirmDiscard, titleVisibility: .visible) {
             Button("Discard All", role: .destructive) { Task { await model.discard() } }
             Button("Cancel", role: .cancel) {}
@@ -223,7 +239,12 @@ import SwiftUI
     private var header: some View {
         HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(projectRecord?.string("name") ?? "Project").font(.callout.weight(.medium)).lineLimit(1)
+                if let tree = model.worktree {
+                    Text(verbatim: "\(tree.branch) · Since \(tree.base)").font(.callout.weight(.medium))
+                        .lineLimit(1).truncationMode(.middle)
+                } else {
+                    Text(projectRecord?.string("name") ?? "Project").font(.callout.weight(.medium)).lineLimit(1)
+                }
                 if !model.original.isEmpty {
                     Text(verbatim: model.original).font(.caption).foregroundStyle(.secondary)
                         .lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(model.original)
@@ -251,7 +272,7 @@ import SwiftUI
         } else if !model.loaded {
             if model.error == nil { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
             else { Spacer() }
-        } else if !model.copy {
+        } else if !model.copy && model.worktree == nil {
             if model.trusted {
                 inPlace("Tasks edit the original folder directly, so there is nothing to review here.")
             } else {
@@ -269,8 +290,13 @@ import SwiftUI
                 list
                 Divider()
                 diff
-                Divider()
-                footer
+                if model.worktree == nil {
+                    Divider()
+                    footer
+                } else if model.truncated {
+                    Text("Some files aren’t shown. Open Git for the staged and unstaged lists.")
+                        .font(.caption).foregroundStyle(Color.helixMuted).padding(10)
+                }
             }
         }
     }
@@ -292,18 +318,23 @@ import SwiftUI
     private func row(_ file: HelixChangesModel.File) -> some View {
         let selected = model.selection == file.path
         return HStack(alignment: .top, spacing: 8) {
-            Toggle("Apply \(file.path)", isOn: Binding(
-                get: { model.checked.contains(file.path) },
-                set: { if $0 { model.checked.insert(file.path) } else { model.checked.remove(file.path) } }
-            ))
-            .toggleStyle(.checkbox).labelsHidden().disabled(!file.applicable).padding(.top, 1)
+            if model.worktree == nil {
+                Toggle("Apply \(file.path)", isOn: Binding(
+                    get: { model.checked.contains(file.path) },
+                    set: { if $0 { model.checked.insert(file.path) } else { model.checked.remove(file.path) } }
+                ))
+                .toggleStyle(.checkbox).labelsHidden().disabled(!file.applicable).padding(.top, 1)
+            }
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(verbatim: file.path).font(type.code(12)).lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 0)
                     badge(file.status)
                 }
-                if file.conflict { warning("Changed in the original since the copy was made", "exclamationmark.arrow.triangle.2.circlepath") }
+                if file.conflict {
+                    warning(model.worktree == nil ? "Changed in the original since the copy was made" : "Unresolved Git conflict",
+                            "exclamationmark.arrow.triangle.2.circlepath")
+                }
                 if file.runsCode {
                     warning("This file can run code, e.g. git hooks, build scripts, .envrc — review carefully", "exclamationmark.triangle.fill")
                 }
@@ -317,16 +348,18 @@ import SwiftUI
         .onTapGesture { model.selection = file.path }
         .contextMenu {
             Button("Open in Panel") { open(file) }
-            Divider()
-            Button("Discard…", role: .destructive) { discarding = file }
-                .disabled(model.loading || !session.connected)
+            if model.worktree == nil {
+                Divider()
+                Button("Discard…", role: .destructive) { discarding = file }
+                    .disabled(model.loading || !session.connected)
+            }
         }
         .accessibilityElement(children: .contain)
         .accessibilityAction(named: "Open in Panel") { open(file) }
     }
 
     private func open(_ file: HelixChangesModel.File) {
-        let path = (model.folder as NSString).appendingPathComponent(file.path)
+        let path = (model.root as NSString).appendingPathComponent(file.path)
         HelixBrowserBroker.shared.openDocument(HelixDocumentAddress(path: path))
     }
 
@@ -356,13 +389,15 @@ import SwiftUI
                 Text(verbatim: file.path).font(type.code(11)).foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 8)
-                Button("Discard…") { discarding = file }
-                    .buttonStyle(.helixSoft)
-                    .disabled(model.loading || !session.connected)
+                if model.worktree == nil {
+                    Button("Discard…") { discarding = file }
+                        .buttonStyle(.helixSoft)
+                        .disabled(model.loading || !session.connected)
+                }
             }
             .padding(.horizontal, 12).padding(.vertical, 4)
             if let text = file.diff, !text.isEmpty {
-                let source = HelixDiffSource(root: model.folder, label: "Working copy", revision: file.digest)
+                let source = HelixDiffSource(root: model.root, label: model.worktree?.branch ?? "Working copy", revision: file.digest)
                 HelixWorkingDiff(session: session, source: source, path: file.path, patch: text)
                     .id([file.path, file.digest])
             } else {
