@@ -98,6 +98,7 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     let archived = recover(&tx, root)?;
     approvals::recover(&tx)?;
     history::init(&tx)?;
+    notes::forget_legacy_conflicts(&tx)?;
     hooks::init(&tx)?;
     // Defer posting the change until the independently launched UI has read
     // its first snapshot. Ordinary launches commit immediately in Updates::new.
