@@ -36,6 +36,20 @@ final class Transport {
     private var generation = 0
     private var launched: ContinuousClock.Instant?
     private var broker: Task<Void, Never>?
+    private var visible = false
+
+    // Hiding the window must not interrupt broker delivery or launch a service.
+    func windowVisible(_ value: Bool) {
+        guard value != visible else { return }
+        visible = value
+        guard broker != nil, !stopped else { return }
+        let hint = visibilityHint
+        Task { _ = try? await exchange("broker.visibility", hint) }
+    }
+
+    private var visibilityHint: [String: Any] {
+        ["visible": visible, "uptime_ns": DispatchTime.now().uptimeNanoseconds]
+    }
     private var pending: [String: (owner: String, task: Task<Void, Never>)] = [:]
     private var owners = Set<String>()
 
@@ -237,7 +251,9 @@ final class Transport {
                 guard let self else { return }
                 do {
                     // The service waits for work or the next heartbeat. Re-arm immediately.
-                    let value = try await self.exchange("broker.next", ["hold_ms": 3_600_000])
+                    var args = self.visibilityHint
+                    args["hold_ms"] = 3_600_000
+                    let value = try await self.exchange("broker.next", args)
                     try Task.checkCancellation()
                     if let message = value as? [String: Any], !message.isEmpty {
                         self.receive(message)

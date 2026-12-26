@@ -293,6 +293,10 @@ struct HelixMark: View {
     }
 
     /// Only at an explicit flush, on exit or before handing over the interface.
+    static func select(_ thread: String, in file: URL) {
+        queue.async { try? thread.write(to: file, atomically: true, encoding: .utf8) }
+    }
+
     static func flush() { queue.sync {} }
 }
 

@@ -1107,7 +1107,7 @@ extension Transport: HelixDocumentService {}
             }
             lastThread = id
             if UUID(uuidString: id) != nil, pendingChats[id] == nil {
-                try? id.write(to: selectionFile, atomically: true, encoding: .utf8)
+                HelixPreferenceWrites.select(id, in: selectionFile)
             }
         }
         if target != page {
@@ -1380,7 +1380,7 @@ extension Transport: HelixDocumentService {}
             _ = try await transport.send(initial ? "chat.start" : "send", args)
             draft.model = model
             draft.speedReset = false
-            if initial, threadID == id { try? id.write(to: selectionFile, atomically: true, encoding: .utf8) }
+            if initial, threadID == id { HelixPreferenceWrites.select(id, in: selectionFile) }
         }
         if places == nil {
             // What is typed next belongs to another message.

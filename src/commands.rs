@@ -50,7 +50,12 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
         Some(app.updates.activity()?)
     };
     match cmd {
+        "broker.visibility" => {
+            app.broker.visibility(a);
+            return Ok(json!({}));
+        }
         "broker.next" => {
+            app.broker.visibility(a);
             app.broker.arrived(app)?;
             return Ok(app.broker.next(app, a["hold_ms"].as_u64()).await);
         }

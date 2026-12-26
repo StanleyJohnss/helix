@@ -361,6 +361,7 @@ enum HelixRestartError: LocalizedError {
     func windowDidChangeOcclusionState(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === main else { return }
         visibility.visible = window.occlusionState.contains(.visible)
+        session.transport.windowVisible(visibility.visible)
         session.markViewed()
     }
 
