@@ -145,19 +145,18 @@ def resizing(home):
 
 
 def sources(home):
-    """An answer whose sources are open has room for them at every width."""
+    """An inline citation stays with the sentence without a separate source list."""
     thread = keyboard.chat(home, "Sources")
-    links = [{"type": "url_citation", "url": f"https://example.org/{n}", "title": f"Source {n}", "start_index": n, "end_index": n + 1}
-             for n in range(6)]
-    answer = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": smoothness.reply(2), "annotations": links}]}
+    text = "Скорость 1,5×. \ue200cite\ue202turn316847search3\ue202turn810706view0\ue201"
+    links = [{"type": "url_citation", "url": "https://example.org/", "title": "Source",
+              "start_index": text.index("\ue200"), "end_index": len(text)}]
+    answer = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": text, "annotations": links}]}
     call(home, "send", thread=thread, text=smoothness.scripted([answer]))
     wait_for(lambda: call(home, "snapshot", thread=thread)["runs"][-1]["status"] == "completed", "No reply", 60)
     narrow = dict(WIDE, width=700, sidebar=False)
-    closed, opened, thin, back = interface(home, show(thread), WIDE, VIEW, press("event-", x=20, y=12), VIEW, narrow, VIEW, WIDE, VIEW)
-    assert closed["parts"] == opened["parts"] and opened["shown"][-1][2] > closed["shown"][-1][2] + 80, (closed["shown"][-1], opened["shown"][-1])
-    for view in (opened, thin, back):
+    for view in interface(home, show(thread), WIDE, VIEW, narrow, VIEW):
+        assert view["text"].strip() == "Скорость 1,5×.\u202f[1]", view["text"]
         assert not view["wrong"], view["wrong"]
-    assert back["shown"][-1][2] == opened["shown"][-1][2]
 
 
 def steps(home):

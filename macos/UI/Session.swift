@@ -216,7 +216,6 @@ extension Transport: HelixDocumentService {}
 @MainActor final class HelixRunIndex: ObservableObject {
     @Published private(set) var currentRuns: [HelixObject] = []
     private(set) var runPositions: [String: Int] = [:]
-    private(set) var familyPositions: [String: [Int]] = [:]
     private(set) var rootPositions: [Int] = []
     private(set) var agentHues: [String: HelixHue] = [:]
 
@@ -227,17 +226,14 @@ extension Transport: HelixDocumentService {}
             runPositions.removeAll()
             rootPositions.removeAll()
             agentHues.removeAll()
-            familyPositions.removeAll()
         }
         // Run IDs, parents and insertion order are immutable within a chat.
         for index in runPositions.count..<currentRuns.count {
             let run = currentRuns[index]
             runPositions[run.recordID] = index
-            let parent = run.string("parent")
-            if parent.isEmpty {
+            if run.string("parent").isEmpty {
                 rootPositions.append(index)
             } else {
-                familyPositions[run.string("root_run", parent), default: []].append(index)
                 agentHues[run.recordID] = HelixHue.agent(agentHues.count)
             }
         }
@@ -576,11 +572,6 @@ extension Transport: HelixDocumentService {}
     func run(id: String) -> HelixObject? {
         guard current, !composingNewChat, let index = runPositions[id] else { return nil }
         return currentRuns[index]
-    }
-
-    func family(of root: String) -> [HelixObject] {
-        guard let lead = run(id: root) else { return [] }
-        return [lead] + (runIndex.familyPositions[root] ?? []).map { currentRuns[$0] }
     }
 
     var connected: Bool { !snapshot.isEmpty && !stopped && offline == nil }

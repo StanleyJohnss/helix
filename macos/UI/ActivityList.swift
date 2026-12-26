@@ -181,7 +181,7 @@ struct HelixActivityItem: Identifiable {
     }
 
     // Keep the mounted list's scroll position behind a transcript without
-    // rebuilding the summary and rows every time a sibling sends an update.
+    // rebuilding the rows every time a sibling sends an update.
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.session === rhs.session && lhs.revision == rhs.revision && lhs.wakeDisabled == rhs.wakeDisabled
     }
@@ -216,8 +216,7 @@ struct HelixActivityItem: Identifiable {
     }
 
     var body: some View {
-        let all = HelixActivityItem.items(.subagent, in: session) + HelixActivityItem.items(.command, in: session)
-        let items = Self.ordered(all)
+        let items = Self.ordered(in: session)
         let agents = items.filter { $0.active && $0.kind == .subagent }
         let commands = items.filter { $0.active && $0.kind == .command }
         let finished = items.filter { !$0.active }
@@ -226,7 +225,10 @@ struct HelixActivityItem: Identifiable {
         }
         let root = session.active ?? session.latestRoot
         VStack(alignment: .leading, spacing: 0) {
-            if let root { summary(root, items: all) }
+            if let root, root.string("status") == "waiting" {
+                let wait = HelixWait(root)
+                if wait.canWake, let deadline = wait.wakeTime { timer(root, wait: wait, deadline: deadline) }
+            }
             VStack(alignment: .leading, spacing: 1) {
                 ForEach(entries) { entry in
                     switch entry {
@@ -288,69 +290,22 @@ struct HelixActivityItem: Identifiable {
         .accessibilityAddTraits(.isHeader)
     }
 
-    /// The activity snapshot includes background jobs outside the event page.
-    /// Match them to their launch events so a command contributes just once.
-    private func counts(_ run: HelixObject, items: [HelixActivityItem]) -> String {
-        let members = Set(session.family(of: run.recordID).map(\.recordID))
-        let agents = members.count - 1
-        var commands = Set(items.filter { $0.kind == .command && members.contains($0.run) }.map(\.id))
-        for event in session.events where event.string("kind") == "tool" && members.contains(event.string("run")) {
-            let data = event.object("data")
-            guard data.string("tool") == "workspace", ["bash", "code"].contains(data.string("op")) else { continue }
-            commands.insert(data.string("operation_id", "event-\(event.number("id"))"))
+    private func timer(_ run: HelixObject, wait: HelixWait, deadline: String) -> some View {
+        HStack(spacing: 8) {
+            HelixStrand(state: .wait)
+            Text(wait.title)
+            Spacer(minLength: 0)
+            Button("Wake") { session.wake(run) }
+                .buttonStyle(HelixSoftButtonStyle(ink: .helixAccentText))
+                .fixedSize()
+                .disabled(wakeDisabled)
+                .help("Continue now without stopping background work. Timer ends at \(deadline).")
+                .accessibilityHint(wait.title)
         }
-        var labels: [String] = []
-        if agents > 0 { labels.append(agents == 1 ? "1 agent" : "\(agents) agents") }
-        if !commands.isEmpty {
-            // Older foreground commands may have left the loaded history.
-            let partial = session.hasEarlier && session.snapshot.rows("kept").contains { $0.string("run") == run.recordID }
-            let count = String(commands.count) + (partial ? "+" : "")
-            labels.append(count == "1" ? "1 command" : "\(count) commands")
-        }
-        return labels.joined(separator: " · ")
-    }
-
-    @ViewBuilder private func summary(_ run: HelixObject, items: [HelixActivityItem]) -> some View {
-        let labels = counts(run, items: items)
-        let wait = HelixWait(run)
-        let deadline = run.string("status") == "waiting" && wait.canWake ? wait.wakeTime : nil
-        if !labels.isEmpty || deadline != nil {
-            let state = wait.forAnswer ? HelixState.ask : HelixState(run.string("status"))
-            HStack(spacing: 8) {
-                HStack(spacing: 8) {
-                    HelixStrand(state: state)
-                    if labels.isEmpty {
-                        Text(wait.title)
-                    } else {
-                        if run.isActive {
-                            HelixElapsed(started: run.number("started"))
-                        } else if run.number("ended") > run.number("started") {
-                            Text(HelixFormat.elapsed(run.number("ended") - run.number("started")))
-                        }
-                        Text(verbatim: labels).foregroundStyle(Color.helixMuted).minimumScaleFactor(0.85)
-                    }
-                }
-                .accessibilityElement(children: .combine)
-                .accessibilityValue(state.label)
-                .accessibilityIdentifier("activity-summary")
-                #if HELIX_UI_TESTING
-                .background(HelixControlProbe(id: "activity-summary"))
-                #endif
-                Spacer(minLength: 0)
-                if let deadline {
-                    Button("Wake") { session.wake(run) }
-                        .buttonStyle(HelixSoftButtonStyle(ink: .helixAccentText))
-                        .fixedSize()
-                        .disabled(wakeDisabled)
-                        .help("Continue now without stopping background work. Timer ends at \(deadline).")
-                        .accessibilityHint(wait.title)
-                }
-            }
-            .lineLimit(1).font(.system(size: 12).monospacedDigit())
-            .foregroundStyle(Color.helixOutput)
-            .frame(minHeight: 30)
-            .padding(.bottom, 4)
-        }
+        .lineLimit(1).font(.system(size: 12).monospacedDigit())
+        .foregroundStyle(Color.helixOutput)
+        .frame(minHeight: 30)
+        .padding(.bottom, 4)
     }
 }
 

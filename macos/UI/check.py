@@ -433,10 +433,10 @@ def turn_line(home, project):
             kinds = seen["row_kinds"]
             assert kinds[:2] in (["user", "tail"], ["user", "header"]), kinds
             steps_shown = {"summary", "command", "group"} & set(kinds)
-            assert bool(steps_shown) == (opened and seen is not thinking), (opened, kinds)
+            assert bool(steps_shown) == (opened and seen is not thinking and seen is not done), (opened, kinds)
         assert "answer" in writing["row_kinds"] and "answer" in done["row_kinds"]
         assert done["run_status"] == ["header"]
-    print("Passed Thinking, Working, Writing a reply and Worked for on one line, with steps kept closed or open")
+    print("Passed Thinking, Working, Writing a reply and Worked for on one line, with steps folded on completion")
 
 
 def long_turn(home, project):
@@ -593,12 +593,17 @@ def live_update(home, project):
     group = {"cmd": "history", "level": "group", "align": False}
     result = interface(home, [show, view, group, dict(group, index=1), view,
                               {"cmd": "touch", "path": str(Path(project["path"]) / "checked")},
-                              {"cmd": "wait", "status": "completed"}])
+                              {"cmd": "wait", "status": "completed"}, view,
+                              {"cmd": "history", "level": "turn", "align": False}, view, group, view])
     live, first, second, expanded = result[1:5]
     assert live["row_kinds"] == ["user", "tail", "group", "note", "group", "command"], live["row_kinds"]
     assert [first["summary"], second["summary"]] == ["2 steps", "1 step"]
     assert expanded["row_kinds"].count("command") == 4, expanded["row_kinds"]
-    print("Passed live progress between collapsed steps and a running command")
+    done, history, details = result[7:12:2]
+    assert done["row_kinds"] == ["user", "header", "answer"], done["row_kinds"]
+    assert history["row_kinds"] == ["user", "header", "group", "note", "group", "answer"], history["row_kinds"]
+    assert details["row_kinds"].count("command") == 2, details["row_kinds"]
+    print("Passed live progress, automatic collapse on completion and reopening one group")
 
 
 def agent_error(home, project):
@@ -666,8 +671,7 @@ def agent_history(home, project):
     assert [row["tab"] for row in (activity, changes, memory)] == ["activity", "changes", "memory"]
     assert escaped["tab"] == "activity" and "activity_id" not in escaped
     assert "Run timeline" not in activity["labels"]
-    assert 0 < activity["summary_height"] <= 30, activity["summary_height"]
-    print("Passed one-line return, agent detail, Back to the activity summary, Changes and Memory")
+    print("Passed one-line return, agent detail, Back to the activity list, Changes and Memory")
 
 
 def job_history(home, project):

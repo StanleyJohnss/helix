@@ -4,18 +4,78 @@ import SwiftUI
 struct MarkdownSource: Equatable {
     let number: Int
     let url: URL
-    let title: String
-    let start: Int
-    let end: Int
+    var start: Int
+    var end: Int
 
     init?(_ item: (offset: Int, element: HelixObject)) {
         guard let url = HelixFormat.webURL(item.element.string("url")) else { return nil }
         self.url = url
         number = item.offset + 1
-        let label = item.element.string("title").trimmingCharacters(in: .whitespacesAndNewlines)
-        title = label.isEmpty ? (url.host ?? "Source") : label
         start = Int(item.element.number("start_index"))
         end = Int(item.element.number("end_index"))
+    }
+}
+
+/// ChatGPT can send the same citation both as an internal reference in
+/// prose and as a URL annotation. Only the annotation contains a usable link.
+enum MarkdownCitations {
+    private static let marker = try! NSRegularExpression(
+        pattern: #"\uE200cite(?:\uE202turn[0-9]+[A-Za-z]+[0-9]+)+\uE201"#)
+    private static let pending = try! NSRegularExpression(
+        pattern: #"\uE200(?:c|ci|cit|cite(?:\uE202[A-Za-z0-9]*)*)?\z"#)
+
+    static func clean(_ text: String, sources: [MarkdownSource] = [], streaming: Bool = false)
+        -> (text: String, sources: [MarkdownSource]) {
+        guard text.unicodeScalars.contains("\u{E200}") else { return (text, sources) }
+        let whole = NSRange(text.startIndex..., in: text)
+        var matches = marker.matches(in: text, range: whole)
+        if streaming, let tail = pending.firstMatch(in: text, range: whole) { matches.append(tail) }
+        guard !matches.isEmpty else { return (text, sources) }
+
+        let code = codeRanges(in: text)
+        var result = "", cursor = text.startIndex
+        var cuts: [Range<Int>] = []
+        var offset = 0
+        for match in matches {
+            guard let range = Range(match.range, in: text), !code.contains(where: { $0.overlaps(range) }) else { continue }
+            var before = text[cursor..<range.lowerBound]
+            let next = text[range.upperBound...].first
+            if before.last == " ", next == nil || next?.isWhitespace == true || next?.isPunctuation == true {
+                before = before.dropLast()
+            }
+            result += before
+            offset += before.unicodeScalars.count
+            let end = offset + text[before.endIndex..<range.upperBound].unicodeScalars.count
+            cuts.append(offset..<end)
+            offset = end
+            cursor = range.upperBound
+        }
+        result += text[cursor...]
+        // Positions in saved annotations count scalars in the original reply.
+        func adjusted(_ index: Int) -> Int {
+            guard index > 0 else { return index }
+            return cuts.reduce(index) { $0 - max(0, min(index, $1.upperBound) - $1.lowerBound) }
+        }
+        return (result, sources.map { source in
+            var link = source
+            link.start = adjusted(link.start)
+            link.end = adjusted(link.end)
+            return link
+        })
+    }
+
+    private static func codeRanges(in text: String) -> [Range<String.Index>] {
+        guard text.contains("`") || text.contains("~~~") || text.contains("    ") || text.contains("\t") else { return [] }
+        // Keep examples in code literal, including nested and indented fences.
+        let text = text.replacingOccurrences(of: "\0", with: " ")
+        let lines = MarkdownLines(text)
+        let options = AttributedString.MarkdownParsingOptions(appliesSourcePositionAttributes: true)
+        let parsed = try? AttributedString(markdown: text, options: options)
+        return parsed?.runs.compactMap { run -> Range<String.Index>? in
+            guard let position = run.markdownSourcePosition else { return nil }
+            if case .codeBlock = run.presentationIntent?.components.first?.kind { return lines.range(position) }
+            return run.inlinePresentationIntent?.contains(.code) == true ? lines.range(position) : nil
+        } ?? []
     }
 }
 
@@ -170,11 +230,14 @@ private struct MarkdownLines {
 extension HelixMarkdown {
     static func parse(_ original: String, sources: [MarkdownSource] = [], streaming: Bool = false,
                       checkpoint: ((_ utf8Offset: Int, _ blockCount: Int) -> Void)? = nil) -> [MarkdownBlock] {
+        let (cleaned, sources) = MarkdownCitations.clean(original, sources: sources, streaming: streaming)
+        // A checkpoint must point into the original stream, before any removals.
+        let checkpoint = cleaned.utf8.count == original.utf8.count ? checkpoint : nil
         // The parser draws a NUL as U+FFFD and then reports source positions
         // past the end, which traps when they are resolved. Replace it first.
-        let replaced = original.utf8.contains(0)
+        let replaced = cleaned.utf8.contains(0)
         let readable = replaced ? String(String.UnicodeScalarView(
-            original.unicodeScalars.map { $0 == "\0" ? "\u{FFFD}" : $0 })) : original
+            cleaned.unicodeScalars.map { $0 == "\0" ? "\u{FFFD}" : $0 })) : cleaned
         let (source, formulas) = MarkdownMath.extract(readable, streaming: streaming)
         let tasks = source.contains("[ ] ") || source.contains("[x] ") || source.contains("[X] ")
         let options = AttributedString.MarkdownParsingOptions(
@@ -183,7 +246,7 @@ extension HelixMarkdown {
             appliesSourcePositionAttributes: !sources.isEmpty || tasks || checkpoint != nil
         )
         guard let parsed = try? AttributedString(markdown: source, options: options) else {
-            return [MarkdownBlock(kind: .paragraph, content: AttributedString(original), nesting: .init())]
+            return [MarkdownBlock(kind: .paragraph, content: AttributedString(cleaned), nesting: .init())]
         }
         let lines = tasks || checkpoint != nil || !sources.isEmpty ? MarkdownLines(source) : MarkdownLines("")
         var references = MarkdownReferences(source: source, lines: lines, sources: sources, parsed: parsed)
