@@ -54,21 +54,15 @@ import UniformTypeIdentifiers
         defer { try? files.removeItem(at: source) }
         try Task.checkCancellation()
         let data = try Data(contentsOf: file, options: .mappedIfSafe)
-        var created: NSDictionary?
-        if let (name, place) = copies {
-            try files.moveItem(at: source.appending(path: name), to: place)
-            created = try? files.attributesOfItem(atPath: place.path) as NSDictionary
+        let attachments = try copies.map { name, place in
+            try HelixExportAttachments(from: source.appending(path: name), to: place)
         }
         do {
             try Task.checkCancellation()
             // The panel already asked before replacing a file.
             try data.write(to: url, options: .atomic)
         } catch {
-            // Never roll back a folder another process replaced or added to.
-            if let (_, place) = copies, let created,
-               let now = try? files.attributesOfItem(atPath: place.path), created.isEqual(now) {
-                try? files.removeItem(at: place)
-            }
+            attachments?.rollback()
             throw error
         }
     }

@@ -14,6 +14,13 @@ import SwiftUI
     var thread = UUID().uuidString.lowercased()
     /// The message last handed to the service under `thread`.
     var attempted: String?
+    /// What the panel chose for a send whose reply may have been lost.
+    struct Target: Equatable {
+        let project: String?
+        let account, model, effort, speed: String
+        let mailbox: String?
+    }
+    var attemptedTarget: Target?
 
     var isEmpty: Bool {
         draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && draft.files.isEmpty && draft.pendingPaste == 0
@@ -31,6 +38,7 @@ import SwiftUI
         draft.speedReset = false
         error = nil
         attempted = nil
+        attemptedTarget = nil
         thread = UUID().uuidString.lowercased()
     }
 }

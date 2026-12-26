@@ -23,10 +23,11 @@ struct HelixStartChatIntent: AppIntent {
 
     @MainActor func perform() async throws -> some IntentResult & ReturnsValue<HelixChatEntity> {
         let session = try await HelixIntents.session()
+        let target = session.shortcutTarget
         let files = files ?? []
         let attached = try await Task.detached { try HelixIntentFiles(files) }.value
         do {
-            let id = try await session.startChat(message, project: project?.id, files: attached.paths)
+            let id = try await session.startChat(message, project: project?.id, files: attached.paths, target: target)
             return .result(value: HelixChatEntity(id: id, name: "New Chat"))
         } catch HelixIntentError.uncertain {
             // The chat may be running with these files.
@@ -194,7 +195,7 @@ struct HelixChatQuery: EntityStringQuery {
 }
 
 enum HelixIntentError: Error, CustomLocalizedStringResourceConvertible {
-    case offline, waiting, running, restarting, uncertain
+    case offline, waiting, running, restarting, uncertain, changedTarget
     case ended(String)
 
     /// Shortcuts shows the text of this type only.
@@ -203,6 +204,7 @@ enum HelixIntentError: Error, CustomLocalizedStringResourceConvertible {
     var localizedStringResource: LocalizedStringResource {
         switch self {
         case .offline: "Helix can’t reach its service. Open Helix and try again."
+        case .changedTarget: "Your account, model or mailbox changed. Check your settings in Helix and run the shortcut again."
         case .waiting: "Helix needs your answer. Open the chat to continue."
         case .running: "The task is still running."
         case .restarting: "Helix is restarting. The task goes on. Get its reply again in a moment."
@@ -227,15 +229,24 @@ enum HelixIntentError: Error, CustomLocalizedStringResourceConvertible {
 }
 
 extension HelixSession {
+    typealias ShortcutTarget = (account: String, model: String, mailbox: String?)
+
+    var shortcutTarget: ShortcutTarget {
+        (provider.string("account"), provider.string("model", "gpt-6.3-astra"), connectedMailbox)
+    }
+
     /// Starts a chat for an action without selecting it.
-    func startChat(_ text: String, project: String?, files: [String]) async throws -> String {
+    func startChat(_ text: String, project: String?, files: [String], target: ShortcutTarget) async throws -> String {
+        // While Shortcuts was copying the files the user may have switched accounts.
+        try Task.checkCancellation()
+        guard target == shortcutTarget else { throw HelixIntentError.changedTarget }
         let id = UUID().uuidString.lowercased()
         var args: HelixObject = [
             "thread": id, "project": project as Any? ?? NSNull(), "text": text, "mode": "local",
-            "model": provider.string("model", "gpt-6.3-astra"), "files": files, "auto_title": true
+            "model": target.model, "files": files, "auto_title": true
         ]
-        if !provider.string("account").isEmpty { args["account"] = provider.string("account") }
-        if let connectedMailbox { args["gmail"] = connectedMailbox }
+        if !target.account.isEmpty { args["account"] = target.account }
+        if let mailbox = target.mailbox { args["gmail"] = mailbox }
         do { _ = try await transport.send("chat.start", args) } catch {
             // Only the reply may be lost. A chat that exists must not be started again.
             if Transport.refused(error) { throw error }
