@@ -817,10 +817,13 @@ import WebKit
 
     /// Asks for the labels as a screen reader does. SwiftUI builds them for such
     /// a client only, and an app may ask about itself without a permission.
-    /// The main thread answers, so ask from another one.
+    /// macOS 27 can answer in-process on the calling thread. SwiftUI needs
+    /// the main queue there, while earlier systems dispatch to it themselves.
     private nonisolated static func labels(in title: String) async -> [String] {
         await withCheckedContinuation { done in
-            DispatchQueue.global().async {
+            let queue: DispatchQueue
+            if #available(macOS 27, *) { queue = .main } else { queue = .global() }
+            queue.async {
                 func read(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
                     var value: CFTypeRef?
                     return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
