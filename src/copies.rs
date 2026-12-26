@@ -12,9 +12,22 @@ use std::{
 /// until the new run is committed, including while its copies are on disk.
 pub async fn lease(id: &str) -> tokio::sync::OwnedMutexGuard<()> {
     type Gate = tokio::sync::Mutex<()>;
-    static LOCKS: std::sync::LazyLock<Mutex<HashMap<String, Arc<Gate>>>> =
+    static LOCKS: std::sync::LazyLock<Mutex<HashMap<String, std::sync::Weak<Gate>>>> =
         std::sync::LazyLock::new(Mutex::default);
-    let gate = LOCKS.lock().entry(id.to_owned()).or_default().clone();
+    let gate = {
+        let mut gates = LOCKS.lock();
+        if let Some(gate) = gates.get(id).and_then(std::sync::Weak::upgrade) {
+            gate
+        } else {
+            // The command IDs and deleted chat IDs are normally single-use.
+            if gates.len() >= gates.capacity() {
+                gates.retain(|_, gate| gate.strong_count() != 0);
+            }
+            let gate = Arc::new(Gate::default());
+            gates.insert(id.to_owned(), Arc::downgrade(&gate));
+            gate
+        }
+    };
     gate.lock_owned().await
 }
 
@@ -139,6 +152,7 @@ fn folder_layout(app: &Service, db: &Connection, id: &str, path: &Path) -> Resul
 async fn retire_copy(app: &Service, id: &str, layout: &Layout, discard: bool) -> Result<()> {
     loop {
         let pending = {
+            let retain = !discard && !trusted(app, id);
             let db = app.db.lock();
             folder_layout(app, &db, id, &layout.original)?;
             if active(&db, id)? {
@@ -148,7 +162,7 @@ async fn retire_copy(app: &Service, id: &str, layout: &Layout, discard: bool) ->
                 );
                 return Ok(());
             }
-            if !discard && !trusted(app, id) {
+            if retain {
                 return Ok(());
             }
             let pending = app.extensions.lock().drain_project(&layout.work);

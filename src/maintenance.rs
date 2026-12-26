@@ -7,7 +7,10 @@ use std::{
 };
 
 #[derive(Default)]
-pub struct Retired(Vec<(&'static str, String, String)>);
+pub struct Retired {
+    targets: Vec<(&'static str, String, String)>,
+    leases: Vec<tokio::sync::OwnedMutexGuard<()>>,
+}
 
 fn canonical_id(id: &str) -> bool {
     uuid::Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id)
@@ -16,7 +19,7 @@ fn canonical_id(id: &str) -> bool {
 impl Retired {
     fn add(&mut self, category: &'static str, id: &str) {
         if canonical_id(id) {
-            self.0.push((category, id.to_owned(), id.to_owned()));
+            self.targets.push((category, id.to_owned(), id.to_owned()));
         }
     }
 
@@ -24,11 +27,36 @@ impl Retired {
         self.add("schedules", id);
     }
 
-    pub fn capture(&mut self, db: &Connection, id: &str, project: bool) -> Result<()> {
+    /// Take local folder leases in the same order as schedule preparation.
+    /// Project deletion already holds the project lease. Never await a lease
+    /// under SQLite or drop it before detaching the retired directories.
+    pub async fn reserve(app: &App, id: &str, project: bool) -> Result<Self> {
+        let mut plan = Self::default();
+        plan.capture(&app.db.lock(), id, project)?;
+        for (category, key, _) in &plan.targets {
+            if *category != "projects" {
+                plan.leases
+                    .push(copies::lease(&format!("{category}:{key}")).await);
+            }
+        }
+        Ok(plan)
+    }
+
+    pub fn validate(&self, db: &Connection, id: &str, project: bool) -> Result<()> {
+        let mut current = Self::default();
+        current.capture(db, id, project)?;
+        ensure!(
+            current.targets == self.targets,
+            "Project or chat folders changed. Try again."
+        );
+        Ok(())
+    }
+
+    fn capture(&mut self, db: &Connection, id: &str, project: bool) -> Result<()> {
         if project && find(db, "SELECT id FROM projects WHERE id=?", [id])?.is_some() {
             self.add("projects", id);
             for path in folders::paths(db, id)? {
-                self.0
+                self.targets
                     .push(("projects", folders::key(id, s(&path)), id.to_owned()));
             }
             for task in rows(
@@ -55,16 +83,19 @@ impl Retired {
                 self.schedule(&task);
             }
         }
+        self.targets.sort_unstable();
+        self.targets.dedup();
         Ok(())
     }
 
     pub async fn clean(self, app: &App) {
-        if self.0.is_empty() {
+        if self.targets.is_empty() {
             return;
         }
         let app = app.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            for (category, key, owner) in self.0 {
+            let _leases = self.leases;
+            for (category, key, owner) in self.targets {
                 let parent = app.root.join(category).join(key);
                 for leaf in if category == "projects" {
                     &["base", "workspace"][..]
@@ -129,8 +160,7 @@ fn retire(app: &Service, category: &str, owner: &str, parent: &Path, leaf: &str)
     let trash = app.root.join(format!(".retired-{}", uuid()));
     let dir;
     {
-        // A new chat can reuse a client-generated UUID. Check ownership
-        // and detach the old directory in one critical section.
+        // The matching lease excludes a new workspace at this UUID.
         let db = app.db.lock();
         let retained = match category {
             "chats" => "SELECT id FROM threads WHERE id=?",
@@ -139,7 +169,9 @@ fn retire(app: &Service, category: &str, owner: &str, parent: &Path, leaf: &str)
                 "SELECT id FROM calendar_tasks WHERE id=?1 UNION ALL SELECT e.run FROM events e WHERE e.kind='status' AND json_extract(e.data,'$.schedule')=?1 LIMIT 1"
             }
         };
-        if find(&db, retained, [owner])?.is_some()
+        let referenced = find(&db, retained, [owner])?.is_some();
+        drop(db);
+        if referenced
             || !direct_dir(&app.root, &base)
             || !direct_dir(&base, parent)
             || !direct_dir(parent, &target)

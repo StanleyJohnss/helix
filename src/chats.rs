@@ -215,16 +215,25 @@ pub fn workspace(
     thread: &str,
     new_task: Option<&str>,
 ) -> Result<PathBuf> {
-    let existing;
-    let (category, key) = if let Some(id) = new_task {
-        ("schedules", id)
-    } else {
-        existing = get(db, thread)?;
-        match existing["task_folder"].as_str() {
-            Some(id) => ("schedules", id),
-            None => ("chats", thread),
-        }
-    };
+    let (category, key) = binding(db, thread, new_task)?;
+    managed(root, category, &key)
+}
+
+pub fn binding(
+    db: &Connection,
+    thread: &str,
+    task: Option<&str>,
+) -> Result<(&'static str, String)> {
+    if let Some(id) = task {
+        return Ok(("schedules", id.to_owned()));
+    }
+    Ok(match get(db, thread)?["task_folder"].as_str() {
+        Some(id) => ("schedules", id.to_owned()),
+        None => ("chats", thread.to_owned()),
+    })
+}
+
+pub fn managed(root: &Path, category: &str, key: &str) -> Result<PathBuf> {
     let id = uuid::Uuid::parse_str(key)?;
     ensure!(id.to_string() == key, "Invalid workspace identifier");
     // Never follow a replaced parent to create files outside Helix data.

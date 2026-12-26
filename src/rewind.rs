@@ -2,6 +2,7 @@
 //! Nothing is deleted: the later turns move to a chat of their own.
 use crate::*;
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 
 const LIVE: &str = "('ready','running','paused','waiting')";
 
@@ -31,20 +32,51 @@ fn records(app: &Service) -> Vec<Record> {
     let mut list: Vec<Record> = std::fs::read_dir(app.root.join("rewinds"))
         .into_iter()
         .flatten()
-        .filter_map(|e| serde_json::from_slice(&std::fs::read(e.ok()?.path()).ok()?).ok())
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|path| serde_json::from_slice(&std::fs::read(path).ok()?).ok())
         .collect();
     list.sort_by_key(|r| r.at);
     list
 }
 
-fn save(app: &Service, record: &Record) -> Result<()> {
-    let folder = app.root.join("rewinds");
-    std::fs::create_dir_all(&folder)?;
-    let file = folder.join(format!("{}.json", record.id));
-    let temporary = file.with_extension("tmp");
-    std::fs::write(&temporary, serde_json::to_vec(record)?)?;
-    std::fs::rename(temporary, file)?;
-    Ok(())
+async fn on_disk<T: Send + 'static>(
+    app: &App,
+    work: impl FnOnce(&Service) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let app = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let _activity = app.updates.activity()?;
+        work(&app)
+    })
+    .await?
+}
+
+// Serialize pin publication with the scan that decides which pins to release.
+// Take this gate on a blocking worker, always before the database lock.
+static PINS: Mutex<()> = parking_lot::const_mutex(());
+
+struct Staged {
+    temp: tempfile::TempPath,
+    file: PathBuf,
+}
+
+impl Staged {
+    fn new(app: &Service, record: &Record) -> Result<Self> {
+        let folder = app.root.join("rewinds");
+        std::fs::create_dir_all(&folder)?;
+        let mut temp = tempfile::NamedTempFile::new_in(&folder)?;
+        temp.write_all(&serde_json::to_vec(record)?)?;
+        Ok(Self {
+            temp: temp.into_temp_path(),
+            file: folder.join(format!("{}.json", record.id)),
+        })
+    }
+
+    // Only the atomic rename is ordered with moving turns or pinning snapshots.
+    fn publish(&self) -> Result<()> {
+        Ok(std::fs::rename(&self.temp, &self.file)?)
+    }
 }
 
 /// The last rewind of this chat that can still be undone.
@@ -61,27 +93,35 @@ pub fn latest(app: &Service, thread: &str) -> Value {
 }
 
 /// Drop state of chats that no longer exist.
-pub fn prune(app: &Service) -> Result<()> {
-    let db = app.db.lock();
-    let exists = |id: &str| -> Result<bool> {
-        Ok(find(&db, "SELECT id FROM threads WHERE id=?", [id])?.is_some())
-    };
-    for record in records(app) {
-        if !exists(&record.thread)? || !exists(&record.branch)? {
-            let _ =
-                std::fs::remove_file(app.root.join("rewinds").join(format!("{}.json", record.id)));
+pub async fn prune(app: &App) -> Result<()> {
+    on_disk(app, |app| {
+        for record in records(app) {
+            let missing = {
+                let db = app.db.lock();
+                let exists = |id: &str| -> Result<bool> {
+                    Ok(find(&db, "SELECT id FROM threads WHERE id=?", [id])?.is_some())
+                };
+                !exists(&record.thread)? || !exists(&record.branch)?
+            };
+            if missing {
+                let _ = std::fs::remove_file(
+                    app.root.join("rewinds").join(format!("{}.json", record.id)),
+                );
+            }
         }
-    }
-    // The chat is gone already. Its snapshots can wait for the next release.
-    if let Err(error) = release(app, &db) {
-        eprintln!("Unable to release rewind snapshots: {error:#}");
-    }
-    Ok(())
+        // The chat is gone already. Its snapshots can wait for the next release.
+        if let Err(error) = release(app) {
+            eprintln!("Unable to release rewind snapshots: {error:#}");
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Snapshots that no rewind can restore any more follow the normal retention.
 /// An unreadable record keeps every pin.
-fn release(app: &Service, db: &Connection) -> Result<()> {
+fn release(app: &Service) -> Result<()> {
+    let _pins = PINS.lock();
     let mut needed = vec![];
     match std::fs::read_dir(app.root.join("rewinds")) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -97,10 +137,11 @@ fn release(app: &Service, db: &Connection) -> Result<()> {
             }
         }
     }
-    db.execute(
+    let ids = serde_json::to_string(&needed)?;
+    app.db.lock().execute(
         "UPDATE workspace_snapshots SET pinned=0
          WHERE pinned=2 AND id NOT IN (SELECT value FROM json_each(?))",
-        [json!(needed).to_string()],
+        [ids],
     )?;
     Ok(())
 }
@@ -346,16 +387,14 @@ fn transfer(db: &Connection, from: &str, to: &str, runs: &[String]) -> Result<Op
     Ok(renumbered)
 }
 
-fn branch(db: &Connection, thread: &str) -> Result<String> {
+fn branch(db: &Connection, thread: &str, id: &str) -> Result<()> {
     let row = one(
         db,
         "SELECT json_array(project,title) FROM threads WHERE id=?",
         [thread],
     )?;
-    let id = uuid();
     let title = format!("{} (before rewind)", clip(s(&row[1]), 100));
-    chats::insert(db, &id, &row[0], &title)?;
-    Ok(id)
+    chats::insert(db, id, &row[0], &title)
 }
 
 struct Hold<'a>(&'a Service, Vec<String>);
@@ -451,7 +490,7 @@ async fn apply(app: &App, a: &Value) -> Result<Value> {
     let mut record = Record {
         id: uuid(),
         thread: thread.clone(),
-        branch: String::new(),
+        branch: uuid(),
         roots: found.roots.clone(),
         safety: None,
         target: snapshot.clone(),
@@ -464,23 +503,25 @@ async fn apply(app: &App, a: &Value) -> Result<Value> {
         let differences = workspace::differences(app, &run, snapshot).await?;
         record.paths = differences.into_iter().map(|d| d.path).collect();
     }
+    let saved = record.clone();
+    let staged = on_disk(app, move |app| Staged::new(app, &saved)).await?;
     // The chat moves and the record is saved before any file changes, so an
     // interrupted restore can still be undone.
     app.transaction(|db| {
         idle(app, db, &thread)?;
-        record.branch = branch(db, &thread)?;
+        branch(db, &thread, &record.branch)?;
         transfer(db, &thread, &record.branch, &found.runs)?;
         moved(app);
-        save(app, &record)
+        staged.publish()
     })?;
     let mut errors = json!([]);
     if let Some(snapshot) = snapshot.filter(|_| !record.paths.is_empty()) {
         let paths = record.paths.clone();
         let (service, mut saved, folder) = (app.clone(), record.clone(), found.run.clone());
-        let before = move |db: &Connection, safety: &str| {
-            folder_idle(db, &folder)?;
+        let before = move |to: &str, safety: &str| {
             saved.safety = Some(safety.to_owned());
-            save(&service, &saved)
+            let staged = Staged::new(&service, &saved)?;
+            pin(&service, &folder, to, safety, Some(&staged))
         };
         match workspace::revert(app, &run, None, snapshot, paths, before).await {
             Ok(result) => {
@@ -490,7 +531,8 @@ async fn apply(app: &App, a: &Value) -> Result<Value> {
                 errors = result["errors"].clone();
             }
             Err(error) => {
-                record = records(app)
+                record = on_disk(app, |app| Ok(records(app)))
+                    .await?
                     .into_iter()
                     .find(|r| r.id == record.id)
                     .context("Missing rewind record")?;
@@ -500,7 +542,8 @@ async fn apply(app: &App, a: &Value) -> Result<Value> {
                 errors = json!([{"error":error.to_string()}]);
             }
         }
-        save(app, &record)?;
+        let saved = record.clone();
+        on_disk(app, move |app| Staged::new(app, &saved)?.publish()).await?;
     }
     app.dispatch.notify_one();
     Ok(
@@ -509,21 +552,42 @@ async fn apply(app: &App, a: &Value) -> Result<Value> {
     )
 }
 
-/// Called once the turns are back. The database already holds the outcome, so a
-/// record that cannot be written only leaves an Undo that finds nothing to do.
-fn complete(app: &Service, record: &mut Record) {
-    record.undone = true;
-    if let Err(error) = save(app, record) {
-        eprintln!("Unable to update a rewind record: {error:#}");
-    }
-    if let Err(error) = release(app, &app.db.lock()) {
-        eprintln!("Unable to release rewind snapshots: {error:#}");
+// Keep both ends until the owner undoes or deletes the chat. Hand pins
+// stay independent. Record the safety snapshot before changing any file.
+fn pin(app: &Service, folder: &str, to: &str, safety: &str, staged: Option<&Staged>) -> Result<()> {
+    let _pins = PINS.lock();
+    app.transaction(|db| {
+        folder_idle(db, folder)?;
+        db.execute(
+            "UPDATE workspace_snapshots SET pinned=2 WHERE id IN (?1,?2) AND NOT pinned",
+            params![safety, to],
+        )?;
+        if let Some(staged) = staged {
+            staged.publish()?;
+        }
+        Ok(())
+    })
+}
+
+/// The database already holds the outcome. A record that cannot be written
+/// only leaves an Undo that finds nothing to do.
+async fn complete(app: &App, record: &Record) {
+    let mut saved = record.clone();
+    saved.undone = true;
+    if let Err(error) = on_disk(app, move |app| {
+        Staged::new(app, &saved)?.publish()?;
+        release(app)
+    })
+    .await
+    {
+        eprintln!("Unable to finish rewind cleanup: {error:#}");
     }
 }
 
 async fn undo(app: &App, a: &Value) -> Result<Value> {
     let id = required(a, "id")?;
-    let mut record = records(app)
+    let record = on_disk(app, |app| Ok(records(app)))
+        .await?
         .into_iter()
         .find(|r| r.id == id && !r.undone)
         .context("This rewind can no longer be undone.")?;
@@ -538,7 +602,7 @@ async fn undo(app: &App, a: &Value) -> Result<Value> {
     let all_in = |chat: &str| chats.iter().all(|c| c.as_deref() == Some(chat));
     if !chats.is_empty() && all_in(&record.thread) {
         // An earlier Undo finished, but the service stopped before noting it.
-        complete(app, &mut record);
+        complete(app, &record).await;
         return Ok(json!({"thread":record.thread,"conflicts":[],"kept":null}));
     }
     let run = {
@@ -575,7 +639,8 @@ async fn undo(app: &App, a: &Value) -> Result<Value> {
             record.paths.clone(),
             {
                 let folder = run.id.clone();
-                move |db: &Connection, _: &str| folder_idle(db, &folder)
+                let service = app.clone();
+                move |to: &str, safety: &str| pin(&service, &folder, to, safety, None)
             },
         )
         .await?;
@@ -598,7 +663,8 @@ async fn undo(app: &App, a: &Value) -> Result<Value> {
             params![record.thread, run.id],
         )?;
         if !newer.is_empty() {
-            let aside = branch(db, &record.thread)?;
+            let aside = uuid();
+            branch(db, &record.thread, &aside)?;
             let runs = members(db, &record.thread, &newer)?;
             transfer(db, &record.thread, &aside, &runs)?;
             kept = Some(aside);
@@ -624,7 +690,7 @@ async fn undo(app: &App, a: &Value) -> Result<Value> {
         moved(app);
         Ok(())
     })?;
-    complete(app, &mut record);
+    complete(app, &record).await;
     app.dispatch.notify_one();
     Ok(json!({"thread":record.thread,"conflicts":conflicts,"kept":kept}))
 }

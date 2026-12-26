@@ -394,13 +394,16 @@ mod tests {
             let args = json!({"run":run.id,"text":"Use this","files":[path]});
             commands::handle(&app, "steer", &args, &uuid()).await?;
         }
+        let mut intake = uploads::Intake::default();
+        assert!(!intake.ready(&app.db.lock(), &run.id)?);
+        let mut intake = intake.read(&app.root);
         app.transaction(|db| {
             let source: String = db.query_row(
                 "SELECT json_extract(data,'$.source') FROM events WHERE run=? AND kind='user' ORDER BY id DESC LIMIT 1",
                 [&run.id],
                 |row| row.get(0),
             )?;
-            uploads::include(&app, db, &run, &source, "Use this", &[])?;
+            uploads::include(&mut intake, &app, db, &run, &source, "Use this", &[])?;
             event(db, &run.id, "summary", "private thoughts", json!({}))?;
             event(db, &run.id, "tool", "SECRET=1", json!({"tool":"workspace","command":"SECRET=1"}))?;
             let source = json!({"title":"IANA","url":"https://iana.org","start_index":0,"end_index":1});

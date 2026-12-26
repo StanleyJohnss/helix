@@ -39,11 +39,37 @@ pub(super) struct Entry {
     pub oid: String,
 }
 
+// Resolve the same Apple Git once instead of starting the developer tool
+// shim for every private index, ref and diff. Fall back if Xcode moves.
+fn executable() -> &'static Path {
+    #[cfg(target_os = "macos")]
+    {
+        static GIT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+        let selected = GIT.get_or_init(|| {
+            let output = Command::new("/usr/bin/xcrun")
+                .args(["--find", "git"])
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let path = PathBuf::from(OsStr::from_bytes(output.stdout.strip_suffix(b"\n")?));
+            path.is_absolute().then_some(path)
+        });
+        if let Some(path) = selected
+            && path.is_file()
+        {
+            return path;
+        }
+    }
+    Path::new("/usr/bin/git")
+}
+
 // These are service plumbing processes only. Shell tools keep the user's
 // environment. In particular, a Git hook may have exported GIT_INDEX_FILE,
 // GIT_DIR, a configuration override or even a trace destination.
 pub(super) fn git(cwd: &Path) -> Command {
-    let mut cmd = Command::new("/usr/bin/git");
+    let mut cmd = Command::new(executable());
     for (key, _) in std::env::vars_os() {
         if key.as_bytes().starts_with(b"GIT_") {
             cmd.env_remove(key);

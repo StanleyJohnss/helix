@@ -14,7 +14,7 @@ pub fn last_request(
     run: &str,
     model: Option<&str>,
     window: Option<u64>,
-    root: &Path,
+    settings: &Result<config::Config>,
 ) -> Result<Value> {
     let (input, cached, output) = db
         .query_row(
@@ -25,8 +25,7 @@ pub fn last_request(
         )
         .optional()?
         .unwrap_or_default();
-    let settings = config::load(root);
-    let (window, source) = window_size(model, window, &settings);
+    let (window, source) = window_size(model, window, settings);
     let reserve = reserve(window);
     let mut report = helix_memory::request_budget(Some(window), input, cached, output, reserve);
     if let Err(error) = settings {
@@ -89,8 +88,14 @@ fn recent_inputs(db: &Connection, r: &Run, count: usize) -> Result<Vec<u64>> {
     Ok(samples)
 }
 
-pub fn context_plan(db: &Connection, r: &Run, root: &Path, args: &Value) -> Result<Value> {
-    let last = last_request(db, &r.id, r.model.as_deref(), r.context_window, root)?;
+pub fn context_plan(
+    db: &Connection,
+    r: &Run,
+    root: &Path,
+    args: &Value,
+    settings: &Result<config::Config>,
+) -> Result<Value> {
+    let last = last_request(db, &r.id, r.model.as_deref(), r.context_window, settings)?;
     let mut increases: Vec<u64> = recent_inputs(db, r, 17)?
         .windows(2)
         .filter_map(|pair| pair[0].checked_sub(pair[1]).filter(|n| *n > 0))
@@ -137,9 +142,15 @@ fn reminders(
     Ok(())
 }
 
-pub fn context_state(db: &Connection, r: &Run, root: &Path) -> Result<Value> {
+pub fn context_state(
+    db: &Connection,
+    r: &Run,
+    root: &Path,
+    settings: &Result<config::Config>,
+) -> Result<Value> {
     let mut stats = r.context(db, root)?.stats()?;
-    stats["last_request"] = last_request(db, &r.id, r.model.as_deref(), r.context_window, root)?;
+    stats["last_request"] =
+        last_request(db, &r.id, r.model.as_deref(), r.context_window, settings)?;
     let run = one(db,
         "SELECT json_object('elapsed_seconds',max(0,coalesce(ended,?1)-started),
             'usage',json_object('input_tokens',input,'cached_tokens',cached,'output_tokens',output,
@@ -162,10 +173,52 @@ pub fn context_state(db: &Connection, r: &Run, root: &Path) -> Result<Value> {
     Ok(stats)
 }
 
+/// Load disk-backed inputs after admission. The transaction below still owns
+/// inbox consumption, revision validation and authorization of archive reads.
+struct RequestFiles {
+    guidance: Option<Value>,
+    settings: Result<config::Config>,
+    linked_git: bool,
+    tools: Vec<Value>,
+}
+
+impl RequestFiles {
+    fn read(app: &Service, r: &Run, path: Option<String>) -> Result<Self> {
+        let mut tools = tools::definitions(r);
+        agents::offer(app, r, path.as_deref(), &mut tools);
+        Ok(Self {
+            guidance: guidance::message(&app.home, &r.cwd, &r.instructions)?,
+            settings: config::load(&app.root),
+            linked_git: r.protected && r.cwd.join(".git").is_file(),
+            tools,
+        })
+    }
+
+    async fn load(app: &App, r: &Run) -> Result<Self> {
+        let path = if r.parent.is_none() {
+            agents::project(&app.db.lock(), r)?
+        } else {
+            None
+        };
+        let (app, run) = (app.clone(), r.clone());
+        tokio::task::spawn_blocking(move || Self::read(&app, &run, path)).await?
+    }
+}
+
+#[cfg(test)]
 pub fn request(r: &Run, db: &Connection, app: &Service) -> Result<Value> {
+    assemble(
+        r,
+        db,
+        app,
+        RequestFiles::read(app, r, agents::project(db, r)?)?,
+    )
+}
+
+fn assemble(r: &Run, db: &Connection, app: &Service, files: RequestFiles) -> Result<Value> {
     let mut input = r.context(db, &app.root)?.input()?;
     folders::context(db, r, &mut input)?;
-    if let Some(message) = guidance::message(&app.home, &r.cwd, &r.instructions)? {
+    if let Some(message) = files.guidance {
         input.insert(0, message);
     }
     // A deadline is specific to one run. Old deadlines cannot renew or bind a new run.
@@ -187,7 +240,7 @@ pub fn request(r: &Run, db: &Connection, app: &Service) -> Result<Value> {
     instructions.push_str("\n## Environment and tools\n\n");
     if r.protected {
         instructions.push_str("Protected Mode: commands run offline (even localhost) with private HOME and TMPDIR, no login secrets. Write only in the workspace, scratch and temp. Web, extensions, Gmail, browser/Mac control and scheduling require disabling Protected Mode in Settings. For blocked commands show the owner what to run.");
-        instructions.push_str(if r.cwd.join(".git").is_file() {
+        instructions.push_str(if files.linked_git {
             " Git unavailable in this linked worktree or submodule."
         } else {
             " Project Git is read-only."
@@ -225,14 +278,13 @@ pub fn request(r: &Run, db: &Connection, app: &Service) -> Result<Value> {
              Prefer web_search when available. Cite verified links beside claims, cite documents with their returned link, and open a result with document show when it matters.",
         );
     }
-    let settings = config::load(&app.root);
+    let settings = files.settings;
     let (window, source) = window_size(r.model.as_deref(), r.context_window, &settings);
     instructions.push_str(&format!(
         "\nOn long tasks, manage working context within {window} tokens with memory. Use plan to select old outputs and edit to hide them in batches to preserve the cache. Read originals by ID instead of guessing."
     ));
     reminders(db, r, &mut input, window, source, settings.err())?;
-    let mut tools = tools::definitions(r);
-    agents::offer(app, db, r, &mut tools)?;
+    let mut tools = files.tools;
     if media::Attachments::from_input(&input).has_video() {
         tools.push(json!({"type":"video_read","execution":"client"}));
     }
@@ -444,14 +496,29 @@ impl Stream {
     }
 }
 
-/// Build the input and authorize any missing excerpts in the same transaction.
+#[cfg(test)]
 pub(super) fn prepare_request(
     db: &Connection,
     r: &Run,
     app: &Service,
 ) -> Result<(Value, Option<helix_memory::ReadPlan>)> {
     runtime::receive(app, db, r)?;
-    let body = request(r, db, app)?;
+    intake(
+        db,
+        r,
+        app,
+        RequestFiles::read(app, r, agents::project(db, r)?)?,
+    )
+}
+
+/// Build the input and authorize any missing excerpts in the same transaction.
+fn intake(
+    db: &Connection,
+    r: &Run,
+    app: &Service,
+    files: RequestFiles,
+) -> Result<(Value, Option<helix_memory::ReadPlan>)> {
+    let body = assemble(r, db, app, files)?;
     let input = body["input"].as_array().context("Missing replay")?;
     let recall = r.history(db, &app.root).prepare_auto_recall(input)?;
     Ok((body, recall))
@@ -475,20 +542,44 @@ pub async fn respond(
         p = app.models.acquire() => p?,
     };
     timing.admitted = Some(Instant::now());
-    // Waiting agents retain neither replay data nor an early copy of the inbox.
-    // Intake and registration commit together after the run is revalidated.
-    let (mut request, recall, base, started) = app.transaction(|db| {
-        r.check(db)?;
-        let (body, recall) = match research {
-            Some(query) => (query, None),
-            None => prepare_request(db, r, app)?,
+    // A new message can arrive while reading an attachment. Re-enter the
+    // transaction with the bytes we have, recheck the run, and select the
+    // current inbox. Only the successful pass consumes it and registers a call.
+    let mut research = research;
+    let mut queued = uploads::Intake::default();
+    let (mut request, recall, base, started) = loop {
+        // Owner instructions can change while we read the attachments.
+        // Reload on every pass and reject a stale read before consuming mail.
+        let generation = app.instruction_writer.generation();
+        let files = if public {
+            None
+        } else {
+            Some(RequestFiles::load(app, r).await?)
         };
-        let base = r.history(db, &app.root).revision()?;
-        ensure!(!cancel.is_cancelled(), "Cancelled");
-        let started = chrono::Utc::now().timestamp_millis();
-        db.execute("INSERT INTO requests(id,run,revision,kind,started_ms,status) VALUES(?,?,?,?,?,'pending')", params![turn, r.id, r.revision, if public { "search" } else { "model" }, started])?;
-        Ok((body, recall, base, started))
-    })?;
+        let ready = app.transaction(|db| {
+            r.check(db)?;
+            ensure!(!cancel.is_cancelled(), "Cancelled");
+            if !public && (generation != app.instruction_writer.generation()
+                || !runtime::receive_ready(app, db, r, &mut queued)?) {
+                return Ok(None);
+            }
+            let (body, recall) = match research.take() {
+                Some(query) => (query, None),
+                None => intake(db, r, app, files.context("Missing request inputs")?)?,
+            };
+            let base = r.history(db, &app.root).revision()?;
+            ensure!(!cancel.is_cancelled(), "Cancelled");
+            let started = chrono::Utc::now().timestamp_millis();
+            db.execute("INSERT INTO requests(id,run,revision,kind,started_ms,status) VALUES(?,?,?,?,?,'pending')", params![turn, r.id, r.revision, if public { "search" } else { "model" }, started])?;
+            Ok(Some((body, recall, base, started)))
+        })?;
+        if let Some(request) = ready {
+            break request;
+        }
+        let root = app.root.clone();
+        queued = tokio::task::spawn_blocking(move || queued.read(&root)).await?;
+    };
+    drop(queued);
     let (sender, mut rx) = mpsc::channel::<Value>(64);
     let attempts = timing.attempts.insert(helix_provider::Attempts::default());
     let size = std::sync::atomic::AtomicU64::new(0);

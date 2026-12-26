@@ -99,6 +99,8 @@ pub struct Loaded {
     requested: PathBuf,
     /// Where each parent of the requested path led before it was read.
     folders: Vec<PathBuf>,
+    /// The saved cwd and its resolved location when attaching to a live run.
+    workspace: Option<(PathBuf, PathBuf)>,
     file: Upload,
 }
 
@@ -134,16 +136,30 @@ pub async fn prepare(app: &App, args: &Value) -> Result<Vec<Loaded>> {
     if count == 0 {
         return load(&files);
     }
-    let slots = {
+    let (slots, workspace) = {
         let db = app.db.lock();
+        let workspace = match args["run"].as_str() {
+            Some(run) => find(&db, "SELECT cwd FROM runs WHERE id=?", [run])?.map(PathBuf::from),
+            None => None,
+        };
         // A longer list is refused below.
-        (0..count.min(8))
+        let slots = (0..count.min(8))
             .map(|_| FileSlot::unowned(&db, &app.root))
-            .collect::<Result<Vec<_>>>()?
+            .collect::<Result<Vec<_>>>()?;
+        (slots, workspace)
     };
     let shutdown = app.shutdown.clone();
-    tokio::task::spawn_blocking(move || read_all(&files, Some(slots), &|| shutdown.is_cancelled()))
-        .await?
+    tokio::task::spawn_blocking(move || {
+        let mut loaded = read_all(&files, Some(slots), &|| shutdown.is_cancelled())?;
+        if let Some(first) = loaded.first_mut()
+            && let Some(cwd) = workspace
+        {
+            let resolved = cwd.canonicalize().unwrap_or_else(|_| cwd.clone());
+            first.workspace = Some((cwd, resolved));
+        }
+        Ok(loaded)
+    })
+    .await?
 }
 
 /// Read attachments into memory. The service uses [`prepare`] for files.
@@ -249,6 +265,7 @@ fn read_all(
         };
         saved.push(Loaded {
             requested: requested.to_owned(),
+            workspace: None,
             folders,
             file: Upload {
                 path,
@@ -286,8 +303,19 @@ fn copy(
 /// Accept attachments for a chat that works in `cwd`.
 pub fn capture(root: &Path, cwd: &Path, files: Result<Vec<Loaded>>) -> Result<Vec<Upload>> {
     let files = files?;
-    // Jobs can write in these folders, so a link there is not the owner's.
-    let shared = [cwd, root].map(|p| p.canonicalize().unwrap_or_else(|_| p.to_owned()));
+    // Service storage and a new run's workspace are already canonical at
+    // admission. Revalidate a live run's saved path before using its snapshot.
+    let workspace = match files.first().and_then(|item| item.workspace.as_ref()) {
+        Some((saved, resolved)) => {
+            ensure!(
+                saved == cwd,
+                "The task folder changed. Attach the file again."
+            );
+            resolved.as_path()
+        }
+        None => cwd,
+    };
+    let shared = [workspace, root];
     for item in &files {
         let path = &item.file.path;
         ensure!(
@@ -561,25 +589,72 @@ pub async fn prepare_legacy(app: &App, run: &str, cancel: &CancellationToken) ->
     Ok(())
 }
 
-/// A waiting attachment as [`stage`] or an earlier version saved it.
-fn staged(root: &Path, row: &rusqlite::Row) -> Result<Upload> {
+/// Files are immutable under a held archive ID. Keep failed reads by ID as
+/// well, so withdrawing a message while reading it cannot fail the next turn.
+#[derive(Default)]
+pub struct Intake {
+    loaded: HashMap<String, Result<Vec<u8>>>,
+    missing: Vec<(PathBuf, Held)>,
+}
+
+fn held(row: &rusqlite::Row, id: String) -> Result<Held> {
+    Ok(Held {
+        id,
+        size: row.get("size")?,
+        digest: row.get("digest")?,
+        binary: row.get("binary")?,
+    })
+}
+
+impl Intake {
+    /// Call only when the current inbox has a steer or follow-up. The
+    /// (run,source,position) primary key bounds this scan to one run.
+    pub fn ready(&mut self, db: &Connection, run: &str) -> Result<bool> {
+        let mut statement = db.prepare_cached(
+            "SELECT path,file,size,digest,binary FROM pending_uploads WHERE run=? AND file IS NOT NULL",
+        )?;
+        let mut rows = statement.query([run])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get("file")?;
+            if !self.loaded.contains_key(&id) {
+                self.missing
+                    .push((PathBuf::from(row.get::<_, String>("path")?), held(row, id)?));
+            }
+        }
+        Ok(self.missing.is_empty())
+    }
+
+    pub fn read(mut self, root: &Path) -> Self {
+        for (path, file) in self.missing.drain(..) {
+            let result = file.read(root, HEAD).and_then(|head| {
+                if file.size <= HEAD
+                    || mime(&head).is_some_and(|m| m.starts_with("video/"))
+                    || document(&path, &head).is_some()
+                {
+                    Ok(head)
+                } else {
+                    file.read(root, u64::MAX)
+                }
+            });
+            self.loaded.insert(file.id, result);
+        }
+        self
+    }
+}
+
+/// Attach only what the current transaction still selects. The bytes read
+/// for withdrawn messages never enter history.
+fn staged(intake: &mut Intake, row: &rusqlite::Row) -> Result<Upload> {
     let path = PathBuf::from(row.get::<_, String>("path")?);
     let file = match row.get::<_, Option<String>>("file")? {
         Some(id) => {
-            let held = Held {
-                id,
-                size: row.get("size")?,
-                digest: row.get("digest")?,
-                binary: row.get("binary")?,
-            };
-            let mut bytes = held.read(root, HEAD)?;
-            let video = mime(&bytes).is_some_and(|m| m.starts_with("video/"));
-            if !video && document(&path, &bytes).is_none() {
-                bytes = held.read(root, u64::MAX)?;
-            }
+            let bytes = intake
+                .loaded
+                .remove(&id)
+                .context("Missing queued attachment")??;
             Some(Contents {
                 bytes,
-                copy: Copy::Held(held),
+                copy: Copy::Held(held(row, id)?),
             })
         }
         None => row
@@ -605,6 +680,7 @@ pub fn discard(db: &Connection, run: &str, source: &str) -> Result<()> {
 }
 
 pub fn include(
+    intake: &mut Intake,
     app: &Service,
     db: &Connection,
     r: &Run,
@@ -618,7 +694,7 @@ pub fn include(
     let mut rows = statement.query(params![r.id, source])?;
     let mut files = Vec::new();
     while let Some(row) = rows.next()? {
-        files.push(staged(&app.root, row)?);
+        files.push(staged(intake, row)?);
     }
     drop(rows);
     let key = format!("signal:{source}");
@@ -644,12 +720,15 @@ async fn legacy_attachment_survives_restart_before_intake() -> Result<()> {
     prepare_legacy(&app, &r.id, &CancellationToken::new()).await?;
     drop(app);
     let app = Service::open(tmp.path().canonicalize()?, true).await?;
+    let mut intake = Intake::default();
+    assert!(!intake.ready(&app.db.lock(), &r.id)?);
+    let mut intake = intake.read(&app.root);
     app.transaction(|db| {
         ensure!(
             db.prepare("SELECT 1 FROM pending_uploads WHERE body IS NULL AND file IS NOT NULL")?
                 .exists([])?
         );
-        include(&app, db, &r, "queued", "Check this", &[])?;
+        include(&mut intake, &app, db, &r, "queued", "Check this", &[])?;
         let saved = find(
             db,
             "SELECT digest FROM memory_blocks WHERE event_key='upload:signal:queued:0'",
@@ -678,7 +757,13 @@ async fn attachments_are_read_and_parsed_before_the_database_is_locked() -> Resu
         stage(db, &r.id, "one", &mut files)?;
         let start = "UPDATE pending_uploads SET excerpt=replace(excerpt,'Quarterly','Saved')";
         assert_eq!(db.execute(start, [])?, 1);
-        let kept = include(&app, db, &r, "one", "Check this", &[])?;
+        Ok(())
+    })?;
+    let mut intake = Intake::default();
+    assert!(!intake.ready(&app.db.lock(), &r.id)?);
+    let mut intake = intake.read(&app.root);
+    app.transaction(|db| {
+        let kept = include(&mut intake, &app, db, &r, "one", "Check this", &[])?;
         let request = inference::request(&r, db, &app)?.to_string();
         assert!(!kept.is_empty() && request.contains("Its text:\\n[p=1] Saved numbers"));
         Ok(())
