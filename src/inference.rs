@@ -502,6 +502,7 @@ pub(super) fn prepare_request(
     r: &Run,
     app: &Service,
 ) -> Result<(Value, Option<helix_memory::ReadPlan>)> {
+    runtime::receive(app, db, r)?;
     intake(
         db,
         r,
@@ -517,7 +518,6 @@ fn intake(
     app: &Service,
     files: RequestFiles,
 ) -> Result<(Value, Option<helix_memory::ReadPlan>)> {
-    runtime::receive(app, db, r)?;
     let body = assemble(r, db, app, files)?;
     let input = body["input"].as_array().context("Missing replay")?;
     let recall = r.history(db, &app.root).prepare_auto_recall(input)?;
@@ -542,25 +542,40 @@ pub async fn respond(
         p = app.models.acquire() => p?,
     };
     timing.admitted = Some(Instant::now());
-    let files = if public {
+    let mut files = if public {
         None
     } else {
         Some(RequestFiles::load(app, r).await?)
     };
-    // Waiting agents retain neither replay data nor an early copy of the inbox.
-    // Intake and registration commit together after the run is revalidated.
-    let (mut request, recall, base, started) = app.transaction(|db| {
-        r.check(db)?;
-        let (body, recall) = match research {
-            Some(query) => (query, None),
-            None => intake(db, r, app, files.context("Missing request inputs")?)?,
-        };
-        let base = r.history(db, &app.root).revision()?;
-        ensure!(!cancel.is_cancelled(), "Cancelled");
-        let started = chrono::Utc::now().timestamp_millis();
-        db.execute("INSERT INTO requests(id,run,revision,kind,started_ms,status) VALUES(?,?,?,?,?,'pending')", params![turn, r.id, r.revision, if public { "search" } else { "model" }, started])?;
-        Ok((body, recall, base, started))
-    })?;
+    // A new message can arrive while reading an attachment. Re-enter the
+    // transaction with the bytes we have, recheck the run, and select the
+    // current inbox. Only the successful pass consumes it and registers a call.
+    let mut research = research;
+    let mut queued = uploads::Intake::default();
+    let (mut request, recall, base, started) = loop {
+        let ready = app.transaction(|db| {
+            r.check(db)?;
+            ensure!(!cancel.is_cancelled(), "Cancelled");
+            if !public && !runtime::receive_ready(app, db, r, &mut queued)? {
+                return Ok(None);
+            }
+            let (body, recall) = match research.take() {
+                Some(query) => (query, None),
+                None => intake(db, r, app, files.take().context("Missing request inputs")?)?,
+            };
+            let base = r.history(db, &app.root).revision()?;
+            ensure!(!cancel.is_cancelled(), "Cancelled");
+            let started = chrono::Utc::now().timestamp_millis();
+            db.execute("INSERT INTO requests(id,run,revision,kind,started_ms,status) VALUES(?,?,?,?,?,'pending')", params![turn, r.id, r.revision, if public { "search" } else { "model" }, started])?;
+            Ok(Some((body, recall, base, started)))
+        })?;
+        if let Some(request) = ready {
+            break request;
+        }
+        let root = app.root.clone();
+        queued = tokio::task::spawn_blocking(move || queued.read(&root)).await?;
+    };
+    drop(queued);
     let (sender, mut rx) = mpsc::channel::<Value>(64);
     let attempts = timing.attempts.insert(helix_provider::Attempts::default());
     let size = std::sync::atomic::AtomicU64::new(0);

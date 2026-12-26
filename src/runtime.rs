@@ -171,13 +171,35 @@ fn claim(app: &App) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn receive(app: &Service, db: &Connection, r: &Run) -> Result<()> {
+    let mut intake = uploads::Intake::default();
+    while !receive_ready(app, db, r, &mut intake)? {
+        intake = intake.read(&app.root);
+    }
+    Ok(())
+}
+
+/// Returning false requests an attachment read before any inbox mutation.
+pub(super) fn receive_ready(
+    app: &Service,
+    db: &Connection,
+    r: &Run,
+    intake: &mut uploads::Intake,
+) -> Result<bool> {
     let history = r.history(db, &app.root);
     let incoming = rows(
         db,
         "SELECT json_object('id',seq,'kind',kind,'source',source,'data',json(payload)) FROM inbox WHERE run=? AND consumed=0 ORDER BY seq",
         [&r.id],
     )?;
+    if incoming
+        .iter()
+        .any(|row| matches!(s(&row["kind"]), "steer" | "followup"))
+        && !intake.ready(db, &r.id)?
+    {
+        return Ok(false);
+    }
     let wake = if incoming.is_empty() {
         None
     } else {
@@ -187,7 +209,7 @@ pub(super) fn receive(app: &Service, db: &Connection, r: &Run) -> Result<()> {
         let key = format!("signal:{}", s(&row["source"]));
         match s(&row["kind"]) {
             "followup" => {
-                followups::include(app, db, r, &row)?;
+                followups::include(app, db, r, &row, intake)?;
                 continue;
             }
             "answer" | "approval" => {
@@ -197,6 +219,7 @@ pub(super) fn receive(app: &Service, db: &Connection, r: &Run) -> Result<()> {
                 let data = &row["data"];
                 let selected = data["context"].as_array().map(Vec::as_slice);
                 uploads::include(
+                    intake,
                     app,
                     db,
                     r,
@@ -221,7 +244,7 @@ pub(super) fn receive(app: &Service, db: &Connection, r: &Run) -> Result<()> {
         "UPDATE runs SET wait_for=NULL,wake_at=NULL WHERE id=? AND (wait_for IS NOT NULL OR wake_at IS NOT NULL)",
         [&r.id],
     )?;
-    Ok(())
+    Ok(true)
 }
 
 /// Consecutive turns that made the same calls and got the same results. Kept
