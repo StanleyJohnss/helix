@@ -6,7 +6,9 @@ Use **Take Control** during automation to stop input and invalidate pending hand
 
 ## Built-in browser
 
-Use the right sidebar button at the top of Helix to show or hide the browser. It opens beside the conversation in the main window. Drag its left edge to resize it when there is room. On narrow windows it overlays the chat. Hiding the panel keeps tabs and their current pages until you close the tabs or quit the interface. Opening a tab for an agent leaves the current application in front.
+Use the globe button or ⇧⌘B to open the browser beside the conversation. In narrow windows the panel overlays the chat. Drag its left edge to resize it or double-click the divider to restore the automatic width.
+
+Click **Expand Panel** next to the **+** to fill the Helix window. **Restore Panel** brings back the chat and the previous panel width. To use the entire screen, also click the green macOS window button. **Hide Panel** keeps tabs and their current pages until you close the tabs or quit the interface. Opening a tab for an agent leaves the current application in front.
 
 Press ⌘L to enter a web address or search phrase. Helix sends search text to Google only when you press Return. You can also open a source link from chat. Press ⌘W while editing the address or using the page to close the selected browser tab.
 

@@ -433,9 +433,14 @@ import WebKit
                     // A point in the front window, measured from its top left corner.
                     let target = front(window)
                     guard let content = target.contentView else { throw Failure("Nothing to click.") }
-                    let point = NSPoint(x: Double(step.number("x")), y: content.bounds.height - Double(step.number("y")))
+                    let start = NSPoint(x: Double(step.number("x")), y: content.bounds.height - Double(step.number("y")))
+                    let dx = CGFloat(step.number("dragX"))
+                    var events: [(NSEvent.EventType, CGFloat)] = [(.leftMouseDown, 0)]
+                    if dx != 0 { events += [(.leftMouseDragged, dx / 2), (.leftMouseDragged, dx)] }
+                    events.append((.leftMouseUp, dx))
                     for _ in 0..<max(1, step.number("times")) {
-                        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                        for (type, offset) in events {
+                            let point = NSPoint(x: start.x + offset, y: start.y)
                             guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
                                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: target.windowNumber,
                                 context: nil, eventNumber: 1, clickCount: 1, pressure: 1) else { throw Failure("No click event.") }
@@ -918,6 +923,7 @@ import WebKit
         if case let .activity(item) = session.activityPanel { report["activity_id"] = item.id }
         report["browser"] = broker.isPresented
         report["browser_attached"] = broker.current?.web.window === window
+        report["browser_width"] = broker.current?.web.bounds.width
         report["tabs"] = broker.tabs.count
         report["scrolls"] = views(view).compactMap { $0 as? NSScrollView }
             .filter { $0.frame.height > 80 }.map { [$0.frame.width, $0.frame.height, $0.documentVisibleRect.origin.y] }

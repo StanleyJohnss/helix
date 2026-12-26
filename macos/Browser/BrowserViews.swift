@@ -5,14 +5,20 @@ import WebKit
 @MainActor
 struct HelixBrowserPanel: View {
     @ObservedObject var broker: HelixBrowserBroker
+    var expanded: Binding<Bool>?
+    var controlsInset: CGFloat = 0
 
-    var body: some View { HelixPanelContent(broker: broker, workspace: broker.workspace) }
+    var body: some View {
+        HelixPanelContent(broker: broker, workspace: broker.workspace, expanded: expanded, controlsInset: controlsInset)
+    }
 }
 
 @MainActor
 private struct HelixPanelContent: View {
     @ObservedObject var broker: HelixBrowserBroker
     @ObservedObject var workspace: HelixWorkspace
+    let expanded: Binding<Bool>?
+    let controlsInset: CGFloat
     @State private var address = ""
     @State private var invalid = false
     @State private var dropping = false
@@ -33,8 +39,20 @@ private struct HelixPanelContent: View {
             HStack(spacing: 4) {
                 tabStrip
                 addMenu
+                if let expanded {
+                    let full = expanded.wrappedValue
+                    HelixIconButton(full ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                                    full ? "Restore Panel" : "Expand Panel") {
+                        // Typing must not go to the composer behind the panel.
+                        if !full, let window = workspace.anchor?.window, !workspace.hasFocus(in: window) {
+                            window.makeFirstResponder(nil)
+                        }
+                        expanded.wrappedValue.toggle()
+                    }
+                }
                 HelixIconButton("sidebar.right", "Hide Panel", action: broker.hideBrowser)
             }
+            .padding(.leading, expanded?.wrappedValue == true ? controlsInset : 0)
             .padding(.horizontal, 10)
             .frame(height: 52)
             if let notice = workspace.notice {
@@ -300,6 +318,38 @@ private struct BrowserTabLabel: View {
     }
 }
 
+/// Keep the drag in AppKit as the pointer crosses between the chat and WebKit.
+struct HelixBrowserDivider: NSViewRepresentable {
+    let width: CGFloat
+    let resize: (CGFloat) -> Void
+    let reset: () -> Void
+
+    final class Handle: NSView {
+        var divider: HelixBrowserDivider?
+        private var rightEdge: CGFloat?
+
+        override func resetCursorRects() { addCursorRect(bounds, cursor: .resizeLeftRight) }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override var mouseDownCanMoveWindow: Bool { false }
+        override func mouseDown(with event: NSEvent) {
+            guard let divider else { return }
+            if event.clickCount == 2 {
+                rightEdge = nil
+                divider.reset()
+            } else {
+                rightEdge = event.locationInWindow.x + divider.width
+            }
+        }
+        override func mouseDragged(with event: NSEvent) {
+            if let rightEdge { divider?.resize(rightEdge - event.locationInWindow.x) }
+        }
+        override func mouseUp(with event: NSEvent) { rightEdge = nil }
+    }
+
+    func makeNSView(context: Context) -> Handle { Handle() }
+    func updateNSView(_ view: Handle, context: Context) { view.divider = self }
+}
+
 @MainActor
 private struct BrowserWebContainer: NSViewRepresentable {
     let tab: HelixWebTab
@@ -322,7 +372,8 @@ private struct BrowserWebContainer: NSViewRepresentable {
                         return broker.handoffBrowserIfActive() ? nil : event
                     }
                     broker.manual()
-                } else if tab.web.visibleRect.contains(tab.web.convert(event.locationInWindow, from: nil)) {
+                } else if tab.web.visibleRect.contains(tab.web.convert(event.locationInWindow, from: nil)),
+                          !(window.contentView?.hitTest(event.locationInWindow) is HelixBrowserDivider.Handle) {
                     broker.manual()
                 }
                 return event
