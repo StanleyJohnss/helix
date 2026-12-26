@@ -1264,6 +1264,8 @@ version = "0.2.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "chrono",
+ "futures-util",
  "getrandom 0.4.4",
  "mail-builder",
  "mail-parser",

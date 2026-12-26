@@ -57,13 +57,17 @@ Each object below illustrates an individual call's `args`. IDs and addresses are
 
 Use `page_token` with the returned `nextPageToken` to continue a search. Gmail [query dates](https://developers.google.com/workspace/gmail/api/guides/filtering) can use Unix seconds to avoid timezone ambiguity. For changes, pass up to 1,000 message or thread IDs. Optional fields set to `null` behave like omitted fields.
 
+A `message` or `thread` read accepts up to 50 IDs. Helix fetches up to eight items at once and returns them in the requested order. If one read fails, its entry in `items` holds the ID and an error. A single `id` still returns the item or fails directly. Cancellation and disconnect stop the whole read, including pending retries.
+
+After HTTP 429, Helix retries only the affected read up to twice, waiting at least one second and then two. A longer `Retry-After` takes precedence. If it exceeds the client's 45-second request timeout, Helix reports the error without retrying early. Writes never use these retries. The client [requests gzip compression](https://developers.google.com/workspace/gmail/api/guides/performance#compression_using_gzip). The 48 MiB response limit applies after decompression and to the combined read results.
+
 For multiple messages, label changes and archive use [messages.batchModify](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/batchModify). A successful response has no per-message receipts. `batch_accepted` identifies that selection.
 
 For threads and Trash, Helix sends [HTTP batches](https://developers.google.com/workspace/gmail/api/guides/batch) of up to 50 items to `https://gmail.googleapis.com/batch/gmail/v1`. Each part counts against Gmail's quota. Helix matches replies by `Content-ID` even when they arrive out of order. Missing or duplicate identifiers leave the affected operations unconfirmed. Results distinguish completed, rejected, uncertain and unattempted items.
 
 On rejection, Astra gets the HTTP status, Google's reason code and a brief message when available. Helix retains setup links from Google and omits request URLs, authorization headers and credential-bearing query strings. If a partial result has uncertain items, `outcome_error` describes why and `outcome_unknown` holds their IDs. Check the current state before retrying.
 
-Use `next_offset` to continue an attachment read. Gmail returns the [attachment body](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages.attachments/get) in one request. Helix keeps up to four recently paged attachments in memory for the connected session, up to 16 MiB each. Sign-out discards the cache. Helix never executes an attachment or loads remote HTML. Body offsets count characters. Attachment offsets count bytes. A read accepts up to 50 IDs. A response is capped at 48 MiB.
+Use `next_offset` to continue an attachment read. Gmail returns the [attachment body](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages.attachments/get) in one request. Helix keeps up to four recently paged attachments in memory for the connected session, up to 16 MiB each. Sign-out discards the cache. Helix never executes an attachment or loads remote HTML. Body offsets count characters. Attachment offsets count bytes.
 
 ### New mail for schedules
 
@@ -115,4 +119,4 @@ Only an exact Message-ID match in Sent confirms acceptance. A missing draft or d
 
 ## Verification
 
-`cargo test -p helix-gmail -j 2` uses in-memory Gmail responses, captures the actual HTTP requests before transport and parses MIME messages. It exercises client-file symlinks, adverse OAuth callbacks, partial grants, identity binding, error links, private reads, attachment retrieval, draft changes, missing and conflicting draft senders, reply and forward, uncertain delivery and reordered batch replies for archive and Trash. Live Google OAuth, Keychain access, Gmail policy and real delivery require a configured test account and remain unverified.
+`cargo test -p helix-gmail -j 2` uses in-memory Gmail responses, captures the actual HTTP requests before transport and parses MIME messages. It exercises client-file symlinks, adverse OAuth callbacks, partial grants, identity binding, error links, private reads, out-of-order results, throttling and cancellation, attachment retrieval, draft changes, missing and conflicting draft senders, reply and forward, uncertain delivery and reordered batch replies for archive and Trash. Live Google OAuth, Keychain access, Gmail policy and real delivery require a configured test account and remain unverified.
