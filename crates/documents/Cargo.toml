@@ -5,12 +5,12 @@ edition = "2024"
 license.workspace = true
 
 [dependencies]
-helix-cad = { path = "../cad" }
+helix-cad-schema = { path = "../cad-schema" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-zip = { version = "2", default-features = false, features = ["deflate"] }
-quick-xml = "0.38"
+zip.workspace = true
+quick-xml.workspace = true
 miniz_oxide = "0.9"
 similar = "2"
 percent-encoding = "2"

@@ -246,17 +246,20 @@ fn build_request(r: &Run, db: &Connection, app: &Service, mut input: Vec<Value>)
     reminders(db, r, &mut input, window, source, settings.err())?;
     let mut tools = tools::definitions(r);
     agents::offer(app, db, r, &mut tools)?;
-    if media::Attachments::from_input(&input).has_video() {
-        tools.push(json!({"type":"video_read","execution":"client"}));
-    }
-    let mut body = json!({"model":r.model});
-    body["input"] = Value::Array(input);
+    let mut body = json!({
+        "model":r.model,
+        "prompt_cache_key":helix_provider::prompt_cache_key(&r.account, r.history_scope())
+    });
     body["instructions"] = Value::String(instructions);
     // Hosted web search sends queries from outside the service's view.
     if !r.protected {
         tools.push(json!({"type":"web_search"}));
         body["include"] = json!(["web_search_call.action.sources"]);
     }
+    if media::Attachments::from_input(&input).has_video() {
+        tools.push(json!({"type":"video_read","execution":"client"}));
+    }
+    body["input"] = Value::Array(input);
     body["tools"] = Value::Array(tools);
     if r.mode == "persistent" {
         body["reasoning"] = json!({"experimental":{"persistent":{"deadline":"24h"}}});

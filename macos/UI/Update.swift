@@ -75,23 +75,27 @@ struct HelixRestartState: Codable {
 
 @MainActor struct HelixUpdateButton: View {
     @ObservedObject var session: HelixSession
+    var size: CGFloat = 29
+    var glyphSize: CGFloat = 16
+
+    var body: some View {
+        if session.connected && session.update.string("status") == "ready" {
+            let label = session.hasActiveWork ? "Update When Ready" : "Update & Restart"
+            HelixIconButton("arrow.up.circle.fill", label, size: size, glyphSize: glyphSize) {
+                session.startUpdate()
+            }
+            .foregroundStyle(Color.helixMint)
+            .disabled(session.working.contains("update"))
+        }
+    }
+}
+
+@MainActor struct HelixUpdateStatus: View {
+    @ObservedObject var session: HelixSession
     private var status: String { session.update.string("status") }
 
     var body: some View {
         switch status {
-        case "ready":
-            Button { session.startUpdate() } label: {
-                Label(session.hasActiveWork ? "Update When Ready" : "Update & Restart",
-                      systemImage: "arrow.up.circle.fill")
-                    .font(.system(size: 13, weight: .medium))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 10).padding(.vertical, 9)
-                    .background(Color.helixMint.opacity(0.10), in: HelixShape(8))
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(Color.helixMint)
-            .disabled(session.working.contains("update") || !session.connected)
-            .help("Restart Helix when active work can pause safely. Your drafts will reopen.")
         case "deferred":
             HStack {
                 VStack(alignment: .leading, spacing: 2) {

@@ -138,7 +138,7 @@ private struct CommandLineRow: View {
     }
 
     static func command(for bundle: String) -> String {
-        let program = (bundle + "/Contents/MacOS/Helix").replacingOccurrences(of: "'", with: "'\\''")
+        let program = (bundle + "/Contents/MacOS/helix-cli").replacingOccurrences(of: "'", with: "'\\''")
         return "sudo mkdir -p /usr/local/bin && sudo ln -sfn '\(program)' /usr/local/bin/helix"
     }
 }

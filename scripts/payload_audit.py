@@ -3,7 +3,9 @@
 consecutive ones byte by byte. Makes no provider calls. See docs/token-audit.md.
 
 Every number printed here is a local proxy (JSON bytes). Provider tokens and
-cache hits can only come from the usage fields of a real response."""
+cache hits can only come from the usage fields of a real response.
+Unexpected prefix breaks, duplicates, settings changes, size overruns and
+usage accounting errors fail the audit by default."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -95,18 +97,23 @@ def split(body):
 
 
 def rendered(body):
-    """The body in prompt order: tools, instructions, then each input item.
+    """Keep the historical tools, instructions, input proxy for comparison.
 
-    The wire sorts JSON keys, so input comes first there. A prompt cache works
-    on the prompt, whose documented order is tools, instructions and input."""
+    This is neither wire order nor a measurement of eligible cached bytes.
+    Newer models can render top-level instructions after input."""
     rows = [(f"tools[{i}]", compact(t)) for i, t in enumerate(body.get("tools", []))]
     rows.append(("instructions", compact(body.get("instructions", ""))))
     return rows + [(f"input[{i}]", compact(item)) for i, item in enumerate(body["input"])]
 
 
-def settings(body):
+def settings(body, group):
     """Everything outside the prompt: model, effort, tier and so on."""
-    return {k: v for k, v in body.items() if k not in ("tools", "instructions", "input")}
+    ignored = {"tools", "instructions", "input"}
+    # Siblings have distinct histories. Within a history, changing its
+    # cache key is still a settings change.
+    if group == "siblings":
+        ignored.add("prompt_cache_key")
+    return {k: v for k, v in body.items() if k not in ignored}
 
 
 def first_difference(a, b):
@@ -359,11 +366,15 @@ def code_dialogue(chats):
     thread = chats.thread(project)
     runs = []
     for i in range(8):
-        patch = (f"*** Begin Patch\n*** Update File: steps.py\n@@\n-    return value * {i} + {i * 7 % 13}\n"
-                 f"+    return value * {i} + {i * 7 % 13 + 1}\n*** End Patch")
+        line = 3 * i + 2
+        before = f"    return value * {i} + {i * 7 % 13}"
+        after = f"    return value * {i} + {i * 7 % 13 + 1}"
+        patch = f"--- a/steps.py\n+++ b/steps.py\n@@ -{line} +{line} @@\n-{before}\n+{after}\n"
         runs.append(chats.ask(thread, [bash(f"sed -n '{i * 30 + 1},{i * 30 + 60}p' steps.py")],
                               [tool("workspace", op="patch", patch=patch)],
                               [bash("python3 -c 'import steps; print(steps.step_2(3))'")], [f"Changed step {i}."]))
+        if (folder / "steps.py").read_text().splitlines()[line - 1] != after:
+            raise RuntimeError(f"The scripted patch to step {i} did not land")
     return runs
 
 
@@ -412,11 +423,14 @@ def cells(chats):
     project, folder = chats.project("Cells")
     (folder / "costs.csv").write_text("step,ms\n" + "".join(f"s{i},{i * 37 % 911}\n" for i in range(400)))
     thread = chats.thread(project)
-    selection = [dict(path=str(folder / "costs.csv"), at="B249", quote="65")]
-    return [chats.ask(thread, [tool("document", op="read", path="costs.csv", at="A245:B252")], ["B249 is 65."],
-                      context=selection),
-            chats.ask(thread, [tool("document", op="read", path="costs.csv", at="A245:B252")], ["Same."],
-                      context=selection)]
+    selection = [dict(path=str(folder / "costs.csv"), at="cells=B249", quote="29")]
+    read = tool("document", op="read", path="costs.csv", at="cells=A245:B252")
+    runs = [chats.ask(thread, [read], [answer], context=selection) for answer in ("B249 is 29.", "Same.")]
+    last = [e["body"] for e in chats.bodies() if e["kind"] == "model"][-1]
+    reads = [json.loads(i["output"]) for i in last["input"] if i.get("type") == "function_call_output"]
+    if len(reads) != 2 or any("s247\t29\n" not in reply.get("text", "") for reply in reads):
+        raise RuntimeError("The range reads did not return the selected cell")
+    return runs
 
 
 def image(chats):
@@ -620,6 +634,103 @@ SCENARIOS = {f.__name__: f for f in (
 
 # ---- Report ----------------------------------------------------------------
 
+# Bound the complete tools array (including its namespace), instructions and
+# the first short request. The last budget also covers envelope growth.
+BUDGETS = {"instructions": 3800, "tools": 6200}
+SHORT_REQUEST = 10300
+
+
+# The scripted user message itself contains the requested commands. Some
+# scenarios also ask for overlapping file ranges or the same attachment twice.
+# Bound individual source/destination pairs, never an entire scenario.
+ATTACHMENT = "input[0].content[1].text"
+REPEATS = {
+    "failing_command": {("input[0].content", "input[1].arguments"): 160},
+    "many_agents": {("input[4].content", "input[5].arguments"): 160},
+    "working_memory": {("input[0].content", "input[1].arguments"): 800},
+    # Eight sed reads of 60 lines, advancing by 30 each time.
+    "code_dialogue": {(f"input[{i}].output", f"input[{i+8}].output"): 320 for i in range(3, 59, 8)},
+    "needle": {("input[2].output", "input[8].output"): 960},
+    "cells": {
+        (ATTACHMENT, "input[4].content[1].text"): 160,
+        ("input[2].output(json)", "input[6].output(json)"): 560,
+        ("input[2].output", "input[6].output"): 480,
+    },
+    "image_tool": {("input[2].output[1].image_url", "input[6].output[1].image_url"): 307726},
+    "text_twice": {(ATTACHMENT, "input[2].output"): 5120, (ATTACHMENT, "input[4].content[1].text"): 5120},
+    # The file is attached, read twice, attached again, edited and read once more.
+    "document": {
+        (ATTACHMENT, "input[2].output"): 4800,
+        ("input[2].output(json)", "input[6].output(json)"): 5121,
+        ("input[2].output", "input[6].output"): 4960,
+        # Source IDs differ. The scanner can match 30 or 31 whole blocks.
+        (ATTACHMENT, "input[8].content[1].text"): 4960,
+        ("input[2].output", "input[12].output"): 800,
+        (ATTACHMENT, "input[12].output"): 4000,
+    },
+}
+
+
+def repeat_limit(name, body, source, path):
+    # The one requested note moves to the end of the input after each turn.
+    if name == "working_memory" and path == f"input[{len(body['input']) - 1}].content":
+        if component(body["input"][-1]) == "working memory":
+            return {"input[0].content": 640, "input[1].arguments": 160}.get(source, 0)
+    return REPEATS.get(name, {}).get((source, path), 0)
+
+
+def expected_change(name, index, old, new):
+    """Change only what this fixture intentionally replaced, then recheck the whole prefix."""
+    items = old["input"]
+    if not items:
+        return False
+    if name == "video" and index == 1:
+        video = {"type": "video_read", "execution": "client"}
+        tools = old["tools"]
+        # Providers using scoped cache keys append the tool to the shared prefix.
+        old = dict(old, tools=[*tools, video] if "prompt_cache_key" in old else [video, *tools])
+    elif name == "instructions" and index == 1 and component(items[0]) == "AGENTS.md and folders":
+        first = compact(items[0]).replace(b"Run the tests after each change.", b"Run the linter after each change.")
+        old = dict(old, input=[json.loads(first), *items[1:]])
+    elif name == "thresholds" and index == 0 and "within 400000 tokens" in old.get("instructions", ""):
+        # Raising the configured limit makes the reference model window effective.
+        old = dict(old, instructions=old["instructions"].replace("within 400000 tokens", "within 1050000 tokens"))
+    elif name == "working_memory" and component(items[-1]) == "working memory":
+        # The same note moves behind the new history on each request.
+        if len(new["input"]) <= len(items) or new["input"][-1] != items[-1]:
+            return False
+        old = dict(old, input=items[:-1])
+    elif name == "thresholds" and index == 4 and component(items[-1]) == "runtime notes":
+        old = dict(old, input=items[:-1])
+    else:
+        return False
+    return compare(old, new)["at"] is None
+
+
+def violations(name, key, group, pairs):
+    for index, (a, b) in enumerate(zip(group, group[1:])):
+        old, new = a["body"], b["body"]
+        at = pairs[index]["at"]
+        if at and not (key == "chat" and expected_change(name, index, old, new)):
+            yield f"{key} {index}->{index + 1}: broken prefix at {at}"
+        if settings(old, key) != settings(new, key):
+            yield f"{key} {index}->{index + 1}: settings changed"
+    if key == "siblings":
+        return  # These same bodies belong to the individual child groups.
+    for index, entry in enumerate(group):
+        body = entry["body"]
+        for field, limit in BUDGETS.items():
+            size = len(compact(body.get(field)))
+            if size > limit:
+                yield f"{key} {index}: {field} uses {size} bytes, budget {limit}"
+        if name == "short_chat" and index == 0 and len(entry["raw"]) > SHORT_REQUEST:
+            yield f"{key} {index}: short request uses {len(entry['raw'])} bytes, budget {SHORT_REQUEST}"
+        _, found = repeated(body)
+        for (source, path), count in found.items():
+            if key != "chat" or count > repeat_limit(name, body, source, path):
+                yield f"{key} {index}: {count} repeated bytes from {source} at {path}"
+
+
 def ledger(chats):
     """Check stored totals against the per-request ledger."""
     problems = []
@@ -634,6 +745,27 @@ def ledger(chats):
         if missing != unknown:
             problems.append(f"{run}: {missing} missing, but {unknown} requests lack a field")
     return problems
+
+
+def cache_checks(name, groups):
+    """One key per history. Check the actual tool array before the first video."""
+    keys = set()
+    for label, group in groups.items():
+        found = {entry["body"].get("prompt_cache_key") for entry in group}
+        if len(found) != 1 or None in found or keys.intersection(found):
+            raise RuntimeError(f"{name}: missing, changing or shared cache key in {label}")
+        keys.update(found)
+    if name == "video":
+        previous, video = groups["chat"][1:3]
+        before, after = previous["body"]["tools"], video["body"]["tools"]
+        if after != before + [{"type": "video_read", "execution": "client"}]:
+            raise RuntimeError("The first video must only append video_read to the existing tools")
+        # Compare the serialized items, excluding the array's closing bracket.
+        prefix = compact(before)[:-1]
+        wire = b'"tools":' + prefix
+        if wire + b"]" not in previous["raw"] or wire + b"," not in video["raw"]:
+            raise RuntimeError("The first video changed the previous tool bytes")
+        return len(prefix)
 
 
 def audit(name, details, save):
@@ -652,24 +784,29 @@ def audit(name, details, save):
         others = [e["run"] for e in everything if e["kind"] == "model" and e["run"] not in runs]
         for index, run in enumerate(dict.fromkeys(others)):
             groups[f"child {index + 1}"] = [e for e in everything if e["run"] == run and e["kind"] == "model"]
+        tool_prefix = cache_checks(name, groups)
         first = [group[0] for key, group in groups.items() if key != "chat"]
         if len(first) > 1:
             groups["siblings"] = first
         report = dict(scenario=name, requests={f"{k}/{s}": n for k, s, n in requests},
                       sent_bytes=sum(len(e["raw"]) for e in everything), ledger=problems or "ok")
+        if tool_prefix is not None:
+            report["unchanged_tools_json_bytes"] = tool_prefix
         last = main[-1]["body"]
         report["last_request"] = split(last)
         size, found = repeated(last)
         report["repeated_bytes"] = size
         report["prefix"] = {}
+        report["violations"] = []
         for key, group in groups.items():
             pairs = [compare(a["body"], b["body"]) for a, b in zip(group, group[1:])]
+            report["violations"].extend(violations(name, key, group, pairs))
             if not pairs:
                 continue
             kept = [p["common"] / p["previous"] for p in pairs]
             report["prefix"][key] = dict(pairs=len(pairs), kept_min=round(min(kept), 4),
                                          broken=sum(p["at"] is not None for p in pairs),
-                                         settings_changed=sum(settings(a["body"]) != settings(b["body"])
+                                         settings_changed=sum(settings(a["body"], key) != settings(b["body"], key)
                                                               for a, b in zip(group, group[1:])))
             if details:
                 for index, pair in enumerate(pairs):
@@ -680,7 +817,7 @@ def audit(name, details, save):
             for (source, path), count in sorted(found.items(), key=lambda x: -x[1]):
                 lines.append(f"  {name} repeats {count} bytes of {source} at {path}")
     print("\n".join([json.dumps(report), *lines]), flush=True)
-    return not problems
+    return not problems and not report["violations"]
 
 
 def main():
@@ -696,7 +833,7 @@ def main():
     with ThreadPoolExecutor(4) as pool:
         good = list(pool.map(lambda name: audit(name, args.details, args.save), args.scenarios or SCENARIOS))
     if not all(good):
-        sys.exit("The usage ledger does not add up")
+        sys.exit("Payload audit failed. Check ledger and violations in the scenario reports.")
 
 
 if __name__ == "__main__":

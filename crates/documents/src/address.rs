@@ -131,7 +131,7 @@ impl Location {
                 "param" => solid.param = Some(named(value)?),
                 "view" => {
                     let value = value.trim().to_ascii_lowercase();
-                    helix_cad::picture::Camera::parse(&value).context(
+                    helix_cad_schema::Camera::parse(&value).context(
                         "Use view=iso, front, right, back, left, top, bottom or az,el in degrees.",
                     )?;
                     solid.view = Some(value);

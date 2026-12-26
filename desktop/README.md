@@ -11,18 +11,20 @@ open dist/Helix.app
 
 Omit `--release` for a development build. After signature and UI load checks, the build replaces an inactive bundle in `dist/Helix.app` atomically. If that copy of Helix or its service is running, the script stages changed builds for the in-app updater instead. Rebuilding leaves application data and login credentials in place.
 
-The script compiles the Rust service, worker and desktop launcher with the workspace lockfile. It builds pinned ripgrep 15.2.0 without PCRE2 under the Cargo target directory. This keeps project search independent of Homebrew and the installed apps. The first build needs access to crates.io. No global Cargo binary is installed. The Rust launcher links the Swift interface directly and calls it on the macOS main thread. Use the complete bundle to preserve the helpers, application identity and original icons.
+The script compiles the Rust service, worker, command-line client and desktop launcher with the workspace lockfile. It builds pinned ripgrep 15.2.0 without PCRE2 under the Cargo target directory. This keeps project search independent of Homebrew and the installed apps. The first build needs access to crates.io. No global Cargo binary is installed. The Rust launcher links the Swift interface directly and calls it on the macOS main thread. Use the complete bundle to preserve the helpers, application identity and original icons.
 
 Release builds cache optimized Rust code for the service and desktop launcher. This speeds up rebuilds after Rust and Swift edits at the cost of extra disk space under the Cargo target directory. The first build with the new profile recompiles the interface. Set `CARGO_INCREMENTAL=0` for a build without the Rust incremental cache.
 
+`cargo test --workspace` exercises the Rust client without compiling the interface. Use `scripts/build.sh` to compile the app after adding Swift files. It tracks the source list and individual Swift files. Changing a test or viewer script leaves Swift objects alone. Packaging still picks up viewer changes.
+
 ## Keep symbols for a crash report
 
-`scripts/build.sh --release` leaves function names in the four Cargo executables and strips the copies inside the app before signing. The next build can replace the originals. To keep a particular build's names, run this from the checkout just after building. For a fixture, use `${CARGO_TARGET_DIR:-target}/fixture/release` instead.
+`scripts/build.sh --release` leaves function names in the five Cargo executables and strips the copies inside the app before signing. The next build can replace the originals. To keep a particular build's names, run this from the checkout just after building. For a fixture, use `${CARGO_TARGET_DIR:-target}/fixture/release` instead.
 
 ```sh
 build="${CARGO_TARGET_DIR:-target}/release"
 symbols=$(mktemp -d .helix-local/symbols.XXXXXX) &&
-for name in Helix helix-service helix-update helix-worker; do
+for name in Helix helix-cli helix-service helix-update helix-worker; do
     xcrun dsymutil -q "$build/$name" -o "$symbols/$name.dSYM" || break
     xcrun dwarfdump --uuid "$build/$name" "$symbols/$name.dSYM"
 done
@@ -59,7 +61,7 @@ To reverse the move, stop the service, quit the interface and run `scripts/insta
 
 ## The helix command
 
-**Settings → Background → Copy Install Command** copies a command that links `/usr/local/bin/helix` to the installed app. It needs an administrator password once. App updates keep the link working.
+**Settings → Background → Copy Install Command** copies a command that links `/usr/local/bin/helix` to the signed Rust client at `Contents/MacOS/helix-cli` inside the installed app. It needs an administrator password once. App updates keep the link working.
 
 ```sh
 helix "find out why the tests fail"       # work in this folder, print the answer
@@ -71,7 +73,7 @@ helix wait 3f2a91c0                       # wait for a task and print its answer
 helix open 3f2a91c0                       # show the chat in the app
 ```
 
-The command is the `Helix` program itself, started under another name. It talks to the same [service](../docs/ipc.md) as the window and starts the service when needed. Tasks appear in the app as ordinary chats with your usual model, tools and permissions. The first task in a folder adds a project at the root of its Git repository, or at the folder itself. Use `--no-folder` for a chat without a project.
+Existing links to `Helix` still work. The launcher forwards them to `helix-cli`. To skip loading the interface libraries at startup, run the install command again. The client talks to the same [service](../docs/ipc.md) as the window and starts the service when needed. Tasks appear in the app as ordinary chats with your usual model, tools and permissions. The first task in a folder adds a project at the root of its Git repository, or at the folder itself. Use `--no-folder` for a chat without a project.
 
 As in the app, tasks edit a [working copy](../macos/UI/README.md#working-copies-and-changes) until you trust the project. The command says so when it starts. Apply the changes in the app.
 
@@ -96,7 +98,7 @@ The app adds three actions to the Shortcuts app ([Shortcuts.swift](../macos/UI/S
 
 The actions run in the interface and use the default model. macOS starts the interface when it is closed. macOS can end an action that waits very long, and a restart of Helix for an update ends it too. The task itself goes on, and a later **Get Helix Chat Reply** returns its answer.
 
-macOS reads the list of actions from `Contents/Resources/Metadata.appintents`. [build.rs](build.rs) creates it from the literals in the Swift source with `appintentsmetadataprocessor` from Xcode. If that tool is missing or fails, the build prints a warning and makes an app without actions. After installing Xcode, change a Swift source or run `cargo clean -p helix-desktop` to try again. After the fixture build, `/usr/bin/python3 -B macos/UI/Tests/check-actions.py` runs the Shortcuts actions.
+macOS reads the list of actions from `Contents/Resources/Metadata.appintents`. [build.rs](build.rs) creates it from the literals in the Swift source with `appintentsmetadataprocessor` from Xcode. Builds reuse the metadata while the source list, compiler-generated literals, target and Xcode toolchain stay the same. If that tool is missing or fails, the build prints a warning and makes an app without actions. After installing Xcode, change a Swift source or run `cargo clean -p helix-desktop` to try again. After the fixture build, `/usr/bin/python3 -B macos/UI/Tests/check-actions.py` runs the Shortcuts actions.
 
 ## One-click updates
 
@@ -106,9 +108,11 @@ To prepare an update without replacing even an inactive app, run
 scripts/build.sh --release --update
 ```
 
-This writes a signed `latest.json` and a versioned ZIP beside it. A checkout build uses `dist/Updates`. A user installation uses the hidden channel described above. The service verifies and unpacks the update in the background. Choose **Update & Restart** once ready, or **Update When Ready** during active work. **Helix → Check for Updates…** requests a fresh check. No compiler runs during installation.
+This writes a signed `latest.json` and a versioned ZIP beside it. A checkout build uses `dist/Updates`. A user installation uses the hidden channel described above. The service verifies and unpacks the update in the background. Click the up arrow beside your name to restart and install. During active work, the restart waits for a safe pause. **Helix → Check for Updates…** requests a fresh check. No compiler runs during installation.
 
 The first build creates the local Ed25519 signing key at `~/Library/Application Support/org.helix.signing/update/channel.key` with mode 0600 in mode 0700 directories. Each macOS user has one key, shared by that user’s checkouts and kept outside them. Keep a private backup of this folder and of the monotonic build counter, `.helix-local/update/last-build`. A build moves a key left in `.helix-local/update/` to the new folder. It stops without changing either file if both places hold a key. Only the public key goes in the bundle. A missing or changed key requires a manual install to trust a new channel. Existing builds from before update support also need a one-time manual replacement.
+
+For public Mac builds, `scripts/build.sh --github` prepares [GitHub Releases assets](../crates/updater/README.md#github-releases) with a separate signing key. Users who install that ZIP receive verified updates directly from GitHub. Personal builds and fixtures keep their local channels.
 
 For an existing HTTPS feed, set `HELIX_UPDATE_FEED` to the absolute URL of its `latest.json` for the initial build and every replacement. Use HTTPS without a username, password, query or fragment. The app will check this URL instead of the sibling directory. Building and staging are always local. Neither command uploads files.
 

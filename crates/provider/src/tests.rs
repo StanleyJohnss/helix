@@ -60,6 +60,7 @@ impl Vault for Memory {
 struct Request {
     path: String,
     auth: String,
+    encoding: String,
     body: String,
 }
 
@@ -115,6 +116,7 @@ impl Server {
                 let path = header.split_ascii_whitespace().nth(1).unwrap().to_owned();
                 let mut size = 0;
                 let mut auth = String::new();
+                let mut encoding = String::new();
                 loop {
                     header.clear();
                     if stream.read_line(&mut header).await.unwrap_or(0) <= 2 {
@@ -123,6 +125,7 @@ impl Server {
                     let (name, value) = header.split_once(':').unwrap();
                     match name.to_ascii_lowercase().as_str() {
                         "authorization" => auth = value.trim().to_owned(),
+                        "accept-encoding" => encoding = value.trim().to_owned(),
                         "content-length" => size = value.trim().parse().unwrap(),
                         _ => {}
                     }
@@ -132,6 +135,7 @@ impl Server {
                 requests.lock().unwrap().push(Request {
                     path,
                     auth,
+                    encoding,
                     body: String::from_utf8(data).unwrap(),
                 });
                 let Reply {
@@ -147,11 +151,20 @@ impl Server {
                         headers: String::new(),
                         body: String::new(),
                     });
+                let streaming = headers.contains("Content-Type: text/event-stream");
+                let length = if streaming {
+                    String::new()
+                } else {
+                    format!("Content-Length: {}\r\n", body.len())
+                };
                 let reply = format!(
-                    "HTTP/1.1 {status} Fixture\r\n{headers}Content-Length: {}\r\nX-Request-ID: req_fixture\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
+                    "HTTP/1.1 {status} Fixture\r\n{headers}{length}X-Request-ID: req_fixture\r\nConnection: close\r\n\r\n{body}"
                 );
                 let _ = stream.get_mut().write_all(reply.as_bytes()).await;
+                if streaming {
+                    // Keep this response open until the client cancels.
+                    let _ = stream.read(&mut [0]).await;
+                }
             }
         });
         Self {
@@ -216,7 +229,7 @@ impl Server {
     }
 }
 
-fn credentials() -> Credentials {
+pub(super) fn credentials() -> Credentials {
     Credentials {
         access_token: "test-access".into(),
         refresh_token: "test-refresh".into(),
@@ -1054,10 +1067,13 @@ async fn sign_out_cancels_streams_and_keeps_registrations_separate() -> Result<(
         )
         .await?;
     server.models();
-    server.events(&vec![
-        json!({"type":"response.output_text.delta","delta":"x"});
-        8
-    ]);
+    let delta = json!({"type":"response.output_text.delta","delta":"x"});
+    server.push_headers(
+        200,
+        // Deliver one event before EOF, then fill the bounded channel.
+        format!("data: {delta}\r\n\r\n").repeat(8),
+        "Content-Type: text/event-stream\r\n".into(),
+    );
     server.discovery();
     server.push(400, json!({"error":"unknown"}));
     let (tx, mut rx) = mpsc::channel(1);
@@ -1076,7 +1092,12 @@ async fn sign_out_cancels_streams_and_keeps_registrations_separate() -> Result<(
             )
             .await
     });
-    assert!(rx.recv().await.is_some());
+    assert_eq!(rx.recv().await, Some(delta));
+    {
+        let calls = server.calls.lock().unwrap();
+        assert_eq!(calls[0].encoding, "gzip"); // /models
+        assert_eq!(calls[1].encoding, "identity"); // /responses
+    }
     let pending = attempts.snapshot();
     assert_eq!(pending["requests"], 1);
     assert_eq!(pending["incomplete"], 1);
@@ -1303,7 +1324,7 @@ async fn native_media_reaches_the_plan_and_only_definite_refusals_are_reported()
             {"type":"input_audio","audio_url":"data:audio/wav;base64,AA=="},
             {"type":"input_video_reference","execution":"client","video_id":"source"}
         ]}],
-        "tools":[{"type":"function","name":"jobs"},{"type":"video_read","execution":"client"}]
+        "tools":[{"type":"video_read","execution":"client"},{"type":"web_search"},{"type":"function","name":"jobs"}]
     });
     let call = json!({"type":"video_metadata_call","execution":"client","call_id":"meta","video_id":"source"});
     server.complete(json!([call]), Value::Null);
@@ -1311,14 +1332,16 @@ async fn native_media_reaches_the_plan_and_only_definite_refusals_are_reported()
     assert_eq!(reply["output"][0], call);
     let request = server.calls.lock().unwrap()[1].json();
     assert_eq!(request["input"], body["input"]);
-    assert_eq!(request["tools"][0], body["tools"][1]);
-    assert_eq!(request["tools"][1]["type"], "namespace");
+    assert_eq!(request["tools"][0]["type"], "namespace");
+    assert_eq!(request["tools"][0]["name"], "helix");
+    assert_eq!(request["tools"][1], body["tools"][1]);
+    assert_eq!(request["tools"][2], body["tools"][0]);
 
     let invalid = json!({"error":{"code":"invalid_value","param":"input[0].content[1].type",
         "message":"Invalid input: data:audio/wav;base64,AA=="}});
     let refusals = [
         (
-            json!({"error":{"code":"unsupported_tool","param":"tools[0].type"}}),
+            json!({"error":{"code":"unsupported_tool","param":"tools[2].type"}}),
             Some("video"),
         ),
         (invalid.clone(), Some("audio")),
@@ -1327,7 +1350,7 @@ async fn native_media_reaches_the_plan_and_only_definite_refusals_are_reported()
             Some("both"),
         ),
         (
-            json!({"error":{"code":"unsupported_tool","param":"tools[1].type"}}),
+            json!({"error":{"code":"unsupported_tool","param":"tools[0].type"}}),
             None,
         ),
         (
@@ -1362,6 +1385,9 @@ async fn a_real_continuation_preserves_the_native_deadline_and_usage() -> Result
     server.complete(json!([{"type":"message","phase":"final_answer","content":[{"type":"output_text","text":"OK"}]}]),
         json!({"input_tokens":200,"output_tokens":5,"input_tokens_details":{"cached_tokens":150}}));
     let mut request = persistent_request();
+    request["tools"].as_array_mut().unwrap().push(json!({
+        "type":"video_read","execution":"client"
+    }));
     let response = run(&provider, &account, request.clone()).await?;
     let input = request["input"].as_array_mut().unwrap();
     input.extend(response["output"].as_array().unwrap().iter().cloned());
@@ -1387,6 +1413,7 @@ async fn a_real_continuation_preserves_the_native_deadline_and_usage() -> Result
     assert_eq!(body["tools"], calls[1].json()["tools"]);
     assert_eq!(body["tools"][0]["type"], "namespace");
     assert_eq!(body["tools"][1]["type"], "clock");
+    assert_eq!(body["tools"][2]["type"], "video_read");
     assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
     assert!(body["store"] == false && body["stream"] == true && body.get("background").is_none());
     assert_eq!(
@@ -1621,12 +1648,21 @@ async fn a_sparse_completion_retains_finished_items_in_output_order() -> Result<
         json!({"type":"response.output_item.done","output_index":0,"item":search}),
         json!({"type":"response.completed","response":{"status":"completed","output":[]}}),
     ]);
-    let response = run(
-        &provider,
-        &account,
-        json!({"input":[],"tools":[{"type":"web_search"}]}),
-    )
-    .await?;
+    let (tx, mut rx) = mpsc::channel(4);
+    let response = provider
+        .respond(
+            &account.id,
+            json!({"input":[],"tools":[{"type":"web_search"}]}),
+            tx,
+            CancellationToken::new(),
+        )
+        .await?;
+    assert_eq!(rx.recv().await.unwrap()["item"], message);
+    assert_eq!(rx.recv().await.unwrap()["item"], search);
+    assert!(
+        rx.recv().await.is_none(),
+        "Completion must be delivered only once"
+    );
     assert_eq!(response["output"], json!([search, message]));
     assert_eq!(provider.status()["capabilities"]["web_search"], "Verified");
     Ok(())
@@ -1641,7 +1677,7 @@ async fn unsupported_optional_fields_retry_only_before_work_without_changing_the
         400,
         json!({"error":{"code":"unsupported_parameter","param":"reasoning.summary"}}),
     );
-    server.push(403,json!({"error":{"code":"subscription_sharing_unsupported_capability","param":"tools[0].type","message":"Web search is not enabled."}}));
+    server.push(403,json!({"error":{"code":"subscription_sharing_unsupported_capability","param":"tools[1].type","message":"Web search is not enabled."}}));
     let output = json!([{"type":"message","content":[{"text":"Done"}]}]);
     server.complete(output.clone(), Value::Null);
     server.complete(output, Value::Null);
@@ -1653,7 +1689,7 @@ async fn unsupported_optional_fields_retry_only_before_work_without_changing_the
     let calls = server.calls.lock().unwrap();
     assert_eq!(calls.len(), 5);
     assert_eq!(calls[1].json()["reasoning"]["summary"], "auto");
-    assert_eq!(calls[2].json()["tools"][0]["type"], "web_search");
+    assert_eq!(calls[2].json()["tools"][1]["type"], "web_search");
     for call in &calls[3..] {
         let request = call.json();
         assert_eq!(request["tools"][0]["type"], "namespace");
@@ -1743,7 +1779,7 @@ async fn rejecting_the_search_source_list_does_not_disable_web_search() -> Resul
     )
     .await?;
     let request = server.calls.lock().unwrap().last().unwrap().json();
-    assert_eq!(request["tools"][0]["type"], "web_search");
+    assert_eq!(request["tools"][1]["type"], "web_search");
     assert_eq!(request["include"], json!(["reasoning.encrypted_content"]));
     assert_eq!(provider.status()["capabilities"]["web_search"], "Verified");
     Ok(())
@@ -1807,5 +1843,126 @@ async fn only_a_pre_work_refusal_of_the_latest_note_can_recover() -> Result<()> 
     );
     let error = run(&provider, &account, body).await.unwrap_err();
     assert!(!rejected_working_note(&error));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_cache_key_retries_the_same_turn_and_stays_off_for_that_model() -> Result<()> {
+    let (root, server, provider, account) = fixture().await?;
+    server.models();
+    server.push(
+        400,
+        json!({"error":{"code":"unsupported_parameter","param":"prompt_cache_key"}}),
+    );
+    server.complete(
+        json!([{"type":"message","content":[{"text":"Done"}]}]),
+        Value::Null,
+    );
+    let body = json!({"input":[{"role":"user","content":"Keep the entire request."}],
+        "tools":[{"type":"function","name":"jobs"},{"type":"web_search"}],
+        "reasoning":{"effort":"high","summary":"auto"},
+        "prompt_cache_key":prompt_cache_key(&account.id, "chat")});
+    let reply = run(&provider, &account, body.clone()).await?;
+    assert_eq!(reply["output"][0]["content"][0]["text"], "Done");
+    assert_eq!(provider.status()["usage"]["requests"], 2);
+    assert_eq!(
+        provider.status()["capabilities"]["prompt_cache_key"],
+        "Unavailable"
+    );
+    let vault = provider.0.vault.clone();
+    drop(provider);
+    let provider = Provider::open(root.path(), server.http(), vault)?;
+    server.models();
+    server.complete(json!([]), Value::Null);
+    run(&provider, &account, body.clone()).await?;
+    let other = json!({"model":"other","input":[], "prompt_cache_key":body["prompt_cache_key"]});
+    server.complete(json!([]), Value::Null);
+    run(&provider, &account, other).await?;
+    server.models();
+    provider.command("models", json!({})).await?;
+    server.complete(json!([]), Value::Null);
+    run(&provider, &account, body.clone()).await?;
+    let calls = server.calls.lock().unwrap();
+    let posts: Vec<_> = calls
+        .iter()
+        .filter(|c| c.path.ends_with("/responses"))
+        .map(Request::json)
+        .collect();
+    assert_eq!(posts.len(), 5);
+    let mut without = posts[0].clone();
+    assert_eq!(
+        without.as_object_mut().unwrap().remove("prompt_cache_key"),
+        Some(body["prompt_cache_key"].clone())
+    );
+    assert_eq!(posts[1], without);
+    assert_eq!(posts[2], without);
+    assert_eq!(posts[3]["prompt_cache_key"], body["prompt_cache_key"]);
+    assert_eq!(posts[4], posts[0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn accepted_cache_keys_follow_the_registration_and_history_across_restart() -> Result<()> {
+    let (root, server, provider, account) = fixture().await?;
+    let chat = "chat-one";
+    let key = prompt_cache_key(&account.id, chat);
+    assert_eq!(key.len(), 64);
+    assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_ne!(key, prompt_cache_key("another-registration", chat));
+    assert_ne!(key, prompt_cache_key(&account.id, "chat-two"));
+    let child = prompt_cache_key(&account.id, "child-one");
+    assert_ne!(key, child);
+    assert_ne!(child, prompt_cache_key(&account.id, "child-two"));
+
+    let request = |text: &str| {
+        json!({
+            "input":[{"role":"user","content":text}],
+            "prompt_cache_key":prompt_cache_key(&account.id, chat)
+        })
+    };
+    server.models();
+    for text in ["First turn", "Follow-up"] {
+        server.complete(json!([]), Value::Null);
+        run(&provider, &account, request(text)).await?;
+    }
+    assert_eq!(
+        provider.status()["capabilities"]["prompt_cache_key"],
+        "Verified"
+    );
+    let vault = provider.0.vault.clone();
+    drop(provider);
+    let provider = Provider::open(root.path(), server.http(), vault)?;
+    server.models();
+    server.complete(json!([]), Value::Null);
+    run(&provider, &account, request("After restart")).await?;
+    let calls = server.calls.lock().unwrap();
+    let keys: Vec<_> = calls
+        .iter()
+        .filter(|c| c.path.ends_with("/responses"))
+        .map(|c| c.json()["prompt_cache_key"].clone())
+        .collect();
+    assert_eq!(keys, vec![json!(key); 3]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cache_key_error_after_work_never_replays_the_request() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    let body = json!({"input":[], "prompt_cache_key":prompt_cache_key(&account.id, "chat")});
+    server.models();
+    let error = json!({"code":"unsupported_parameter","param":"prompt_cache_key"});
+    server.push(400, json!({"error":error,"usage":{"input_tokens":10}}));
+    server.events(&[
+        json!({"type":"response.output_text.delta","delta":"Partial"}),
+        json!({"type":"response.failed","response":{"error":error}}),
+    ]);
+    for _ in 0..2 {
+        assert!(run(&provider, &account, body.clone()).await.is_err());
+    }
+    assert_eq!(server.calls.lock().unwrap().len(), 3);
+    assert_eq!(
+        provider.status()["capabilities"]["prompt_cache_key"],
+        "Not tested"
+    );
     Ok(())
 }

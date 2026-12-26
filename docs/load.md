@@ -23,6 +23,23 @@ Each pass prints JSON. Run without concurrent builds. The fixture workload launc
 - Frame latency covers a full windowed snapshot round trip, view update, forced display and Core Animation flush in the test window. This measures client-side presentation work, without measuring scan-out to the display. The p95 uses the nearest rank. A small sample is a smoke check.
 - After shutdown, the sampler compares PID and process start ticks together to avoid counting an unrelated process reusing a PID. A surviving observed process fails the run.
 
+## Rust benchmarks
+
+Run [`scripts/bench.sh`](../scripts/bench.sh) on a quiet Mac. The [harness](../benches/hot_paths/harness.rs) uses stable Rust and the optimized Cargo bench profile. It selects ignored test modules to reach private functions and runs them serially. No bundle, desktop session or account is needed.
+
+Each JSON line gives the operation, operations per batch (`batch`), sample count and median and nearest-rank p95 in nanoseconds per operation. These are percentiles of batch averages. The harness discards three warm-up batches and measures 31. Fixture setup is outside the timer. Dropping each result is included. Compare the same command on the same machine, filesystem and toolchain. File and Git caches can stay warm even on the first capture of a fresh repository.
+
+| Operation | One iteration |
+| --- | --- |
+| [Capture](../src/workspace/shadow/capture.rs) | Scan 1,024 small files in 16 folders into a new private Git store or rescan the unchanged project after saving a baseline. Includes Git subprocesses. |
+| [Merge](../src/workspace/merge.rs) | Merge 2,048 lines in memory with 32 replacements on each side. Separate, adjacent and conflicting changes run independently. |
+| [History](../src/history.rs) | Read the latest 500 events or eight new events and one edit from 100,000 events over 1,000 runs in SQLite. |
+| [Archive](../crates/memory/src/archive.rs) | Copy, hash, sync and register a 1 MiB log in a fresh store, or verify and recall a match near its end. |
+| [Replay](../crates/memory/src/replay.rs) | Rebuild input for 128 exchanges with 4 KiB previews, then repeat with 16 outputs hidden. |
+| [Sheets](../benches/hot_paths/sheets.rs) | Parse a weighted average formula, or evaluate the parsed expression over 1,024 rows. |
+
+The [service cases](../benches/hot_paths/service.rs) use in-memory SQLite and disposable files. They exclude service startup, IPC and UI work.
+
 ## One window over many cycles
 
 Build the fixture as above. `/usr/bin/python3 -B scripts/ui_soak.py` drives one window through eight cycles. In each cycle it switches between a long and a short chat, streams an answer into a new chat and deletes that chat, opens two Workspace documents (Markdown, code, HTML, PDF, XLSX and DOCX in turn), opens a copy of the 3D gearbox, opens and closes a browser tab, Activity, Changes, Memory, one Settings pane, Quick Open and Quick Entry, switches theme and resizes the window. For a long run pass `--cycles 500 --every 25 --classes --out FILE`. Use `--only solid entry themes` to isolate the 3D tab, Quick Entry and theme switches. Pass `--themes` followed by the theme IDs to change the rotation.
@@ -60,7 +77,22 @@ The extra SQLite indexes cost disk space and first-open work. A connection keeps
 
 ## Repeated work and service kills
 
-`python3 -B scripts/soak.py --series pool|new|deleted --cycles N` repeats fixture tasks in one service. The tasks use commands, background jobs, a persistent MCP server, Code Mode, workspace forks, follow-ups, cancellation and Rewind with files. It prints footprint, descriptors, threads and child processes, then the growth per cycle of every table and folder over the second half. `deleted` removes each chat, so growth left there needs an explanation. `--faults` kills the service with SIGKILL at random moments while three tasks run, restarts it and checks that every accepted task ends, that no command ran twice and that the database is intact. `--binaries DIR` uses copied service binaries.
+Build the [fixture](../scripts/build.sh) with `--fixture --release` or pass `--binaries DIR` with matching copies of `helix-service` and `helix-worker`. These checks use temporary homes and a scripted provider. Neither opens a window.
+
+```sh
+python3 -B scripts/soak.py --series deleted --cycles 20 --sample-every 5
+python3 -B scripts/soak.py --faults --cycles 4 --seed 7
+```
+
+[The soak](../scripts/soak.py) repeats commands, jobs, Code Mode, persistent MCP calls, forks, follow-ups, cancellation and Rewind with files. `pool` reuses ten chats, `new` adds one per cycle and `deleted` removes each chat. The default is 500 cycles of `deleted` with a sample every 50 cycles. Even a shorter run checks the last cycle.
+
+Each sample compares the service with its idle state before the first task. More than four extra descriptors, three extra threads or one extra child fails the run. These allowances cover the project MCP server and blocking workers. No active task, job, call, request, question, approval, fork or rewind pin may remain. For `deleted`, the footprint may grow by up to 16 MiB from idle and table counts may grow only by the workload’s receipts, retired scratch entries, snapshots and discarded forks. The service can use another 1 MiB plus 32 KiB per cycle on disk outside the project. The SQLite write-ahead log has a separate 8 MiB budget to allow page reuse. The report also shows per-cycle growth over the second half, or the full run if it took just one sample.
+
+The deletion check exposed one `context_fit` row per deleted chat until service restart. Deletion now clears the chat’s request size estimates and those of its agents in the same transaction. Startup still clears stale estimates from older versions.
+
+`--faults` sends SIGKILL to a worker while its service stays up, then to a service during a v7 workspace migration, a file rewind and a fork apply. A fixture-only socket stops both transfers after one of two writes. Recovery must leave both files intact, preserve the partial result and restore the original pair on explicit undo or snapshot restore. The migration must roll back before a normal restart upgrades the database.
+
+The seeded cycles then interrupt three simultaneous tasks per service kill. Four cycles cover background work, the final streamed answer, foreground work and the first request. The script varies the delay up to 1.25 seconds. Both commands mark their writes before interruption so a check never depends on replaying an uncertain operation. Every accepted task must complete, every expected marker must occur exactly once and the ledger must match the interruption. Each recovery checks project contents, saved snapshot references, Git objects and SQLite `quick_check`, `integrity_check` and `foreign_key_check`.
 
 Results on 24 December 2026, debug build, arm64 macOS, the three series at the same time, seed 7 for the kills:
 
@@ -69,9 +101,9 @@ Results on 24 December 2026, debug build, arm64 macOS, the three series at the s
 | `pool` | 600 | 11.2 → 12.4 MiB | 17 | 7 |
 | `deleted` | 600 | 10.0 → 11.1 MiB | 17 | 7 |
 
-After 200 kills all 600 accepted tasks had ended and no command had run twice.
+The earlier script checked that all 600 accepted tasks ended after 200 kills and no command ran twice. It allowed failed runs and did not check for missing commands.
 
-With every chat deleted, one receipt per client command, one scratch folder, one workspace snapshot and about 11 KiB of snapshot files stay per task. Scratch folders and snapshots follow their 30-day retention. The daily cleanup keeps the newest 10,000 receipts and removes the empty tickets left by saved evidence. Footprint still rose by about 2 KiB per cycle in the second half of the 600 cycles. A separate `deleted` run of 2,500 cycles (15 minutes) levelled off: every sample from cycle 1,375 to 2,500 was 11.8 MiB. A release build with this fix and the recovery fixes of the same day stayed between 8.4 and 9.9 MiB from cycle 1,000 to 2,500, with 17 descriptors, and lost or repeated none of 600 tasks in 200 kills. These runs do not replace a multi-day soak with the app open.
+With every chat deleted, one receipt per client command, one scratch folder, one workspace snapshot and about 11 KiB of snapshot files stay per task. Scratch folders and snapshots follow their 30-day retention. The daily cleanup keeps the newest 10,000 receipts and removes the empty tickets left by saved evidence. Footprint still rose by about 2 KiB per cycle in the second half of the 600 cycles. A separate `deleted` run of 2,500 cycles (15 minutes) levelled off: every sample from cycle 1,375 to 2,500 was 11.8 MiB. A release build with this fix and the recovery fixes of the same day stayed between 8.4 and 9.9 MiB from cycle 1,000 to 2,500, with 17 descriptors, and retained all 600 task records across 200 kills without repeating a command. These runs do not replace a multi-day soak with the app open.
 
 ## Histories of any size
 
@@ -201,3 +233,27 @@ These separate probes used release builds on Apple silicon with macOS 27.0.1, st
 A QuickJS worker with simulated screen replies performed `inspect → click → inspect` in one Code Mode invocation. It stopped after one callback for a disabled control and two for a rejected or uncertain click. Ten runs per case took about 5 ms each including worker startup. The existing [Code Mode callback interface](../crates/worker/README.md#helix-tools-in-code-mode) already supports dependent steps. Each tool call still gets its own task and cancellation checks in the service.
 
 A two-second synthetic scroll at 1440 × 900 and 20 fps took 582,046 bytes as H.264 using VideoToolbox at a target of 5 Mbit/s, versus 8,286,785 bytes as 40 FFmpeg PNGs. A 150 ms warning was present in three decoded frames. Sampling at 2 fps caught it at 3 of 10 possible starting offsets, versus both offsets at 10 fps. This measures local storage and sampling only. The [client-side video tool](https://developers.openai.com/api/docs/guides/tools-video-understanding) requests selected frames. The encoded file size does not predict model input size. No background recording or video upload was enabled.
+
+## Comparing fixture runs with a baseline
+
+Use the same Mac and workload with no builds running. After building a release fixture, save one JSON file per script. For example, measure five trials of the same seeded history, rebuild the fixture on the branch under test and compare the results.
+
+```sh
+/usr/bin/python3 -B scripts/scale_load.py --pairs 5 --save-baseline target/scale.json
+# After rebuilding with scripts/build.sh --fixture --release
+/usr/bin/python3 -B scripts/scale_load.py --pairs 5 --baseline target/scale.json --check-thresholds
+```
+
+The same flags work with [long_load.py](../scripts/long_load.py) and [tool_profile.py](../scripts/tool_profile.py). Keep the same choices of `--parallel`, tool checks and scale options. The baseline identifies bundles by their position in `--bundle`, so keep the order even when paths change. Each bundle gets the median across its trials. Long histories keep a separate result for each wave.
+
+`--baseline FILE` reports the old value, new value and limit on stderr. The usual JSON lines stay on stdout. A different workload, missing metric or invalid baseline fails the run. Add `--check-thresholds` to fail on regressions. A value must rise by more than 50% and exceed the corresponding absolute increase in the table. These tolerances allow for scheduling noise and rounding near zero. Check the raw distribution when investigating a change since the comparison uses medians and excludes maxima and tail percentiles.
+
+| Measurement | Minimum increase |
+| --- | ---: |
+| Median latency or mean CPU time per operation | 5 ms |
+| Single timing or whole phase | 100 ms |
+| Memory or database size | 4 MiB |
+| Median reply size | 1,024 bytes |
+| Idle wakeups, CPU time or energy per minute | 10 wakeups, 100 ms or 100 mJ |
+
+Use at least 60 seconds for `--idle` to reduce noise from the per-minute conversion.

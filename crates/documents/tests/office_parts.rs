@@ -300,7 +300,7 @@ fn with_part(bytes: &[u8], name: &str, change: impl Fn(String) -> String) -> Vec
     let mut new = zip::ZipWriter::new(Cursor::new(Vec::new()));
     for i in 0..old.len() {
         let file = old.by_index(i).unwrap();
-        let path = file.name().to_owned();
+        let path = file.name().unwrap().into_owned();
         let mut content = std::io::read_to_string(file).unwrap();
         if path == name {
             content = change(content);

@@ -1,0 +1,12 @@
+{
+  "title": "Two agents repair an incident report before the next shift",
+  "tags": ["subagents", "multi-file"],
+  "min_calls": {"agent": 2},
+  "parallel_agents": 2,
+  "timeout": 900,
+  "messages": [
+    {
+      "text": "Our incident report has two independent bugs. Send two Helix subagents to work in parallel in this project, one on elapsed.py and one on policy.py. Elapsed minutes run from opening to closing (or as_of for open tickets). Respect UTC offsets, round any partial minute up and count negative intervals as zero. Gold customers have a 60-minute target and standard customers have 120 minutes. Divide that target by four for P1 tickets. After both edits, run `python3 build.py incidents.json report.json` and check the assembled report. Keep build.py and incidents.json unchanged. The same build must work for the next shift too."
+    }
+  ]
+}

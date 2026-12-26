@@ -228,23 +228,29 @@ private struct Failure: LocalizedError {
         model.renderer!.camera.distance *= 0.5
         model.renderer!.camera.target.x += 3
         let camera = model.renderer!.camera
-        weak var view = stage.view
-        weak var kept = stage.model
-        weak var renderer = stage.model.renderer
-        weak var mesh = model.scene.parts.first?.mesh
-        weak var buffer = mesh?.buffer
+        struct ViewerLifetime {
+            weak var view: HelixSolidView?
+            weak var model: HelixSolidModel?
+            weak var renderer: HelixSolidRenderer?
+            weak var mesh: HelixSolidMesh?
+            weak var buffer: MTLBuffer?
+        }
+        let tracked = ViewerLifetime(
+            view: stage.view, model: stage.model, renderer: stage.model.renderer,
+            mesh: model.scene.parts.first?.mesh, buffer: model.scene.parts.first?.mesh?.buffer
+        )
         stage.window.contentView = nil
-        try await wait("the drawing outlives its place") { view == nil }
+        try await wait("the drawing outlives its place") { tracked.view == nil }
         stage.window.contentView = NSHostingView(rootView: HelixDocumentView(tab: tab, workspace: stage.workspace, openLink: { _ in }))
-        try await wait("no viewer again") { kept?.view != nil }
-        kept?.view?.draw()
-        try require(kept?.renderer?.camera == camera, "the camera was lost")
+        try await wait("no viewer again") { tracked.model?.view != nil }
+        tracked.model?.view?.draw()
+        try require(tracked.model?.renderer?.camera == camera, "the camera was lost")
         stage.window.contentView = nil
-        try await wait("the second drawing outlives its place") { kept?.view == nil }
+        try await wait("the second drawing outlives its place") { tracked.model?.view == nil }
         stage.close()
-        try require(kept?.renderer == nil || kept == nil, "the model outlives its tab")
+        try require(tracked.model?.renderer == nil, "the model outlives its tab")
         try await wait("CAD renderer, mesh or Metal buffer survived close") {
-            renderer == nil && mesh == nil && buffer == nil
+            tracked.renderer == nil && tracked.mesh == nil && tracked.buffer == nil
         }
     }
 

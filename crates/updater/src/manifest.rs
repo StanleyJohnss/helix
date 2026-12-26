@@ -2,7 +2,7 @@
 use crate::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use ring::digest;
+use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -170,12 +170,12 @@ pub(crate) fn filename(build: u64) -> String {
 }
 
 pub(crate) fn hash(reader: impl Read) -> Result<String> {
-    let mut context = digest::Context::new(&digest::SHA256);
+    let mut context = Sha256::new();
     hash_input(&mut context, reader)?;
     Ok(finish(context))
 }
 
-pub(crate) fn hash_input(ctx: &mut digest::Context, reader: impl Read) -> Result<()> {
+pub(crate) fn hash_input(ctx: &mut Sha256, reader: impl Read) -> Result<()> {
     let mut chunk = [0u8; 64 * 1024];
     let mut input = reader.take(LIMIT + 1);
     loop {
@@ -189,13 +189,42 @@ pub(crate) fn hash_input(ctx: &mut digest::Context, reader: impl Read) -> Result
     Ok(())
 }
 
-pub(crate) fn finish(ctx: digest::Context) -> String {
-    use std::fmt::Write;
-    let mut hex = String::with_capacity(64);
-    for byte in ctx.finish().as_ref() {
-        write!(&mut hex, "{byte:02x}").unwrap();
-    }
-    hex
+pub(crate) fn finish(ctx: Sha256) -> String {
+    format!("{:x}", ctx.finalize())
+}
+
+#[test]
+#[ignore]
+fn fuzz_update_manifests() {
+    // Deterministic test channel, independent of any signing directory.
+    let key = SigningKey::from_bytes(&[42; 32]);
+    let info = bundle::Info::sample(STANDARD.encode(key.verifying_key().as_bytes()), 1);
+    crate::fuzz::run(|seed, rng| {
+        let release = Release {
+            schema: 1,
+            id: info.id.clone(),
+            arch: std::env::consts::ARCH.into(),
+            build: seed,
+            version: "1".into(),
+            minimum: "14.4".into(),
+            file: filename(seed),
+            size: 1 + rng.below(LIMIT as usize) as u64,
+            archive_sha256: "0".repeat(64),
+            bundle_sha256: "1".repeat(64),
+        };
+        let signed = Manifest {
+            signature: STANDARD.encode(key.sign(&serde_json::to_vec(&release).unwrap()).to_bytes()),
+            release,
+        };
+        let bytes = serde_json::to_vec(&signed).unwrap();
+        assert_eq!(
+            Manifest::verify(&bytes, &info).unwrap().release,
+            signed.release
+        );
+        if let Ok(parsed) = Manifest::verify(&rng.mutate(&bytes), &info) {
+            assert_eq!(parsed.release, signed.release, "seed {seed}");
+        }
+    });
 }
 
 #[cfg(test)]

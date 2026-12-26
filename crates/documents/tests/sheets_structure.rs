@@ -42,7 +42,7 @@ fn unpack(bytes: &[u8]) -> BTreeMap<String, String> {
             let mut entry = archive.by_index(i).unwrap();
             let mut data = String::new();
             entry.read_to_string(&mut data).unwrap();
-            (entry.name().to_owned(), data)
+            (entry.name().unwrap().into_owned(), data)
         })
         .collect()
 }

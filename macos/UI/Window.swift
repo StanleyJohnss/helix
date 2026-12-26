@@ -327,12 +327,7 @@ struct HelixWindow: View {
                     .buttonStyle(.helixPrimary)
                     .help("Stop automated input and take control of the window")
             }
-            if !docked && session.update.string("status") == "ready" && session.connected {
-                HelixIconButton("arrow.up.circle.fill", session.hasActiveWork ? "Update When Ready" : "Update & Restart") {
-                    session.startUpdate()
-                }
-                .foregroundStyle(Color.helixMint)
-            }
+            if !docked { HelixUpdateButton(session: session) }
             if !docked && !session.settingsOpen {
                 HelixIconButton("square.and.pencil", "New Chat") { session.newChat() }
                     .disabled(!session.connected)
@@ -659,7 +654,7 @@ private struct HelixDragRegion: NSViewRepresentable {
                     session.newChat(in: project, section: section)
                 }
             }
-            if !session.stopped { HelixUpdateButton(session: session) }
+            if !session.stopped { HelixUpdateStatus(session: session) }
             Color.helixLine.frame(height: 1).padding(.horizontal, -8)
             HelixAccountButton(session: session)
                 .padding(.vertical, 7)

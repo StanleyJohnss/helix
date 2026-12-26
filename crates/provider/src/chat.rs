@@ -13,6 +13,7 @@ use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use reqwest::Response;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tokio::{sync::mpsc::Sender, time::Instant};
 use tokio_util::sync::CancellationToken;
@@ -20,6 +21,13 @@ use tokio_util::sync::CancellationToken;
 const UNSUPPORTED: &str = "subscription_sharing_unsupported_capability";
 const EXCEEDED: &str = "subscription_sharing_usage_limit_exceeded";
 const SOURCES: &str = "web_search_call.action.sources";
+const CACHE_KEY: &str = "prompt_cache_key";
+
+/// A stable key for one registration and replay history. No message or path is involved.
+pub fn prompt_cache_key(account: &str, scope: &str) -> String {
+    let pair = serde_json::to_vec(&("helix-prompt-v1", account, scope)).expect("Strings");
+    format!("{:x}", Sha256::digest(pair))
+}
 
 fn models(body: &Value) -> Result<Vec<Model>> {
     let mut seen = std::collections::HashSet::new();
@@ -207,6 +215,15 @@ fn prepare(mut body: Value, model: &Model) -> Result<Value> {
         hosted.push(json!({"type":"clock"}));
     }
     if !hosted.is_empty() {
+        // Put optional tools after the shared prefix even if a caller supplied
+        // them first. Keep the order of functions within each namespace intact.
+        hosted.sort_by_key(|tool| match tool["type"].as_str() {
+            Some("namespace") if tool["name"] == "helix" => 0,
+            Some("web_search") => 1,
+            Some("clock") => 3,
+            Some("video_read") => 4,
+            _ => 2,
+        });
         body["tools"] = Value::Array(hosted);
     }
     Ok(body)
@@ -252,6 +269,7 @@ enum OptionalFeature {
     Search,
     Sources,
     Speed,
+    CacheKey,
 }
 
 impl OptionalFeature {
@@ -292,6 +310,7 @@ impl OptionalFeature {
                     .remove("service_tier")
                     .is_some();
             }
+            Self::CacheKey => return body.as_object_mut().unwrap().remove(CACHE_KEY).is_some(),
         }
         true
     }
@@ -615,6 +634,19 @@ impl Failure {
             .as_deref()
             .unwrap_or_default()
             .to_ascii_lowercase();
+        if self.before_work
+            && body.get(CACHE_KEY).is_some()
+            && (field == CACHE_KEY
+                || field.is_empty()
+                    && detail
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .any(|word| word == CACHE_KEY)
+                    && (self.unsupported(&detail)
+                        || detail.contains("unrecognized")
+                        || detail.contains("not permitted")))
+        {
+            return Some(OptionalFeature::CacheKey);
+        }
         if !self.unsupported(&detail) {
             return None;
         }
@@ -913,7 +945,33 @@ async fn consume(
             usage,
         });
     }
-    let mut stream = response.bytes_stream().eventsource();
+    // eventsource-stream 0.2.3 slices a three-byte BOM at byte one. Strip
+    // leading markers across HTTP chunks without copying normal event data.
+    const BOM: &[u8] = b"\xef\xbb\xbf";
+    let mut prefix = Some(0);
+    let mut stream = response
+        .bytes_stream()
+        .map(move |chunk| {
+            chunk.map(|bytes| {
+                let Some(mut matched) = prefix else {
+                    return bytes;
+                };
+                for (at, &byte) in bytes.iter().enumerate() {
+                    if byte != BOM[matched] {
+                        prefix = None;
+                        return if matched == 0 {
+                            bytes.slice(at..)
+                        } else {
+                            [&BOM[..matched], &bytes[at..]].concat().into()
+                        };
+                    }
+                    matched = (matched + 1) % BOM.len();
+                }
+                prefix = Some(matched);
+                bytes.slice(..0)
+            })
+        })
+        .eventsource();
     let mut completed = std::collections::BTreeMap::new();
     while let Some(frame) = stream.next().await {
         let data = frame
@@ -1123,6 +1181,12 @@ impl Provider {
                         model.capabilities.persistent = Availability::NotTested;
                         model.persistent_reason = None;
                     }
+                    if matches!(
+                        model.capabilities.prompt_cache_key,
+                        Availability::Unavailable
+                    ) {
+                        model.capabilities.prompt_cache_key = Availability::NotTested;
+                    }
                     if matches!(model.capabilities.web_search, Availability::Unavailable) {
                         model.capabilities.web_search = Availability::NotTested;
                     }
@@ -1185,6 +1249,12 @@ impl Provider {
         let slug = model.slug.as_str();
         let mut body = prepare(request, model)?;
         if matches!(
+            model.capabilities.prompt_cache_key,
+            Availability::Unavailable
+        ) {
+            OptionalFeature::CacheKey.omit(&mut body);
+        }
+        if matches!(
             model.capabilities.reasoning_summary,
             Availability::Unavailable
         ) {
@@ -1220,7 +1290,9 @@ impl Provider {
                 .post(format!("{}/responses", http.resource))
                 .bearer_auth(&credentials.access_token)
                 .json(&body)
-                .header("Accept", "text/event-stream");
+                .header("Accept", "text/event-stream")
+                // Avoid waiting for an intermediary to flush compressed deltas.
+                .header("Accept-Encoding", "identity");
             // A refresh or backoff can cross the native cutoff.
             ensure!(
                 prior.is_none_or(|end| end > Utc::now()),
@@ -1289,6 +1361,9 @@ impl Provider {
                         Some(OptionalFeature::Sources) => {
                             model.capabilities.search_sources = Availability::Unavailable
                         }
+                        Some(OptionalFeature::CacheKey) => {
+                            model.capabilities.prompt_cache_key = Availability::Unavailable
+                        }
                         Some(OptionalFeature::Speed) => {
                             for tier in &mut model.speed_tiers {
                                 tier.refused |= body["service_tier"] == tier.id.as_str();
@@ -1300,6 +1375,14 @@ impl Provider {
                     if persistent {
                         model.capabilities.persistent = Availability::Verified;
                         model.persistent_reason = None;
+                    }
+                    if body.get(CACHE_KEY).is_some()
+                        && !matches!(
+                            model.capabilities.prompt_cache_key,
+                            Availability::Unavailable
+                        )
+                    {
+                        model.capabilities.prompt_cache_key = Availability::Verified;
                     }
                     if has_text(response) {
                         model.capabilities.chat = Availability::Verified;
@@ -1349,8 +1432,12 @@ impl Provider {
                 }
                 return Err(error.into());
             }
-            send(events, terminal.event.clone()).await?;
+            // The caller receives the completed output here, once. The event
+            // channel carries the incremental items and terminal failures.
             return Ok(terminal.event["response"].take());
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

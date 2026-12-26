@@ -455,9 +455,11 @@ async fn posix_shared_memory_is_blocked() -> Result<()> {
     let code = format!(
         "import _posixshmem,os; _posixshmem.shm_open(\"{name}\", os.O_CREAT|os.O_RDWR, 0o600)"
     );
+    // Use the worker's selected developer tools. The /usr/bin shim can
+    // invoke xcodebuild just to locate Python on a clean macOS runner.
     let script = format!(
-        "/usr/bin/python3 -c 'import _posixshmem' && echo has-module\n{}{LEGIT}",
-        probe("shm", &format!("/usr/bin/python3 -c '{code}'"))
+        "python3 -c 'import _posixshmem' && echo has-module\n{}{LEGIT}",
+        probe("shm", &format!("python3 -c '{code}'"))
     );
     let lines = f.bash("shm", &script).await?;
     assert!(lines.contains(&"has-module".to_owned()), "{lines:?}");
@@ -471,42 +473,65 @@ fn alive(pid: i32) -> bool {
 }
 
 /// Leaves the process group, the parent and the environment behind.
-const DETACH: &str = r#"/usr/bin/perl -e 'use POSIX; if (fork()==0) { POSIX::setsid(); if (fork()==0) { open F, ">pid"; print F $$; close F; %ENV=(); exec "/bin/sleep", "300" } exit }'; while ! test -s pid; do sleep 0.05; done; "#;
+/// EOF tells the original parent that both descendants closed the pipe
+/// and the PID is ready to read.
+const DETACH: &str = r#"/usr/bin/perl -e '
+use POSIX;
+pipe(R, W) or die $!;
+if (fork()==0) {
+    POSIX::setsid();
+    if (fork()==0) {
+        open F, ">pid" or die $!;
+        print F $$;
+        close F;
+        %ENV=();
+        close W;
+        exec "/bin/sleep", "300";
+    }
+    exit
+}
+close W;
+<R>;
+'; "#;
+
+/// The job connects after detaching and waits for us to close the socket.
+async fn held(listener: &tokio::net::UnixListener) -> Result<tokio::net::UnixStream> {
+    let (gate, _) =
+        tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept()).await??;
+    Ok(gate)
+}
 
 #[tokio::test]
 async fn detached_processes_end_with_their_job_only() -> Result<()> {
     let (f, other) = (Fixture::new()?, Fixture::new()?);
-    let neighbour = {
-        let script = format!("{DETACH} sleep 3; kill -0 $(cat pid) && echo ok");
-        async move { other.bash("neighbour", &script).await }
-    };
+    let listener = tokio::net::UnixListener::bind(other.root.join("ready"))?;
+    let script = format!("{DETACH} /usr/bin/nc -dU ready; kill -0 $(cat pid) && echo ok");
+    let neighbour = other.bash("neighbour", &script);
     let detached = async {
-        tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+        let gate = held(&listener).await?;
+        let neighbour: i32 = fs::read_to_string(other.root.join("pid"))?.trim().parse()?;
+        assert!(alive(neighbour));
         f.bash("detached", &format!("{DETACH} echo ok")).await?;
         let pid: i32 = fs::read_to_string(f.root.join("pid"))?.trim().parse()?;
         assert!(!alive(pid), "a detached process outlived its job");
+        assert!(alive(neighbour), "another job's process was stopped");
+        drop(gate);
         anyhow::Ok(())
     };
-    let (neighbour, detached) = tokio::join!(neighbour, detached);
-    detached?;
-    assert_eq!(neighbour?, ["ok"], "another job's process was stopped");
+    let (neighbour, ()) = tokio::try_join!(neighbour, detached)?;
+    assert_eq!(neighbour, ["ok"], "another job's process was stopped");
     Ok(())
 }
 
 #[tokio::test]
 async fn a_new_service_stops_processes_of_a_crashed_one() -> Result<()> {
     let f = Fixture::new()?;
-    let script = format!("{DETACH} sleep 60");
+    let listener = tokio::net::UnixListener::bind(f.root.join("ready"))?;
+    let script = format!("{DETACH} /usr/bin/nc -dU ready");
     let job = f.bash("orphan", &script);
     let restart = async {
-        let pid: i32 = loop {
-            if let Ok(text) = fs::read_to_string(f.root.join("pid"))
-                && let Ok(pid) = text.trim().parse()
-            {
-                break pid;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        };
+        let _gate = held(&listener).await?;
+        let pid: i32 = fs::read_to_string(f.root.join("pid"))?.trim().parse()?;
         assert!(alive(pid));
         let store = f.dir.path().canonicalize().unwrap();
         // A service with another data folder leaves the process alone.
@@ -517,10 +542,11 @@ async fn a_new_service_stops_processes_of_a_crashed_one() -> Result<()> {
         assert!(alive(pid));
         Worker::with_private_root(&store).unwrap().stop_orphans();
         assert!(!alive(pid));
+        anyhow::Ok(())
     };
     tokio::select! {
         _ = job => panic!("the job ended first"),
-        () = restart => {}
+        result = restart => result?,
     }
     Ok(())
 }

@@ -19,7 +19,7 @@ pub(crate) struct Fixture {
 }
 
 impl Fixture {
-    pub fn reply(&self, request: reqwest::Request) -> Result<api::Reply> {
+    pub async fn reply(&self, request: reqwest::Request) -> Result<api::Reply> {
         assert!(request.headers().contains_key("Authorization"));
         let batch = request
             .url()
@@ -53,9 +53,15 @@ impl Fixture {
             .unwrap()
             .pop_front()
             .expect("unexpected Gmail request");
+        if let Some(ms) = reply["fixture_delay_ms"].as_u64() {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
         ensure!(status != 0, "Lost response");
         let mut response = api::Reply {
             status: reqwest::StatusCode::from_u16(status)?,
+            retry_after: reply["fixture_retry_after"]
+                .as_str()
+                .and_then(api::retry_after),
             content_type: "application/json".into(),
             body: if status == 204 {
                 vec![]
@@ -143,6 +149,147 @@ async fn gmail_diagnostics_distinguish_permission_errors_from_quota_failures() {
             && !message.contains("private")
             && !message.contains("Authorization")
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn batch_reads_fill_eight_slots_and_keep_failures_in_selection_order() {
+    let ids = (0..50).map(|n| format!("m{n}")).collect::<Vec<_>>();
+    let responses = ids
+        .iter()
+        .enumerate()
+        .map(|(index, id)| match index {
+            0 => (404, json!({"fixture_delay_ms":100})),
+            1 => (
+                200,
+                json!({"fixture_delay_ms":20, "id":"wrong","threadId":"t"}),
+            ),
+            _ => (200, json!({"fixture_delay_ms":20, "id":id, "threadId":"t"})),
+        })
+        .collect();
+    let fixture = Fixture {
+        calls: Default::default(),
+        responses: SyncMutex::new(responses),
+    };
+    let http = Client::new();
+    let mut api = Api::new(&http, "fixture");
+    api.fixture = Some(&fixture);
+    let args = json!({"action":"message","ids":ids, "headers_only":true});
+    let read = api.perform(ACCOUNT, Access::Readonly, "op", &args);
+    tokio::pin!(read);
+    assert!(futures_util::poll!(&mut read).is_pending());
+    assert_eq!(fixture.calls.lock().unwrap().len(), 8);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(futures_util::poll!(&mut read).is_pending());
+    assert_eq!(fixture.calls.lock().unwrap().len(), 15);
+    let result = read.await.unwrap();
+    let items = result["items"].as_array().unwrap();
+    assert_eq!(items.len(), ids.len());
+    for (item, id) in items.iter().zip(ids) {
+        assert_eq!(item["id"], id);
+    }
+    assert!(items[0]["error"].as_str().unwrap().contains("404"));
+    assert!(
+        items[1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("different item")
+    );
+    assert!(items[2..].iter().all(|item| item["thread_id"] == "t"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn batch_reads_retry_only_throttled_ids_and_stop_after_two_retries() {
+    let limited = (429, json!({}));
+    let (result, calls) = exercise(
+        Access::Readonly,
+        json!({"action":"thread","ids":["slow","fast"]}),
+        vec![
+            limited.clone(),
+            (200, json!({"id":"fast","messages":[]})),
+            limited.clone(),
+            limited,
+        ],
+    )
+    .await;
+    let items = &result.unwrap()["items"];
+    assert_eq!(items[0]["id"], "slow");
+    assert!(items[0]["error"].as_str().unwrap().contains("429"));
+    assert_eq!(items[1]["messages"], json!([]));
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|(url, _)| url.contains("/threads/slow?"))
+            .count(),
+        3
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn batch_reads_respect_retry_after_and_keep_successful_neighbors() {
+    let start = tokio::time::Instant::now();
+    let (result, calls) = exercise(
+        Access::Readonly,
+        json!({"action":"message","ids":["a","b","deferred"]}),
+        vec![
+            (429, json!({"fixture_retry_after":"5"})),
+            (200, json!({"id":"b","threadId":"t"})),
+            (
+                429,
+                json!({"fixture_retry_after":"Fri, 31 Dec 9999 23:59:59 GMT"}),
+            ),
+            (200, json!({"id":"a","threadId":"t"})),
+        ],
+    )
+    .await;
+    let items = &result.unwrap()["items"];
+    assert_eq!(items[0]["thread_id"], "t");
+    assert_eq!(items[1]["thread_id"], "t");
+    assert!(items[2]["error"].as_str().unwrap().contains("429"));
+    assert_eq!(calls[0], calls[3]);
+    assert!(start.elapsed() >= Duration::from_secs(5));
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_a_batch_drops_active_reads_and_retries_without_starting_more() {
+    let fixture = Fixture {
+        calls: Default::default(),
+        responses: SyncMutex::new(
+            std::iter::once((429, json!({})))
+                .chain(std::iter::repeat_n(
+                    (200, json!({"fixture_delay_ms":5000})),
+                    8,
+                ))
+                .collect(),
+        ),
+    };
+    let http = Client::new();
+    let run = CancellationToken::new();
+    let owner = CancellationToken::new();
+    let intent = write::WriteIntent::new(&|| panic!("A read cannot write"));
+    let mut api = Api::new(&http, "fixture").guarded(&owner, &run, &intent, Arc::default());
+    api.fixture = Some(&fixture);
+    let args = json!({"action":"message","ids":["a","b","c","d","e","f","g","h","i"]});
+    let read = api.perform(ACCOUNT, Access::Readonly, "op", &args);
+    tokio::pin!(read);
+    assert!(futures_util::poll!(&mut read).is_pending());
+    run.cancel();
+    let std::task::Poll::Ready(result) = futures_util::poll!(&mut read) else {
+        panic!("Cancellation left a pending retry");
+    };
+    assert!(result.unwrap_err().to_string().contains("cancelled"));
+    assert_eq!(fixture.calls.lock().unwrap().len(), 8);
+}
+
+#[tokio::test(start_paused = true)]
+async fn throttled_writes_are_not_retried() {
+    let (result, calls) = exercise(
+        Access::Modify,
+        json!({"action":"archive","ids":["a"]}),
+        vec![(429, json!({}))],
+    )
+    .await;
+    assert_eq!(write_outcome(&result), WriteOutcome::Rejected);
+    assert_eq!(calls.len(), 1);
 }
 
 #[tokio::test]

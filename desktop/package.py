@@ -19,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
-ROLES = {"helix-service": "service", "helix-update": "update", "helix-worker": "worker", "rg": "rg"}
+ROLES = {"helix-cli": "cli", "helix-service": "service", "helix-update": "update", "helix-worker": "worker", "rg": "rg"}
 USER_FEED = ".helix-update-feed.noindex"
 INSTALL_RECORD = "installation.json"
 DEV_FOLDER = ".development.noindex"
@@ -60,7 +60,7 @@ def write_private(path, value):
 
 def active(app):
     """Match our exact bundle, including a service running after the UI quit."""
-    match = subprocess.run(["/usr/bin/pgrep", "-x", "Helix|helix-(service|worker|wake|waked|update|tab|video|document)"],
+    match = subprocess.run(["/usr/bin/pgrep", "-x", "Helix|helix-(cli|service|worker|wake|waked|update|tab|video|document)"],
                            stdout=subprocess.PIPE)
     if match.returncode not in (0, 1):
         raise ValueError("Could not check for a running copy of Helix.")
@@ -366,13 +366,13 @@ def build_bundle(app, info, binaries, resources, components, identity, build):
     sign(app, identity, entitlements=ENTITLEMENTS)
     run("codesign", "--verify", "--deep", "--strict", app)
     run(contents / "MacOS/Helix", "--check-interface")
+    subprocess.check_output([contents / "MacOS/helix-cli", "--help"])
     subprocess.check_output([contents / "MacOS/rg", "--version"])
 
 
-def pending_inputs(private, feed, installed):
+def pending_inputs(private, manifest, installed):
     """Only reuse a pending build when both generated files still match our stamp."""
     stamp = private / "staged.json"
-    manifest = feed / "latest.json"
     if not stamp.exists() or not manifest.is_file() or manifest.is_symlink():
         return None
     cached = json.loads(stamp.read_text())
@@ -381,13 +381,13 @@ def pending_inputs(private, feed, installed):
     filename = cached["file"]
     if not re.fullmatch(r"Helix-[0-9]+-(aarch64|x86_64)\.zip", filename):
         return None
-    archive = feed / filename
+    archive = manifest.parent / filename
     if archive.is_file() and not archive.is_symlink() and fingerprint([archive]) == cached["archive"]:
         return cached["digest"]
     return None
 
 
-def package(build, tools, out, private, keys, fixture, requested, installed_copy, *, migration=False):
+def package(build, tools, out, private, keys, fixture, requested, installed_copy, *, migration=False, github=False):
     # System Settings can show the filename even when CFBundleDisplayName differs.
     app = out / ("Helix Fixture.app" if fixture else "Helix.app")
     if migration:
@@ -401,7 +401,8 @@ def package(build, tools, out, private, keys, fixture, requested, installed_copy
                 if active(legacy):
                     raise ValueError("Stop the old Helix Fixture and its service before renaming the test app.")
                 legacy.rename(app)
-    feed = out / (USER_FEED if installed_copy else "Updates")
+    feed = out if github else out / (USER_FEED if installed_copy else "Updates")
+    manifest = feed / "latest.json"
     updater = build / "helix-update"
     info = plistlib.loads((ROOT / "macos/Info.plist").read_bytes())
     if fixture:
@@ -409,10 +410,13 @@ def package(build, tools, out, private, keys, fixture, requested, installed_copy
                     CFBundleDisplayName="Helix Fixture", HelixFixture=True, LSUIElement=True)
         # A test copy must never answer links meant for the owner's app.
         info.pop("CFBundleURLTypes", None)
-    elif address := feed_url():
+    elif github or (address := feed_url()):
         if installed_copy:
             raise ValueError("Unset HELIX_UPDATE_FEED to update the installed local copy.")
-        info["HelixUpdateFeed"] = address
+        github_url = subprocess.check_output([updater, "github-feed"], text=True).strip()
+        info["HelixUpdateFeed"] = github_url if github else address
+        if info["HelixUpdateFeed"] == github_url:
+            manifest = feed / github_url.rsplit("/", 1)[1]
     else:
         info["HelixUserUpdateDirectory"] = USER_FEED
     # The client ID is public. Secrets and mailbox credentials stay in Keychain.
@@ -428,6 +432,8 @@ def package(build, tools, out, private, keys, fixture, requested, installed_copy
         record_matches(private / INSTALL_RECORD, receipt)
         check_user_feed(feed, receipt)
     signer, local_wake = signing_identity(build, app, receipt["team"] if installed_copy else "", fixture)
+    if github and (local_wake or signer == "-"):
+        raise ValueError("GitHub releases require a Developer ID Application identity.")
     if local_wake and signer != "-" and info.get("HelixUpdateFeed"):
         raise ValueError("Apple Development builds require a local update channel.")
     old = {}
@@ -449,7 +455,7 @@ def package(build, tools, out, private, keys, fixture, requested, installed_copy
                      for f in ("InterVariable.ttf", "InterVariable-Italic.ttf", "Inter-OFL.txt"))
     resources.extend([ROOT / "LICENSE", tools / "THIRD-PARTY-NOTICES.txt", tools / "ripgrep-15.2.0-notices.txt"])
     resources.extend(p for p in [tools / "Rust-standard-library.html"] if p.exists())
-    binaries = [build / n for n in ("Helix", "helix-service", "helix-update", "helix-worker")] + [tools / "bin/rg"]
+    binaries = [build / n for n in ("Helix", "helix-cli", "helix-service", "helix-update", "helix-worker")] + [tools / "bin/rg"]
     if local_wake:
         info["HelixLocalWake"] = True
     components = helpers(build, local_wake, signer)
@@ -458,14 +464,14 @@ def package(build, tools, out, private, keys, fixture, requested, installed_copy
     digest = fingerprint([Path(__file__), ROOT / "scripts/build.sh", ENTITLEMENTS] + resources + viewer + actions + binaries,
                          info, signer, [cache.name for cache, _ in components.values()])
     installed = int(old.get("HelixBuild", 0))
-    pending = pending_inputs(private, feed, installed)
+    pending = pending_inputs(private, manifest, installed)
     if not requested and not pending and old.get("HelixInputs") == digest:
         run("codesign", "--verify", "--deep", "--strict", app)
         print("Up to date:", app)
         return
     update = installed_copy or requested or (app.exists() and active(app))
     if update and pending == digest:
-        print("Update already staged:", feed / "latest.json")
+        print("Update already staged:", manifest)
         return
 
     # Reserve the build before packaging. Failed builds may leave a gap, never a duplicate.
@@ -490,11 +496,12 @@ def package(build, tools, out, private, keys, fixture, requested, installed_copy
                 raise ValueError("The installed copy uses another update key or predates updates. "
                                  "Stop Helix Service and quit the interface before rebuilding it.")
             run(updater, "stage", keys, candidate, feed)
-            manifest = feed / "latest.json"
             filename = json.loads(manifest.read_text())["release"]["file"]
             write_private(private / "staged.json", dict(digest=digest, build=number, file=filename,
                           manifest=fingerprint([manifest]), archive=fingerprint([feed / filename])))
             print("Staged build", number, "at", manifest)
+            if github:
+                print("GitHub release assets:", manifest, feed / filename)
         else:
             # RENAME_SWAP preserves the previous app until the new directory is in place.
             if app.exists():
@@ -509,8 +516,9 @@ def package(build, tools, out, private, keys, fixture, requested, installed_copy
 def main():
     installing = sys.argv[1] == "--install"
     fixture = not installing and sys.argv[3] == "true"
+    github = not installing and sys.argv[4] == "github"
     local = ROOT / ".helix-local"
-    private = local / ("update-fixture" if fixture else "update")
+    private = local / ("update-github" if github else "update-fixture" if fixture else "update")
     if not installing:
         directory(local)
         directory(private)
@@ -529,11 +537,13 @@ def main():
             return
         signing_directory(private.name, create=True)
         build, tools = map(Path, sys.argv[1:3])
-        installed_copy = not fixture and (private / INSTALL_RECORD).exists()
+        installed_copy = not fixture and not github and (private / INSTALL_RECORD).exists()
         out = Path.home() / "Applications" if installed_copy else directory(ROOT / "dist")
         link = None
         if fixture:
             out = directory(out / ".fixture.noindex")
+        elif github:
+            out = directory(out / "GitHub")
         elif not installed_copy:
             # A parallel checkout has no installation record. Keep its build out
             # of Spotlight without redirecting it to the owner's update channel.
@@ -544,7 +554,8 @@ def main():
                 out = directory(out / DEV_FOLDER)
                 if not managed:
                     link = alias
-        package(build.resolve(), tools.resolve(), out, private, keys, fixture, sys.argv[4] == "true", installed_copy)
+        package(build.resolve(), tools.resolve(), out, private, keys, fixture,
+                github or sys.argv[4] == "true", installed_copy, github=github)
         if link and (out / "Helix.app").is_dir():
             link.symlink_to(target)
             run("chflags", "-h", "hidden", link)

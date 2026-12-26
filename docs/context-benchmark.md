@@ -10,7 +10,17 @@ cargo run --locked --offline -q -p helix --example context_benchmark
 
 `--offline` needs a filled Cargo cache. Build once or run `cargo fetch --locked` first. The default run uses an in-memory database and makes no provider calls. It checks that both previews preserve the edges, the adaptive preview surfaces the middle measurement when asked and the original is retrievable. JSON rows report preview bytes and whether the exact middle step appears. These byte counts exclude prompt, tool definitions and JSON encoding.
 
-## Live comparison using the Helix provider
+## Live comparison with the evaluation sign-in
+
+For an existing [evaluation sign-in](../scripts/eval/README.md#measure-astra), wait for the evaluation runner to finish. Its registration can be used by one process at a time. The desktop service can keep running.
+
+```sh
+cargo run --release --locked -p helix --features eval --example context_benchmark -- --live --state ~/helix-eval
+```
+
+This uses the evaluation account's ChatGPT quota. The eval build requires a marked evaluation folder for live work. It has no fallback to the desktop registration. macOS may ask for Keychain access for the benchmark executable.
+
+## Live comparison using the desktop sign-in
 
 ```sh
 cargo run --locked --offline -q -p helix --example context_benchmark -- --live

@@ -76,7 +76,7 @@ The account catalog determines which speeds appear. One speed gets a switch. Sev
 
 ### Settings and interactive replies
 
-Press ⌘, to open Settings, or use the gear at the lower left or the adjacent account menu. Settings takes the place of the chat in the main window. **Back** or Esc returns to the same chat. The account menu also shows the remaining allowance, appearance mode and update check.
+Press ⌘, or click your name at the bottom of the sidebar and choose **Settings**. Settings takes the place of the chat in the main window. **Back** or Esc returns to the same chat. The account menu also shows the remaining allowance and appearance mode. An up arrow beside your name means an update is ready to install.
 
 In **Settings → Appearance**, choose Instrument (the default), Gouache, Cyberpunk, Blueprint, Zine or Ledger. System, light and dark modes apply to all windows. Cyberpunk is dark only and Zine is light only. In **Settings → Instructions**, save shared rules with **Save** or ⌘S. Draft instructions survive switching sections and leaving Settings while the interface stays open.
 

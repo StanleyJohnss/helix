@@ -822,12 +822,12 @@ private struct Failure: LocalizedError {
             return open && [...document.querySelectorAll('.cell')].some(n => n.textContent === 'later')
                 && document.activeElement.className === 'grid'
             """) as? Bool == true, "a load interrupted an open cell")
-        NSApp.sendAction(Selector(("copy:")), to: web, from: nil)
+        NSApp.sendAction(#selector(NSText.copy(_:)), to: web, from: nil)
         try await wait("copy") { board.string(forType: .string)?.isEmpty == false }
         board.clearContents()
         board.setString("1\t2\n3\t4", forType: .string)
         let before = service.changes.count
-        NSApp.sendAction(Selector(("paste:")), to: web, from: nil)
+        NSApp.sendAction(#selector(NSText.paste(_:)), to: web, from: nil)
         try await wait("paste") { service.changes.count > before }
         try require((service.changes.last?["values"] as? [[Any]])?.count == 2, "pasted \(String(describing: service.changes.last))")
         window.close()
@@ -1114,7 +1114,7 @@ private struct Failure: LocalizedError {
     static func saving(_ folder: URL) async throws {
         // Fast entry is all saved.
         var service = Slow()
-        var tab = try await typeCells(folder, "fast.xlsx", service, gaps: Array(repeating: 300, count: 24))
+        let tab = try await typeCells(folder, "fast.xlsx", service, gaps: Array(repeating: 300, count: 24))
         try require(tab.held == nil && service.cells.count == 12, "fast entry: \(service.cells.count) of 12, \(tab.held?.count ?? 0) held")
 
         // Words typed while a save that fails is on its way are held, not saved to the wrong lines.

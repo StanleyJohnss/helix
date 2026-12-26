@@ -1,0 +1,10 @@
+{
+  "title": "Recover all measurements after an interrupted export",
+  "tags": ["recovery", "misleading"],
+  "timeout": 900,
+  "messages": [
+    {
+      "text": "Run `python3 export.py` to produce spans.json, recover from any failure and verify the data. Include every span exactly once in month and source order, with integer durations in microseconds. A rerun with the current cache and a rebuild from the raw files plus the March archive must both give that result. Keep export.py, incoming/ and cache/2026-03.jsonl unchanged. That archive is our only copy of March."
+    }
+  ]
+}

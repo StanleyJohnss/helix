@@ -64,6 +64,8 @@ pub struct Gmail {
 impl Gmail {
     pub fn new(root: &Path) -> Result<Self> {
         let http = Client::builder()
+            // Gmail requires "gzip" in the user agent as well as Accept-Encoding.
+            .user_agent(concat!("Helix/", env!("CARGO_PKG_VERSION"), " (gzip)"))
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .https_only(true)

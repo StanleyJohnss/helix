@@ -1,6 +1,6 @@
 # Evaluation tasks
 
-Fourteen small tasks with a deterministic checker each. Use them to see whether a change to Helix makes Astra's work better, worse or more expensive.
+Twenty-one small tasks with a deterministic checker each. Use them to see whether a change to Helix makes Astra's work better, worse or more expensive.
 
 | Task | What it tests |
 | --- | --- |
@@ -11,6 +11,11 @@ Fourteen small tasks with a deterministic checker each. Use them to see whether 
 | `memory-handoff` | A one-shot capture, an appended calibration correction and a verification label in the archived log |
 | `contract-terms` | A Word document |
 | `half-migration`, `stuck-build` | Recovery after a failed command |
+| `archive-recall` | Find measurements after compaction |
+| `dispatch-bash`, `dispatch-code` | Route the same orders with separate calls or one Code Mode script |
+| `dispatch-holds` | Read paginated holds from a local MCP server |
+| `parallel-report` | Combine edits from two agents |
+| `resume-export`, `settlement-csv` | Resume a partial export and revise balances when new entries arrive |
 
 ## Test the tasks
 
@@ -20,7 +25,7 @@ scripts/build.sh --fixture --release
 /usr/bin/python3 -B scripts/eval/test_eval.py
 ```
 
-`prove` needs no account and makes no model request. The fixture provider plays the correct and the wrong solution of every task through a real service. Each checker must accept the first, reject the second for the reason in `because`, and reject the untouched files. The second command tests the runner. Together they take under a minute.
+`prove` needs no account and makes no model request. The fixture provider plays the correct and the wrong solution of every task through a real service. Each checker must accept the first, reject the second for the reason in `because`, and reject the untouched files. The second command tests the runner. The expected failures under “Wrong solutions” should end with zero checker problems.
 
 `eval.py run` without `--live` plays the correct solutions and writes a result. It tests the runner. Its tokens are constants of the fixture.
 
@@ -36,13 +41,13 @@ scripts/eval/eval.py run --live --state ~/helix-eval --repeat 3 --output before.
 scripts/eval/eval.py compare before.json after.json
 ```
 
-`--model` and `--effort` choose what the composer would. `--jobs` runs tasks at the same time, which changes the times. Name tasks to run only those. The run stops when the plan has no usage left, at an error or with Control-C. It keeps the finished attempts and marks its result as incomplete. Project folders stay in `work` in the state folder until you delete them. To remove the sign-in, delete the **Helix ChatGPT** item of this installation in Keychain Access and disconnect Helix in the ChatGPT settings.
+`--model` and `--effort` choose what the composer would. `--jobs` runs tasks at the same time, which changes the times. Name tasks to run only those. The run stops when the plan has no usage left, at an error or with Control-C. It keeps the finished attempts and marks its result as incomplete. Each attempt starts in a separate temporary folder. Live attempts move into `work` in the state folder after checking. To remove the sign-in, delete the **Helix ChatGPT** item of this installation in Keychain Access and disconnect Helix in the ChatGPT settings.
 
 An attempt passes when the run completes in time and the checker finds no problem. Nobody answers questions: they are skipped, counted, and Astra goes on. If the work ends before a planned change of goal arrives, the message starts a new turn.
 
 A result holds, per attempt and in total, passes, requests, input, cached and output tokens, requests with missing usage, agents, questions and seconds. Subagents count. A new goal during the work stops a request, which can lose its token counts. Token sums and `cache_share`, cached input divided by input, hold only the attempts with all counts. `measured` says how many these are.
 
-`compare` uses the tasks that both results have in the same version, and each task weighs the same. A task's version covers its files, messages and checker. Attempts vary: with three per task, one pass more or less says little. Look for changes that hold across tasks and repeats.
+`compare` uses the tasks that both results have in the same version, and each task weighs the same. A task's version covers its files, messages and checker. The comparison also pools individual attempts for median and p95 duration, cache share percentiles, tool counts and failure reasons. Attempts vary: with three per task, one pass more or less says little. Look for changes that hold across tasks and repeats.
 
 ## Add a task
 
@@ -50,7 +55,7 @@ Create a folder in `tasks` with:
 
 - `task.json`: `title`, `tags`, `timeout` in seconds and `messages`. A later message is sent when the previous work ends, or as soon as the file in `after` exists.
 - `files/` for the starting files, and `setup.py` for generated ones. It runs in the new project and must give the same result each time.
-- `check.py` with `check(project, original, answer)`, which yields a sentence per problem. [checker.py](checker.py) lists the helpers. Check results, not the way there, and accept every reasonable solution.
+- `check.py` with `check(project, original, answer)`, which yields a sentence per problem. [checker.py](checker.py) lists the helpers. Check the result and accept every reasonable solution. When the prompt explicitly requires a tool or forbids one, use `min_calls` for successful calls, `max_calls` for total calls, `parallel_agents` for overlapping children or `forbidden_calls` for attempts in `task.json`.
 - `solutions.json` with `correct`, `wrong` and `because`, a part of the expected problem. Each has one entry per run, with shell commands or tool calls as `steps`.
 
 Folder names and checkers are never shown to the model. Keep hints out of `files/`.
@@ -59,5 +64,5 @@ Folder names and checkers are never shown to the model. Keep hints out of `files
 
 - These tasks are small and synthetic. The [live browser checks](../../macos/Browser/README.md#live-astra-checks) use the installed app and its ChatGPT sign-in separately. This suite doesn't cover Mac control, mail, media or work over days.
 - The [live context comparison](../../docs/context-benchmark.md#live-measurements-on-26-december-2026) covers `memory-handoff` and `long-trail` on Astra. The other tasks have only been checked with scripted answers here.
-- Earlier attempts stay beside the current one, so a model that looks outside its project folder can find them.
+- Separate folders prevent accidental reuse. Commands with normal Mac access can still look outside the project.
 - A live run needs the fixture bundle too, for the document reader, `rg` and the command worker.

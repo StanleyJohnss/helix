@@ -323,7 +323,8 @@ fn compare(app: &Service, args: &Value) -> Result<Value> {
         };
         Ok((doc.bytes(from)?, doc.bytes(&to)?, to))
     })?;
-    let differences = helix_documents::compare(&path, &before, &after)?;
+    let differences =
+        helix_documents::compare_with_model(&path, &before, &after, helix_cad::revise::compare)?;
     Ok(json!({"differences":differences,"from":from,"to":to}))
 }
 

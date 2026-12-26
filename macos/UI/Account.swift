@@ -1,7 +1,6 @@
 import SwiftUI
 
-/// The account row at the foot of the sidebar. The name opens a menu, and the
-/// gear goes straight to Settings.
+/// The account menu and any verified update at the foot of the sidebar.
 @MainActor struct HelixAccountButton: View {
     @ObservedObject private var accountNames = HelixAccountNames.shared
     @ObservedObject var session: HelixSession
@@ -34,8 +33,7 @@ import SwiftUI
             .popover(isPresented: $presented, arrowEdge: .top) {
                 HelixAccountMenu(session: session) { presented = false }
             }
-            HelixIconButton("gearshape", "Settings (⌘,)", size: 36, glyphSize: 18) { session.openSettings() }
-                .foregroundStyle(Color.helixMuted)
+            HelixUpdateButton(session: session, size: 36, glyphSize: 18)
         }
         .onChange(of: session.settingsOpen) { presented = false }
     }
@@ -136,7 +134,6 @@ private struct HelixInitials: View {
             }
             .padding(.leading, 9).padding(.trailing, 5)
             .frame(height: 34)
-            row("Check for Updates…", .reset) { session.checkUpdates() }
         }
         .font(.system(size: 13))
         .foregroundStyle(Color.helixConversation)

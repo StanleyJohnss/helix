@@ -2,7 +2,6 @@
 """Use a fresh WebKit profile and a loopback-only synthetic account."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-import platform
 import sys
 import subprocess
 import tempfile
@@ -12,6 +11,7 @@ import uuid
 from form_app import form_app
 
 browser = Path(__file__).resolve().parents[1]
+swiftc = browser.parent / "Tests/swiftc.sh"
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -77,11 +77,9 @@ with tempfile.TemporaryDirectory(prefix="helix-browser-") as scratch:
     if "--access" in sys.argv:
         sources = ["AgentPointer.swift", "BrowserSupport.swift", "MacAccess.swift", "MacControl.swift", "MacEvents.swift",
                    "MacControlsPanel.swift", "Tests/MacAccessChecks.swift"]
-        subprocess.run(["xcrun", "swiftc", "-parse-as-library", "-D", "HELIX_UI_TESTING", "-warnings-as-errors",
-                        "-target", platform.machine() + "-apple-macosx14.4",
-                        *(browser / name for name in sources),
-                        browser.parent / "Workspace/Address.swift",
-                        *(browser.parent / "UI" / name for name in ("Palette.swift", "Theme.swift", "Surfaces.swift")), "-o", runner], check=True)
+        subprocess.run([swiftc, "--palette", "-swift-version", "5", "-D", "HELIX_UI_TESTING",
+                        *(browser / name for name in sources), browser.parent / "Workspace/Address.swift",
+                        "-o", runner], check=True)
         options = []
         if "--preview" in sys.argv:
             output = browser.parents[1] / "dist/Previews/Mac-Controls.png"
@@ -90,13 +88,7 @@ with tempfile.TemporaryDirectory(prefix="helix-browser-") as scratch:
         subprocess.run([runner, *options], check=True, timeout=20)
         sys.exit(0)
     load = ["-O", "-D", "HELIX_BROWSER_LOAD"] if "--window" in sys.argv and "--load" in sys.argv else []
-    subprocess.run(["xcrun", "swiftc", *load, "-parse-as-library", "-D", "HELIX_UI_TESTING",
-                    "-target", platform.machine() + "-apple-macosx14.4",
-                    *sorted(browser.glob("*.swift")),
-                    *sorted((browser.parent / "Workspace").glob("*.swift")),
-                    *(browser.parent / "UI" / name for name in ("Palette.swift", "Theme.swift", "Surfaces.swift",
-                                                               "Motion.swift", "Icons.swift", "Support.swift",
-                                                               "Typography.swift", "Appearance.swift")),
+    subprocess.run([swiftc, "--workspace", "-swift-version", "5", *load,
                     browser / "Tests/Fixture.swift", "-o", runner], check=True)
     subprocess.run(["codesign", "--force", "--sign", "-", "--identifier", "org.helix.fixture.web", runner], check=True)
     if "--mac" in sys.argv:

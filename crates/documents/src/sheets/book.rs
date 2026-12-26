@@ -768,8 +768,8 @@ fn read_rows(
                 let (mut at, mut style) = (None, 0u32);
                 raw.clear();
                 for a in e.attributes().with_checks(false).map_while(|a| a.ok()) {
-                    let value = String::from_utf8_lossy(&a.value);
-                    match a.key.as_ref() {
+                    let value = a.value;
+                    match a.key.as_ref().as_bytes() {
                         b"r" => at = parse_cell(&value),
                         b"s" => style = value.parse().unwrap_or(0),
                         b"t" => raw.kind.push_str(&value),
