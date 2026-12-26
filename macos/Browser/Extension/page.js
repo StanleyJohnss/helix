@@ -18,7 +18,14 @@ function helixPage(request) {
         let name = element.getAttribute("aria-label");
         const ids = !name && element.getAttribute("aria-labelledby");
         if (ids) name = ids.split(/\s+/, 4).map(id => document.getElementById(id)?.innerText).filter(Boolean).join(" ");
-        return cut((name || element.labels?.[0]?.innerText || element.getAttribute("alt") ||
+        const owner = !name && element.labels?.[0];
+        if (owner) {
+            name = owner.innerText;
+            // A wrapping label can include all option names in WebKit.
+            if (element.localName === "select" && owner.contains(element))
+                name = name.replace(element.innerText, "").trim();
+        }
+        return cut((name || element.getAttribute("alt") ||
             element.getAttribute("title") || element.getAttribute("placeholder") ||
             (content ?? element.innerText) || element.getAttribute("name") || "").trim(), 180);
     };
@@ -85,7 +92,7 @@ function helixPage(request) {
         const controls = document.querySelectorAll(selector);
         const bytes = crypto.getRandomValues(new Uint8Array(Math.min(limit, controls.length) * 16));
         const ids = bytes.toHex ? bytes.toHex() : Array.from(bytes, n => n.toString(16).padStart(2, "0")).join("");
-        let scanned = 0;
+        let scanned = 0, optionBudget = 30000;
         let truncated = false;
         for (const el of controls) {
             if (++scanned > 1200 || elements.length >= limit) { truncated = true; break; }
@@ -104,6 +111,20 @@ function helixPage(request) {
             if (input && (el.type === "checkbox" || el.type === "radio")) item.checked = !!el.checked;
             if ((input && el.type !== "file" && el.type !== "submit") || el.localName === "select" || el.localName === "textarea")
                 item.value = cut(value, 1000);
+            // Collapsed dropdowns have no visible option text in a WebKit
+            // walk. Share the same text budget across all their choices.
+            if (el.localName === "select") {
+                item.options = [];
+                for (const option of el.options) {
+                    const choice = {value: option.value};
+                    if (option.label !== choice.value) choice.label = option.label;
+                    if (option.matches(":disabled")) choice.disabled = true;
+                    const size = JSON.stringify(choice).length;
+                    if (size > optionBudget) { item.options_truncated = true; break; }
+                    optionBudget -= size;
+                    item.options.push(choice);
+                }
+            }
             if (content !== null) item.value = cut(content, 1000);
             // Typing replaces all of the text, including the part not shown here.
             const full = content ?? ("value" in item ? value : "");
@@ -207,7 +228,7 @@ function helixPage(request) {
         // A form can be filled from one read. Consume the edited field,
         // keeping the original expiry and each other control's signature.
         // A later use still checks the exact node, value and destination.
-        if (action === "type" && data.matches && state.handles?.delete(request.element) && state.handles.size)
+        if (data?.matches && state.handles?.delete(request.element) && state.handles.size)
             globalThis.__helixBindings = state;
         const result = {ok: true, ...data};
         if (request.kind === "webkit") result._pointer = point;
@@ -261,8 +282,12 @@ function helixPage(request) {
         el.click();
         return success({pickerRequested: true});
     }
-    if (action === "type") {
-        const text = request.text;
+    if (action === "type" || action === "select") {
+        const pick = action === "select";
+        if (pick && !el.matches("select")) return fail("Select requires a dropdown. Use type for a text field.");
+        const text = pick ? request.value ?? request.text : request.text;
+        if (pick && request.text != null && request.text !== text)
+            return fail("Pass one option value.");
         const field = el.matches("textarea,select,input") &&
             /^(textarea|text|search|url|tel|email|number|date|select-one|select-multiple)$/.test(el.type);
         if (typeof text !== "string" || text.length > 32000 || el.readOnly || (!field && !editor(el))) {
@@ -286,8 +311,12 @@ function helixPage(request) {
             const typed = el.innerText;
             return success({matches: el.isConnected && (typed === text || typed === text + "\n")});
         }
-        if (el.matches("select") && !Array.from(el.options).some(option => !option.disabled && option.value === text))
-            return fail("This option is unavailable.");
+        if (el.matches("select")) {
+            // Setting .value picks the first match, even in a disabled group.
+            const option = Array.from(el.options).find(item => item.value === text);
+            if (!option || option.matches(":disabled") || (pick && request.label != null && option.label !== request.label))
+                return fail("This option is unavailable. Check the dropdown’s values.");
+        }
         el.value = text;
         el.dispatchEvent(new Event("input", {bubbles:true, composed:true}));
         if (el.isConnected && state.href === location.href)

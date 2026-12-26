@@ -508,7 +508,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             return result["ok"] as? Bool == false ? macFailure(result) : result
         } catch {
             let unknown = !(error is HelixBrowserError) &&
-                ["click", "drag", "type", "key", "scroll", "upload", "activate", "focus", "js"].contains(action)
+                ["click", "drag", "type", "select", "key", "scroll", "upload", "activate", "focus", "js"].contains(action)
             let message = (error as? HelixBrowserError)?.message ?? "The app or page did not confirm this action."
             return macFailure(["ok": false, "error": message, "outcome_unknown": unknown])
         }
@@ -570,7 +570,10 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         }
         guard let id = request["tab"] as? String, let tab = agentTabs.first(where: { $0.id == id }),
               tab.owner == caller else { throw HelixBrowserError("Check the task and tab ID.") }
-        if action == "select" {
+        if action == "select", request.screenOption("element") == nil {
+            guard ["text", "value", "label"].allSatisfy({ request.screenOption($0) == nil }) else {
+                throw HelixBrowserError("Pass the dropdown’s element ID to select an option.")
+            }
             guard agentWindow?.attachedSheet == nil else { throw HelixBrowserError("Finish the browser dialog first.") }
             selectAgentTab(tab)
             guard mounted(tab) else { throw HelixBrowserError("The browser couldn’t attach the page.") }
@@ -588,7 +591,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             guard !tab.shown.isEmpty else { throw HelixBrowserError("Navigate to a page first.") }
             return await load(nil, in: tab, active: active)
         }
-        guard ["read", "type", "key", "js", "click", "drag", "snapshot", "scroll", "upload"].contains(action)
+        guard ["read", "type", "select", "key", "js", "click", "drag", "snapshot", "scroll", "upload"].contains(action)
             else { throw HelixBrowserError("Unsupported browser action. See screen help for browser actions.") }
         if action == "upload" && (!visible(tab) || tab.web.window?.isOnActiveSpace != true) {
             return ["ok": false, "requires_user": true, "error": "Use Watch Browser in Helix to choose a file."]

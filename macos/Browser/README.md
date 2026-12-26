@@ -30,6 +30,8 @@ Use `navigate` with a tab and URL to open another site in place. Use `reload` to
 
 Pass a fresh `elements[].id` from `read` as `element`. Helix also accepts `id` for element actions and rejects conflicting handles. A matching `type` replaces the field’s value and consumes its ID. Other unchanged fields and buttons from the same read remain usable once each. Helix rechecks the original element, its value and the destination before acting. Read again after a click, scroll or navigation. Immediately after clicking an editable field, `type` with just `text` inserts at the caret if the same field still has focus.
 
+For a dropdown, `read` includes `options` with each value, a label when it differs and a disabled flag when needed. Check `options_truncated` for long lists. Use `type` with the option value as `text`. The Helix browser also accepts `select` with `element` and `value` for a dropdown. With just a tab, `select` switches pages.
+
 For a canvas or a control without an ID, use `click` with `x` and `y` or `drag` with two or more points. Both send a single left-button gesture directly to the selected WebKit view. Helix supplies the held-button state on matching events in the main document. Verify the result before repeating posted input.
 
 ```js

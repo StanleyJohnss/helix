@@ -513,6 +513,35 @@ struct BrowserChecks {
         _ = await run("click", ["tab": target["tab"]!, "x": 22, "y": 42])
         try await Task.sleep(for: .milliseconds(160))
         try require(try await sample().blueComponent > 0.9, "A hidden snapshot missed the rotated canvas")
+        // A tab selection must never stand in for choosing an option in a form.
+        _ = try await scriptResult("""
+            const guests = document.createElement("select");
+            const caption = document.createElement("label");
+            caption.textContent = "Guests";
+            caption.style = "position:fixed;left:260px;top:65px;z-index:10";
+            guests.add(new Option("One", "1"));
+            guests.add(new Option("Three", "3"));
+            const group = document.createElement("optgroup");
+            group.disabled = true;
+            group.append(new Option("Four", "4"));
+            guests.append(group);
+            guests.onchange = () => { guests.dataset.saved = guests.value; };
+            caption.append(guests);
+            document.body.append(caption);
+            """)
+        let booking = await run("read", target)
+        guard let fields = booking["elements"] as? [[String: Any]],
+              let field = fields.first(where: { $0["label"] as? String == "Guests" }),
+              let guests = field["id"] as? String, let options = field["options"] as? [[String: Any]],
+              options.last?["disabled"] as? Bool == true,
+              let three = options.first(where: { $0["label"] as? String == "Three" })?["value"] as? String else {
+            throw HelixBrowserError("Missing guest selector")
+        }
+        let choice: [String: Any] = ["tab": target["tab"]!, "element": guests, "value": three]
+        let chosen = await run("select", choice)
+        let saved = try await scriptResult("return document.querySelector('select').dataset.saved || 'none'")
+        try require(chosen["matches"] as? Bool == true && saved as? String == "3",
+                    "Selecting a form option only switched tabs")
         _ = try await scriptResult("""
             const field = document.createElement("input");
             field.id = "target";

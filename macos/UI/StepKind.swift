@@ -85,6 +85,7 @@ enum HelixStepKind: String, CaseIterable {
         case "js": return .pageScript
         case "snapshot": return .screenshot
         case "upload": return .pageUpload
+        case "select" where title == "Choose an option": return .pageType
         case "tabs", "select", "close": return .tabs
         default:
             if mac { return .macControl }

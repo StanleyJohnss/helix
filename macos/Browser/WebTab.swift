@@ -540,7 +540,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             return try post(key, current: current)
         }
         var arguments: [String: Any] = ["kind": "webkit", "lease": elementLease, "origin": site]
-        for key in ["dy", "action", "element", "text"] { arguments[key] = request[key] }
+        for key in ["dy", "action", "element", "text", "value", "label"] { arguments[key] = request[key] }
         let frame = action == "read" ? HelixWebFrames.advance : ""
         guard var result = try await web.callAsyncJavaScript(frame + "return helixPage(request);", arguments: ["request": arguments],
             in: nil, contentWorld: world) as? [String: Any], result["ok"] is Bool

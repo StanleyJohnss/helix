@@ -17,8 +17,8 @@ FORM = """
 <form>
   <label>Tour <select name="tour" required>
     <option value="">Choose a time</option>
-    <option>14:00 — 4 places</option><option>15:20 — 6 places</option>
-    <option>14:10 — 2 places</option><option>14:40 — 3 places</option>
+    <option value="A">14:00 — 4 places</option><option value="B">15:20 — 6 places</option>
+    <option value="C">14:10 — 2 places</option><option value="D">14:40 — 3 places</option>
   </select></label>
   <label>Group name <input name="group" required></label>
   <label>Guests <input type="number" name="guests" min="1" max="6" required></label>
@@ -96,7 +96,7 @@ def check(command, case):
     if case == "form":
         task = "Reserve the earliest tour strictly after 14:00 with room for three guests. Book three for North Hall."
         content = FORM
-        expected = {"tour": "14:40 — 3 places", "group": "North Hall", "guests": "3"}
+        expected = {"tour": "D", "group": "North Hall", "guests": "3"}
     else:
         task = "Follow the instructions on the exhibit plan. Sign as North Hall."
         content = CANVAS.replace("POSITIONS", json.dumps(positions))

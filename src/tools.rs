@@ -73,7 +73,7 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         tool("extensions", "Skills and MCP. Start with op:'catalog'.", json!({"op":text})),
         tool(
             "screen",
-            "Helix {surface:'browser',action:'open',url} returns a background tab. Batch steps in workspace op:'code' with synchronous screen(args), which throws on failure. Pass surface and tab to read. Set element to elements[].id for click/type. One read can fill several unchanged fields. Verify before retrying. Also navigate, reload, key, js with script. For visual targets use snapshot, click x,y or drag path in points. Shared Chrome: {surface:'personal',action:'status'} returns tab. Mac: {surface:'mac',action:'status'} returns foreground bundle. Use focus for a running app.",
+            "Helix {surface:'browser',action:'open',url} returns a background tab. Pass surface and tab to read. For forms, batch a read and edits in workspace op:'code' with synchronous screen(args), which throws on failure. Pass elements[].id as element to click or type. Use type with text for each field, including a dropdown’s option value. Each unchanged ID works once. Verify before retrying. Also navigate, reload, key, js with script. For visual targets use snapshot, click x,y or drag path in points. Shared Chrome: {surface:'personal',action:'status'} returns tab. Mac: {surface:'mac',action:'status'} returns foreground bundle. Use focus for a running app.",
             json!({"surface":text,"action":text,"tab":text,"bundle":text,"element":text}),
         ),
         tool("gmail", "Connected mailbox. Use help for actions and write requirements.", json!({"action":text})),
@@ -130,6 +130,7 @@ pub fn title(name: &str, a: &Value) -> &'static str {
         "memory" => "Working with saved context",
         "agent" => "Starting an agent",
         "ask" => "Asking a question",
+        "screen" if selects_option(a) => "Choose an option",
         "screen" => screen_title(s(&a["surface"]), s(&a["action"])),
         "artifact" => "Creating an interactive view",
         "extensions" => "Loading an extension",
@@ -137,6 +138,12 @@ pub fn title(name: &str, a: &Value) -> &'static str {
         "wait" => "Waiting for an event",
         _ => "Loading tool details",
     }
+}
+
+fn selects_option(a: &Value) -> bool {
+    a["surface"] == "browser"
+        && a["action"] == "select"
+        && (!a["element"].is_null() || !a["id"].is_null())
 }
 
 /// Each browser and Mac action reads differently in the timeline.
@@ -236,7 +243,7 @@ pub async fn execute_with_preview(
         && matches!(
             (s(&a["surface"]), s(&a["action"])),
             ("browser" | "personal" | "mac", "click" | "type")
-                | ("browser", "key" | "upload")
+                | ("browser", "key" | "upload" | "select")
                 | ("mac", "scroll")
         )
         && let Some(fields) = a.as_object_mut()
@@ -1216,7 +1223,7 @@ async fn screen(
             | "activate"
             | "focus"
             | "js"
-    );
+    ) || selects_option(&a);
     let result = app
         .broker
         .execute(r, a, mutating.then_some(id), cancel, app)
