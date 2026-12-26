@@ -396,7 +396,7 @@ struct HelixRow: Identifiable {
         .onAppear { daily.open() }
         // Settings cover the chat for a while. Its page is still the same after that.
         .onDisappear { if session.settingsOpen { daily.keep() } }
-        .task(id: "\(daily.shown) \(session.canStart) \(session.connected) \(session.provider.string("account"))") { await prepareTip() }
+        .task(id: "\(daily.shown) \(daily.cover == nil) \(session.canStart) \(session.connected) \(session.provider.string("account"))") { await prepareTip() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in Task { await prepareTip() } }
         .onReceive(NotificationCenter.default.publisher(for: .helixDailyTip)) { _ in Task { await prepareTip() } }
         .onChange(of: session.threads.count) { Task { await prepareTip() } }
@@ -407,11 +407,18 @@ struct HelixRow: Identifiable {
 
     /// A saved tip is always read. A new one waits until the user looks at the window.
     private func prepareTip() async {
-        daily.use(account: session.provider.string("account"))
+        let account = session.provider.string("account")
+        daily.use(account: account)
         guard daily.shown, session.connected, session.canStart || session.needsModelSelection else { return }
+        // A routine offer replaces the daily card. Recheck the chat after
+        // counting so a late response cannot request a tip for another account.
+        let covered = await HelixWorkflowModel.due(session.transport)
+        guard !Task.isCancelled, daily.shown, session.connected, session.threadID == threadID,
+              session.current, session.runs.isEmpty, session.provider.string("account") == account else { return }
         let opening = dailySeen != threadID
         dailySeen = threadID
-        await daily.prepare(opening: opening, ask: session.canStart && (NSApp.isActive || session.fixture)) {
+        let ask = !covered && daily.cover == nil && session.canStart && (NSApp.isActive || session.fixture)
+        await daily.prepare(opening: opening, ask: ask) {
             try await session.transport.send($0)
         }
     }

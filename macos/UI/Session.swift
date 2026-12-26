@@ -1285,6 +1285,12 @@ extension Transport: HelixDocumentService {}
          "standalone": project == nil, "can_assign": true, "status": "idle"]
     }
 
+    /// An unsent chat without a project under a chosen ID, leaving other drafts alone.
+    func openBlankChat(_ id: String) {
+        pendingChats[id] = Self.localChat(id: id, project: nil)
+        show(.chat(id))
+    }
+
     private func clearTranscript() {
         var empty = snapshot
         for key in ["events", "kept", "runs", "artifacts", "subagents", "background_commands", "followups"] {

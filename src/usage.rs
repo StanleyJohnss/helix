@@ -198,22 +198,24 @@ fn tokens(db: &Connection, since: i64) -> Result<Value> {
 
 /// The parts of an archived item that say how large a tool result was.
 #[derive(Deserialize)]
-struct Item<'a> {
+pub(crate) struct Item<'a> {
     #[serde(borrow, default, rename = "type")]
-    kind: Cow<'a, str>,
+    pub(crate) kind: Cow<'a, str>,
     #[serde(borrow, default)]
-    call_id: Option<Cow<'a, str>>,
+    pub(crate) call_id: Option<Cow<'a, str>>,
     #[serde(borrow, default)]
-    name: Option<Cow<'a, str>>,
+    pub(crate) name: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    pub(crate) arguments: Option<Cow<'a, str>>,
     #[serde(default)]
-    output: Size,
+    pub(crate) output: Size,
 }
 
 /// Bytes of text and the number of pictures. Pictures are billed by their
 /// dimensions, so the length of their data says nothing about tokens.
 #[derive(Default)]
-struct Size {
-    text: u64,
+pub(crate) struct Size {
+    pub(crate) text: u64,
     images: u64,
 }
 
