@@ -622,6 +622,7 @@ final class HelixMacControl {
         }
         let bounds = CGRect(origin: .zero, size: target.frame.size)
         let sample = sampling ? try HelixColorSample(request, bounds: bounds) : nil
+        let format = try HelixSnapshotFormat(request)
         let rect = try sample?.rect ?? HelixBrowserSafety.crop(for: request, bounds: bounds)
         func current() -> Bool { active() && frontWindow(bundle) == target }
         var shot = try await captureImage(target, rect, current)
@@ -638,7 +639,8 @@ final class HelixMacControl {
         guard active() else { throw CancellationError() }
         let exact = image.width == Int(rect.width) && image.height == Int(rect.height)
         let shotResult = try await HelixSnapshotComparison.capture(image, rect: rect, source: target,
-            token: exact ? request["compare"] as? String : nil, previous: comparison, sample: sample, active: active)
+            token: exact ? request["compare"] as? String : nil, previous: comparison, format: format,
+            sample: sample, active: active)
         guard current() else { throw focusError }
         comparison = shotResult.comparison
         var result = shotResult.result

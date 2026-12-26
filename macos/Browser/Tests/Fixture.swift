@@ -686,8 +686,8 @@ struct BrowserChecks {
               regions.contains(where: { $0["kind"] as? String == "iframe" && $0["id"] == nil }) else {
             throw HelixBrowserError("A read missed the canvas or embedded frame")
         }
-        func capture(_ compare: String) async -> [String: Any] {
-            await run("snapshot", ["tab": target["tab"]!, "compare": compare, "rect": crop])
+        func capture(_ compare: String, format: String = "png") async -> [String: Any] {
+            await run("snapshot", ["tab": target["tab"]!, "compare": compare, "rect": crop, "format": format])
         }
         let before = await capture("start")
         guard let token = before["snapshot_id"] as? String, before["image_base64"] is HelixSnapshotPayload else {
@@ -702,8 +702,20 @@ struct BrowserChecks {
                     "The click marker changed the captured pixels")
         _ = try await scriptResult("document.querySelector('#board').getContext('2d').clearRect(5, 5, 1, 1);")
         let changed = await capture(token)
-        try require(changed["snapshot_id"] as? String != token && changed["image_base64"] is HelixSnapshotPayload,
-                    "A one-pixel change on the canvas was missed")
+        guard let changedID = changed["snapshot_id"] as? String, changedID != token,
+              changed["image_base64"] is HelixSnapshotPayload else {
+            throw HelixBrowserError("A one-pixel change on the canvas was missed")
+        }
+        let photo = await capture(changedID, format: "jpeg")
+        guard let photoID = photo["snapshot_id"] as? String, photoID != changedID,
+              photo["mime_type"] as? String == "image/jpeg", let payload = photo["image_base64"] as? HelixSnapshotPayload,
+              let bytes = Data(base64Encoded: payload.base64), bytes.starts(with: [0xff, 0xd8, 0xff]),
+              let bitmap = NSBitmapImageRep(data: bytes), bitmap.pixelsWide == before["width"] as? Int,
+              bitmap.pixelsHigh == before["height"] as? Int else {
+            throw HelixBrowserError("Changing the snapshot format did not return the canvas as a full-size JPEG")
+        }
+        let repeated = await capture(photoID, format: "jpeg")
+        try require(repeated["unchanged"] as? Bool == true, "The same JPEG frame was sent twice")
         let path = [["x": 50, "y": 80], ["x": 100, "y": 90], ["x": 160, "y": 150]]
         let dragged = await run("drag", ["tab": target["tab"]!, "path": path])
         let dragEvents = try await scriptResult("""

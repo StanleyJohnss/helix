@@ -73,8 +73,8 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         tool("extensions", "Skills and MCP. Start with op:'catalog'.", json!({"op":text})),
         tool(
             "screen",
-            "Helix {surface:'browser',action:'open',url,observe:'read'} returns a background tab and controls. Pass surface and tab next. Add observe:'read' or 'snapshot' to navigation or input for the resulting controls or image. Check the result before retrying after observation_error. Use elements[].id as element for click or type. For multiple fields use action:'fill',fields:[{element,text},...],observe:'read' then submit separately. Use option values for dropdowns. Each unchanged ID works once. Click clears old IDs. A checkbox’s label can toggle it. Full snapshot observations may include fresh empty fields. For visual targets use snapshot (optional regions[].rect from read), click x,y or drag path in points. Batch steps in workspace op:'code' with synchronous screen(args), which throws on failure. On Helix or Mac, action:'sample',points:[{x,y},...] returns rgb:[[r,g,b],...] from one frame. Use sleep(ms) between polls while the target is unchanged. Also navigate, reload, key, js with script. Shared Chrome: {surface:'personal',action:'status'} returns tab. Mac: {surface:'mac',action:'status'} returns foreground bundle. Use focus for a running app.",
-            json!({"surface":text,"action":text,"tab":text,"bundle":text,"element":text,"observe":{"enum":["read","snapshot"]}}),
+            "Helix {surface:'browser',action:'open',url,observe:'read'} returns a background tab and controls. Pass surface and tab next. Add observe:'read' or 'snapshot' to navigation or input for the resulting controls or image. Check the result before retrying after observation_error. Use elements[].id as element for click or type. For multiple fields use action:'fill',fields:[{element,text},...],observe:'read' then submit separately. Use option values for dropdowns. Each unchanged ID works once. Click clears old IDs. A checkbox’s label can toggle it. Full snapshot observations may include fresh empty fields. For visual targets use snapshot (optional regions[].rect from read), click x,y or drag path in points. Batch steps in workspace op:'code' with synchronous screen(args), which throws on failure. On Helix or Mac, action:'sample',points:[{x,y},...] returns rgb:[[r,g,b],...] from one frame. Use sleep(ms) between unchanged polls. For large Helix or Mac photos, snapshot with format:'jpeg' saves bytes. Default PNG keeps fine detail. Also navigate, reload, key, js with script. Shared Chrome: {surface:'personal',action:'status'} returns tab. Mac: {surface:'mac',action:'status'} returns foreground bundle. Use focus for a running app.",
+            json!({"surface":text,"action":text,"tab":text,"bundle":text,"element":text,"observe":{"enum":["read","snapshot"]},"format":{"enum":["png","jpeg"]}}),
         ),
         tool("gmail", "Connected mailbox. Use help for actions and write requirements.", json!({"action":text})),
         tool("schedule", if r.standalone() {
@@ -1201,7 +1201,11 @@ fn browser_observation(args: &Value) -> Result<Option<Value>> {
         {
             request["empty_fields"] = json!(true);
         }
-        for key in ["rect", "compare"] {
+        ensure!(
+            args["format"].is_null() || matches!(s(&args["format"]), "png" | "jpeg"),
+            "Use png or jpeg for the snapshot format."
+        );
+        for key in ["rect", "compare", "format"] {
             if !args[key].is_null() {
                 request[key] = args[key].clone();
             }

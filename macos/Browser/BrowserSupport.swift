@@ -32,7 +32,30 @@ extension Dictionary where Key == String, Value == Any {
 struct HelixSnapshotPayload {
     let base64: Data
 
-    init(png: NSData) { base64 = png.base64EncodedData() }
+    init(encoded: NSData) { base64 = encoded.base64EncodedData() }
+}
+
+enum HelixSnapshotFormat: String, Sendable {
+    case png, jpeg
+
+    init(_ request: [String: Any]) throws {
+        guard let option = request.screenOption("format") else { self = .png; return }
+        guard let name = option as? String, let format = Self(rawValue: name) else {
+            throw HelixBrowserError("Use png or jpeg for the snapshot format.")
+        }
+        self = format
+    }
+
+    var options: CFDictionary {
+        switch self {
+        case .png:
+            // Sub and Up predict horizontal and vertical runs in UI pixels.
+            let filters = IMAGEIO_PNG_FILTER_SUB | IMAGEIO_PNG_FILTER_UP
+            return [kCGImagePropertyPNGDictionary: [kCGImagePropertyPNGCompressionFilter: filters]] as CFDictionary
+        case .jpeg:
+            return [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary
+        }
+    }
 }
 
 /// Read several visible colors at the same instant. Capture just the bounding
@@ -80,6 +103,7 @@ struct HelixSnapshotComparison<Source: Equatable & Sendable> {
     private let id = UUID().uuidString
     private let source: Source
     private let rect: CGRect
+    private let format: HelixSnapshotFormat
     private let frame: Frame
 
     private struct Frame: Equatable {
@@ -114,7 +138,8 @@ struct HelixSnapshotComparison<Source: Equatable & Sendable> {
 
     /// Commit the new comparison only after rechecking the target on return.
     @MainActor static func capture(_ image: CGImage, rect: CGRect, source: Source, token: String?,
-                                   previous: Self?, sample: HelixColorSample? = nil, active: () -> Bool) async throws
+                                   previous: Self?, format: HelixSnapshotFormat, sample: HelixColorSample?,
+                                   active: () -> Bool) async throws
         -> (result: [String: Any], comparison: Self?) {
         if let sample {
             let rgb = try await sample.colors(in: image)
@@ -124,12 +149,12 @@ struct HelixSnapshotComparison<Source: Equatable & Sendable> {
         let frame = token == nil ? nil : await Frame.make(image)
         guard active() else { throw CancellationError() }
         if let frame, let previous, previous.id == token, previous.source == source,
-           previous.rect == rect, previous.frame == frame {
+           previous.rect == rect, previous.format == format, previous.frame == frame {
             return (["ok": true, "unchanged": true, "snapshot_id": previous.id], previous)
         }
-        var result = try await HelixBrowserSafety.png(image, rect: rect)
+        var result = try await HelixBrowserSafety.snapshot(image, rect: rect, format: format)
         guard let frame else { return (result, previous) }
-        let comparison = Self(source: source, rect: rect, frame: frame)
+        let comparison = Self(source: source, rect: rect, format: format, frame: frame)
         result["snapshot_id"] = comparison.id
         return (result, comparison)
     }
@@ -211,33 +236,33 @@ enum HelixBrowserSafety {
         return result
     }
 
-    @MainActor static func png(_ image: CGImage, rect: CGRect) async throws -> [String: Any] {
-        let (width, height, payload) = try await encode(image)
-        return ["ok": true, "mime_type": "image/png", "image_base64": payload,
+    @MainActor static func snapshot(_ image: CGImage, rect: CGRect, format: HelixSnapshotFormat) async throws -> [String: Any] {
+        let (width, height, payload) = try await encode(image, format: format)
+        return ["ok": true, "mime_type": "image/\(format.rawValue)", "image_base64": payload,
                 "width": width, "height": height,
                 "scale_x": CGFloat(width) / rect.width, "scale_y": CGFloat(height) / rect.height,
                 "rect": ["x": rect.minX, "y": rect.minY, "width": rect.width, "height": rect.height]]
     }
 
     // Run ImageIO off the main actor while inheriting cancellation from the broker.
-    @concurrent private static func encode(_ original: CGImage) async throws -> (Int, Int, HelixSnapshotPayload) {
+    @concurrent private static func encode(_ original: CGImage, format: HelixSnapshotFormat) async throws
+        -> (Int, Int, HelixSnapshotPayload) {
         // Transport sends base64 without escaping slashes.
         let available = payloadBytes / 4 * 3
         let failure = HelixBrowserError("The snapshot couldn’t be encoded. Try a smaller area.")
-        // Sub and Up predict horizontal and vertical runs in UI pixels.
-        let filters = IMAGEIO_PNG_FILTER_SUB | IMAGEIO_PNG_FILTER_UP
-        let options = [kCGImagePropertyPNGDictionary: [kCGImagePropertyPNGCompressionFilter: filters]] as CFDictionary
+        let type = "public.\(format.rawValue)" as CFString
+        let options = format.options
         var image = original
         while true {
             try Task.checkCancellation()
-            // Release the writer and oversized PNG before allocating the resize buffer.
+            // Release the writer and oversized image before allocating the resize buffer.
             let (size, payload) = try autoreleasepool { () throws -> (Int, HelixSnapshotPayload?) in
                 let data = NSMutableData()
-                guard let writer = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil) else { throw failure }
+                guard let writer = CGImageDestinationCreateWithData(data, type, 1, nil) else { throw failure }
                 CGImageDestinationAddImage(writer, image, options)
                 guard CGImageDestinationFinalize(writer) else { throw failure }
                 try Task.checkCancellation()
-                return (data.length, data.length <= available ? HelixSnapshotPayload(png: data) : nil)
+                return (data.length, data.length <= available ? HelixSnapshotPayload(encoded: data) : nil)
             }
             if let payload { return (image.width, image.height, payload) }
             let scale = sqrt(Double(available) / Double(size)) * 0.95

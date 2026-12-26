@@ -515,6 +515,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             let source = viewport()
             let config = WKSnapshotConfiguration()
             let sample = action == "sample" ? try HelixColorSample(request, bounds: source.bounds) : nil
+            let format = try HelixSnapshotFormat(request)
             config.rect = try sample?.rect ?? HelixBrowserSafety.crop(for: request, bounds: source.bounds)
             // AppKit can keep the visible occlusion bit after orderOut.
             // The document's visibility is the clock WebKit actually uses.
@@ -538,12 +539,12 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
                 throw HelixBrowserError("The page changed. Check the selected tab.")
             }
             let shot = try await HelixSnapshotComparison.capture(bitmap, rect: config.rect, source: source,
-                token: request["compare"] as? String, previous: comparison, sample: sample, active: active)
+                token: request["compare"] as? String, previous: comparison, format: format, sample: sample, active: active)
             guard current(), viewport() == source else { throw HelixBrowserError("The page changed.") }
             captured = source
             comparison = shot.comparison
             var result = shot.result
-            // Optional controls must never crowd the PNG out of the IPC frame.
+            // Optional controls must never crowd the image out of the IPC frame.
             if let fields, !fields.isEmpty, let image = result["image_base64"] as? HelixSnapshotPayload,
                let data = try? JSONSerialization.data(withJSONObject: fields),
                image.base64.count + data.count <= HelixBrowserSafety.payloadBytes {

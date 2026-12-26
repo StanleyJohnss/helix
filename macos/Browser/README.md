@@ -28,7 +28,7 @@ WebKit loads the DOM adapter once per document in an isolated world for agent ta
 
 Use `navigate` with a tab and URL to open another site in place. Use `reload` to refresh the selected page. Both return the destination origin and loading status, as `open` does. A reload may repeat a form submission.
 
-To see the page in the same tool response, add `"observe":"read"` or `"observe":"snapshot"` to `open`, `navigate`, `reload`, `select`, `click`, `type`, `fill`, `key`, `scroll` or `drag`. The result includes the usual read or snapshot fields. A snapshot can take `rect` and `compare`. A read replaces the previous set of element IDs. Omit `observe` while using the other IDs in a form.
+To see the page in the same tool response, add `"observe":"read"` or `"observe":"snapshot"` to `open`, `navigate`, `reload`, `select`, `click`, `type`, `fill`, `key`, `scroll` or `drag`. The result includes the usual read or snapshot fields. A snapshot can take `rect`, `format` and `compare`. A read replaces the previous set of element IDs. Omit `observe` while using the other IDs in a form.
 
 The service confirms the action before requesting the observation. It skips the observation on a failed action, a download or a page still loading. When you request an observation with `click` or `key`, Helix waits 180 ms for short transitions or form responses without holding up other tabs. Slower requests can still be in progress. An `observation_error` means the follow-up failed. Check the tab before retrying any input.
 
@@ -49,7 +49,7 @@ screen({...page, action: "drag", path: [{x: 80, y: 110}, {x: 160, y: 240}]});
 return screen({...page, action: "read"});
 ```
 
-Coordinates are in points from the viewport’s top left. For a cropped snapshot, use `rect.x + pixelX / scale_x` and `rect.y + pixelY / scale_y`. After a resize or a page change, capture again. To skip a repeated PNG, use [snapshot comparison](#snapshot-comparison).
+Coordinates are in points from the viewport’s top left. For a cropped snapshot, use `rect.x + pixelX / scale_x` and `rect.y + pixelY / scale_y`. After a resize or a page change, capture again. To skip a repeated image, use [snapshot comparison](#snapshot-comparison).
 
 For a visible canvas or iframe, `read` returns a `regions` entry with its kind, label and rectangle clipped to the viewport. Pass that `rect` to `snapshot` to inspect a small drawing or embedded widget at full detail. A region has no action ID. The adapter reads the surrounding document only.
 
@@ -102,9 +102,11 @@ A `read` returns accessibility controls, with one-use IDs and coordinates for in
 
 If you already know the window coordinates, use `{"surface":"mac","action":"inspect","bundle":"com.apple.TextEdit","x":120,"y":180}` to get a single entry in `elements`. The point is relative to the window’s top left. Helix checks the control under that point again before using its ID. Protected fields and their children have no ID or value. If the app can’t identify a control at that point, use `read` for the whole window.
 
-Snapshots use the [front-to-back order of visible windows](https://developer.apple.com/documentation/coregraphics/cgwindowlistoption/optiononscreenonly) to find the frontmost regular window of the requested active app. If the app has only floating panels, Helix captures the frontmost one. If ScreenCaptureKit omits the selected window, Helix checks the list once more after 50 ms while the same window remains in front. It checks the app, window ID and frame again before returning the image. The next coordinate click or scroll uses that same window ID after revalidation, even when another panel has the same bounds. Native secure fields retain the app’s own display masking. Their values are omitted from the accessibility response. Coordinates and crop dimensions are in points relative to the window’s top left. Helix scales a PNG only if it would overflow the 16 MiB message after base64 encoding. The result reports pixels per point along each axis in `scale_x` and `scale_y`.
+Snapshots use the [front-to-back order of visible windows](https://developer.apple.com/documentation/coregraphics/cgwindowlistoption/optiononscreenonly) to find the frontmost regular window of the requested active app. If the app has only floating panels, Helix captures the frontmost one. If ScreenCaptureKit omits the selected window, Helix checks the list once more after 50 ms while the same window remains in front. It checks the app, window ID and frame again before returning the image. The next coordinate click or scroll uses that same window ID after revalidation, even when another panel has the same bounds. Native secure fields retain the app’s own display masking. Their values are omitted from the accessibility response. Coordinates and crop dimensions are in points relative to the window’s top left. Helix scales an image only if it would overflow the 16 MiB message after base64 encoding. The result reports pixels per point along each axis in `scale_x` and `scale_y`.
 
 ## Snapshot comparison
+
+The built-in browser and Mac return PNG by default. Use `"format":"jpeg"` for large photos and `"format":"png"` for small text or precise colors. JPEG uses ImageIO quality 0.9 and can lose fine detail. Both formats use the same point coordinates and report their actual dimensions and MIME type.
 
 Use `sample` to check several known positions in a single frame. It works in the Helix browser and on the foreground Mac window with the same access and coordinate system as `snapshot`. This Code Mode example uses an open tab.
 
@@ -113,9 +115,9 @@ const points = [{x: 60, y: 90}, {x: 160, y: 90}];
 return screen({surface: "browser", action: "sample", tab, points}).rgb;
 ```
 
-The result contains one `[red, green, blue]` triple per point in the same order. Components are sRGB integers from 0 to 255. Helix captures the bounding rectangle and returns only the colors. It skips PNG encoding and leaves the comparison ID intact. In a polling loop, use `sleep(ms)` between checks when the target stays the same. Use a fresh snapshot to locate the points again after a layout change.
+The result contains one `[red, green, blue]` triple per point in the same order. Components are sRGB integers from 0 to 255. Helix captures the bounding rectangle and returns only the colors. It skips image encoding and leaves the comparison ID intact. In a polling loop, use `sleep(ms)` between checks when the target stays the same. Use a fresh snapshot to locate the points again after a layout change.
 
-To watch a known area, add `"compare":"start"` to a Mac or built-in browser snapshot. Send the returned `snapshot_id` as `compare` on the next snapshot of that area. Helix still captures each frame. If the same target, area, pixel format and pixels match, the response contains `unchanged: true` and the same ID. Otherwise it contains a new PNG. Use the most recent ID, or omit `compare` for an unconditional PNG. Unsupported formats always return the image. Helix retains a digest and geometry for the most recent comparison on each task tab and one for the Mac. A handoff invalidates the baseline. Comparisons save encoding and transfer work on static screens and add a pixel scan on changing ones.
+To watch a known area, add `"compare":"start"` to a Mac or built-in browser snapshot. Send the returned `snapshot_id` as `compare` on the next snapshot of that area. Helix still captures each frame. If the target, area, requested format and original bitmap match, the response contains `unchanged: true` and the same ID. Otherwise it contains a new image. Switching between PNG and JPEG also returns a new image. Use the most recent ID or omit `compare` to always receive the image. If the source bitmap cannot be compared, Helix sends the image. Helix retains a digest and geometry for the most recent comparison on each task tab and one for the Mac. A handoff invalidates the baseline. Comparisons save encoding and transfer work on static screens and add a pixel scan on changing ones.
 
 ## Checks
 
