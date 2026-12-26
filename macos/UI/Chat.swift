@@ -485,10 +485,10 @@ extension Notification.Name { static let helixClickTurn = Notification.Name("hel
     @ObservedObject private var daily = HelixDaily.shared
     private var expanded: [String: Bool] { draft.expanded }
     /// The daily card of this empty chat has been on screen.
-    @State private var dailySeen = false
+    @State private var dailySeen: String?
     // The button and its overlay are siblings. Rebuild both on a web reading.
     @ObservedObject private var usageWebsite = UsageWebsite.shared
-    @State private var meter: HelixUsageControl.Meter?
+    @State private var meter: (thread: String, meter: HelixUsageControl.Meter)?
     @State private var transcript = HelixTranscriptRows()
     @State private var places = HelixRowPlaces()
     @State private var away = false
@@ -498,12 +498,18 @@ extension Notification.Name { static let helixClickTurn = Notification.Name("hel
 
     var body: some View {
         GeometryReader { area in
-            let usage = HelixUsageControl(session: session, selected: $meter)
+            let usage = HelixUsageControl(session: session, selected: Binding {
+                meter?.thread == threadID ? meter?.meter : nil
+            } set: { next in
+                if let next { meter = (threadID, next) } else if meter?.thread == threadID { meter = nil }
+            })
             VStack(spacing: 0) {
                 HelixRewindBanner(session: session, threadID: threadID)
                 Group {
-                    if session.runs.isEmpty {
-                        emptyChat
+                    if !session.current {
+                        HelixChatLoading().id(threadID)
+                    } else if session.runs.isEmpty {
+                        emptyChat.id(threadID)
                     } else if HelixPerf.emptyTranscript {
                         Color.clear
                     } else {
@@ -551,8 +557,8 @@ extension Notification.Name { static let helixClickTurn = Notification.Name("hel
     private func prepareTip() async {
         daily.use(account: session.provider.string("account"))
         guard daily.shown, session.connected, session.canStart || session.needsModelSelection else { return }
-        let opening = !dailySeen
-        dailySeen = true
+        let opening = dailySeen != threadID
+        dailySeen = threadID
         await daily.prepare(opening: opening, ask: session.canStart && (NSApp.isActive || session.fixture)) {
             try await session.transport.send($0)
         }
@@ -996,6 +1002,20 @@ extension Notification.Name { static let helixClickTurn = Notification.Name("hel
             }
             .foregroundStyle(Color.helixBad)
         }
+    }
+}
+
+/// The service answers within a frame or two, so only a longer wait shows.
+private struct HelixChatLoading: View {
+    @State private var late = false
+
+    var body: some View {
+        ZStack { if late { ProgressView() } }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .task {
+                try? await Task.sleep(for: .milliseconds(250))
+                late = !Task.isCancelled
+            }
     }
 }
 

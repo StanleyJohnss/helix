@@ -40,15 +40,34 @@ struct HelixComposer: View {
     @ObservedObject var draft: HelixDraft
     let availableHeight: CGFloat
     let usage: HelixUsageControl
-    @State private var showModel = false
+    // The composer stays when another chat opens. What belongs to one chat
+    // names it, so that the next one starts without it in its first frame.
+    @State private var modelIn: String?
+    @State private var writingIn: String?
+    @State private var settledIn: String?
     @State private var editorHeight: CGFloat = 40
     @State private var hoveringFiles = false
-    @State private var writingMessage = false
     @State private var focused = false
-    /// Only a shelf that appears while the chat is open rises into place.
-    @State private var settled = false
     @StateObject private var slash = HelixSlashController()
     @StateObject private var prompts = HelixPrompts()
+
+    private var showModel: Bool {
+        get { modelIn == threadID }
+        nonmutating set { if newValue { modelIn = threadID } else if showModel { modelIn = nil } }
+    }
+    private var writingMessage: Bool {
+        get { writingIn == threadID }
+        nonmutating set { if newValue { writingIn = threadID } else if writingMessage { writingIn = nil } }
+    }
+    /// Only a shelf that appears while the chat is open rises into place.
+    private var settled: Bool { settledIn == threadID }
+
+    /// A value of this chat's draft. Another chat is not a change of it.
+    private struct Mine<Value: Equatable>: Equatable {
+        let thread: String
+        let value: Value
+    }
+    private func mine<Value: Equatable>(_ value: Value) -> Mine<Value> { Mine(thread: threadID, value: value) }
 
     private var active: HelixObject? { session.active }
     private var modelName: String {
@@ -90,7 +109,7 @@ struct HelixComposer: View {
         !draft.sending && draft.pendingPaste == 0 && hasMessage && canAccept
     }
     private var canAccept: Bool {
-        !session.assigningProject && session.connected && (active != nil || session.canStart)
+        session.current && !session.assigningProject && session.connected && (active != nil || session.canStart)
     }
     private var placeholder: String {
         guard let active else { return "Describe a task…" }
@@ -112,7 +131,7 @@ struct HelixComposer: View {
         .keyboardShortcut("e", modifiers: [.command, .shift])
         .overlay(alignment: .trailing) {
             Color.clear.frame(width: HelixEffortLabel.anchorWidth).allowsHitTesting(false).accessibilityHidden(true)
-                .popover(isPresented: $showModel, arrowEdge: .top) {
+                .popover(isPresented: Binding { showModel } set: { showModel = $0 }, arrowEdge: .top) {
                     HelixEffortPicker(
                         model: session.selectedModel, models: session.provider.rows("models"),
                         selection: pickedEffort,
@@ -222,17 +241,18 @@ struct HelixComposer: View {
             if writingMessage || draft.step != nil, let id = session.selectedQuestion?.recordID { folded.insert(id) }
             if folded != draft.foldedRequests { draft.foldedRequests = folded }
         }
-        .onChange(of: draft.focus) {
+        .onChange(of: mine(draft.focus)) { old, new in
+            guard old.thread == new.thread else { return }
             writingMessage = false
             if hasMessage, let id = session.selectedQuestion?.recordID { draft.foldedRequests.insert(id) }
         }
-        .task {
+        .task(id: threadID) {
             try? await Task.sleep(for: .milliseconds(600))
-            settled = true
+            if !Task.isCancelled { settledIn = threadID }
         }
         .onChange(of: draft.sending) { if draft.sending { writingMessage = false } }
-        .onChange(of: draft.pendingPaste > 0 || !draft.files.isEmpty || !draft.context.isEmpty) { _, attaching in
-            if attaching || draft.text.isEmpty { writingMessage = attaching }
+        .onChange(of: mine(draft.pendingPaste > 0 || !draft.files.isEmpty || !draft.context.isEmpty)) { old, new in
+            if old.thread == new.thread, new.value || draft.text.isEmpty { writingMessage = new.value }
         }
     }
 
@@ -242,7 +262,7 @@ struct HelixComposer: View {
         let question = session.selectedQuestion
         if let active, HelixWait.showsCountdown(active, in: session) {
             HelixWorkingStatus(session: session, run: active, compactWait: true)
-                .id(active.number("wait_id"))
+                .id("\(active.recordID) \(active.number("wait_id"))")
                 .frame(maxWidth: .infinity).padding(.bottom, 8)
         } else if empty || question != nil || !session.pendingApprovals.isEmpty {
             VStack(alignment: .leading, spacing: 0) {
@@ -257,7 +277,7 @@ struct HelixComposer: View {
                         .id(question.recordID)
                 }
                 if empty {
-                    HelixProjectBar(session: session, draft: draft, threadID: threadID)
+                    HelixProjectBar(session: session, draft: draft, threadID: threadID).id(threadID)
                 }
             }
             .padding(.bottom, 20)
@@ -286,8 +306,11 @@ struct HelixComposer: View {
                             .foregroundStyle(Color.helixPlaceholder)
                             .allowsHitTesting(false)
                     }
-                    HelixMessageEditor(draft: draft, slash: slash, height: $editorHeight, writing: $writingMessage, focused: $focused, returning: settled,
+                    HelixMessageEditor(draft: draft, slash: slash, height: $editorHeight, writing: Binding { writingMessage } set: { writingMessage = $0 },
+                                       focused: $focused, returning: settled,
                                        attach: attach, paste: { session.attachPaste($0, to: draft) }) { submit() }
+                        // Undo, marked text and the caret belong to one chat.
+                        .id(threadID)
                         .frame(height: height)
                 }
                 .padding(.horizontal, 4)

@@ -381,7 +381,11 @@ struct HelixWindow: View {
             case .home:
                 HelixWelcome(session: session)
             case .chat(let id):
-                if session.current {
+                // One view for every chat. Building the page and the composer again
+                // costs more than showing another chat in them.
+                if !HelixPerf.swiftUIList {
+                    HelixChat(session: session, threadID: id, draft: session.draft(id))
+                } else if session.current {
                     HelixChat(session: session, threadID: id, draft: session.draft(id)).id(id)
                 } else {
                     ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)

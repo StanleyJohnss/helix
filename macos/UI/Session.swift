@@ -578,6 +578,21 @@ struct HelixStreamed<Content: View>: View {
         Task { await refresh() }
     }
 
+    /// The service answers in a few milliseconds. Asking before the window
+    /// updates shows the chat in that update, with none for an empty page first.
+    private func reloadNow() {
+        cursor = nil
+        generation += 1
+        let args = snapshotArguments(force: false)
+        if !stopped, !restarting, offline == nil, fetched,
+           let next = transport.sendNow("snapshot", args, within: .milliseconds(12)) as? HelixObject,
+           (try? take(next, args: args, force: false)) == true {
+            if let info = next["update"] as? HelixObject { receiveUpdate(info) }
+            return
+        }
+        Task { await refresh() }
+    }
+
     /// Never apply a reply to a thread selected after the request was sent.
     func refresh(force: Bool = false) async {
         guard !stopped && !restarting else { return }
@@ -591,108 +606,11 @@ struct HelixStreamed<Content: View>: View {
             }
         }
         let requestGeneration = generation
-        var args: HelixObject = ["windowed": true]
-        if let id = threadID { args["thread"] = id }
-        if composingNewChat { args["draft"] = true }
-        if !fetched, args["thread"] == nil,
-           let saved = try? String(contentsOf: selectionFile, encoding: .utf8) {
-            // Launch opens the last chat, so ask for it at once.
-            args["thread"] = saved
-        }
-        if !force, let listCursor { args["lists_after"] = listCursor }
-        if !force, let cursor {
-            args["cursor"] = cursor
-            if current, !composingNewChat, let last = events.last {
-                args["after_event"] = last.number("id")
-                args["run_deltas"] = true
-            }
-        }
+        let args = snapshotArguments(force: force)
         do {
             let value = try await transport.send("snapshot", args)
-            guard requestGeneration == generation, !stopped, var next = value as? HelixObject else { return }
-            if offline != nil { offline = nil }
-            cursor = next.number("cursor")
-            if next.flag("unchanged") { return }
-            guard next["projects"] is [HelixObject], next["threads"] is [HelixObject],
-                  next["runs"] is [HelixObject], next["events"] is [HelixObject] else {
-                cursor = nil
-                throw CocoaError(.coderReadCorrupt)
-            }
-            let merging = HelixPerf.mark()
-            // The window below leaves out changes to events it does not hold.
-            revisePassage(next)
-            if let since = (next["lists_after"] as? NSNumber)?.int64Value {
-                guard since == listCursor else {
-                    listCursor = nil
-                    reload()
-                    return
-                }
-                next["projects"] = HelixListMerge.projects(
-                    projects, changed: next.rows("projects"), removed: next.strings("projects_removed"))
-                next["threads"] = HelixListMerge.threads(
-                    threads, changed: next.rows("threads"), removed: next.strings("threads_removed"))
-            }
-            if let boundary = (next["events_after"] as? NSNumber)?.int64Value {
-                guard current, threadID == next.string("thread"), !force,
-                      let merged = merge(next.rows("events"), after: boundary) else {
-                    reload()
-                    return
-                }
-                let edits = Dictionary(next.rows("events").map { ($0.number("id"), $0) }) { $1 }
-                next["kept"] = snapshot.rows("kept").map { edits[$0.number("id")] ?? $0 }
-                next["events"] = merged
-                next["has_earlier"] = hasEarlier
-                if next.rows("artifacts").isEmpty {
-                    next["artifacts"] = snapshot.rows("artifacts")
-                } else {
-                    let visible = Set((next.rows("kept") + merged).lazy.filter { $0.string("kind") == "artifact" }
-                        .map { $0.object("data").string("artifact_id") })
-                    next["artifacts"] = artifacts(snapshot, adding: next)
-                        .filter { visible.contains($0.string("artifact_id")) }
-                }
-            } else if current, threadID == next.string("thread"), next.flag("has_earlier"),
-                      let first = next.rows("events").first?.number("id") {
-                // Only retain a prefix if the pages have a known shared event.
-                // A connection gap larger than a page must not hide a hole.
-                let previous = events
-                if let overlap = previous.firstIndex(where: { $0.number("id") == first }) {
-                    next["events"] = Array(previous.prefix(overlap)) + next.rows("events")
-                    next["kept"] = snapshot.rows("kept")
-                    next["artifacts"] = artifacts(snapshot, adding: next)
-                    next["has_earlier"] = hasEarlier
-                }
-            }
-            if let since = (next["runs_after"] as? NSNumber)?.int64Value {
-                guard current, threadID == next.string("thread"),
-                      since == (args["cursor"] as? Int64), next["events_after"] is NSNumber else {
-                    reload()
-                    return
-                }
-                next["runs"] = mergeRuns(next.rows("runs"))
-            }
-            // While following a long run, move cold pages back behind Show
-            // earlier activity. Never drop a reader's anchor or an interactive
-            // document whose live page can contain unsaved state.
-            let pageSize = Int(next.number("page_events"))
-            if let id = threadID, current, next.string("thread") == id,
-               !loadingEarlier, locating == nil, drafts[id]?.pinned == true,
-               pageSize > 0, let merged = next["events"] as? [HelixObject],
-               merged.count / 2 >= pageSize, merged.last?.number("id") != events.last?.number("id"),
-               !merged.contains(where: { $0.string("kind") == "artifact" }) {
-                let window = Array(merged.suffix(pageSize))
-                next["kept"] = kept(next.rows("kept") + merged.dropLast(pageSize), of: next.rows("runs"),
-                                    in: window[0])
-                // Views of turns that left the window go with their records.
-                let views = Set(next.rows("kept").lazy.filter { $0.string("kind") == "artifact" }
-                    .map { $0.object("data").string("artifact_id") })
-                next["artifacts"] = next.rows("artifacts").filter { views.contains($0.string("artifact_id")) }
-                next["events"] = window
-                next["has_earlier"] = true
-            }
-            listCursor = next.number("cursor")
-            apply(next)
-            HelixPerf.end("merge+apply", merging)
-            HelixPerf.snapshotApplied(next.string("thread"))
+            guard requestGeneration == generation, !stopped, let next = value as? HelixObject,
+                  try take(next, args: args, force: force) else { return }
             if !updateHealthy, next["update"] != nil {
                 _ = try await transport.send("update.healthy")
                 updateHealthy = true
@@ -718,6 +636,116 @@ struct HelixStreamed<Content: View>: View {
             offline = error.localizedDescription
             refreshMenu()
         }
+    }
+
+    private func snapshotArguments(force: Bool) -> HelixObject {
+        var args: HelixObject = ["windowed": true]
+        if let id = threadID { args["thread"] = id }
+        if composingNewChat { args["draft"] = true }
+        if !fetched, args["thread"] == nil,
+           let saved = try? String(contentsOf: selectionFile, encoding: .utf8) {
+            // Launch opens the last chat, so ask for it at once.
+            args["thread"] = saved
+        }
+        if !force, let listCursor { args["lists_after"] = listCursor }
+        if !force, let cursor {
+            args["cursor"] = cursor
+            if current, !composingNewChat, let last = events.last {
+                args["after_event"] = last.number("id")
+                args["run_deltas"] = true
+            }
+        }
+        return args
+    }
+
+    /// Applies a reply to `snapshot`. False if it brings nothing, or if only a
+    /// new request can tell what changed.
+    private func take(_ reply: HelixObject, args: HelixObject, force: Bool) throws -> Bool {
+        var next = reply
+        if offline != nil { offline = nil }
+        cursor = next.number("cursor")
+        if next.flag("unchanged") { return false }
+        guard next["projects"] is [HelixObject], next["threads"] is [HelixObject],
+              next["runs"] is [HelixObject], next["events"] is [HelixObject] else {
+            cursor = nil
+            throw CocoaError(.coderReadCorrupt)
+        }
+        let merging = HelixPerf.mark()
+        // The window below leaves out changes to events it does not hold.
+        revisePassage(next)
+        if let since = (next["lists_after"] as? NSNumber)?.int64Value {
+            guard since == listCursor else {
+                listCursor = nil
+                reload()
+                return false
+            }
+            next["projects"] = HelixListMerge.projects(
+                projects, changed: next.rows("projects"), removed: next.strings("projects_removed"))
+            next["threads"] = HelixListMerge.threads(
+                threads, changed: next.rows("threads"), removed: next.strings("threads_removed"))
+        }
+        if let boundary = (next["events_after"] as? NSNumber)?.int64Value {
+            guard current, threadID == next.string("thread"), !force,
+                  let merged = merge(next.rows("events"), after: boundary) else {
+                reload()
+                return false
+            }
+            let edits = Dictionary(next.rows("events").map { ($0.number("id"), $0) }) { $1 }
+            next["kept"] = snapshot.rows("kept").map { edits[$0.number("id")] ?? $0 }
+            next["events"] = merged
+            next["has_earlier"] = hasEarlier
+            if next.rows("artifacts").isEmpty {
+                next["artifacts"] = snapshot.rows("artifacts")
+            } else {
+                let visible = Set((next.rows("kept") + merged).lazy.filter { $0.string("kind") == "artifact" }
+                    .map { $0.object("data").string("artifact_id") })
+                next["artifacts"] = artifacts(snapshot, adding: next)
+                    .filter { visible.contains($0.string("artifact_id")) }
+            }
+        } else if current, threadID == next.string("thread"), next.flag("has_earlier"),
+                  let first = next.rows("events").first?.number("id") {
+            // Only retain a prefix if the pages have a known shared event.
+            // A connection gap larger than a page must not hide a hole.
+            let previous = events
+            if let overlap = previous.firstIndex(where: { $0.number("id") == first }) {
+                next["events"] = Array(previous.prefix(overlap)) + next.rows("events")
+                next["kept"] = snapshot.rows("kept")
+                next["artifacts"] = artifacts(snapshot, adding: next)
+                next["has_earlier"] = hasEarlier
+            }
+        }
+        if let since = (next["runs_after"] as? NSNumber)?.int64Value {
+            guard current, threadID == next.string("thread"),
+                  since == (args["cursor"] as? Int64), next["events_after"] is NSNumber else {
+                reload()
+                return false
+            }
+            next["runs"] = mergeRuns(next.rows("runs"))
+        }
+        // While following a long run, move cold pages back behind Show
+        // earlier activity. Never drop a reader's anchor or an interactive
+        // document whose live page can contain unsaved state.
+        let pageSize = Int(next.number("page_events"))
+        if let id = threadID, current, next.string("thread") == id,
+           !loadingEarlier, locating == nil, drafts[id]?.pinned == true,
+           pageSize > 0, let merged = next["events"] as? [HelixObject],
+           merged.count / 2 >= pageSize, merged.last?.number("id") != events.last?.number("id"),
+           !merged.contains(where: { $0.string("kind") == "artifact" }) {
+            let window = Array(merged.suffix(pageSize))
+            next["kept"] = kept(next.rows("kept") + merged.dropLast(pageSize), of: next.rows("runs"),
+                                in: window[0])
+            // Views of turns that left the window go with their records.
+            let views = Set(next.rows("kept").lazy.filter { $0.string("kind") == "artifact" }
+                .map { $0.object("data").string("artifact_id") })
+            next["artifacts"] = next.rows("artifacts").filter { views.contains($0.string("artifact_id")) }
+            next["events"] = window
+            next["has_earlier"] = true
+        }
+        listCursor = next.number("cursor")
+        apply(next)
+        HelixPerf.end("merge+apply", merging)
+        HelixPerf.snapshotApplied(next.string("thread"))
+        return true
     }
 
     // Service rows are in insertion order. An existing run keeps its slot,
@@ -1171,7 +1199,7 @@ struct HelixStreamed<Content: View>: View {
             }
             page = target
             if open, threadID != nil { openPanel() }
-            reload()
+            reloadNow()
         }
         openWindow()
         markViewed()

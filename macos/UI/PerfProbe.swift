@@ -13,6 +13,9 @@ import AppKit
     /// Keeps the SwiftUI text for a comparison.
     nonisolated static let swiftUIText = ProcessInfo.processInfo.environment["HELIX_UI_SWIFTUI_TEXT"] == "1"
 
+    /// The SwiftUI list in a page of its own for each chat, to compare.
+    static let swiftUIList = ProcessInfo.processInfo.environment["HELIX_UI_SWIFTUI_LIST"] == "1"
+
     struct Mark { let ms: Double, instructions: UInt64 }
     struct Total { var count = 0, ms = 0.0, instructions: UInt64 = 0, bytes = 0 }
 
@@ -102,6 +105,7 @@ import AppKit
     struct Mark {}
     static let emptyTranscript = false
     static let publishAll = false
+    static let swiftUIList = false
     nonisolated static let swiftUIText = false
     @inline(__always) static func mark() -> Mark { Mark() }
     @inline(__always) static func end(_ phase: String, _ mark: Mark, bytes: Int = 0) {}
