@@ -419,6 +419,22 @@ struct Writer<'a> {
     binary: bool,
 }
 
+impl Writer<'_> {
+    fn research<'a>(
+        &mut self,
+        query: &str,
+        cited: bool,
+        output: impl IntoIterator<Item = &'a Value>,
+    ) -> Result<()> {
+        writeln!(
+            self,
+            "Query: {query}\nCompleted search with citations: {cited}"
+        )?;
+        self.write_all(&searchable(output))?;
+        Ok(())
+    }
+}
+
 impl Write for Writer<'_> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let n = self.file.write(buf)?;
@@ -497,8 +513,8 @@ impl Memory<'_> {
         Ok(id)
     }
 
-    /// Archive the research report independently of the caller's tool exchange.
-    /// This also makes a delegated research result addressable by its source ID.
+    /// Synchronous callers can save the report directly. The service uses
+    /// prepare_research and commit_research around its transaction.
     pub fn research(
         &self,
         key: &str,
@@ -512,14 +528,18 @@ impl Memory<'_> {
             shared: !self.project.starts_with("chat:"),
             items: None,
         };
-        self.save(key, blob, |to| {
-            writeln!(
-                to,
-                "Query: {query}\nCompleted search with citations: {cited}"
-            )?;
-            to.write_all(&searchable(output))?;
-            Ok(())
-        })
+        self.save(key, blob, |to| to.research(query, cited, output))
+    }
+
+    /// A delegated research report is discoverable in its project, but never
+    /// outside a standalone chat.
+    pub fn commit_research(&self, key: &str, report: PreparedFile) -> Result<String> {
+        report.finish(
+            self,
+            key,
+            "Web research",
+            !self.project.starts_with("chat:"),
+        )
     }
 
     /// Copy a completed transcript from a service-owned path. Only a trusted
@@ -667,6 +687,16 @@ impl FileSlot {
     pub fn prepare_exchange(self, output: &[Value], results: &[Value]) -> Result<PreparedExchange> {
         let bytes = searchable(output.iter().chain(results));
         Ok(PreparedExchange(self.bytes(&bytes, false)?))
+    }
+
+    /// Archive a research report independently of the caller's tool exchange.
+    pub fn prepare_research<'a>(
+        self,
+        query: &str,
+        cited: bool,
+        output: impl IntoIterator<Item = &'a Value>,
+    ) -> Result<PreparedFile> {
+        self.write(|to| to.research(query, cited, output))
     }
 
     fn new(db: &Connection, root: &Path, owner: Option<Owner>) -> Result<Self> {
