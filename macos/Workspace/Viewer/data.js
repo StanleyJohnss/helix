@@ -60,7 +60,7 @@
       this.editor.value = kept?.draft ?? this.sql
       this.panel = el('section', { class: 'data-profile', hidden: true, 'aria-label': 'Column profile' },
         el('div', { class: 'data-profile-title' },
-          this.field = el('select', { 'aria-label': 'Column to profile', onchange: () => this.profile() }),
+          this.profileColumn = el('select', { 'aria-label': 'Column to profile', onchange: () => this.profile() }),
           this.fieldType = el('span'),
           button('×', 'Close profile', () => this.showProfile(false))),
         this.stats = el('div', { class: 'data-stats', 'aria-live': 'polite' }))
@@ -71,7 +71,7 @@
         button('Stop', 'Stop the current operation', () => this.stop()))
       const foot = el('div', { class: 'data-foot' },
         this.tables = el('select', { hidden: !sqlite(this.format), 'aria-label': 'Table or view',
-          onchange: () => { this.table = this.tables.value; this.sql = ''; this.reset() } }),
+          onchange: () => { this.setTable(this.tables.value); this.sql = ''; this.reset() } }),
         this.headers = el('select', { hidden: !delimited(this.format), 'aria-label': 'First row',
           title: 'Use the first row as column names', onchange: () => {
             this.header = { yes: true, no: false }[this.headers.value]
@@ -94,7 +94,7 @@
     keep() {
       return { table: this.table, header: this.header, filters: this.filters, sort: this.sort, sql: this.sql,
         editor: !this.sqlBox.hidden, draft: this.editor.value, scope: this.scope.value,
-        profile: !this.panel.hidden, field: this.field.value, revision: this.revision,
+        profile: !this.panel.hidden, field: this.profileColumn.value, revision: this.revision,
         grid: this.grid.keep() }
     }
 
@@ -126,9 +126,11 @@
       const place = this.reveal
       if (!place) return
       this.reveal = null
-      if (place.sheet && sqlite(this.format) && place.sheet !== this.table &&
-          [...this.tables.options].some(item => item.value === place.sheet)) {
-        this.table = place.sheet
+      if (place.sheet && sqlite(this.format) && place.sheet !== this.table) {
+        if (![...this.tables.options].some(item => item.value === place.sheet)) {
+          return this.note('This table is no longer in the database.', null, true)
+        }
+        this.setTable(place.sheet)
         this.sql = ''
         this.reveal = place
         return this.reset()
@@ -140,8 +142,16 @@
         this.reveal = place
         return this.reset()
       }
-      if (!this.total || !this.columns.length) return
       const { r1, r2, c1, c2 } = place.area ?? { r1: place.line[0], r2: place.line[1], c1: 1, c2: 1 }
+      // An address can include the source header itself. Treat that row as
+      // data so copying or asking about B1 gets the actual text in B1.
+      if (r1 === 1 && this.hasHeader && this.header !== false) {
+        this.header = false
+        this.headers.value = 'no'
+        this.reveal = place
+        return this.reset()
+      }
+      if (!this.total || !this.columns.length) return
       const base = this.hasHeader ? 2 : 1
       this.grid.select(r1 - base, c1 - 1)
       this.grid.select(r2 - base, c2 - 1, true)
@@ -185,7 +195,19 @@
           this.request(slot, { ...job.params, limit, refresh: false }, job.label, job.receive, job.extra)
           return
         }
-        if (slot === 'rows') this.paused = true
+        if (slot === 'rows') {
+          this.paused = true
+          // A restored query may now refer to a dropped table or column. A
+          // retry of the same request could never recover the table picker.
+          if (this.restoring || error.includes('no longer in the database') || error.includes('no longer in the table')) {
+            return this.note(error, () => {
+              this.restoring = this.reveal = null
+              this.setTable(null)
+              this.sql = ''
+              this.reset({ preview: true })
+            }, true, 'Reset view')
+          }
+        }
         if (slot === 'profile') this.stats.replaceChildren()
         return this.note(error, slot === 'rows' ? () => this.reload() : null, true)
       }
@@ -225,11 +247,11 @@
       this.indicator ??= setTimeout(() => { this.progress.hidden = false }, 180)
     }
 
-    note(message, retry, error = false) {
+    note(message, retry, error = false, action = 'Retry') {
       this.banner.hidden = !message
       this.banner.classList.toggle('data-error', error)
       this.banner.replaceChildren(el('span', { title: message }, message ?? ''),
-        ...(retry ? [button('Retry', 'Try again', retry)] : []), button('×', 'Dismiss message', () => this.note('')))
+        ...(retry ? [button(action, action, retry)] : []), button('×', 'Dismiss message', () => this.note('')))
     }
 
     reset(flags) {
@@ -269,11 +291,10 @@
           this.partial = !!data.partial
           this.ready = !this.partial
           this.revision = data.revision
-          this.table = data.table
+          this.setTable(data.table)
           if (sqlite(this.format)) {
             this.tables.replaceChildren(...data.tables.map(name => option(name, name)))
             this.tables.value = this.table
-            if (!this.sqlBox.hidden && !this.editor.value && this.table) this.showSQL(true, false)
           }
           this.total = data.total
           this.columns = data.columns
@@ -299,12 +320,12 @@
 
     configure() {
       this.profileToggle.disabled = !this.columns.length
-      const scope = this.restoring?.scope ?? this.scope.value, field = this.restoring?.field ?? this.field.value
+      const scope = this.restoring?.scope ?? this.scope.value, field = this.restoring?.field ?? this.profileColumn.value
       this.scope.replaceChildren(option('*', 'All columns'), ...this.columns.map((name, i) => option(i, name)))
       this.scope.value = this.columns[scope] != null ? scope : '*'
       this.search.value = this.filters[this.scope.value] ?? ''
-      this.field.replaceChildren(...this.columns.map((name, i) => option(i, name)))
-      this.field.value = this.columns[field] != null ? field : '0'
+      this.profileColumn.replaceChildren(...this.columns.map((name, i) => option(i, name)))
+      this.profileColumn.value = this.columns[field] != null ? field : '0'
       if (delimited(this.format) && this.header == null) this.headers.options[0].text = this.hasHeader ? 'Auto · header' : 'Auto · data'
       this.chipsForFilters()
     }
@@ -358,14 +379,24 @@
       this.reload()
     }
 
+    suggestedSQL() {
+      const table = sqlite(this.format) ? this.table : 'data'
+      return table ? 'SELECT * FROM "' + table.replaceAll('"', '""') + '"' : ''
+    }
+
+    setTable(table) {
+      const generated = this.editor.value === this.suggestedSQL()
+      this.table = table
+      // Advance only the generated example. A draft can legitimately refer to
+      // more than one table, or be half typed when its owner switches tables.
+      if (generated || (!this.sqlBox.hidden && !this.editor.value)) this.editor.value = this.suggestedSQL()
+    }
+
     showSQL(on, focus = true) {
       this.sqlBox.hidden = !on
       this.sqlToggle.setAttribute('aria-pressed', on)
       if (!on) return
-      if (!this.editor.value && (this.table || !sqlite(this.format))) {
-        const table = sqlite(this.format) ? this.table : 'data'
-        this.editor.value = 'SELECT * FROM "' + table.replaceAll('"', '""') + '"'
-      }
+      if (!this.editor.value) this.editor.value = this.suggestedSQL()
       if (focus) this.editor.focus()
     }
 
@@ -382,13 +413,13 @@
       this.panel.hidden = !on
       this.profileToggle.setAttribute('aria-pressed', on)
       if (!on) return this.cancel('profile')
-      if (this.grid.selection) this.field.value = String(this.grid.selection.c1)
+      if (this.grid.selection) this.profileColumn.value = String(this.grid.selection.c1)
       this.profile()
     }
 
     profile() {
       if (!this.ready || !this.columns.length || this.panel.hidden) return
-      const column = Number(this.field.value)
+      const column = Number(this.profileColumn.value)
       this.fieldType.textContent = this.types[column] ?? ''
       this.stats.replaceChildren()
       this.request('profile', { offset: 0, limit: 1, profile: column }, 'Profiling column…', data => {
@@ -421,8 +452,8 @@
 
     selectionChanged() {
       const area = this.grid.selection
-      if (area && !this.panel.hidden && this.field.value !== String(area.c1)) {
-        this.field.value = String(area.c1)
+      if (area && !this.panel.hidden && this.profileColumn.value !== String(area.c1)) {
+        this.profileColumn.value = String(area.c1)
         this.profile()
       }
       if (this.pending.has('ask')) this.cancel('ask')
@@ -546,12 +577,14 @@
 
     measure() {
       const { total, columns, types } = this.owner
-      this.gutter = Math.max(42, Math.ceil((String(total).length + 1) * this.font * 0.61) + 5)
+      this.gutter = Math.max(42, Math.ceil((String(this.rowNumber(total - 1)).length + 1) * this.font * 0.61) + 5)
       this.node.style.setProperty('--data-gutter', this.gutter + 'px')
       this.lefts = [0]
       for (let i = 0; i < columns.length; ++i) {
         const chars = Math.max(this.numeric(types[i]) ? 12 : 19, columns[i].length + 5)
-        const width = this.widths[i] ?? Math.round(Math.min(chars, 34) * this.font * 0.58)
+        // Give a log message the remaining width of a sparse grid.
+        const rest = i === columns.length - 1 && !this.numeric(types[i]) ? this.node.clientWidth - this.gutter - this.lefts[i] : 0
+        const width = this.widths[i] ?? Math.max(rest, Math.round(Math.min(chars, 34) * this.font * 0.58))
         this.lefts.push(this.lefts[i] + width)
       }
       const height = total * this.height + this.heading
@@ -609,14 +642,15 @@
           this.lines.delete(r)
         }
       }
-      let missing
+      let missing, previous
       for (let r = r1; r <= r2; ++r) {
         const values = this.row(r), line = this.lines.get(r)
         if (!values && (missing == null || (missing < Math.floor(top) && r === Math.floor(top)))) missing = r
-        if (line && line.values === values) continue
+        if (line && line.values === values) { previous = line.node; continue }
         const node = this.drawRow(r, values)
         if (line) line.node.replaceWith(node)
-        else this.body.append(node)
+        else this.body.insertBefore(node, previous ? previous.nextSibling : this.body.firstChild)
+        previous = node
         this.lines.set(r, { node, values })
       }
       this.activeCell()
@@ -663,7 +697,7 @@
       return el('div', { class: 'data-row', role: 'row', 'data-row': r, 'aria-rowindex': r + 2,
         style: { top: ((r - this.start) * this.height) + 'px' } },
       el('div', { class: 'data-track', role: 'presentation' }, ...cells),
-      el('div', { class: 'data-index', role: 'rowheader', 'aria-colindex': 1, 'data-index': r }, r + 1))
+      el('div', { class: 'data-index', role: 'rowheader', 'aria-colindex': 1, 'data-index': r }, this.rowNumber(r)))
     }
 
     resizeColumn(c, width) {
@@ -725,10 +759,14 @@
       this.node.focus({ preventScroll: true })
     }
 
+    rowNumber(r) {
+      return r + (this.owner.hasHeader && !this.owner.transformed() ? 2 : 1)
+    }
+
     address() {
       if (!this.owner.ready || !this.owner.total || this.owner.transformed()) return ''
       const r = this.selection?.r1 ?? Math.floor(this.top()), c = this.selection?.c1 ?? 0
-      const row = r + (this.owner.hasHeader ? 2 : 1)
+      const row = this.rowNumber(r)
       if (!delimited(this.owner.format) && !sqlite(this.owner.format) && this.owner.format !== 'parquet') return 'line=' + row
       const sheet = sqlite(this.owner.format) ? V.escape(this.owner.table) + '!' : ''
       return 'cells=' + sheet + V.letters(c + 1) + row
