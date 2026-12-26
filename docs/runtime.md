@@ -108,7 +108,7 @@ Schema 10 adds a contentless FTS5 trigram index of completed messages. Search ch
 
 Streaming keeps a temporary tail for readers and journals the fragments in SQLite. Checkpoints grow with the answer. Completion replaces the placeholder with the provider’s final text. Recovery folds in committed fragments and marks unfinished text as interrupted. Edit cursors expire when the service restarts.
 
-The writer uses WAL with `synchronous=NORMAL`, in-memory temporary tables and a 32,000 KiB page cache target. A service crash preserves committed transactions. After power loss or an OS crash, recent transactions, including action receipts, may be lost before the next WAL sync. Check external results before retrying after such a failure.
+The writer uses WAL with `synchronous=NORMAL`, in-memory temporary tables and a 32,000 KiB page cache target after recovery. Startup scans use the smaller SQLite default and release unused pages before serving requests. A service crash preserves committed transactions. After power loss or an OS crash, recent transactions, including action receipts, may be lost before the next WAL sync. Check external results before retrying after such a failure.
 
 [Archive reads](../src/sources.rs) start by fetching metadata. Content verification and search run on a blocking thread outside the SQLite mutex. Before returning results, the service rechecks ownership and accessible sources. Searches can be cancelled. Each `rg` invocation has a 30-second limit. To save output, the service reserves a name, copies and verifies the file on a blocking thread, then links the finished result to the job in a transaction. The original copy remains available for recovery until commit. The service verifies and reads the full command text in one pass.
 

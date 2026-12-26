@@ -1602,7 +1602,7 @@ async fn plan_windows_only_follow_their_own_session_and_authentic_metadata() -> 
         )
         .await?;
     assert!(provider.status()["limits"].is_null());
-    provider.0.state.select(&account)?;
+    provider.0.state.select(&account).await?;
     assert_eq!(provider.status()["limits"]["windows"], windows);
     server.discovery();
     server.push(200, "");
