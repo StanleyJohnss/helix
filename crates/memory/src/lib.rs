@@ -14,10 +14,10 @@ use std::{cell::OnceCell, path::Path};
 
 use anyhow::{Result, bail, ensure};
 pub use archive::{
-    CopyPlan, FileSlot, Held, PreparedExchange, PreparedFile, ReadPlan, ReadResult, RecordSync,
-    VideoPlan, collect, delete_project, delete_thread, reassign_thread, ripgrep,
+    Collection, CopyPlan, FileSlot, Held, PreparedExchange, PreparedFile, ReadPlan, ReadResult,
+    RecordSync, VideoPlan, collect, delete_project, delete_thread, reassign_thread, ripgrep,
 };
-pub use context::{Checkout, Fit, Oversize, request_budget};
+pub use context::{Checkout, CheckoutEdit, CheckoutPlan, Fit, Oversize, request_budget};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 

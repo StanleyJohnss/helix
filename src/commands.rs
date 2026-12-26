@@ -46,16 +46,17 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
     }
     if matches!(
         cmd,
-        "instructions.get" | "prompt.list" | "prompt.save" | "prompt.delete"
+        "instructions.get" | "instructions.set" | "prompt.list" | "prompt.save" | "prompt.delete"
     ) {
         let app = app.clone();
         let cmd = cmd.to_owned();
+        let id = id.to_owned();
         return tokio::task::spawn_blocking(move || {
             let _activity = app.updates.activity()?;
-            if cmd == "instructions.get" {
-                guidance::settings(&app.home)
-            } else {
-                prompts::command(&app, &cmd, &args)
+            match cmd.as_str() {
+                "instructions.get" => guidance::settings(&app.home),
+                "instructions.set" => app.instruction_writer.save(&app, &id, &args),
+                _ => prompts::command(&app, &cmd, &args),
             }
         })
         .await?;
@@ -130,13 +131,6 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
     }
     // Disk access stays outside the transaction. Its error waits until a retried
     // command had the chance to return its receipt.
-    let instructions = if cmd == "instructions.set"
-        && find(&app.db.lock(), "SELECT id FROM receipts WHERE id=?", [id])?.is_none()
-    {
-        Some(guidance::prepare(&app.home, a).await)
-    } else {
-        None
-    };
     let mut task = Value::Null;
     let resolved = if matches!(cmd, "schedule.create" | "schedule.update") {
         task = a.clone();
@@ -146,7 +140,7 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
     };
     let mut cancel = vec![];
     let mut retired = vec![];
-    let mut cleanup = maintenance::Retired::default();
+    let mut cleanup = None;
     let files = if matches!(cmd, "send" | "chat.start" | "steer" | "followup.queue") {
         uploads::prepare(app, a).await
     } else {
@@ -158,6 +152,23 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
     } else {
         None
     };
+    let retirement = match cmd {
+        "thread.delete" => {
+            Some(maintenance::Retired::reserve(app, required(a, "thread")?, false).await)
+        }
+        "project.delete" => {
+            Some(maintenance::Retired::reserve(app, required(a, "project")?, true).await)
+        }
+        _ => None,
+    };
+    // A repeated create must not allocate a second private workspace while
+    // the first caller is waiting to publish its receipt.
+    let _creation = if cmd == "project.create" {
+        Some(copies::lease(&format!("create:{id}")).await)
+    } else {
+        None
+    };
+    let change = folders::change(app, cmd, a, id).await;
     let (prepared, failed) = match folders::for_command(app, cmd, a, id).await {
         Ok(project) => (project, None),
         Err(error) => (None, Some(error)),
@@ -165,9 +176,6 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
     let committed = app.transaction(|db| {
         let key = digest(format!("{cmd}:{a}"));
         if let Some(v) = find(db, "SELECT response FROM receipts WHERE id=? AND command=?", params![id, key])? {
-            if cmd == "instructions.set" {
-                return guidance::settings(&app.home);
-            }
             if cmd == "claude.set" {
                 return Ok(json!({"enabled":guidance::claude(db)?}));
             }
@@ -180,12 +188,11 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
             }
             return Ok(receipt);
         }
-        ensure!(find(db, "SELECT id FROM receipts WHERE id=?", [id])?.is_none(), "Command was already used for another action.");
+        ensure!(!app.instruction_writer.reserved(id) && find(db, "SELECT id FROM receipts WHERE id=?", [id])?.is_none(), "Command was already used for another action.");
         if let Some(error) = failed {
             return Err(error);
         }
         let result = match cmd {
-            "instructions.set" => instructions.context("Missing instruction edit")??.publish(&app.home)?,
             "claude.set" => {
                 let enabled = a["enabled"].as_bool().context("Expected enabled as a boolean.")?;
                 db.execute("UPDATE instruction_settings SET claude=? WHERE singleton=1", [enabled])?;
@@ -196,8 +203,8 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
                 db.execute("UPDATE service_settings SET protected=? WHERE singleton=1", [enabled])?;
                 json!({"enabled":enabled})
             }
-            "project.create" => folders::create(app, db, a)?,
-            "project.folders" => folders::edit(app, db, a, &mut retired)?,
+            "project.create" => change?.context("Missing project folder")?.create(db, a)?,
+            "project.folders" => folders::edit(&change?.context("Missing project folders")?, app, db, a, &mut retired)?,
             "thread.create" => chats::create(db, &a["project"], a["title"].as_str().unwrap_or("New Chat"))?,
             "chat.start" => {
                 // First send and its thread are one transaction. A rejected
@@ -210,7 +217,9 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
             "thread.rename" => chats::rename(db, a)?,
             "project.delete" | "thread.delete" => {
                 let project=cmd=="project.delete";
-                cleanup.capture(db,required(a,if project {"project"} else {"thread"})?,project)?;
+                let plan = retirement.context("Missing retirement plan")??;
+                plan.validate(db,required(a,if project {"project"} else {"thread"})?,project)?;
+                cleanup = Some(plan);
                 remove(app, db, a, project, &mut retired)?
             },
             "send" => send(app, db, a, files, false, prepared.as_ref())?,
@@ -283,7 +292,6 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
         if !matches!(cmd, "schedule.list" | "schedule.get" | "schedule.history" | "artifact_state") {
             // Keep idempotency receipts free of prompts, account metadata and removed data.
             let receipt = match cmd {
-                "instructions.set" => json!({}),
                 "schedule.create" | "schedule.update" | "schedule.pause" | "schedule.resume" |
                 "schedule.cancel" | "project.create" | "thread.create" | "thread.assign" | "thread.pin" |
                 "followup.retract" => json!({"id":result["id"]}),
@@ -295,10 +303,9 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
     });
     drop(prepared);
     // A transaction that failed may have left an archive copy that no row owns.
-    // Copies still being written keep their tickets locked, and nothing else
-    // is inside a transaction while the database is locked here.
+    // The collector skips active copies and rechecks each settled ticket.
     if attached && committed.is_err() {
-        let result = helix_memory::collect(&app.db.lock(), &app.root);
+        let result = store::sweep_archive(app).await;
         if let Err(e) = result {
             app.diagnostics.error("uploads.unsent", &e);
         }
@@ -349,23 +356,24 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
             closed.await;
         }
     }
-    cleanup.clean(app).await;
+    if let Some(cleanup) = cleanup {
+        cleanup.clean(app).await;
+    }
     // Withdrawn and cancelled messages leave their copies to remove.
     if matches!(cmd, "followup.retract" | "cancel" | "steer") {
-        let db = app.db.lock();
-        if find(&db, "SELECT id FROM memory_unlink LIMIT 1", [])?.is_some() {
+        let pending = find(&app.db.lock(), "SELECT id FROM memory_unlink LIMIT 1", [])?;
+        if pending.is_some() {
             // The command is committed. Startup cleans up what remains.
-            let result = helix_memory::collect(&db, &app.root);
-            drop(db);
+            let result = store::sweep_archive(app).await;
             if let Err(e) = result {
                 app.diagnostics.error("uploads.withdrawn", &e);
             }
         }
     }
     if matches!(cmd, "thread.delete" | "project.delete") {
-        rewind::prune(app)?;
+        rewind::prune(app).await?;
         tips::prune(app).await?;
-        helix_memory::collect(&app.db.lock(), &app.root)?;
+        store::sweep_archive(app).await?;
     }
     if cmd.starts_with("schedule.")
         || matches!(cmd, "project.delete" | "cancel" | "resume" | "wake")
@@ -715,7 +723,7 @@ pub fn new_run(app: &Service, db: &Connection, a: &Value, scheduled: bool) -> Re
         a,
         uploads::load(&a["files"]),
         scheduled,
-        folders::fixture(app, db, a)?.as_ref(),
+        folders::fixture(app, db, a, scheduled)?.as_ref(),
     )
 }
 
@@ -767,24 +775,17 @@ pub(super) fn send(
         "The selected project changed. Check the folder and send again."
     );
     let id = uuid();
+    let prepared =
+        prepared.context("The selected project changed. Check the folder and send again.")?;
     let (path, instructions) = if scope[0].is_null() {
-        ensure!(
-            prepared.is_none(),
-            "The selected project changed. Check the folder and send again."
-        );
         let task = if scheduled {
             Some(required(a, "id")?)
         } else {
             None
         };
-        let path = chats::workspace(db, &app.root, thread, task)?;
-        helix_worker::project_root(&path, &app.root)?;
-        let instructions = guidance::project(db, app, &path, &path)?;
-        (path, instructions)
+        prepared.bind_local(app, db, thread, task)?
     } else {
-        prepared
-            .context("The selected project changed. Check the folder and send again.")?
-            .bind(app, db, s(&scope[0]), s(&scope[1]), &id)?
+        prepared.bind(db, s(&scope[0]), s(&scope[1]), &id)?
     };
     for p in &prior {
         ensure!(

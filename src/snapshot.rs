@@ -113,10 +113,19 @@ pub async fn read(app: &App, args: Value) -> Result<Value> {
             *db = Some(conn);
         }
         let reader = db.as_mut().expect("opened snapshot reader");
+        let (publication, settings) = config::snapshot(&app.root);
         let writer = app.db.lock();
+        drop(publication);
         let cursor = app.cursor.load(Ordering::Acquire);
         if !writer.is_autocommit() {
-            return build(&app, &args, &writer, cursor, &mut Lists::default());
+            return build(
+                &app,
+                &args,
+                &writer,
+                cursor,
+                &mut Lists::default(),
+                &settings,
+            );
         }
         let tx = reader.transaction()?;
         tx.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))?;
@@ -181,7 +190,7 @@ pub async fn read(app: &App, args: Value) -> Result<Value> {
                 .execute([rows])?;
             }
         }
-        let result = build(&app, &args, &tx, cursor, lists)?;
+        let result = build(&app, &args, &tx, cursor, lists, &settings)?;
         tx.commit()?;
         *edits = (cursor, removed);
         Ok(result)
@@ -189,7 +198,14 @@ pub async fn read(app: &App, args: Value) -> Result<Value> {
     .await?
 }
 
-fn build(app: &App, a: &Value, db: &Connection, cursor: i64, lists: &mut Lists) -> Result<Value> {
+fn build(
+    app: &App,
+    a: &Value,
+    db: &Connection,
+    cursor: i64,
+    lists: &mut Lists,
+    settings: &Result<config::Config>,
+) -> Result<Value> {
     if a["cursor"] == cursor {
         return Ok(json!({"cursor":cursor,"unchanged":true}));
     }
@@ -290,7 +306,7 @@ fn build(app: &App, a: &Value, db: &Connection, cursor: i64, lists: &mut Lists) 
                  ORDER BY rowid DESC LIMIT 1
              ),?2)"
         )?.query_row(params![thread, root], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        let last = inference::last_request(db, &id, model.as_deref(), window, &app.root)?;
+        let last = inference::last_request(db, &id, model.as_deref(), window, settings)?;
         let revision: i64 = db.query_row(
             "SELECT coalesce(max(revision),0) FROM memory_revisions
              WHERE thread=?1 AND project=(SELECT coalesce(project,'chat:'||id) FROM threads WHERE id=?1)",

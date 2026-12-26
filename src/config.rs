@@ -101,9 +101,29 @@ fn read(root: &Path) -> Result<Config> {
     Ok(config)
 }
 
-pub async fn tool(app: &App, r: &Run, mut args: Value) -> Result<Value> {
+// Pin a setting across admission without reading the file under the writer.
+// Take this guard before app.db and release it before any await.
+static PUBLICATION: parking_lot::RwLock<()> = parking_lot::const_rwlock(());
+
+pub fn snapshot(root: &Path) -> (parking_lot::RwLockReadGuard<'static, ()>, Result<Config>) {
+    let guard = PUBLICATION.read();
+    (guard, load(root))
+}
+
+pub async fn tool(app: &App, r: &Run, args: Value) -> Result<Value> {
+    let (app, r) = (app.clone(), r.clone());
+    let stopped = CancellationToken::new();
+    let _cancel = stopped.clone().drop_guard();
+    tokio::task::spawn_blocking(move || {
+        let _activity = app.updates.activity()?;
+        change(&app, &r, args, &stopped)
+    })
+    .await?
+}
+
+fn change(app: &Service, r: &Run, mut args: Value, stopped: &CancellationToken) -> Result<Value> {
     // Keep partial updates ordered while readers use the last published file.
-    static WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    static WRITES: Mutex<()> = parking_lot::const_mutex(());
     r.check(&app.db.lock())?;
     let fields = args.as_object_mut().context("Expected config fields")?;
     let op = fields.remove("op").unwrap_or(json!("get"));
@@ -118,26 +138,28 @@ pub async fn tool(app: &App, r: &Run, mut args: Value) -> Result<Value> {
         r.parent.is_none() && !r.scheduled,
         "Only the interactive lead can change Helix settings."
     );
-    let _write = WRITES.lock().await;
+    let _write = WRITES.lock();
     let path = app.root.join(FILE);
     let before = Stamp::read(&path);
     let mut next = json!(load(&app.root)?);
     next.as_object_mut().unwrap().append(fields);
     let config: Config = serde_json::from_value(next)?;
     ensure!(config.context_window > 0, "context_window must be positive");
-    let root = app.root.clone();
-    let (temp, config) =
-        tokio::task::spawn_blocking(move || -> Result<_> { Ok((stage(&root, &config)?, config)) })
-            .await??;
-    // Cancellation and the final atomic rename must be ordered together.
-    let db = app.db.lock();
-    r.check(&db)?;
+    let temp = stage(&app.root, &config)?;
+    let _publication = PUBLICATION.write();
     ensure!(
         Stamp::read(&path) == before,
         "Settings changed on disk. Read them again before saving."
     );
-    temp.persist(path)?;
-    app.changed();
+    // Keep only the atomic rename ordered with cancellation. No stat, file
+    // contents, sync or cleanup of a rejected edit under the database lock.
+    {
+        let db = app.db.lock();
+        r.check(&db)?;
+        ensure!(!stopped.is_cancelled(), "Cancelled");
+        temp.persist(path)?;
+        app.changed();
+    }
     Ok(json!(config))
 }
 
@@ -164,8 +186,9 @@ async fn partial_updates_change_the_live_window_without_overwriting_other_prefer
         set(json!({})).await?,
         json!({"context_window":64000,"max_subagents":7})
     );
+    let settings = load(&app.root);
     let db = app.db.lock();
-    let last = |window| inference::last_request(&db, &r.id, r.model.as_deref(), window, &app.root);
+    let last = |window| inference::last_request(&db, &r.id, r.model.as_deref(), window, &settings);
     assert_eq!(last(None)?["context_window"], 64000);
     assert_eq!(last(Some(32000))?["context_window"], 32000);
     Ok(())

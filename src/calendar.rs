@@ -102,7 +102,10 @@ pub(super) async fn tick_with(
         at,
         &observe,
         |_, task| {
-            projects.insert(required(task, "project")?.to_owned());
+            projects.insert(folders::Target::schedule(
+                required(task, "project")?,
+                required(task, "id")?,
+            ));
             Ok(None)
         },
         false,
@@ -118,30 +121,25 @@ pub(super) async fn tick_with(
     // Multiple ticks can overlap. Take project leases in the same order.
     let mut ready = HashMap::new();
     for project in projects {
-        if project != TASK_FOLDER {
-            let prepared = folders::prepare(app, &project).await;
-            ready.insert(project, prepared);
-        }
+        let prepared = project.prepare(app, None).await;
+        ready.insert(project, prepared);
     }
     tick(
         app,
         at,
         observe,
         |db, task| {
-            let project = required(task, "project")?;
-            let prepared = if project == TASK_FOLDER {
-                None
-            } else {
-                match ready.get(project) {
-                    Some(Ok(prepared)) => Some(prepared),
-                    Some(Err(_)) => bail!(calendar::Blocked(
-                        "Restore access to the original project folder."
-                    )),
-                    None => {
-                        // Another schedule became due while copies were loading.
-                        app.schedule.notify_one();
-                        return Ok(None);
-                    }
+            let target =
+                folders::Target::schedule(required(task, "project")?, required(task, "id")?);
+            let prepared = match ready.get(&target) {
+                Some(Ok(prepared)) => Some(prepared),
+                Some(Err(_)) => bail!(calendar::Blocked(
+                    "Restore access to the original project folder."
+                )),
+                None => {
+                    // Another schedule became due while folders were loading.
+                    app.schedule.notify_one();
+                    return Ok(None);
                 }
             };
             enqueue(app, db, task, prepared)

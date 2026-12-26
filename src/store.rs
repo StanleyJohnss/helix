@@ -770,6 +770,26 @@ pub fn answer(db: &Connection, a: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Serialize deletion with copying pending records. Both take archive_io
+/// before inspecting current ownership and release the DB before disk I/O.
+pub fn collect_archive(app: &App) -> Result<()> {
+    let _archive = app.archive_io.lock();
+    let plan = helix_memory::Collection::plan(&app.db.lock())?;
+    plan.remove(&app.root, |id| {
+        helix_memory::Collection::retained(&app.db.lock(), id)
+    })?;
+    plan.finish(&app.db.lock())
+}
+
+pub async fn sweep_archive(app: &App) -> Result<()> {
+    let app = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let _activity = app.updates.activity()?;
+        collect_archive(&app)
+    })
+    .await?
+}
+
 /// Drain committed text copies on demand. A failed sync stays queued for
 /// the next write or startup. Bookkeeping must not advance the UI cursor.
 pub async fn sync_records(app: App) {
@@ -781,7 +801,9 @@ pub async fn sync_records(app: App) {
         let result = tokio::task::spawn_blocking(move || -> Result<()> {
             let _activity = service.updates.activity()?;
             let records = helix_memory::RecordSync::batch(&service.db.lock())?;
+            let mut saved = Vec::new();
             for record in records {
+                let _archive = service.archive_io.lock();
                 if service.shutdown.is_cancelled() || service.updates.draining() {
                     break;
                 }
@@ -789,9 +811,12 @@ pub async fn sync_records(app: App) {
                     continue;
                 };
                 match record.sync(&service.root, &items, &digest) {
-                    Ok(()) => record.finish(&service.db.lock())?,
+                    Ok(()) => saved.push(record),
                     Err(error) => service.diagnostics.error("archive.sync", &error),
                 }
+            }
+            if !saved.is_empty() {
+                helix_memory::RecordSync::finish_batch(&service.db.lock(), &saved)?;
             }
             Ok(())
         })
