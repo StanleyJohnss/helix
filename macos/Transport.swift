@@ -125,6 +125,17 @@ final class Transport {
         return session == generation && !stopped && reply?["running"] as? Bool == true
     }
 
+    /// Visiting Background must never start a stopped service, even when it
+    /// disappears between the connection probe and the settings read.
+    func remoteStatus() async throws -> Any {
+        guard !stopped else { throw LinkError.stopped }
+        if case let .failure(error) = lease { throw error }
+        let session = generation
+        let value = try await exchange("remote.get", [:])
+        guard session == generation, !stopped else { throw LinkError.stopped }
+        return value
+    }
+
     /// The service went away, for example for a restart. It refused nothing.
     static func lostContact(_ error: Error) -> Bool {
         switch error {
