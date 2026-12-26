@@ -44,6 +44,12 @@ Following [OCM’s anchored notes](https://github.com/0FL01/OCM/blob/v0.2.2/docs
 
 The editor, file and revision history still show one complete note. Only sequence numbers and UTF-8 offsets go in the new nullable `memory_revisions.note_anchors` column. Undo and restore recover the saved placement. Hiding or showing a block preserves nearby note positions. A legacy revision, a note saved before the first block or a missing boundary after a rewind falls back to one trailing note. Selected sources still follow the history and are checked on every replay. Use `input_with_anchors(false)` to compare against the previous layout.
 
+## Per-step feedback
+
+After a tool exchange, the service records one reading such as `[Helix previous input 22000/400000, cache 90.0%]`. The input count includes cache hits and excludes the just-returned results. The reading remains attached to its exchange across restarts and later settings changes. Missing cache counts omit the percentage. Retries and unknown input counts produce no reading. These observations cost some extra input on later steps. Threshold reminders still flag the approaching reserve.
+
+`memory stats` includes `last_edit` for the most recent measured change in this uninterrupted run, or null. It compares the old and new selection against the same memory history, before adding folders, guidance and temporary hints. It includes serialized byte counts, common prefix size, available output estimates and the provider's reported usage on the edited request. Computing these numbers requires a second replay only when the revision changes. The service saves counters and operation names in `context_samples` alongside the request ledger. Deleting a request removes its sample. See the [local analysis guide](../../docs/context-report.md).
+
 ## Planning a batch
 
 Helix implements the [CCM approach by Kiwunaka](https://github.com/Kiwunaka/codex-context-manager/blob/b1862768c137ebcb49b3198fe4523adb0c2e41e8/docs/design.md) in Rust using its own service, archive and revision history. [Command previews](../worker/README.md) are selected once on delivery. Subsequent changes to past results require an explicit edit.

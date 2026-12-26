@@ -1,6 +1,6 @@
 # Evaluation tasks
 
-Thirteen small tasks with a deterministic checker each. Use them to see whether a change to Helix makes Astra's work better, worse or more expensive.
+Fourteen small tasks with a deterministic checker each. Use them to see whether a change to Helix makes Astra's work better, worse or more expensive.
 
 | Task | What it tests |
 | --- | --- |
@@ -8,6 +8,7 @@ Thirteen small tasks with a deterministic checker each. Use them to see whether 
 | `long-trail`, `long-desk` | Long work with an early rule. `long-desk` also gets a new rule halfway |
 | `wrong-comment`, `loud-suspect`, `stale-readme` | Misleading evidence |
 | `field-rename`, `currency-field`, `owner-edits` | Edits across files, with exceptions or beside the owner's unfinished work |
+| `memory-handoff` | A one-shot capture, an appended calibration correction and a verification label in the archived log |
 | `contract-terms` | A Word document |
 | `half-migration`, `stuck-build` | Recovery after a failed command |
 

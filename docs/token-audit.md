@@ -39,8 +39,8 @@ The wire sorts JSON keys, so `input` comes first there. The comparison uses prom
 
 | Case | First difference | Previous request kept | Decision |
 | --- | --- | ---: | --- |
-| Working memory note | The note after the history | 91% with a 900-byte note | Kept. The note always follows the history, so only the note is sent again |
-| Context usage reminder | The reminder after the history | 98.5% | Kept, same reason |
+| Working memory note | The note after the history | 91% with a 900-byte note | Historical baseline. New notes now [keep their position](../crates/memory/README.md#stable-working-notes) when history grows |
+| Context usage reminder | The reminder after the history | 98.5% | Historical baseline. Threshold warnings still follow history. A per-step reading now stays with each measured exchange |
 | `AGENTS.md` edited | `input[0]`, byte 265 | 96% in a short chat, but all history follows it | Kept. New instructions must apply |
 | First video attached | `tools[0]`, byte 2 | 2 of 10,904 bytes | Reported. The `video_read` tool precedes `web_search`. Placing it last would save about 5.8 KB of tool definitions once per chat, and only a live request can show whether the route accepts and caches that |
 
