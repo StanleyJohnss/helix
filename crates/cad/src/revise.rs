@@ -1,5 +1,5 @@
 //! Compare model revisions with optional measurements from the solid engine.
-use crate::{Cache, Model, analyze::mass};
+use crate::{Cache, analyze::mass};
 use anyhow::Result;
 pub use helix_cad_schema::revise::{Difference, number, set};
 
@@ -25,6 +25,7 @@ pub fn compare(before: &str, after: &str) -> Result<Vec<Difference>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Model;
 
     const SOURCE: &str = r#"{
   "schema_version": 1,
