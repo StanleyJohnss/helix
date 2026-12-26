@@ -6,6 +6,7 @@ import WebKit
 @MainActor
 struct HelixWebGesture {
     private let path: [CGPoint]
+    private let duration: Duration
     private let bounds: CGRect
     private let window: NSWindow
     private let web: WKWebView
@@ -17,6 +18,7 @@ struct HelixWebGesture {
         self.web = web
         bounds = web.bounds
         zoom = web.pageZoom
+        duration = try HelixWebFrames.duration(request)
         let button = request.screenOption("button") ?? "left"
         let modifiers = request.screenOption("modifiers") ?? [String]()
         let count = request.screenOption("count") ?? 1
@@ -66,10 +68,22 @@ struct HelixWebGesture {
         pointer?.show(at: path[0])
         web.mouseDown(with: down)
         do {
-            for point in path.dropFirst() {
-                // Give WebKit a chance to process each waypoint. A page's
-                // requestAnimationFrame may never fire in the background.
-                try await Task.sleep(for: .milliseconds(16))
+            if path.count == 1 && duration > .zero {
+                try await HelixWebFrames.advance(web, for: duration, current: ready)
+            }
+            let start = ContinuousClock.now
+            for (index, point) in path.enumerated().dropFirst() {
+                if duration == .zero {
+                    try await Task.sleep(for: .milliseconds(16))
+                } else {
+                    // Keep every specified waypoint, without accumulating
+                    // the time spent waiting for the page at earlier points.
+                    let end = start + duration * index / (path.count - 1)
+                    let remaining = ContinuousClock.now.duration(to: end)
+                    if remaining > .zero {
+                        try await HelixWebFrames.advance(web, for: remaining, current: ready)
+                    }
+                }
                 guard ready() else { throw CancellationError() }
                 pointer?.show(at: point, click: false)
                 web.mouseDragged(with: try event(.leftMouseDragged, point))

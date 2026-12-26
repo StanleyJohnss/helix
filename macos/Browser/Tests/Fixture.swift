@@ -716,6 +716,24 @@ struct BrowserChecks {
         }
         let repeated = await capture(photoID, format: "jpeg")
         try require(repeated["unchanged"] as? Bool == true, "The same JPEG frame was sent twice")
+        _ = try await scriptResult("""
+            const board = document.querySelector("#board");
+            window.press = {frames: 0, down: false, clicks: 0};
+            board.onpointerdown = () => {
+                press.down = true;
+                requestAnimationFrame(function frame() {
+                    if (!press.down) return;
+                    press.frames++;
+                    requestAnimationFrame(frame);
+                });
+            };
+            board.onpointerup = () => { press.down = false; };
+            board.onclick = () => { press.clicks++; };
+            """)
+        let longPress = await run("click", ["tab": target["tab"]!, "x": 80, "y": 110, "duration_ms": 220])
+        let delivered = try await scriptResult("return press.frames >= 2 && !press.down && press.clicks === 1;")
+        try require(longPress["posted"] as? Bool == true && delivered as? Bool == true,
+                    "The page did not observe a held pointer and a single release")
         let path = [["x": 50, "y": 80], ["x": 100, "y": 90], ["x": 160, "y": 150]]
         let dragged = await run("drag", ["tab": target["tab"]!, "path": path])
         let dragEvents = try await scriptResult("""
@@ -751,6 +769,53 @@ struct BrowserChecks {
         let seen = try await scriptResult("return Promise.race([window.keySeen, new Promise(r => setTimeout(r, 1000))]);")
         try require(escaped["posted"] as? Bool == true && seen as? String == "Escape:true" && !broker.paused,
                     "A page key reached the Helix handoff shortcut or missed the page")
+        // A key pair sent in one turn is invisible to controls that poll
+        // held keys on animation frames, particularly in background tabs.
+        _ = try await scriptResult("""
+            window.steering = {held: new Set(), frames: 0, released: []};
+            const observeKeys = event => {
+                if (!event.isTrusted || !["ArrowUp", "ArrowLeft"].includes(event.key)) return;
+                event.preventDefault();
+                if (event.type === "keydown") {
+                    steering.started = event.timeStamp;
+                    steering.held.add(event.key);
+                    if (steering.held.size === 1) requestAnimationFrame(function frame() {
+                        if (steering.held.size === 2) steering.frames++;
+                        if (steering.held.size) requestAnimationFrame(frame);
+                    });
+                } else {
+                    steering.elapsed = event.timeStamp - steering.started;
+                    steering.held.delete(event.key);
+                    steering.released.push(event.key);
+                }
+            };
+            window.addEventListener("keydown", observeKeys);
+            window.addEventListener("keyup", observeKeys);
+            """)
+        let held = await run("key", ["tab": target["tab"]!, "keys": ["ArrowUp", "ArrowLeft"], "duration_ms": 220])
+        let steered = try await scriptResult("""
+            return steering.elapsed >= 150 && steering.frames >= 2 && !steering.held.size &&
+                steering.released.join() === "ArrowLeft,ArrowUp";
+            """)
+        try require(held["posted"] as? Bool == true && steered as? Bool == true,
+                    "A hidden page missed held keys or their releases")
+        let holding = Task {
+            await run("key", ["tab": target["tab"]!, "key": "ArrowUp", "duration_ms": 10_000])
+        }
+        var pressedArrow = false
+        for _ in 0..<100 {
+            if try await web.evaluateJavaScript("steering.held.has('ArrowUp')") as? Bool == true {
+                pressedArrow = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        broker.handoff()
+        let holdResult = await holding.value
+        broker.resume()
+        let released = try await scriptResult("return !steering.held.size && steering.released.length === 3;")
+        try require(pressedArrow && holdResult["outcome_unknown"] as? Bool == true && released as? Bool == true,
+                    "Handoff failed to interrupt a held key and release it once")
         let fresh = await run("read", target)["elements"] as? [[String: Any]]
         guard let name = fresh?.first(where: { $0["label"] as? String == "Name" })?["id"] as? String else {
             throw HelixBrowserError("No field for the browser focus check")
