@@ -43,17 +43,17 @@ extension View {
     }
 }
 
-@MainActor struct HelixQuestion: View {
+@MainActor struct HelixQuestion<Controls: View>: View {
     @Environment(\.helixType) private var type
     @ObservedObject var session: HelixSession
     let question: HelixObject
     let child: Bool
     let answerHeight: CGFloat
+    let controls: Controls
     @State private var answers: [String: HelixReply]
     @State private var page: Int
     @Binding private var collapsed: Bool
     @State private var moreBelow = false
-    @State private var picked: String?
     /// Questions answered in the text field, whose text may match an option.
     @State private var typed: Set<String> = []
     @State private var focusOnOpen = false
@@ -61,11 +61,12 @@ extension View {
     @FocusState private var activeReply: String?
 
     init(session: HelixSession, question: HelixObject, child: Bool, answerHeight: CGFloat = 0,
-         collapsed: Binding<Bool> = .constant(false)) {
+         collapsed: Binding<Bool> = .constant(false), @ViewBuilder controls: () -> Controls = { EmptyView() }) {
         self.session = session
         self.question = question
         self.child = child
         self.answerHeight = answerHeight
+        self.controls = controls()
         _collapsed = collapsed
         let draft = session.answerDrafts[question.recordID] ?? [:]
         _answers = State(initialValue: draft)
@@ -81,7 +82,7 @@ extension View {
     private var last: Bool { page == items.count - 1 }
     private var promptType: HelixTypography {
         var result = type
-        result.size = min(18, max(13, type.size - 1))
+        result.size = min(18, type.size)
         return result
     }
 
@@ -97,12 +98,12 @@ extension View {
                         } label: {
                             Label { Text("Answer question") } icon: { HelixStrand(state: .ask) }
                                 .font(type.medium(13)).foregroundStyle(Color.helixConversation)
-                                .padding(.horizontal, 14).frame(height: 34)
+                                .padding(.horizontal, 6).frame(height: 28)
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .questionControl("expand")
-                        if child { agent }
+                        if child { HelixQuestionAgent(session: session, question: question) }
                         Spacer(minLength: 0)
                         queueNavigation(draft)
                     }
@@ -135,48 +136,66 @@ extension View {
     }
 
     private func card(_ item: HelixObject, draft: HelixDraft) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 8) {
-                Label {
-                    if items.count > 1 { Text("Question \(page + 1) of \(items.count)") }
-                    else { Text("Question") }
-                } icon: {
+                HStack(spacing: 6) {
                     HelixStrand(state: .ask)
+                    Text("Question").font(type.medium(13))
+                    if items.count > 1 {
+                        Text("\(page + 1) / \(items.count)")
+                            .font(type.regular(12)).monospacedDigit()
+                            .foregroundStyle(Color.helixOutput)
+                    }
                 }
-                .font(type.regular(13)).fixedSize()
+                .foregroundStyle(Color.helixConversation)
+                .fixedSize()
                 .focusable().focused($headerFocused)
-                // Esc belongs to this card after an explicit visit. Set focus
-                // only once the header exists, never when a question arrives.
+                .focusEffectDisabled()
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isHeader)
+                // Scope shortcuts to the header. Neither an incoming request
+                // nor typing a digit in a text field should pick an option.
+                .onKeyPress(phases: .down) { key in
+                    guard key.modifiers.isEmpty else { return .ignored }
+                    if key.key == .return, hasText(item) {
+                        advance(item)
+                        return .handled
+                    }
+                    let options = item.strings("options")
+                    guard let number = Int(key.characters), (1...9).contains(number),
+                          options.indices.contains(number - 1) else { return .ignored }
+                    pick(options[number - 1], for: item)
+                    return .handled
+                }
                 .task {
                     guard focusOnOpen else { return }
                     focusOnOpen = false
                     headerFocused = true
                 }
-                .focusEffectDisabled()
-                .accessibilityAddTraits(.isHeader)
-                if child { agent }
+                if child { HelixQuestionAgent(session: session, question: question) }
                 Spacer(minLength: 0)
                 queueNavigation(draft)
                 Button { collapsed = true } label: {
-                    HStack(spacing: 5) {
-                        if !draft.text.isEmpty || !draft.files.isEmpty {
-                            Text("Show draft").font(type.regular(12)).lineLimit(1)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 6) {
+                            Text(draft.hasMessage ? "Show draft" : "Write message").font(type.regular(12))
+                            Image(systemName: "chevron.down")
                         }
+                        .fixedSize()
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 11, weight: .medium))
-                            .frame(width: 23, height: 23)
                     }
+                    .font(.system(size: 11, weight: .medium))
+                    .frame(minWidth: 22, minHeight: 24)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("Collapse the question to send a separate message (Esc)")
+                .help("Write a separate message (Esc)")
                 .accessibilityLabel("Collapse question")
                 .accessibilityHint("Show the message field")
                 .questionControl("collapse")
             }
             .foregroundStyle(Color.helixOutput)
-            .padding(.horizontal, 9).padding(.top, 3)
-            .padding(.bottom, answerHeight < 100 ? 0 : 2)
+            .padding(.horizontal, 6)
 
             // Measure the prompt in the same layout pass as the composer.
             // A short question never reserves space for a long scrolling form.
@@ -208,8 +227,19 @@ extension View {
             .disabled(sending)
 
             reply(item).id(page)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 0) {
+                    controls
+                    Spacer(minLength: 18)
+                    actions(item)
+                }
+                VStack(alignment: .trailing, spacing: 6) {
+                    actions(item)
+                    controls.frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
         }
-        .padding(8)
+        .padding(.horizontal, 4).padding(.bottom, 3)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -233,24 +263,10 @@ extension View {
         }
     }
 
-    private var agent: some View {
-        Text("Agent · " + question.string("run").prefix(8)).font(.callout)
-            .foregroundStyle(Color.helixOutput).lineLimit(1)
-    }
-
-    private func prompt(_ item: HelixObject) -> some View {
-        Text(verbatim: item.string("title"))
-            .font(promptType.body)
-            .lineSpacing(3)
-            .foregroundStyle(Color.helixConversation)
-            .fixedSize(horizontal: false, vertical: true)
-            .textSelection(.enabled)
-    }
-
     private func contents(_ item: HelixObject) -> some View {
         let options = item.strings("options")
         return VStack(alignment: .leading, spacing: 2) {
-            prompt(item)
+            HelixQuestionPrompt(title: item.string("title"), type: promptType)
                 .padding(.horizontal, 9)
                 .padding(.bottom, options.isEmpty ? 0 : 5)
             ForEach(options.indices, id: \.self) { index in
@@ -258,7 +274,7 @@ extension View {
                 let chosen = answers[item.recordID] == .text(option) && !typed.contains(item.recordID)
                 Button { pick(option, for: item) } label: {
                     HelixOption(title: option, chosen: chosen, recommended: item["recommended"] as? String == option,
-                                font: promptType.body)
+                                shortcut: index < 9 ? index + 1 : nil, showsShortcut: headerFocused, font: promptType.body)
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(chosen ? .isSelected : [])
@@ -268,58 +284,62 @@ extension View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    /// An answer in the user's own words looks like one more option.
     private func reply(_ item: HelixObject) -> some View {
-        let options = item.strings("options")
-        let own = hasOwnText(item)
+        let placeholder = item.strings("options").isEmpty ? "Your answer" : "Other…"
         let editing = activeReply == item.recordID
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .center, spacing: 10) {
-                HelixRadio(chosen: own, lit: editing)
-                TextField(options.isEmpty ? "Your answer" : "Something else", text: Binding(
-                    get: { ownText(item) },
-                    // Leaving the field writes its text back once more. That
-                    // must not erase the option the click has just chosen.
-                    set: {
-                        guard !sending, $0 != ownText(item) else { return }
-                        typed.insert(item.recordID)
-                        choose($0, for: item)
-                    }
-                ), prompt: Text(options.isEmpty ? "Your answer" : "Something else").font(promptType.body)
-                    .foregroundStyle(Color.helixMuted), axis: .vertical)
-                .font(promptType.body)
-                .textFieldStyle(.plain)
-                .lineLimit(1...(answerHeight < 180 ? 2 : 4))
-                .foregroundStyle(Color.helixConversation)
-                .accessibilityLabel(item.string("title"))
-                .focused($activeReply, equals: item.recordID)
-                .focusEffectDisabled()
-                .onSubmit { advance(item) }
-                .disabled(sending)
-                if hasText(item) || sending { submitButton(item).questionControl("submit") }
+        let border = HelixShape(10, .continuous)
+        return TextField(placeholder, text: Binding(
+            get: { ownText(item) },
+            // A final write when focus leaves the field must not erase a choice.
+            set: {
+                guard !sending, $0 != ownText(item) else { return }
+                typed.insert(item.recordID)
+                choose($0, for: item)
             }
-            .padding(.horizontal, 9).padding(.vertical, 4)
-            .frame(minHeight: 34)
-            .background(editing ? Color.helixPress : .clear, in: HelixShape(9, .continuous))
-            HStack(spacing: 14) {
-                Text(busy ? "Everything else keeps going." : "The rest is done.")
-                    .foregroundStyle(Color.helixMuted).lineLimit(1)
-                Spacer(minLength: 0)
-                if page > 0 {
-                    Button("Back") { go(to: page - 1) }
-                        .disabled(sending)
-                        .questionControl("back")
-                }
-                Button(last && page > 0 ? "Skip and send" : "Skip") { advance(item, skipping: true) }
-                    .disabled(!canAdvance || hasOwnText(item))
-                    .questionControl(last && page > 0 ? "skip-last" : "skip")
-                    .help(hasOwnText(item) ? "Clear the reply to skip this question" : "Skip this question without choosing an answer")
-            }
-            .buttonStyle(HelixTextButtonStyle())
-            .font(type.regular(12))
-            .padding(.horizontal, 9).frame(height: 22)
+        ), prompt: Text(placeholder).font(promptType.body).foregroundStyle(Color.helixPlaceholder), axis: .vertical)
+        .font(promptType.body)
+        .textFieldStyle(.plain)
+        .lineLimit(1...(answerHeight < 180 ? 2 : 4))
+        .foregroundStyle(Color.helixConversation)
+        .accessibilityLabel(item.string("title"))
+        .focused($activeReply, equals: item.recordID)
+        .focusEffectDisabled()
+        .onSubmit { advance(item) }
+        .disabled(sending)
+        .questionControl("answer")
+        .padding(.horizontal, 11).padding(.vertical, 8)
+        .frame(minHeight: 36)
+        .background(Color.helixCanvas, in: border)
+        .overlay {
+            border.strokeBorder(editing ? Color.helixMint : .helixComposerLine, lineWidth: editing ? 1.5 : 1)
+                .allowsHitTesting(false)
         }
+    }
+
+    private func actions(_ item: HelixObject) -> some View {
+        HStack(spacing: 14) {
+            Button(last && page > 0 ? "Skip and send" : "Skip") { advance(item, skipping: true) }
+                .disabled(!canAdvance || hasOwnText(item))
+                .questionControl(last && page > 0 ? "skip-last" : "skip")
+                .help(hasOwnText(item) ? "Clear the reply to skip this question" : "Skip this question without choosing an answer")
+            if page > 0 {
+                Button("Back") { go(to: page - 1) }
+                    .disabled(sending)
+                    .questionControl("back")
+            }
+            Button { advance(item) } label: {
+                HStack(spacing: 5) {
+                    if sending { ProgressView().controlSize(.mini) }
+                    Text(last ? "Send" : "Next")
+                }
+            }
+            .buttonStyle(.helixPrimary)
+            .disabled(!canAdvance || !hasText(item))
+            .questionControl("submit")
+        }
+        .buttonStyle(HelixTextButtonStyle())
         .font(type.regular(13))
+        .fixedSize()
     }
 
     private func ownText(_ item: HelixObject) -> String {
@@ -329,32 +349,21 @@ extension View {
 
     private func hasOwnText(_ item: HelixObject) -> Bool { hasText(item) && !ownText(item).isEmpty }
 
-    private var busy: Bool {
-        ["running", "ready"].contains(session.active?.string("status") ?? "") || (session.snapshot.rows("subagents") + session.snapshot.rows("background_commands"))
-            .contains { $0.string("status") == "running" }
-    }
-
-    /// One click answers. The filled circle stays visible for a moment, and
-    /// Back returns to any earlier page before the last answer is sent.
     private func pick(_ option: String, for item: HelixObject) {
-        guard !sending, picked == nil else { return }
-        // The page may have turned under the second click of a double click.
-        if let event = NSApp.currentEvent, [.leftMouseDown, .leftMouseUp].contains(event.type), event.clickCount > 1 { return }
+        guard !sending else { return }
         typed.remove(item.recordID)
         choose(option, for: item)
         activeReply = nil
-        picked = item.recordID
-        Task {
-            try? await Task.sleep(for: .milliseconds(240))
-            picked = nil
-            if answers[item.recordID] == .text(option) { advance(item) }
-        }
+        headerFocused = true
     }
 
     private func go(to index: Int) {
         guard items.indices.contains(index) else { return }
         page = index
-        activeReply = items[index].recordID
+        let item = items[index]
+        let editing = item.strings("options").isEmpty || hasOwnText(item)
+        activeReply = editing ? item.recordID : nil
+        headerFocused = !editing
     }
 
     private func choose(_ value: String, for item: HelixObject) {
@@ -387,27 +396,6 @@ extension View {
         else { go(to: page + 1) }
     }
 
-    private func submitButton(_ item: HelixObject) -> some View {
-        let enabled = canAdvance && hasText(item) && picked == nil
-        let label = last ? "Send" : "Next"
-        return Button {
-            advance(item)
-        } label: {
-            HStack(spacing: 5) {
-                if sending { ProgressView().controlSize(.mini) }
-                Text(label)
-            }
-            .font(type.medium(13))
-            .foregroundStyle(Color.helixCanvas)
-            .padding(.horizontal, 10).frame(height: 28)
-            .background(Color.helixConversation.opacity(enabled ? 1 : 0.72), in: Capsule(style: .circular))
-            .contentShape(Capsule(style: .circular))
-        }
-        .buttonStyle(.plain)
-        .fixedSize()
-        .disabled(!enabled)
-    }
-
     private var receiptStatus: String {
         guard question.string("status") == "answered" else { return "No longer needed" }
         return items.allSatisfy { question.object("answers")[$0.recordID] is NSNull } ? "Skipped" : "Answered"
@@ -417,13 +405,13 @@ extension View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
                 Label("Question", systemImage: "questionmark.bubble").font(type.regular(13))
-                if child { agent }
+                if child { HelixQuestionAgent(session: session, question: question) }
                 Spacer()
                 Text(receiptStatus).font(.callout)
             }
             .foregroundStyle(Color.helixOutput)
             ForEach(items, id: \.recordID) { item in
-                prompt(item)
+                HelixQuestionPrompt(title: item.string("title"), type: promptType)
                 if let answer = question.object("answers")[item.recordID] as? String {
                     Text(verbatim: answer).font(promptType.body).textSelection(.enabled)
                 } else if items.count > 1, question.object("answers")[item.recordID] is NSNull {
@@ -453,6 +441,8 @@ private struct HelixOption: View {
     let title: String
     let chosen: Bool
     let recommended: Bool
+    let shortcut: Int?
+    let showsShortcut: Bool
     let font: Font
     @State private var hover = false
 
@@ -462,11 +452,25 @@ private struct HelixOption: View {
             Text(verbatim: title).font(font).foregroundStyle(Color.helixConversation)
                 .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 8)
-            if recommended { Text("Recommended").font(.system(size: 11)).foregroundStyle(Color.helixMuted).fixedSize() }
+            if recommended {
+                Text("Recommended").font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color.helixAccentText)
+                    .padding(.horizontal, 7).padding(.vertical, 3)
+                    .background(Color.helixMint.opacity(0.1), in: HelixShape(6))
+                    .fixedSize()
+            }
+            if let shortcut {
+                Text(String(shortcut)).font(.caption.monospacedDigit())
+                    .foregroundStyle(Color.helixMuted)
+                    .frame(width: 16, height: 18)
+                    .overlay { HelixShape(4).strokeBorder(Color.helixFrame) }
+                    .opacity(showsShortcut ? 1 : 0)
+                    .accessibilityHidden(true)
+            }
         }
         .padding(.horizontal, 9).padding(.vertical, 6)
         .frame(minHeight: 32)
-        .background(hover || chosen ? Color.helixPress : .clear, in: HelixShape(9, .continuous))
+        .background(chosen ? Color.helixMint.opacity(0.09) : hover ? .helixHover : .clear, in: HelixShape(9, .continuous))
         .contentShape(Rectangle())
         .onHover { hover = $0 }
     }
@@ -479,5 +483,56 @@ private struct HelixTextButtonStyle: ButtonStyle {
             .foregroundStyle(configuration.isPressed ? Color.helixConversation : .helixOutput)
             .opacity(enabled ? 1 : 0.45)
             .frame(height: 22).contentShape(Rectangle())
+    }
+}
+
+struct HelixQuestionPrompt: View {
+    let title: String
+    let type: HelixTypography
+
+    var body: some View {
+        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        let text = (try? AttributedString(markdown: title, options: options)) ?? AttributedString(title)
+        Text(type.styled(text, at: type.size))
+            .font(type.body)
+            .lineSpacing(3)
+            .foregroundStyle(Color.helixConversation)
+            .tint(.helixAccentText)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+    }
+}
+
+@MainActor struct HelixQuestionAgent: View {
+    let session: HelixSession
+    let question: HelixObject
+
+    private var agent: HelixActivityItem? {
+        let id = question.string("run")
+        // A question can outlive its agent's entry in recent activity.
+        guard let run = session.run(id: id), !run.string("parent").isEmpty,
+              run.string("thread") == session.threadID else { return nil }
+        let row = session.snapshot.rows("subagents").first { $0.string("run", $0.recordID) == id } ?? run
+        return HelixActivityItem(kind: .subagent, record: row, thread: run.string("thread"),
+                                 hue: session.agentHues[id] ?? .azure)
+    }
+
+    var body: some View {
+        if let agent {
+            Button { session.showActivity(agent) } label: {
+                HStack(spacing: 5) {
+                    Circle().fill(agent.hue.color).frame(width: 6, height: 6)
+                    Text(verbatim: agent.title).lineLimit(1)
+                }
+                .font(.callout)
+                .foregroundStyle(Color.helixOutput)
+                .padding(.horizontal, 7).padding(.vertical, 3)
+                .background(agent.hue.color.opacity(0.09), in: HelixShape(7))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("View agent activity, " + agent.title)
+            .help("View agent activity")
+        }
     }
 }

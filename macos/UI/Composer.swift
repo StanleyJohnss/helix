@@ -208,8 +208,8 @@ struct HelixComposer: View {
                 }
             }
             VStack(spacing: 0) {
-                shelf(answerHeight: answerHeight)
-                messageField(height: editor, tight: tight, answering: answering)
+                shelf
+                messageField(height: editor, tight: tight, answering: answering, answerHeight: answerHeight)
             }
             if !accountStatus.isEmpty && !session.otherAccount && !session.provider.flag("usage_limited") {
                 Button(accountStatus) {
@@ -262,24 +262,17 @@ struct HelixComposer: View {
     }
 
     /// Keep decisions and explicit wake controls close to the editor.
-    @ViewBuilder private func shelf(answerHeight: CGFloat) -> some View {
+    @ViewBuilder private var shelf: some View {
         let empty = active == nil && (session.composingNewChat || session.thread?.flag("empty") == true)
-        let question = session.selectedQuestion
         if let active, HelixWait.showsCountdown(active, in: session) {
             HelixWorkingStatus(session: session, run: active, compactWait: true)
                 .id("\(active.recordID) \(active.number("wait_id"))")
                 .frame(maxWidth: .infinity).padding(.bottom, 8)
-        } else if empty || question != nil || !session.pendingApprovals.isEmpty {
+        } else if empty || !session.pendingApprovals.isEmpty {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(session.pendingApprovals, id: \.recordID) { approval in
                     HelixApproval(session: session, approval: approval)
                     Color.helixLine.frame(height: 1)
-                }
-                if let question {
-                    let child = session.runs.first { $0.recordID == question.string("run") }?.string("parent") ?? ""
-                    HelixQuestion(session: session, question: question, child: !child.isEmpty,
-                                  answerHeight: answerHeight, collapsed: collapsed(question.recordID))
-                        .id(question.recordID)
                 }
                 if empty {
                     HelixProjectBar(session: session, draft: draft, threadID: threadID).id(threadID)
@@ -297,10 +290,20 @@ struct HelixComposer: View {
         }
     }
 
-    private func messageField(height: CGFloat, tight: Bool, answering: Bool) -> some View {
+    private func messageField(height: CGFloat, tight: Bool, answering: Bool, answerHeight: CGFloat) -> some View {
         let border = HelixShape(20, .continuous)
         let lift = HelixStyle.current.lift
         return VStack(alignment: .leading, spacing: 6) {
+            if let question = session.selectedQuestion {
+                let parent = session.run(id: question.string("run"))?.string("parent") ?? ""
+                HelixQuestion(session: session, question: question, child: !parent.isEmpty,
+                              answerHeight: answerHeight, collapsed: collapsed(question.recordID)) {
+                    controls(answering: true)
+                }
+                .id(question.recordID)
+                .modifier(HelixEntrance(active: settled))
+                if !answering { Color.helixLine.frame(height: 1) }
+            }
             if !answering {
                 if !draft.context.isEmpty { placeBar }
                 if !draft.files.isEmpty || draft.pendingPaste > 0 { fileBar }
@@ -319,11 +322,11 @@ struct HelixComposer: View {
                         .frame(height: height)
                 }
                 .padding(.horizontal, 4)
+                controls(answering: false)
             }
-            controls(answering: answering)
         }
         .disabled(draft.sending)
-        .padding(.horizontal, 8).padding(.top, answering ? 7 : tight ? 10 : 16).padding(.bottom, 8)
+        .padding(.horizontal, 8).padding(.top, session.selectedQuestion != nil || tight ? 10 : 16).padding(.bottom, 8)
         .background {
             border.fill(Color.helixComposer)
                 .shadow(color: lift?.color ?? .black.opacity(0.05), radius: lift == nil ? 7 : 0,
@@ -447,7 +450,7 @@ struct HelixComposer: View {
                 HelixVoiceButton(session: session, draft: draft, slash: slash).id(ObjectIdentifier(draft))
             }
 
-            Spacer(minLength: 4)
+            if !answering { Spacer(minLength: 4) }
 
             usage
                 .padding(.trailing, 4)
