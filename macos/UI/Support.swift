@@ -27,8 +27,7 @@ extension Notification.Name {
 
 enum HelixFormat {
     static func elapsed(_ seconds: Int64) -> String {
-        let seconds = max(0, seconds)
-        if seconds == 0 { return "<1s" }
+        guard seconds > 0 else { return "" }
         if seconds >= 86400 { return "\(seconds / 86400)d \((seconds / 3600) % 24)h" }
         if seconds >= 3600 { return "\(seconds / 3600)h \((seconds / 60) % 60)m" }
         if seconds >= 60 { return "\(seconds / 60)m \(seconds % 60)s" }

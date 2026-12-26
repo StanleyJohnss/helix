@@ -677,7 +677,7 @@ private struct HelixAgentRow: View {
                 ZStack(alignment: .trailing) {
                     Group {
                         if agent.active { HelixElapsed(started: agent.record.number("started")) }
-                        else { Text(HelixFormat.elapsed(agent.record.number("ended") - agent.record.number("started"))) }
+                        else if let duration = agent.duration { Text(HelixFormat.elapsed(duration)) }
                     }
                     .font(type.regular(12)).monospacedDigit().opacity(hover ? 0 : 1)
                     HelixGlyph(.chevr, size: 12).opacity(hover ? 1 : 0).offset(x: hover ? 0 : -4)

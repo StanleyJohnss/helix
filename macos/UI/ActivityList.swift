@@ -77,10 +77,10 @@ struct HelixActivityItem: Identifiable {
 
     var glyph: HelixState { HelixState(status) }
 
-    /// Seconds from start to finish, when the snapshot has both.
+    /// Omit the timing label until a full second has elapsed.
     var duration: Int64? {
         let started = record.number("started"), ended = record.number("ended")
-        return started > 0 && ended >= started ? ended - started : nil
+        return started > 0 && ended > started ? ended - started : nil
     }
 
     /// The run waits for exactly this agent or command.
@@ -324,7 +324,7 @@ struct HelixActivityItem: Identifiable {
                     } else {
                         if run.isActive {
                             HelixElapsed(started: run.number("started"))
-                        } else {
+                        } else if run.number("ended") > run.number("started") {
                             Text(HelixFormat.elapsed(run.number("ended") - run.number("started")))
                         }
                         Text(verbatim: labels).foregroundStyle(Color.helixMuted).minimumScaleFactor(0.85)

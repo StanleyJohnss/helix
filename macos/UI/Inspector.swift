@@ -209,10 +209,12 @@ import SwiftUI
         Text("This chat").font(.headline)
         if records.contains(where: { $0["requests"] != nil }) {
             let requests = records.reduce(0) { $0 + $1.number("requests") }
-            let duration = records.reduce(0) { $0 + $1.number("duration_ms") }
             LabeledContent("Model requests", value: requests.formatted())
-            LabeledContent("Combined request time", value: duration < 1000
-                           ? "\(duration) ms" : HelixFormat.elapsed(duration / 1000))
+            if requests > 0 {
+                let duration = records.reduce(0) { $0 + $1.number("duration_ms") }
+                let seconds = max(1, Int64((Double(duration) / 1000).rounded()))
+                LabeledContent("Combined request time", value: HelixFormat.elapsed(seconds))
+            }
         }
         LabeledContent("Input tokens", value: chat?.input?.formatted() ?? "—")
         LabeledContent("Cached input", value: chat?.cached?.formatted() ?? "—")
@@ -323,9 +325,7 @@ private struct HelixFigure: LabeledContentStyle {
     }
 
     nonisolated static func duration(_ ms: Int64) -> String {
-        guard ms >= 1000 else { return "" }
-        if ms < 10_000 && ms % 1000 != 0 { return String(format: "%.1fs", Double(ms) / 1000) }
-        return HelixFormat.elapsed(ms / 1000)
+        HelixFormat.elapsed(ms / 1000)
     }
 
     static func exitLabel(_ data: HelixObject) -> String {
