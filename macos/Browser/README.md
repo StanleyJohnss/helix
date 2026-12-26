@@ -28,7 +28,7 @@ WebKit loads the DOM adapter once per document in an isolated world for agent ta
 
 Use `navigate` with a tab and URL to open another site in place. Use `reload` to refresh the selected page. Both return the destination origin and loading status, as `open` does. A reload may repeat a form submission.
 
-To see the page in the same tool response, add `"observe":"read"` or `"observe":"snapshot"` to `open`, `navigate`, `reload`, `select`, `click`, `type`, `key`, `scroll` or `drag`. The result includes the usual read or snapshot fields. A snapshot can take `rect` and `compare`. A read replaces the previous set of element IDs. Omit `observe` while using the other IDs in a form.
+To see the page in the same tool response, add `"observe":"read"` or `"observe":"snapshot"` to `open`, `navigate`, `reload`, `select`, `click`, `type`, `fill`, `key`, `scroll` or `drag`. The result includes the usual read or snapshot fields. A snapshot can take `rect` and `compare`. A read replaces the previous set of element IDs. Omit `observe` while using the other IDs in a form.
 
 The service confirms the action before requesting the observation. It skips the observation on a failed action, a download or a page still loading. When you request an observation with `click` or `key`, Helix waits 180 ms for short transitions or form responses without holding up other tabs. Slower requests can still be in progress. An `observation_error` means the follow-up failed. Check the tab before retrying any input.
 
@@ -37,6 +37,8 @@ Pass a fresh `elements[].id` as `element`. Helix also accepts `id` for element a
 With `observe:"snapshot"`, a full image after `open`, `navigate`, `reload`, `click` or `drag` can include fresh IDs for visible, empty text fields in `elements`. This lets Astra answer a visual question in the next call. Crops, comparisons and clicks that bind the caret skip this step. Use `read` for the full set of controls.
 
 For a dropdown, `read` includes `options` with each value, a label when it differs and a disabled flag when needed. Check `options_truncated` for long lists. Use `type` with the option value as `text`. The Helix browser also accepts `select` with `element` and `value` for a dropdown. With just a tab, `select` switches pages.
+
+Use `fill` for several fields from the same read. Pass `fields` in order, with one `{element, text}` pair per field. The service records each `type` separately. It stops at the first rejection or mismatch, leaving earlier edits in place. The `filled` count covers the values matched at input time. Use `observe:"read"` to check the result, then submit separately. On failure read again before continuing. A site can save changes as you type.
 
 For a canvas or a control without an ID, use `click` with `x` and `y` or `drag` with two or more points. Both send a single left-button gesture directly to the selected WebKit view. Helix supplies the held-button state on matching events in the main document. Verify the result before repeating posted input.
 

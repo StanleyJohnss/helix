@@ -73,7 +73,7 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         tool("extensions", "Skills and MCP. Start with op:'catalog'.", json!({"op":text})),
         tool(
             "screen",
-            "Helix {surface:'browser',action:'open',url,observe:'read'} returns a background tab and controls. Pass surface and tab next. Add observe:'read' or 'snapshot' to navigation or input for the resulting controls or image. Verify before retrying after observation_error. Use elements[].id as element for click or type. A click clears old IDs. Full snapshot observations may include fresh empty fields. A checkbox’s label can toggle it. Set text to a field or dropdown option value. Each unchanged ID works once. Batch edits in workspace op:'code' with synchronous screen(args), which throws on failure. Also navigate, reload, key, js with script. For visual targets use snapshot (optional regions[].rect from read), click x,y or drag path in points. Shared Chrome: {surface:'personal',action:'status'} returns tab. Mac: {surface:'mac',action:'status'} returns foreground bundle. Use focus for a running app.",
+            "Helix {surface:'browser',action:'open',url,observe:'read'} returns a background tab and controls. Pass surface and tab next. Add observe:'read' or 'snapshot' to navigation or input for the resulting controls or image. Check the result before retrying after observation_error. Use elements[].id as element for click or type. For multiple fields use action:'fill',fields:[{element,text},...],observe:'read' then submit separately. Use option values for dropdowns. Each unchanged ID works once. Click clears old IDs. A checkbox’s label can toggle it. Full snapshot observations may include fresh empty fields. For visual targets use snapshot (optional regions[].rect from read), click x,y or drag path in points. Batch steps in workspace op:'code' with synchronous screen(args), which throws on failure. Also navigate, reload, key, js with script. Shared Chrome: {surface:'personal',action:'status'} returns tab. Mac: {surface:'mac',action:'status'} returns foreground bundle. Use focus for a running app.",
             json!({"surface":text,"action":text,"tab":text,"bundle":text,"element":text,"observe":{"enum":["read","snapshot"]}}),
         ),
         tool("gmail", "Connected mailbox. Use help for actions and write requirements.", json!({"action":text})),
@@ -167,6 +167,7 @@ fn screen_title(surface: &str, action: &str) -> &'static str {
         ("browser", "reload") => "Reload a page",
         (_, "click") => "Click in a page",
         ("browser", "drag") => "Drag on a page",
+        ("browser", "fill") => "Fill in a form",
         (_, "type") => "Type in a page",
         (_, "key") => "Press a key",
         (_, "scroll") => "Scroll a page",
@@ -1180,6 +1181,7 @@ fn browser_observation(args: &Value) -> Result<Option<Value>> {
                     | "reload"
                     | "select"
                     | "click"
+                    | "fill"
                     | "type"
                     | "key"
                     | "scroll"
@@ -1205,6 +1207,81 @@ fn browser_observation(args: &Value) -> Result<Option<Value>> {
         }
     }
     Ok(Some(request))
+}
+
+async fn screen_action(
+    app: &App,
+    r: &Run,
+    operation: Option<&str>,
+    request: Value,
+    cancel: &CancellationToken,
+) -> Result<Value> {
+    let result = app.broker.execute(r, request, operation, cancel, app).await;
+    let Some(id) = operation else { return result };
+    let outcome = match &result {
+        Ok(data) if data["outcome_unknown"] == true => WriteOutcome::Unknown,
+        Ok(data) if data["ok"] == true => WriteOutcome::Confirmed,
+        Ok(data) if data["ok"] == false => WriteOutcome::Rejected,
+        _ => WriteOutcome::Unknown,
+    };
+    confirmed(app, r, id, outcome, result)
+}
+
+/// A form has one model call but each edit gets its own durable receipt.
+/// Only pass type actions to the UI. Submitting the form is a separate step.
+async fn fill_form(
+    app: &App,
+    r: &Run,
+    id: &str,
+    mut args: Value,
+    cancel: &CancellationToken,
+) -> Result<Value> {
+    #[derive(serde::Deserialize)]
+    struct Field {
+        #[serde(alias = "id")]
+        element: String,
+        #[serde(alias = "value")]
+        text: String,
+    }
+    ensure!(
+        args["surface"] == "browser",
+        "Use fill in the Helix browser."
+    );
+    let fields: Vec<Field> = serde_json::from_value(args["fields"].take())
+        .context("Pass fields as an array of {element, text} pairs.")?;
+    let tab = required(&args, "tab")?;
+    let mut seen = std::collections::HashSet::new();
+    ensure!(
+        !fields.is_empty()
+            && fields
+                .iter()
+                .all(|f| !f.element.trim().is_empty() && seen.insert(&f.element)),
+        "Pass a different element ID for each field."
+    );
+    for (i, field) in fields.iter().enumerate() {
+        let operation = format!("{id}:field:{i}");
+        let edit = json!({"surface":"browser","action":"type","tab":tab,
+                          "element":field.element,"text":field.text});
+        let mut data = screen_action(app, r, Some(&operation), edit, cancel)
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("{i} fields matched. {error:#} Check the form before retrying.")
+            })?;
+        ensure!(
+            data.is_object(),
+            "Missing field result. Check the form before retrying."
+        );
+        if data["ok"] != true || data["matches"] != true {
+            let error = data["error"].as_str().unwrap_or("The value did not match.");
+            let message = format!("Field {}: {error} Check the form before retrying.", i + 1);
+            data["partial"] = json!(i > 0 || data["ok"] == true);
+            data["ok"] = json!(false);
+            data["filled"] = json!(i);
+            data["error"] = json!(message);
+            return Ok(data);
+        }
+    }
+    Ok(json!({"ok":true,"filled":fields.len()}))
 }
 
 async fn screen(
@@ -1270,20 +1347,10 @@ async fn screen(
             | "focus"
             | "js"
     ) || selects_option(&a);
-    let result = app
-        .broker
-        .execute(r, a, mutating.then_some(id), cancel, app)
-        .await;
-    let mut data = if mutating {
-        let outcome = match &result {
-            Ok(data) if data["outcome_unknown"] == true => WriteOutcome::Unknown,
-            Ok(data) if data["ok"] == true => WriteOutcome::Confirmed,
-            Ok(data) if data["ok"] == false => WriteOutcome::Rejected,
-            _ => WriteOutcome::Unknown,
-        };
-        confirmed(app, r, id, outcome, result)?
+    let mut data = if action == "fill" {
+        fill_form(app, r, id, a, cancel).await?
     } else {
-        result?
+        screen_action(app, r, mutating.then_some(id), a, cancel).await?
     };
     if let Some(mut request) = observation {
         if data["ok"] != true || data["loading"] == true || data["download"] == true {

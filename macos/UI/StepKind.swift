@@ -78,7 +78,7 @@ enum HelixStepKind: String, CaseIterable {
         switch action {
         case "open", "navigate", "reload": return .pageOpen
         case "click", "drag": return .pageClick
-        case "type": return .pageType
+        case "type", "fill": return .pageType
         case "key": return .pageKey
         case "scroll": return .pageScroll
         case "read", "inspect": return .pageRead

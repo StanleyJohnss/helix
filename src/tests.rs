@@ -1367,6 +1367,53 @@ async fn screen_intent_starts_at_dispatch_and_an_explicit_refusal_is_retryable()
 }
 
 #[tokio::test]
+async fn a_changed_form_field_stops_the_batch_and_keeps_the_first_receipt() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    app.broker.arrived(&app, &uuid())?;
+    let id = uuid();
+    let cancel = CancellationToken::new();
+    let input = tools::execute(
+        &app,
+        &r,
+        &id,
+        "screen",
+        json!({"surface":"browser","action":"fill","tab":"form","observe":"read","fields":[
+            {"element":"city","text":"Leeds"},{"element":"date","text":"2027-01-10"},
+            {"element":"guests","text":"2"}
+        ]}),
+        &cancel,
+    );
+    let interface = async {
+        for (field, result) in [
+            ("city", json!({"ok":true,"matches":true})),
+            ("date", json!({"ok":false,"error":"The control changed."})),
+        ] {
+            let edit = app.broker.next(&app, Some(1000)).await;
+            assert_eq!(edit["request"]["action"], "type");
+            assert_eq!(edit["request"]["element"], field);
+            app.broker.reply(json!({"id":edit["id"],"result":result}))?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::try_join!(input, interface)
+    })
+    .await??;
+    assert_eq!(result["ok"], false);
+    assert_eq!(result["partial"], true);
+    assert_eq!(result["filled"], 1);
+    assert_eq!(
+        rows(
+            &app.db.lock(),
+            "SELECT json_quote(status) FROM effects ORDER BY rowid",
+            []
+        )?,
+        vec![json!("confirmed"), json!("rejected")]
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_failed_followup_read_preserves_the_confirmed_browser_click() -> Result<()> {
     let (_tmp, app, r) = setup().await?;
     app.broker.arrived(&app, &uuid())?;
