@@ -642,11 +642,16 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
 struct MarkdownNativeText: NSViewRepresentable {
     let text: NSAttributedString
     var wraps = true
+    var inlineActions = false
 
     func makeNSView(context: Context) -> MarkdownTextView { MarkdownTextView.make() }
 
     func updateNSView(_ view: MarkdownTextView, context: Context) {
         view.open = context.environment.openURL
+        let ink = inlineActions ? NSColor(Color.helixAccentText) : NSColor.linkColor
+        if view.linkTextAttributes?[.foregroundColor] as? NSColor != ink {
+            view.linkTextAttributes = [.foregroundColor: ink, .cursor: NSCursor.pointingHand]
+        }
         view.show(text, wraps: wraps)
     }
 
@@ -658,6 +663,7 @@ struct MarkdownNativeText: NSViewRepresentable {
         }
         var width = proposal.width ?? .infinity
         if !width.isFinite { width = view.naturalWidth }
+        else if inlineActions { width = min(width, view.naturalWidth) }
         guard width >= 1 else { return CGSize(width: 0, height: 0) }
         return CGSize(width: width, height: view.height(width: width))
     }

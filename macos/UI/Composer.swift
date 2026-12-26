@@ -583,7 +583,7 @@ struct HelixComposer: View {
 }
 
 /// Keep the editable string plain. Only references to an attached image are tags.
-private enum HelixScreenTags {
+enum HelixScreenTags {
     static let pattern = try! NSRegularExpression(pattern: #"\[Screen ([1-9][0-9]*)\]"#)
 
     static func matches(in text: String, count: Int) -> [(range: NSRange, number: Int)] {

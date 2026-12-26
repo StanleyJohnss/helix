@@ -209,6 +209,7 @@ struct HelixLogButton: View {
     var detail = ""
     var time = ""
     var started: Int64 = 0
+    var showsChevron = true
     let toggle: () -> Void
     @State private var hover = false
     @FocusState private var focused: Bool
@@ -225,11 +226,13 @@ struct HelixLogButton: View {
                     .truncationMode(.tail)
                     .layoutPriority(1)
                     .padding(.leading, 8)
-                HelixGlyph(.chevr, size: 12)
-                    .rotationEffect(.degrees(open ? 90 : 0))
-                    .helixMotion(HelixMotion.quick, value: open)
-                    .padding(.leading, 5)
-                    .opacity(hover || open || focused ? 1 : 0.65)
+                if showsChevron {
+                    HelixGlyph(.chevr, size: 12)
+                        .rotationEffect(.degrees(open ? 90 : 0))
+                        .helixMotion(HelixMotion.quick, value: open)
+                        .padding(.leading, 5)
+                        .opacity(hover || open || focused ? 1 : 0.65)
+                }
                 if (hover || focused) && !detail.isEmpty {
                     Text(verbatim: detail).font(type.regular(12)).monospacedDigit().lineLimit(1)
                         .foregroundStyle(Color.helixMuted).padding(.leading, 8)
@@ -275,7 +278,8 @@ struct HelixLogButton: View {
                            failed: operation.status == "failed", active: operation.status == "running",
                            succeeded: operation.status == "success",
                            command: operation.showsCommand, detail: open ? "" : operation.lastLine,
-                           time: operation.time, started: operation.event.number("at"), toggle: toggle)
+                           time: operation.time, started: operation.event.number("at"),
+                           showsChevron: !readOnly, toggle: toggle)
             if !open, operation.status == "failed", !operation.failure.isEmpty {
                 // A failure explains itself without another click.
                 Text(verbatim: operation.failure)
