@@ -163,6 +163,11 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
     } else {
         None
     };
+    let excerpts = if matches!(cmd, "context.compact" | "memory.edit" | "memory.undo") {
+        notes::prepare(app, cmd, a, id).await
+    } else {
+        Ok(helix_memory::Excerpts::default())
+    };
     let change = folders::change(app, cmd, a, id).await;
     let (prepared, failed) = match folders::for_command(app, cmd, a, id).await {
         Ok(project) => (project, None),
@@ -226,8 +231,8 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
                 remove(app, db, a, project, &mut retired)?
             },
             "send" => send(app, db, a, files, false, prepared.as_ref())?,
-            "context.compact" => compact_context(app, db, a)?,
-            "memory.edit" | "memory.undo" => notes::command(app, db, cmd, a)?,
+            "context.compact" => compact_context(app, db, a, &excerpts?)?,
+            "memory.edit" | "memory.undo" => notes::command(app, db, cmd, a, &excerpts?)?,
             "followup.queue" => followups::queue(app, db, a, files, id)?,
             "followup.retract" => followups::retract(db, a)?,
             "answer" => {
@@ -693,7 +698,12 @@ pub(super) fn project_guidance(file: &Path) -> String {
 
 // Only change replay for the next request. An existing request, tool, wait
 // or queued message stays with its owner, even during a long-running task.
-fn compact_context(app: &Service, db: &Connection, args: &Value) -> Result<Value> {
+fn compact_context(
+    app: &Service,
+    db: &Connection,
+    args: &Value,
+    excerpts: &helix_memory::Excerpts,
+) -> Result<Value> {
     let id = required(args, "run")?;
     let base = args["base"].as_i64().context("Missing context revision.")?;
     let latest = find(
@@ -707,6 +717,7 @@ fn compact_context(app: &Service, db: &Connection, args: &Value) -> Result<Value
     );
     let result = Run::get(db, id)?
         .context(db, &app.root)?
+        .with_excerpts(excerpts)
         .command(json!({"op":"compact","base":base}))?;
     event(
         db,

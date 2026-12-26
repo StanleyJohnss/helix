@@ -477,12 +477,11 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
                     return Ok(());
                 }
                 if let Some(kind) = helix_provider::rejected_media(&error)
-                    && app.transaction(|db| {
-                        r.check(db)?;
-                        let input = r.history(db, &app.root).input()?;
-                        media::Attachments::from_input(&input)
-                            .refused(db, &r, &app.root, &turn, kind)
-                    })?
+                    && sources::edit(app, &r, cancel, |db, memory| {
+                        let input = memory.replay_items()?;
+                        media::Attachments::from_input(&input).refused(db, &r, memory, &turn, kind)
+                    })
+                    .await?
                 {
                     continue;
                 }

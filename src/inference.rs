@@ -210,13 +210,12 @@ pub fn request(r: &Run, db: &Connection, app: &Service) -> Result<Value> {
     assemble(
         r,
         db,
-        app,
         RequestFiles::read(app, r, agents::project(db, r)?)?,
+        r.context(db, &app.root)?.input()?,
     )
 }
 
-fn assemble(r: &Run, db: &Connection, app: &Service, files: RequestFiles) -> Result<Value> {
-    let mut input = r.context(db, &app.root)?.input()?;
+fn assemble(r: &Run, db: &Connection, files: RequestFiles, mut input: Vec<Value>) -> Result<Value> {
     folders::context(db, r, &mut input)?;
     if let Some(message) = files.guidance {
         input.insert(0, message);
@@ -506,8 +505,8 @@ pub(super) fn prepare_request(
     intake(
         db,
         r,
-        app,
         RequestFiles::read(app, r, agents::project(db, r)?)?,
+        r.context(db, &app.root)?.input()?,
     )
 }
 
@@ -515,10 +514,10 @@ pub(super) fn prepare_request(
 fn intake(
     db: &Connection,
     r: &Run,
-    app: &Service,
     files: RequestFiles,
+    input: Vec<Value>,
 ) -> Result<(Value, Option<helix_memory::ReadPlan>)> {
-    let body = assemble(r, db, app, files)?;
+    let body = assemble(r, db, files, input)?;
     let input = body["input"].as_array().context("Missing replay")?;
     let recall = r.history(db, &app.root).prepare_auto_recall(input)?;
     Ok((body, recall))
@@ -547,6 +546,7 @@ pub async fn respond(
     // current inbox. Only the successful pass consumes it and registers a call.
     let mut research = research;
     let mut queued = uploads::Intake::default();
+    let mut excerpts = helix_memory::Excerpts::default();
     let (mut request, recall, base, started) = loop {
         // Owner instructions can change while we read the attachments.
         // Reload on every pass and reject a stale read before consuming mail.
@@ -559,13 +559,18 @@ pub async fn respond(
         let ready = app.transaction(|db| {
             r.check(db)?;
             ensure!(!cancel.is_cancelled(), "Cancelled");
-            if !public && (generation != app.instruction_writer.generation()
-                || !runtime::receive_ready(app, db, r, &mut queued)?) {
-                return Ok(None);
-            }
             let (body, recall) = match research.take() {
                 Some(query) => (query, None),
-                None => intake(db, r, app, files.context("Missing request inputs")?)?,
+                None => {
+                    if generation != app.instruction_writer.generation() {
+                        return Ok(None);
+                    }
+                    let memory = r.context(db, &app.root)?.with_excerpts(&excerpts);
+                    let Some(input) = memory.input_after(|| runtime::receive_ready(app, db, r, &mut queued))? else {
+                        return Ok(None);
+                    };
+                    intake(db, r, files.context("Missing request inputs")?, input)?
+                }
             };
             let base = r.history(db, &app.root).revision()?;
             ensure!(!cancel.is_cancelled(), "Cancelled");
@@ -576,10 +581,15 @@ pub async fn respond(
         if let Some(request) = ready {
             break request;
         }
-        let root = app.root.clone();
-        queued = tokio::task::spawn_blocking(move || queued.read(&root)).await?;
+        if excerpts.pending() {
+            excerpts = sources::read_excerpts(excerpts, cancel).await?;
+        } else {
+            let root = app.root.clone();
+            queued = tokio::task::spawn_blocking(move || queued.read(&root)).await?;
+        }
     };
     drop(queued);
+    drop(excerpts);
     let (sender, mut rx) = mpsc::channel::<Value>(64);
     let attempts = timing.attempts.insert(helix_provider::Attempts::default());
     let size = std::sync::atomic::AtomicU64::new(0);

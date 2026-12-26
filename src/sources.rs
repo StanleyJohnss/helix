@@ -14,6 +14,43 @@ async fn read(
     Ok(result)
 }
 
+pub async fn read_excerpts(
+    excerpts: helix_memory::Excerpts,
+    cancel: &CancellationToken,
+) -> Result<helix_memory::Excerpts> {
+    if !excerpts.pending() {
+        return Ok(excerpts);
+    }
+    let child = cancel.child_token();
+    let _cancel_on_drop = child.clone().drop_guard();
+    tokio::task::spawn_blocking(move || excerpts.read(|| child.is_cancelled())).await?
+}
+
+/// Selection validation precedes the first write. A missing read rolls the
+/// transaction back, then one fresh attempt checks the run and edit again.
+pub async fn edit<T>(
+    app: &App,
+    r: &Run,
+    cancel: &CancellationToken,
+    apply: impl Fn(&Connection, &helix_memory::Memory<'_>) -> Result<T>,
+) -> Result<T> {
+    let execute = |excerpts: &helix_memory::Excerpts| {
+        app.transaction(|db| {
+            r.check(db)?;
+            ensure!(!cancel.is_cancelled(), "Cancelled");
+            apply(db, &r.context(db, &app.root)?.with_excerpts(excerpts))
+        })
+    };
+    let excerpts = helix_memory::Excerpts::default();
+    let result = execute(&excerpts);
+    if excerpts.pending() {
+        let excerpts = read_excerpts(excerpts, cancel).await?;
+        execute(&excerpts)
+    } else {
+        result
+    }
+}
+
 /// Keep automatically retrieved quotations out of the persistent history.
 /// A missing source or concurrent memory edit simply discards the hint.
 pub async fn auto_recall(

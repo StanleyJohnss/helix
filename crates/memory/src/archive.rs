@@ -1,11 +1,11 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Command,
-    sync::{LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -152,7 +152,7 @@ struct Owner {
 }
 
 enum ReadRequest {
-    One(Block, Operation),
+    One(Arc<Block>, Operation),
     AutoRecall {
         blocks: Vec<Block>,
         terms: Vec<String>,
@@ -223,6 +223,10 @@ pub struct ReadResult {
 }
 
 impl ReadResult {
+    pub(super) fn encoded_len(&self) -> Result<usize> {
+        Ok(serde_json::to_vec(&self.value)?.len())
+    }
+
     pub fn finish(self, memory: &Memory<'_>) -> Result<Value> {
         ensure!(
             self.owner == memory.owner(),
@@ -287,7 +291,7 @@ impl ReadPlan {
             }
             ReadRequest::One(block, op) => {
                 let value = block.read(root, op, &cancelled)?;
-                digests.insert(block.id, Value::String(block.digest));
+                digests.insert(block.id.clone(), Value::String(block.digest.clone()));
                 value
             }
         };
@@ -1073,7 +1077,7 @@ impl Memory<'_> {
             block.run == self.run && block.kind == "file",
             "Command not found"
         );
-        Ok(self.read_plan(ReadRequest::One(block, Operation::Command)))
+        Ok(self.read_plan(ReadRequest::One(Arc::new(block), Operation::Command)))
     }
 
     /// Only a service-registered upload in this conversation counts. The
@@ -1125,7 +1129,7 @@ impl Memory<'_> {
             Some(kind @ ("Audio" | "Video")) => Operation::MediaInfo(kind.to_owned()),
             _ => Operation::Source(start.max(1)),
         };
-        Ok(self.read_plan(ReadRequest::One(block, op)))
+        Ok(self.read_plan(ReadRequest::One(Arc::new(block), op)))
     }
 
     pub fn prepare_read(&self, args: &Value) -> Result<ReadPlan> {
@@ -1148,7 +1152,7 @@ impl Memory<'_> {
             Some("image") => Operation::Image,
             _ => bail!("Expected a read, recall, bytes, image or search operation."),
         };
-        Ok(self.read_plan(ReadRequest::One(self.block(id)?, op)))
+        Ok(self.read_plan(ReadRequest::One(Arc::new(self.block(id)?), op)))
     }
 
     fn prepare_search(&self, args: &Value) -> Result<ReadPlan> {
@@ -1238,6 +1242,23 @@ impl Memory<'_> {
             json!({"blocks":index,"next":next,"revision":memory.number,"note":memory.state.note,
                   "evidence":memory.state.evidence,"unavailable":memory.unavailable}),
         )
+    }
+
+    pub(super) fn prepare_excerpts(&self, excerpts: &[Excerpt]) -> Vec<Result<ReadPlan>> {
+        // Multiple ranges may refer to the same large, still-pending record.
+        let mut blocks = HashMap::new();
+        excerpts
+            .iter()
+            .map(|item| {
+                let block = match blocks.entry(&item.id) {
+                    std::collections::hash_map::Entry::Occupied(entry) => Arc::clone(entry.get()),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        Arc::clone(entry.insert(Arc::new(self.block(&item.id)?)))
+                    }
+                };
+                Ok(self.read_plan(ReadRequest::One(block, Operation::Lines(item.clone()))))
+            })
+            .collect()
     }
 
     pub(super) fn read_excerpt(&self, excerpt: &Excerpt) -> Result<Value> {
