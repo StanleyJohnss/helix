@@ -6,8 +6,16 @@ import Combine
     var response: Response?
     var finished = false
     var cancelled = false
+    var beforeAcquisition: (() -> Void)?
+    var activated = false
 
-    func start(_ request: HelixVoiceRequest, response: @escaping Response) async throws { self.response = response }
+    func start(_ request: HelixVoiceRequest, eligible: @MainActor () -> Bool, response: @escaping Response) async throws {
+        await Task.yield()
+        beforeAcquisition?()
+        guard eligible() else { throw CancellationError() }
+        activated = true
+        self.response = response
+    }
     func finish() { finished = true }
     func cancel() { cancelled = true }
 }
@@ -113,6 +121,38 @@ import Combine
         let error = await listen(first)
         error.response?(.failure(.offline), true)
         precondition(voice.phase == .failed(.offline) && !voice.busy(first) && editor.string == changed)
+
+        // A user's insertion can have exactly the same prefix as the
+        // recognition. It must not become the next replacement target.
+        editor.string = ""
+        let overlap = await listen(first)
+        overlap.response?(.success("cat"), false)
+        editor.insertText("caterpillar ", replacementRange: NSRange(location: 0, length: 0))
+        editor.setSelectedRange(NSRange(location: 12, length: 0))
+        overlap.response?(.success("cats"), true)
+        var issues: [String] = []
+        if editor.string != "caterpillar cats" { issues.append("Replaced a typed prefix: \(editor.string)") }
+
+        editor.string = ""
+        let replaced = await listen(first)
+        replaced.response?(.success("cat"), false)
+        editor.insertText("catalog", replacementRange: NSRange(location: 0, length: 3))
+        replaced.response?(.success("cats"), true)
+        if editor.string != "catalog" { issues.append("Replaced a hand edit: \(editor.string)") }
+
+        var eligible = true
+        let delayed = Recording()
+        delayed.beforeAcquisition = { eligible = false }
+        let pending = HelixVoiceInput { delayed }
+        pending.begin(for: first, editor: editor, request: request) { eligible }
+        for await state in pending.$phase.values where state != .requesting {
+            if delayed.activated || state != .cancelled { issues.append("Acquired the microphone after focus left") }
+            break
+        }
+        if !issues.isEmpty {
+            print(issues.joined(separator: "\n"))
+            exit(1)
+        }
     }
 
     private static func whisper(_ work: URL) async throws {
