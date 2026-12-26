@@ -243,7 +243,7 @@ impl Memory<'_> {
         }
         let operation = args["op"].as_str().context("Choose a memory operation.")?;
         let keys: &[&str] = match operation {
-            "edit" => &["note", "hide", "show", "evidence"],
+            "edit" => &["note", "hide", "show", "evidence", "keep_screen_groups"],
             "compact" => &["note", "keep", "evidence"],
             "restore" => &["revision"],
             "undo" => &[],
@@ -257,6 +257,7 @@ impl Memory<'_> {
                         || keys.contains(&name.as_str()))),
             "Unexpected field in memory edit. Check the tool's help."
         );
+        let mut screens = None;
         let mut parent = current.number;
         let mut source = None;
         let mut unavailable = current.unavailable.clone();
@@ -278,6 +279,17 @@ impl Memory<'_> {
                             "Choose an eligible ID from the memory index."
                         );
                     }
+                } else if let Some(keep) = optional(args, "keep_screen_groups") {
+                    ensure!(
+                        ["hide", "show", "note", "evidence"]
+                            .iter()
+                            .all(|key| optional(args, key).is_none()),
+                        "Use keep_screen_groups in a separate edit from hide, show, note or evidence."
+                    );
+                    let keep = keep
+                        .as_u64()
+                        .context("Use a nonnegative integer for keep_screen_groups.")?;
+                    screens = Some(self.hide_older_screens(&mut state.hidden, keep)?);
                 } else {
                     let hide = ids(args, "hide")?;
                     let show = ids(args, "show")?;
@@ -332,7 +344,16 @@ impl Memory<'_> {
             }
             _ => bail!("Unknown edit."),
         }
-        let mut result = self.commit(&current, operation, parent, source, state)?;
+        let mut result = if screens == Some((0, 0)) {
+            // A redundant trim must not take the place of the last edit in undo.
+            json!({"changed":false, "revision":current.number, "prefix_changed":false})
+        } else {
+            self.commit(&current, operation, parent, source, state)?
+        };
+        if let Some((groups, images)) = screens {
+            result["hidden_screen_groups"] = json!(groups);
+            result["hidden_screen_images"] = json!(images);
+        }
         if !unavailable.is_empty() {
             result["unavailable"] = json!(unavailable);
         }

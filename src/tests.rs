@@ -1412,6 +1412,20 @@ async fn screen_advertises_the_fields_required_by_the_mac_broker() -> Result<()>
         assert!(chrome[section].is_string(), "missing {section}");
     }
     assert!(chrome.get("mac").is_none() && chrome.get("js").is_none());
+
+    // Astra can ask the surface for help before a tab or interface exists.
+    let browser = tools::execute(
+        &app,
+        &run,
+        &uuid(),
+        "screen",
+        json!({"surface":"browser","action":"help"}),
+        &CancellationToken::new(),
+    )
+    .await?;
+    assert_eq!(browser["ok"], true);
+    assert!(s(&browser["key"]).contains("duration_ms"));
+    assert!(browser.get("mac").is_none());
     Ok(())
 }
 
@@ -1466,6 +1480,11 @@ async fn screen_intent_starts_at_dispatch_and_an_explicit_refusal_is_retryable()
 
 #[tokio::test]
 async fn a_changed_form_field_stops_the_batch_and_keeps_the_first_receipt() -> Result<()> {
+    check_changed_field("browser", "tab", "form").await?;
+    check_changed_field("mac", "bundle", "org.helix.fixture.form").await
+}
+
+async fn check_changed_field(surface: &str, key: &str, target: &str) -> Result<()> {
     let (_tmp, app, r) = setup().await?;
     app.broker.arrived(&app, &uuid())?;
     let id = uuid();
@@ -1475,7 +1494,7 @@ async fn a_changed_form_field_stops_the_batch_and_keeps_the_first_receipt() -> R
         &r,
         &id,
         "screen",
-        json!({"surface":"browser","action":"fill","tab":"form","observe":"read","fields":[
+        json!({"surface":surface,"action":"fill",(key):target,"observe":"read","fields":[
             {"element":"city","text":"Leeds"},{"element":"date","text":"2027-01-10"},
             {"element":"guests","text":"2"}
         ]}),
@@ -1489,6 +1508,9 @@ async fn a_changed_form_field_stops_the_batch_and_keeps_the_first_receipt() -> R
             let edit = app.broker.next(&app, Some(1000)).await;
             assert_eq!(edit["request"]["action"], "type");
             assert_eq!(edit["request"]["element"], field);
+            assert_eq!(edit["request"][key], target);
+            assert_eq!(edit["request"]["surface"], surface);
+            assert_eq!(edit["request"]["focus_field"] == true, surface == "mac");
             app.broker.reply(json!({"id":edit["id"],"result":result}))?;
         }
         Ok::<_, anyhow::Error>(())
@@ -1550,29 +1572,89 @@ async fn a_mac_edit_reads_its_own_app_without_replaying_the_input() -> Result<()
 }
 
 #[tokio::test]
+async fn browser_status_observes_only_the_already_selected_tab() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    app.broker.arrived(&app, &uuid())?;
+    let cancel = CancellationToken::new();
+    for selected in [true, false] {
+        let id = uuid();
+        let status = tools::execute(
+            &app,
+            &r,
+            &id,
+            "screen",
+            json!({"surface":"browser","action":"status","tab":"mine","observe":"snapshot","resolution":"points"}),
+            &cancel,
+        );
+        let interface = async {
+            let pass = app.broker.next(&app, Some(1000)).await;
+            assert_eq!(pass["request"]["action"], "status");
+            assert_eq!(pass["request"]["tab"], "mine");
+            app.broker.reply(json!({"id":pass["id"],"result":{
+                "ok":true,"media_paused":true,"selected":selected,"visible":false
+            }}))?;
+            if selected {
+                let capture = app.broker.next(&app, Some(1000)).await;
+                assert_eq!(
+                    capture["request"],
+                    json!({"owner":r.id,"surface":"browser","action":"snapshot","tab":"mine","resolution":"points"})
+                );
+                app.broker.reply(
+                    json!({"id":capture["id"],"result":{"ok":true,"image_base64":"AQID"}}),
+                )?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::try_join!(status, interface)
+        })
+        .await??;
+        assert_eq!(result["media_paused"], true);
+        assert_eq!(result["source_id"].is_string(), selected);
+        assert_eq!(result["observation_error"].is_string(), !selected);
+    }
+    assert!(find(&app.db.lock(), "SELECT status FROM effects", [])?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_failed_followup_read_preserves_the_confirmed_browser_click() -> Result<()> {
+    check_failed_observation(
+        json!({"action":"click","element":"submit","observe":"read","settle_ms":320}),
+        json!({"action":"read","settle_ms":320}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_browser_move_can_request_a_cropped_snapshot_without_replaying_input() -> Result<()> {
+    let rect = json!({"x":12,"y":24,"width":125,"height":80});
+    check_failed_observation(
+        json!({"action":"move","x":85,"y":53,"observe":"snapshot","resolution":"points","rect":rect}),
+        json!({"action":"snapshot","resolution":"points","rect":rect}),
+    )
+    .await
+}
+
+async fn check_failed_observation(mut args: Value, mut expected: Value) -> Result<()> {
     let (_tmp, app, r) = setup().await?;
     app.broker.arrived(&app, &uuid())?;
     let id = uuid();
     let cancel = CancellationToken::new();
-    let input = tools::execute(
-        &app,
-        &r,
-        &id,
-        "screen",
-        json!({"surface":"browser","action":"click","tab":"form","element":"submit","observe":"read"}),
-        &cancel,
-    );
+    for request in [&mut args, &mut expected] {
+        request["surface"] = json!("browser");
+        request["tab"] = json!("form");
+    }
+    expected["owner"] = json!(r.id);
+    let action = args["action"].clone();
+    let input = tools::execute(&app, &r, &id, "screen", args, &cancel);
     let interface = async {
-        let click = app.broker.next(&app, Some(1000)).await;
-        assert_eq!(click["request"]["action"], "click");
+        let gesture = app.broker.next(&app, Some(1000)).await;
+        assert_eq!(gesture["request"]["action"], action);
         app.broker
-            .reply(json!({"id":click["id"],"result":{"ok":true,"clicked":true}}))?;
+            .reply(json!({"id":gesture["id"],"result":{"ok":true,"posted":true}}))?;
         let read = app.broker.next(&app, Some(1000)).await;
-        assert_eq!(
-            read["request"],
-            json!({"surface":"browser","action":"read","tab":"form","owner":r.id})
-        );
+        assert_eq!(read["request"], expected);
         assert_eq!(
             find(
                 &app.db.lock(),
@@ -1589,7 +1671,7 @@ async fn a_failed_followup_read_preserves_the_confirmed_browser_click() -> Resul
     let (result, ()) = tokio::try_join!(input, interface)?;
     assert_eq!(
         result,
-        json!({"ok":true,"clicked":true,"observation_error":"Page changed"})
+        json!({"ok":true,"posted":true,"observation_error":"Page changed"})
     );
     Ok(())
 }
@@ -1626,6 +1708,26 @@ async fn conflicting_screen_handles_never_reach_input() -> Result<()> {
     .await
     .unwrap_err();
     assert!(error.to_string().contains("Conflicting element"));
+    assert!(find(&app.db.lock(), "SELECT status FROM effects", [])?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn web_element_gestures_never_fall_back_to_a_plain_click() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let cancel = CancellationToken::new();
+    for mut args in [
+        json!({"surface":"browser","element":"e1","button":"right"}),
+        json!({"surface":"browser","id":"e1","modifiers":["shift"]}),
+        json!({"surface":"personal","id":"e1","count":2}),
+        json!({"surface":"personal","element":"e1","duration_ms":500}),
+    ] {
+        args["action"] = json!("click");
+        let error = tools::execute(&app, &r, &uuid(), "screen", args, &cancel)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("single plain left click"));
+    }
     assert!(find(&app.db.lock(), "SELECT status FROM effects", [])?.is_none());
     Ok(())
 }

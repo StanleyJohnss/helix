@@ -39,7 +39,7 @@ class Fixture(BaseHTTPRequestHandler):
         self.end_headers()
         signed_in = self.headers.get("Cookie") == "fixture=visible"
         body = """<!DOCTYPE html><title>Helix local fixture</title>
-            <label>Name<input id="name"></label><label>City<input id="city" value="Harbor"></label>
+            <label>Name<input id="name"></label><label>City<input id="city" autocomplete="section-cc-number shipping address-level2" value="Harbor"></label>
             <input type="password" id="protected" value="sensitive-fixture">
             <input type="file" aria-label="Attachment">
             <div contenteditable aria-label="Note" oninput="this.dataset.edited='1'">Draft</div>
@@ -53,6 +53,8 @@ class Fixture(BaseHTTPRequestHandler):
             <fieldset disabled><button>Unavailable</button></fieldset>
             <textarea id="details" aria-label="Details"></textarea>
             <form onsubmit="return false"><button id="submitter" formaction="/first">Submit</button></form>
+            <input autocomplete="section-demo billing CC-NUMBER" value="sensitive-fixture">
+            <input autocomplete="current-password webauthn" value="sensitive-fixture">
             <script>
             document.querySelector('#details').value = 'x'.repeat(8192);
             if (location.pathname === "/login") document.querySelector('a[href^="mailto:"]').click();

@@ -111,6 +111,8 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
                     injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .page))
                 config.userContentController.addUserScript(WKUserScript(source: HelixWebFrames.css,
                     injectionTime: .atDocumentStart, forMainFrameOnly: true, in: world))
+                config.userContentController.addUserScript(WKUserScript(source: HelixWebGesture.contextMenus,
+                    injectionTime: .atDocumentStart, forMainFrameOnly: false, in: world))
                 // The page may replace a button with an autofocused input on
                 // click. Bind the original mouse target in the isolated world.
                 let pressed = """
@@ -409,7 +411,34 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         }
     }
 
-    private func keys(_ request: [String: Any]) throws -> (down: NSEvent, up: NSEvent) {
+    private typealias KeyPair = (down: NSEvent, up: NSEvent)
+    private struct Keystroke {
+        let events: [KeyPair]
+        let duration: Duration
+    }
+
+    private func keys(_ request: [String: Any]) throws -> Keystroke {
+        let duration = try HelixWebFrames.duration(request)
+        guard let list = request.screenOption("keys") else {
+            return Keystroke(events: [try keyPair(request)], duration: duration)
+        }
+        guard request.screenOption("key") == nil, let names = list as? [String], !names.isEmpty else {
+            throw HelixBrowserError("Pass one key or a nonempty keys array, not both.")
+        }
+        var codes = Set<UInt16>()
+        let events = try names.map { name in
+            var single = request
+            single["key"] = name
+            let pair = try keyPair(single)
+            guard codes.insert(pair.down.keyCode).inserted else {
+                throw HelixBrowserError("Choose distinct keys to press together.")
+            }
+            return pair
+        }
+        return Keystroke(events: events, duration: duration)
+    }
+
+    private func keyPair(_ request: [String: Any]) throws -> KeyPair {
         let key = try HelixMacEvents.key(request)
         let failure = HelixBrowserError("The browser couldn’t create that keystroke.")
         guard let window = web.window, Self.keyMonitor != nil,
@@ -502,10 +531,19 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         var elementLease: String { lease + page.uuidString + bindings.uuidString }
         let action = request["action"] as? String
         if action == "js" { return try await javaScript(request, site: site, current: current) }
-        if action == "drag" || (action == "click" && request.screenOption("element") == nil) {
-            if let captured, captured != viewport() {
-                throw HelixBrowserError("The page or its size changed. Read or capture it again before using coordinates.")
+        if action == "read" || action == "snapshot" || action == "sample" {
+            let delay = try HelixWebFrames.duration(request, field: "settle_ms")
+            if delay > .zero {
+                let source = viewport()
+                try await HelixWebFrames.advance(web, for: delay) { current() && viewport() == source }
             }
+        }
+        let pointGesture = action == "move" || action == "drag" || (action == "click" && request.screenOption("element") == nil)
+        let pointScroll = action == "scroll" && (request.screenOption("x") != nil || request.screenOption("y") != nil)
+        if pointGesture || pointScroll, let captured, captured != viewport() {
+            throw HelixBrowserError("The page or its size changed. Read or capture it again before using coordinates.")
+        }
+        if pointGesture {
             let gesture = try HelixWebGesture(request, in: web)
             bindings = UUID()
             return try await gesture.post(pointer: pointer, world: world, lease: elementLease, origin: site, current: current)
@@ -517,6 +555,16 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             let sample = action == "sample" ? try HelixColorSample(request, bounds: source.bounds) : nil
             let format = try HelixSnapshotFormat(request)
             config.rect = try sample?.rect ?? HelixBrowserSafety.crop(for: request, bounds: source.bounds)
+            if let resolution = request.screenOption("resolution") {
+                guard sample == nil, let name = resolution as? String, ["points", "native"].contains(name) else {
+                    throw HelixBrowserError("Use resolution 'points' or 'native' for browser snapshots.")
+                }
+                if name == "points", let scale = web.window?.backingScaleFactor, scale > 1 {
+                    // WebKit takes a width in view points and applies the display
+                    // scale when rasterizing. Keep the crop in original points.
+                    config.snapshotWidth = NSNumber(value: max(1, config.rect.width / scale))
+                }
+            }
             // AppKit can keep the visible occlusion bit after orderOut.
             // The document's visibility is the clock WebKit actually uses.
             var fields: [[String: Any]]?
@@ -558,12 +606,15 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         // instead of asking the document to clear them over a second IPC hop.
         if let key, request.screenOption("element") == nil {
             bindings = UUID()
-            return try post(key, current: current)
+            return try await post(key, current: current)
         }
         var arguments: [String: Any] = ["kind": "webkit", "lease": elementLease, "origin": site]
-        for key in ["dy", "action", "element", "text", "value", "label"] { arguments[key] = request[key] }
+        for key in ["action", "element", "text", "value", "label"] { arguments[key] = request[key] }
+        if action == "scroll" {
+            for key in ["x", "y", "dx", "dy"] { arguments[key] = request[key] }
+        }
         let source = viewport()
-        if action == "read" {
+        if action == "read" || pointScroll {
             arguments["viewport"] = ["width": source.bounds.width, "height": source.bounds.height, "zoom": source.zoom]
         }
         let frame = action == "read" ? HelixWebFrames.advance : ""
@@ -588,16 +639,46 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             pointer?.dismiss()
         }
         if let key, result["ok"] as? Bool == true {
-            return try post(key, current: current)
+            return try await post(key, current: current)
         }
         return result
     }
 
-    private func post(_ key: (down: NSEvent, up: NSEvent), current: () -> Bool) throws -> [String: Any] {
-        guard current(), key.down.window === web.window else { throw HelixBrowserError("The page changed.") }
-        Self.pageKeys.add(key.down)
-        web.keyDown(with: key.down)
-        web.keyUp(with: key.up)
+    private func post(_ key: Keystroke, current: () -> Bool) async throws -> [String: Any] {
+        guard current(), key.events.first?.down.window === web.window else {
+            throw HelixBrowserError("The page changed.")
+        }
+        // Prepare the complete chord before posting any input. Release only
+        // to this view, including on cancellation or a manual handoff.
+        for event in key.events {
+            Self.pageKeys.add(event.down)
+            web.keyDown(with: event.down)
+        }
+        var interrupted = false
+        if key.duration > .zero {
+            do {
+                try await HelixWebFrames.advance(web, for: key.duration, current: current)
+            } catch { interrupted = true }
+        }
+        for event in key.events.reversed() {
+            // The timestamp of a release must reflect the actual hold.
+            let up = event.up
+            let release = key.duration == .zero ? nil : NSEvent.keyEvent(with: .keyUp, location: .zero,
+                modifierFlags: up.modifierFlags, timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: up.windowNumber, context: nil, characters: up.characters ?? "",
+                charactersIgnoringModifiers: up.charactersIgnoringModifiers ?? "", isARepeat: false, keyCode: up.keyCode)
+            web.keyUp(with: release ?? up)
+        }
+        // WebKit queues successive key events behind the previous event's
+        // acknowledgement. A dependent read can otherwise see a partial chord.
+        if key.events.count > 1 && !interrupted {
+            for _ in key.events.dropFirst() where current() {
+                _ = try? await web.evaluateJavaScript("0", in: nil, contentWorld: .defaultClient)
+            }
+        }
+        if interrupted {
+            return ["ok": false, "outcome_unknown": true, "error": "Key hold interrupted. Check the page before retrying."]
+        }
         return ["ok": true, "posted": true]
     }
 }

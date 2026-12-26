@@ -132,6 +132,39 @@ On level 12, the installed app sent a 2000 × 1462 JPEG overview (372 kB), a 772
 
 On the final build the model completed level 13 on its first try with the browser on another Space. All 15 screen calls succeeded in a 43-second run. A cropped snapshot showed level 14, Affirmations. Including this run, seven consecutive background tasks completed with 78 successful screen calls.
 
+### Follow-up runs on the installed app
+
+The signed app on the same Mac used GPT-6.3 Astra at high effort through the ChatGPT plan. Each trial used a fresh chat. The browser pages were hidden. Local tasks used disposable data and a server or AppKit form that recorded the actual result. Counts include screen calls from Code Mode. Concurrent builds and model latency varied, so individual wall times do not establish a repeatable speedup.
+
+| Task | Earlier build | Updated build | Independent check |
+| --- | --- | --- | --- |
+| Hold two arrow keys together on a hidden page | No submission in 48 s | 35 s, 5 screen calls | One submission after at least 500 ms of overlap across animation frames and both key releases |
+| Read a shuttle board using only foreground Code Mode | Two captures, no visible image for the model, no submission | 42 s, 5 screen calls | The server matched the stop and number on the only submission. The model returned the receipt. |
+| Reserve a tour and select an assigned lot on a canvas | 177 s, 12 screen calls | 95 s, 13 screen calls | Each run had one correct submission, badges selected and no subscription. Time in model requests fell from 156 to 90 s. |
+| Fill three native text fields and press Preview | 78 s, 12 screen calls, two errors | 19 s, 3 screen calls, no errors | Each run produced one correct preview code. The second used focus with a read, one fill and one click with a read. |
+
+A repeat of the same shuttle task explicitly requested point resolution. Three images and five model requests used 49,170 input tokens, compared with 72,283 at native resolution. The click landed about nine points from the center instead of one. Both selected the correct stop. Native resolution remains the default.
+
+A separate two-tab dispatch task withdrew the first eligible departure at review. Astra selected the next departure within the price and capacity limits, checked its gate on a visual chart in the second tab and returned to the order. The server delayed its reply by 2.6 seconds. It received one correct submission with labels on and SMS off. The run took 221 seconds, including 195 in model requests, with 20 screen calls.
+
+A silent playback check used a silent audio file and a Web Audio graph with zero gain in both the page and an embedded frame. Before the update, both graphs progressed. With **Pause Media in Astra’s Browser** enabled, both clocks stayed at zero and neither player started. The page reported the result to a local server. This check did not change the Mac’s sound settings.
+
+After restarting with playback still paused, Astra right-clicked one tile and Shift-clicked another. The page registered both requested gestures and the server issued one receipt after checking the silent clocks in the page and its frame. The first run needed separate status and snapshot requests after a combined call failed. The repeat explicitly asked for a combined call. Both status calls returned screenshots and all seven screen calls succeeded.
+
+In a label-printing task, the page needed 12 animation frames after one click. The same prompt took 41.9 s with 20 screen calls before active waiting and 41.4 s with five calls after. The page measured 22.29 and 14.76 s respectively for the animation. When the prompt mentioned a 600 ms wait with the click, the task took 19.7 s with three calls and the animation took 0.19 s. The extra prompt guidance makes this a separate comparison. The server received one start and issued one correct receipt each time.
+
+A tooltip task rejected any button press on the tiles. The earlier build refused three attempts to hover. With `move`, the page registered a pointer move over the requested tile with no buttons down. The model read the code, entered it in a separate form and submitted it once. A different task required reading a row on a canvas, transferring three values to a Mac form and entering its preview number back in the browser. The app recorded one preview and the server accepted one submission. The model returned both numbers in 48.5 s with eight screen calls.
+
+A five-ticket exercise asked Astra to read five full-size images, write a note and explicitly keep just the most recent group with a [memory edit](../crates/memory/README.md). The next model input decreased from 26,091 to 12,316 tokens, including 3,712 cached tokens in each request. The server accepted the five numbers in order on the only submission. The difference measures adjacent requests in this exercise. It does not predict plan usage or average speed.
+
+### Continued game on the installed app
+
+The owner authorized the visible access check on neal.fun. After earlier stops at the loading screen and checkbox, one confirmation opened the game. The runs used the visible game interface and screen actions in Code Mode. They did not read page scripts or saved game data. Access on other sites was not tested.
+
+- The first follow-up reached level 15 from 14, but single key presses did not move the car. With timed input, Astra passed the first parking sequence. A later high-effort run passed both parking sequences, read rotating characters and drew a circle that scored 95.4% against a 94% threshold. The final screen showed level 18. The service logged 433 successful screen calls in 2,072 s. The 87 model requests, including transport, took 1,919 s. A tool success does not count as a successful maneuver.
+- A new medium-effort chat reached 21 from 18 in 368 s. One of 107 screen calls failed. The model requested an unsupported pointer move, then recovered by dragging to expose the hidden text.
+- On level 21, the old client rejected a secondary click and a Shift-click. After adding both gestures and describing the available inputs in the prompt, a fresh medium-effort run used secondary clicks, verified the crafted item by hovering, and reached 22 in 68 s with 22 successful screen calls. The two runs had different targets and retry budgets.
+
 ### Foreground Mac form
 
 The [Mac check](../macos/Browser/README.md#live-astra-checks) asks the model to replace a field in a disposable AppKit form, press Preview once and return a random code. Initially, the model tried to read the window during focus and used `set_value`. Both were unsupported. The rejected edit also consumed the field ID. The model recovered, completing the task in 50.1 seconds with three failed screen calls out of 12. After adding observations to Mac actions and supporting explicit field replacement, two fresh chats took 15.2 and 16.2 seconds. Both used three screen calls with no errors. Each call returned a new view of the app after focus, typing or clicking. All three runs produced exactly one valid preview and a matching code.
@@ -142,6 +175,8 @@ Another form hid itself when Preview was pressed. The model received only the co
 
 ### Isolated browser measurements
 
+- On the same 640 × 440 point crop, five warm captures at each resolution took a median 17.2 ms at native size and 7.7 ms at point size. The base64 payload shrank from 134,620 to 36,240 bytes. These times exclude model requests.
+- A hidden indicator changed color on its eighth animation frame. In four trials each, sleeping for 320 ms before one sample reached only frame one. A sample with `settle_ms` set to 320 reached frame eight every time. A loop of eight immediate samples also succeeded in 31–57 ms locally, at the cost of eight calls.
 - A local asynchronous form delayed its confirmation by 0, 5, 15, 30 or 100 ms, five trials per delay. Immediate click-and-read missed the confirmation on all 25 trials. A cancellable 180 ms pause after a confirmed click returned the correct number in all 25 initial reads. Median combined time increased from 6 to 196 ms. Plain clicks have no added delay. A slower page may still need another read.
 - A WebKit test on the same Mac checked actual pointer events on a canvas over four batches of 500 clicks and two batches of 40 drags. It showed the viewer behind other windows, hid it and hid the chat window during the run. The page recorded all 2,000 clicks and all 80 drag paths. The foreground app and system pointer were unchanged at the sample boundaries.
 - On a moving 4 × 4 indicator panel, ten scans using 16 separate 26 × 26 point images took a median 166 ms per scan. Forty calls to `sample` with those 16 positions each took a median 6 ms. Reading the colors and clicking the target took 11 ms median and 36 ms worst. The page recorded all 40 hits. This measured Code Mode with a scripted provider, the real service and the hidden WebKit view.

@@ -10,7 +10,7 @@ import Carbon.HIToolbox
     private let source = CGEventSource(stateID: .privateState)
     private let eventError = HelixBrowserError("macOS couldn’t create an input event.")
 
-    private static func flags(_ request: [String: Any]) throws -> CGEventFlags {
+    static func flags(_ request: [String: Any]) throws -> CGEventFlags {
         guard let raw = request.screenOption("modifiers") else { return [] }
         guard let names = raw as? [String] else { throw HelixBrowserError("Supply a list of modifiers.") }
         var flags: CGEventFlags = []

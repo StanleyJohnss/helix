@@ -131,6 +131,17 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         hideBrowser()
     }
 
+    private let media = HelixWebMedia()
+    var agentMediaPaused: Bool {
+        get { media.paused }
+        set {
+            // WebKit counts suspension requests. Match every pause with one resume.
+            guard media.paused != newValue else { return }
+            media.paused = newValue
+            for tab in agentTabs { media.apply(to: tab.web) }
+        }
+    }
+
     private func taskWindow() -> HelixAgentWindow {
         if let agentWindow { return agentWindow }
         let window = HelixAgentWindow()
@@ -291,6 +302,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             }
         }
         if owner != nil || inViewer {
+            if agentMediaPaused { media.apply(to: tab.web) }
             agentTabs.append(tab)
             selectAgentTab(tab)
         } else {
@@ -521,7 +533,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             return result["ok"] as? Bool == false ? macFailure(result) : result
         } catch {
             let unknown = !(error is HelixBrowserError) &&
-                ["click", "drag", "type", "select", "key", "scroll", "upload", "activate", "focus", "js"].contains(action)
+                ["click", "move", "drag", "type", "select", "key", "scroll", "upload", "activate", "focus", "js"].contains(action)
             let message = (error as? HelixBrowserError)?.message ?? "The app or page did not confirm this action."
             return macFailure(["ok": false, "error": message, "outcome_unknown": unknown])
         }
@@ -548,6 +560,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             if finished || (!tab.loading && (tab.origin != nil || tab.failure != nil || tab.downloaded)) { break }
         }
         var result: [String: Any] = ["tab": tab.id, "origin": tab.origin ?? origin ?? "", "loading": tab.loading, "ok": true]
+        if agentMediaPaused { result["media_paused"] = true }
         if tab.downloaded { result["download"] = true }
         if let failure = tab.failure {
             result["ok"] = false
@@ -594,7 +607,8 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         }
         if action == "close" { close(tab); return ["ok": true] }
         if action == "status" {
-            return ["ok": true, "loading": tab.loading, "selected": agentTab === tab,
+            return ["ok": true, "media_paused": agentMediaPaused,
+                    "loading": tab.loading, "selected": agentTab === tab,
                     "visible": visible(tab) && tab.web.window?.isOnActiveSpace == true,
                     "file_status": tab.transfer, "origin": tab.origin ?? ""]
         }
@@ -604,7 +618,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             guard !tab.shown.isEmpty else { throw HelixBrowserError("Navigate to a page first.") }
             return await load(nil, in: tab, active: active)
         }
-        guard ["read", "type", "select", "key", "js", "click", "drag", "snapshot", "sample", "scroll", "upload"].contains(action)
+        guard ["read", "type", "select", "key", "js", "click", "move", "drag", "snapshot", "sample", "scroll", "upload"].contains(action)
             else { throw HelixBrowserError("Unsupported browser action. See screen help for browser actions.") }
         if action == "upload" && (!visible(tab) || tab.web.window?.isOnActiveSpace != true) {
             return ["ok": false, "requires_user": true, "error": "Use Watch Browser in Helix to choose a file."]

@@ -110,16 +110,16 @@ struct BrowserChecks {
     static func checkSelection() throws {
         let focus = HelixMacFocus(bundle: "fixture", pid: 123, window: "A", focused: "name")
         let other = HelixMacFocus(bundle: "fixture", pid: 123, window: "B", focused: "name")
-        let field = HelixMacSelection(focus: focus, element: "name", signature: ["first"])
+        let field = HelixMacSelection(element: "name", signature: ["first"])
         var form = ["name": "", "city": "Harbor"]
-        if field.permits("type", in: focus, window: "A", signature: ["first"]) {
+        if field.permits("type", from: focus, in: focus, window: "A", signature: ["first"]) {
             form[field.element] = "Ada"
         }
-        if field.permits("type", in: other, window: "A", signature: ["first"]) {
+        if field.permits("type", from: focus, in: other, window: "A", signature: ["first"]) {
             form[field.element] = "wrong"
         }
         try require(form == ["name": "Ada", "city": "Harbor"] &&
-                    !field.permits("type", in: focus, window: "A", signature: ["stale"]),
+                    !field.permits("type", from: focus, in: focus, window: "A", signature: ["stale"]),
                     "AX selection outlived the original field or window")
         print("Verified locally — simulated AX form and focus change")
     }
@@ -330,6 +330,80 @@ struct BrowserChecks {
         try require(openedCard as? String == "yes", "The visible card did not receive the click")
         let wrapped = try await action("click", extra: ["element": handle("Wrapped")])
         try require(wrapped["ok"] as? Bool == true, "Missed a link wrapping across two lines")
+        _ = try await tab.web.evaluateJavaScript("""
+            const shift = document.createElement('select');
+            shift.ariaLabel = 'Shift';
+            shift.innerHTML = '<option>Choose</option><option value="1">Morning</option>';
+            document.body.append(shift);
+            """)
+        let oldChoice = try await handle("Shift")
+        _ = try await tab.web.evaluateJavaScript("shift.options[1].text = 'Evening'")
+        let changedChoice = try await action("type", extra: ["element": oldChoice, "text": "1"])
+        let untouched = try await tab.web.evaluateJavaScript("shift.selectedIndex")
+        try require(changedChoice["ok"] as? Bool == false && untouched as? Int == 0,
+                    "Selected a different shift under a reused option value")
+        let newChoice = try await action("select", extra: ["element": handle("Shift"), "value": "1"])
+        try require(newChoice["matches"] as? Bool == true, "A fresh ID did not select the new shift")
+        _ = try await tab.web.evaluateJavaScript("shift.remove()")
+        _ = try await tab.web.evaluateJavaScript("""
+            const day = document.createElement('input');
+            day.type = 'date';
+            day.ariaLabel = 'Date';
+            day.value = '2027-01-02';
+            day.oninput = () => day.dataset.changed = 'yes';
+            document.body.append(day);
+            """)
+        let invalidDate = try await action("type", extra: ["element": handle("Date"), "text": "Tomorrow"])
+        let originalDate = try await tab.web.evaluateJavaScript("day.value === '2027-01-02' && !day.dataset.changed")
+        try require(invalidDate["ok"] as? Bool == false && originalDate as? Bool == true,
+                    "Invalid input cleared an autosaving date field")
+        _ = try await tab.web.evaluateJavaScript("day.remove()")
+        _ = try await tab.web.evaluateJavaScript("""
+            const plan = document.createElement('div');
+            plan.innerHTML = '<div role="option" aria-selected="false">Daily</div>' +
+                '<label><input type="checkbox" style="display:none"><span>Reminders</span></label>';
+            document.body.append(plan);
+            """)
+        let plans = try await action("read")["elements"] as? [[String: Any]]
+        guard let daily = plans?.first(where: { $0["role"] as? String == "option" }),
+              daily["selected"] as? Bool == false, let optionID = daily["id"] as? String else {
+            throw HelixBrowserError("A custom option omitted its selection state")
+        }
+        _ = try await tab.web.evaluateJavaScript("plan.firstChild.ariaSelected = 'true'")
+        let staleSelection = try await action("click", extra: ["element": optionID])
+        try require(staleSelection["ok"] as? Bool == false, "Toggled a changed custom selection")
+        let reminders = try await action("click", extra: ["element": handle("Reminders")])
+        let enabled = try await tab.web.evaluateJavaScript("plan.querySelector('input').checked")
+        try require(reminders["ok"] as? Bool == true && enabled as? Bool == true,
+                    "A styled checkbox could not be clicked through its visible label")
+        _ = try await tab.web.evaluateJavaScript("""
+            plan.innerHTML = '<input type="submit" value="Send"><input type="submit" value="Save draft">' +
+                '<svg width="72" height="32"><g role="button"><title>Zoom</title><rect width="72" height="32"/></g></svg>';
+            plan.querySelector('g').addEventListener('click', () => plan.dataset.zoomed = 'yes');
+            """)
+        _ = try await handle("Save draft")
+        let zoom = try await action("click", extra: ["element": handle("Zoom")])
+        let zoomed = try await tab.web.evaluateJavaScript("plan.dataset.zoomed")
+        try require(zoom["clicked"] as? Bool == true && zoomed as? String == "yes", "A labeled SVG control missed its click")
+        _ = try await tab.web.evaluateJavaScript("""
+            plan.style.cssText = 'position:fixed;left:10px;top:20px;width:160px;height:80px;overflow:auto;z-index:5';
+            plan.innerHTML = '<div style="width:420px;height:350px">Pan here</div>';
+            const priorY = scrollY;
+            """)
+        let pan = try await action("scroll", extra: ["x": 30, "y": 50, "dx": 45, "dy": 90])
+        let scrolled = try await tab.web.evaluateJavaScript("plan.scrollLeft === 45 && plan.scrollTop === 90 && scrollY === priorY")
+        try require((pan["scroll"] as? [String: Any])?["moved"] as? Bool == true && scrolled as? Bool == true,
+                    "Scrolling a panel missed its target or moved the page")
+        _ = try await tab.web.evaluateJavaScript("""
+            plan.innerHTML = Array.from({length: 170}, (_, i) => '<button style="display:block">Row ' + i + '</button>').join('');
+            plan.scrollTop = plan.scrollHeight;
+            plan.onclick = e => plan.dataset.row = e.target.textContent;
+            void 0;
+            """)
+        _ = try await action("click", extra: ["element": handle("Row 169")])
+        let lastRow = try await tab.web.evaluateJavaScript("plan.dataset.row")
+        try require(lastRow as? String == "Row 169", "A long form kept returning only its first controls after a scroll")
+        _ = try await tab.web.evaluateJavaScript("plan.remove()")
         let details = try await handle("Details")
         _ = try await tab.web.evaluateJavaScript("document.querySelector('#details').value += 'y'; void 0")
         let expanded = try await action("type", extra: ["element": details, "text": "Wrong replacement"])
@@ -416,6 +490,16 @@ struct BrowserChecks {
     @MainActor
     static func windowSmoke(_ root: String, script: String) async throws {
         let broker = HelixBrowserBroker(store: .nonPersistent(), script: script)
+        // Release the fixture's references to closed pages before asking
+        // WebKit to flush their caches. Keep the viewer for the teardown check.
+        let viewer = try await exerciseTaskTabs(root, broker: broker)
+        await broker.clearProfile()
+        try require(broker.agentTabs.isEmpty && broker.agentTab == nil && viewer.contentView == nil && !broker.isPresented, "Clearing left browser tabs behind")
+        print("Verified live — background clicks, drags, keys, scripts, cancellation, tab ownership and manual control")
+    }
+
+    @MainActor
+    static func exerciseTaskTabs(_ root: String, broker: HelixBrowserBroker) async throws -> NSWindow {
         let window = NSWindow(contentRect: NSRect(x: 28, y: 28, width: 680, height: 520),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.title = "Helix Browser Fixture"
@@ -466,6 +550,7 @@ struct BrowserChecks {
         try require(parked.isVisible && parked.contentView != nil && broker.agentTab == nil,
                     "Closing the last page removed the viewer from its desktop")
         parked.performClose(nil)
+        broker.agentMediaPaused = true
         let first = await run("open", ["url": root + "/redirect"])
         try require(!broker.isPresented && window.firstResponder === draftResponder,
                     "Opening a task page displaced the draft or opened the panel")
@@ -504,6 +589,41 @@ struct BrowserChecks {
             }
             return result
         }
+        // A silent graph exercises Web Audio without making a sound during the check.
+        _ = try await scriptResult("""
+            const context = window.silentContext = new AudioContext();
+            const gain = context.createGain(), source = context.createOscillator();
+            gain.gain.value = 0;
+            source.connect(gain).connect(context.destination);
+            source.start();
+            context.resume();
+            """)
+        func mediaTime() async throws -> Double {
+            guard let value = try await scriptResult("return silentContext.currentTime") as? Double else {
+                throw HelixBrowserError("Missing the silent audio clock")
+            }
+            return value
+        }
+        try await Task.sleep(for: .milliseconds(320))
+        let quiet = try await mediaTime()
+        try await Task.sleep(for: .milliseconds(220))
+        try require(try await mediaTime() == quiet, "A task page played audio with media paused")
+        broker.agentMediaPaused = false
+        // Resume the existing page and wait for WebKit to start its audio clock.
+        _ = try await scriptResult("silentContext.resume()")
+        for _ in 0..<60 {
+            if try await mediaTime() > quiet { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        try require(try await mediaTime() > quiet, "Astra’s browser could not resume media")
+        broker.agentMediaPaused = true
+        _ = try await scriptResult("silentContext.resume()")
+        try await Task.sleep(for: .milliseconds(250))
+        let paused = try await mediaTime()
+        try await Task.sleep(for: .milliseconds(180))
+        try require(try await mediaTime() == paused, "An open tab resumed playback while paused")
+        broker.agentMediaPaused = false
+        _ = try await scriptResult("silentContext.close()")
         // Background WebKit can defer the first frame of a canvas indefinitely.
         _ = try await scriptResult("""
             const frame = document.createElement("canvas");
@@ -553,6 +673,22 @@ struct BrowserChecks {
               colors["image_base64"] == nil else {
             throw HelixBrowserError("Sampled colors missed their points in the hidden window")
         }
+        // A progress indicator may need several idle frames after input.
+        // Sleeping off the page cannot advance the hidden document's clock.
+        _ = try await scriptResult("""
+            const note = document.createElement("output");
+            note.id = "pending-progress";
+            document.body.append(note);
+            let remaining = 5;
+            requestAnimationFrame(function next() {
+                if (--remaining) requestAnimationFrame(next);
+                else note.textContent = "Layout ready";
+            });
+            """)
+        let settled = await run("read", ["tab": target["tab"]!, "settle_ms": 320])
+        try require((settled["text"] as? String)?.contains("Layout ready") == true && !viewer.isVisible,
+                    "One delayed observation left the hidden layout unfinished")
+        _ = try await scriptResult("document.getElementById('pending-progress').remove()")
         // After a visual prompt, the pre-click IDs are stale. The field in
         // the new view must still be empty when Astra comes back to fill it.
         let visual = await run("snapshot", ["tab": target["tab"]!, "empty_fields": true])
@@ -693,6 +829,8 @@ struct BrowserChecks {
             window.touches = [];
             for (const type of ["pointerdown", "pointermove", "pointerup", "click"]) {
                 board.addEventListener(type, e => {
+                    if (type === "pointermove" && e.isTrusted && !e.buttons && !e.pressure)
+                        touches.push(["move", e.clientX, e.clientY].join(":"));
                     const held = type === "pointerdown" || type === "pointermove";
                     if (e.isTrusted && e.buttons === (held ? 1 : 0)) touches.push([type, e.clientX, e.clientY].join(":"));
                 });
@@ -712,6 +850,34 @@ struct BrowserChecks {
         guard let token = before["snapshot_id"] as? String, before["image_base64"] is HelixSnapshotPayload else {
             throw HelixBrowserError("Could not start watching the canvas")
         }
+        let moved = await run("move", ["tab": target["tab"]!, "x": 81, "y": 103])
+        let hovered = try await scriptResult("""
+            return touches.includes("move:81:103") && document.getElementById("board").matches(":hover")
+                && !touches.some(e => e.startsWith("click:") || e.startsWith("pointerdown:"));
+            """)
+        try require(moved["posted"] as? Bool == true && hovered as? Bool == true &&
+                    !viewer.isVisible && window.firstResponder === draftResponder, "A background hover missed its target or pressed a button")
+        _ = try await scriptResult("""
+            window.gestures = [];
+            for (const name of ["pointerdown", "pointerup", "click", "contextmenu"]) {
+                document.getElementById("board").addEventListener(name, e => {
+                    if (e.isTrusted) gestures.push([name, e.button, e.buttons, e.shiftKey, e.clientX].join(":"));
+                    if (name === "contextmenu") {
+                        if (e.defaultPrevented) gestures.push("page menu only");
+                        e.preventDefault();
+                    }
+                });
+            }
+            """)
+        let alternate = await run("click", ["tab": target["tab"]!, "x": 111, "y": 107, "button": "right"])
+        let shifted = await run("click", ["tab": target["tab"]!, "x": 113, "y": 109, "modifiers": ["shift"]])
+        let capturedClicks = try await scriptResult("return gestures") as? [String] ?? []
+        try require(alternate["posted"] as? Bool == true && shifted["posted"] as? Bool == true &&
+                    capturedClicks.contains("pointerdown:2:2:false:111") && capturedClicks.contains("pointerup:2:0:false:111") &&
+                    capturedClicks.contains("contextmenu:2:2:false:111") && capturedClicks.contains("page menu only") &&
+                    capturedClicks.filter({ $0.hasPrefix("click:") }) == ["click:0:0:true:113"] &&
+                    !viewer.isVisible && window.firstResponder === draftResponder,
+                    "A modified or secondary click lost its gesture or activated the wrong control")
         let coordinate = await run("click", ["tab": target["tab"]!, "x": 71, "y": 98, "element": NSNull()])
         let pressed = try await scriptResult("return touches.includes('click:71:98');")
         try require(coordinate["posted"] as? Bool == true && pressed as? Bool == true &&
@@ -735,6 +901,24 @@ struct BrowserChecks {
         }
         let repeated = await capture(photoID, format: "jpeg")
         try require(repeated["unchanged"] as? Bool == true, "The same JPEG frame was sent twice")
+        _ = try await scriptResult("""
+            const board = document.querySelector("#board");
+            window.press = {frames: 0, down: false, clicks: 0};
+            board.onpointerdown = () => {
+                press.down = true;
+                requestAnimationFrame(function frame() {
+                    if (!press.down) return;
+                    press.frames++;
+                    requestAnimationFrame(frame);
+                });
+            };
+            board.onpointerup = () => { press.down = false; };
+            board.onclick = () => { press.clicks++; };
+            """)
+        let longPress = await run("click", ["tab": target["tab"]!, "x": 80, "y": 110, "duration_ms": 220])
+        let delivered = try await scriptResult("return press.frames >= 2 && !press.down && press.clicks === 1;")
+        try require(longPress["posted"] as? Bool == true && delivered as? Bool == true,
+                    "The page did not observe a held pointer and a single release")
         let path = [["x": 50, "y": 80], ["x": 100, "y": 90], ["x": 160, "y": 150]]
         let dragged = await run("drag", ["tab": target["tab"]!, "path": path])
         let dragEvents = try await scriptResult("""
@@ -770,6 +954,53 @@ struct BrowserChecks {
         let seen = try await scriptResult("return Promise.race([window.keySeen, new Promise(r => setTimeout(r, 1000))]);")
         try require(escaped["posted"] as? Bool == true && seen as? String == "Escape:true" && !broker.paused,
                     "A page key reached the Helix handoff shortcut or missed the page")
+        // A key pair sent in one turn is invisible to controls that poll
+        // held keys on animation frames, particularly in background tabs.
+        _ = try await scriptResult("""
+            window.steering = {held: new Set(), frames: 0, released: []};
+            const observeKeys = event => {
+                if (!event.isTrusted || !["ArrowUp", "ArrowLeft"].includes(event.key)) return;
+                event.preventDefault();
+                if (event.type === "keydown") {
+                    steering.started = event.timeStamp;
+                    steering.held.add(event.key);
+                    if (steering.held.size === 1) requestAnimationFrame(function frame() {
+                        if (steering.held.size === 2) steering.frames++;
+                        if (steering.held.size) requestAnimationFrame(frame);
+                    });
+                } else {
+                    steering.elapsed = event.timeStamp - steering.started;
+                    steering.held.delete(event.key);
+                    steering.released.push(event.key);
+                }
+            };
+            window.addEventListener("keydown", observeKeys);
+            window.addEventListener("keyup", observeKeys);
+            """)
+        let held = await run("key", ["tab": target["tab"]!, "keys": ["ArrowUp", "ArrowLeft"], "duration_ms": 220])
+        let steered = try await scriptResult("""
+            return steering.elapsed >= 150 && steering.frames >= 2 && !steering.held.size &&
+                steering.released.join() === "ArrowLeft,ArrowUp";
+            """)
+        try require(held["posted"] as? Bool == true && steered as? Bool == true,
+                    "A hidden page missed held keys or their releases")
+        let holding = Task {
+            await run("key", ["tab": target["tab"]!, "key": "ArrowUp", "duration_ms": 10_000])
+        }
+        var pressedArrow = false
+        for _ in 0..<100 {
+            if try await web.evaluateJavaScript("steering.held.has('ArrowUp')") as? Bool == true {
+                pressedArrow = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        broker.handoff()
+        let holdResult = await holding.value
+        broker.resume()
+        let released = try await scriptResult("return !steering.held.size && steering.released.length === 3;")
+        try require(pressedArrow && holdResult["outcome_unknown"] as? Bool == true && released as? Bool == true,
+                    "Handoff failed to interrupt a held key and release it once")
         let fresh = await run("read", target)["elements"] as? [[String: Any]]
         guard let name = fresh?.first(where: { $0["label"] as? String == "Name" })?["id"] as? String else {
             throw HelixBrowserError("No field for the browser focus check")
@@ -891,9 +1122,7 @@ struct BrowserChecks {
                     !viewer.isVisible && !window.isVisible && !broker.paused && broker.current == nil,
                     "Opening a hidden page activated a window or displaced a manual tab")
         try require(!requestedActivation, "An agent tried to bring Helix to the front")
-        await broker.clearProfile()
-        try require(broker.agentTabs.isEmpty && broker.agentTab == nil && viewer.contentView == nil && !broker.isPresented, "Clearing left browser tabs behind")
-        print("Verified live — background clicks, drags, keys, scripts, cancellation, tab ownership and manual control")
+        return viewer
     }
 
     @MainActor
@@ -980,7 +1209,7 @@ struct BrowserChecks {
             let photo = try await run("snapshot", ["format": "jpeg", "rect": area])
             try require(photo["mime_type"] as? String == "image/jpeg", "No JPEG of the focused field")
         }
-        let changed = try await run("type", ["element": id, "text": "Ada"])
+        let changed = try await run("type", ["element": id, "text": "Alan"])
         try require(changed["matches"] as? Bool == true, "Actual AX change not confirmed")
         let controls = try await run("read")["elements"] as? [[String: Any]]
         guard let checkbox = controls?.first(where: { $0["role"] as? String == "AXCheckBox" }),
@@ -996,6 +1225,23 @@ struct BrowserChecks {
         try require(FileManager.default.fileExists(atPath: toggled.path), "Fixture did not toggle the checkbox")
         let retry = try await run("click", ["element": checkboxID])
         try require(retry["ok"] as? Bool == false, "Accepted an outdated checkbox state")
+        let choices = try await run("read")["elements"] as? [[String: Any]]
+        guard let cityID = choices?.first(where: { $0["label"] as? String == "City" })?["id"] as? String,
+              choices?.contains(where: { $0["role"] as? String == "AXRadioButton" && $0["value"] as? String == "1" }) == true
+        else { throw HelixBrowserError("The field placeholder or radio state is missing") }
+        // The app supplies a new value as the field gains focus. Stop before
+        // writing, then make both edits with fresh IDs from the same read.
+        let edit = try await run("type", ["element": cityID, "text": "Overwrite", "focus_field": true])
+        guard edit["ok"] as? Bool == false, let form = try await run("read")["elements"] as? [[String: Any]],
+              let suggested = form.first(where: { $0["value"] as? String == "Suggested" })?["id"] as? String,
+              let nameID = form.first(where: { $0["value"] as? String == "Alan" })?["id"] as? String else {
+            throw HelixBrowserError("A change during focus went unnoticed")
+        }
+        let moved = try await run("type", ["element": suggested, "text": "Split", "focus_field": true])
+        try require(moved["matches"] as? Bool == true, "The new city was not confirmed")
+        let returned = try await run("type", ["element": nameID, "text": "Ada", "focus_field": true])
+        try require(returned["matches"] as? Bool == true, "An unused edit target was lost after a checked focus move")
+        print("Verified live — field placeholder, radio state, changed value on focus and two edits from one read")
         let stale = try await field("Ada")
         if capture {
             let sample = try await run("sample", ["points": [["x": 20, "y": 50]]])

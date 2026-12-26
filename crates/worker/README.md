@@ -87,6 +87,8 @@ The service checks the current task, revision and accounts before dispatch. Each
 
 When a later action depends on an earlier one, use `screen(args)` in Code Mode. It returns the usual screen result on success. A refusal, an unknown outcome or a wait for the interface throws before the next step. An uncaught exception stops the script. If you catch it, inspect `error.result` for the original reply and `error.operation_id` for the operation. Check the actual state before retrying an uncertain action. Use `tool("screen", args)` for scripts that handle structured replies themselves.
 
+To show Astra a screen capture, print or return the original result in a foreground Code Mode call. For example, `return screen({surface: "browser", action: "snapshot", tab})` sends the picture and its crop and scale. You can also return an object such as `{before, after}` containing two results. Helix attaches each printed capture once, in order, and keeps its `source_id` in `frames`. Unprinted captures stay in the archive. Scripts can still read `image_base64`. Explicit `JSON.stringify`, background jobs and nested workspace calls return text.
+
 For short pauses between observations, `sleep(ms)` blocks just the script. The worker also supports `Atomics.wait`. Neither holds the screen controls between calls. The worker still occupies a command slot, so use the service’s `wait` tool for longer waits. Stop cancels a sleeping worker as usual.
 
 ```js
