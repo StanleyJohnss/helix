@@ -124,9 +124,14 @@ const CHANGED: &str = "Instructions changed on disk. Reload the file before savi
 pub struct Writer {
     writes: Mutex<()>,
     pending: Mutex<Option<String>>,
+    generation: std::sync::atomic::AtomicU64,
 }
 
 impl Writer {
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
     pub fn reserved(&self, id: &str) -> bool {
         self.pending.lock().as_deref() == Some(id)
     }
@@ -147,6 +152,7 @@ impl Writer {
         let result = (|| {
             let current = prepare(&app.home, args)?.publish(&app.home)?;
             app.transaction(|db| {
+                self.generation.fetch_add(1, Ordering::Release);
                 // Never persist owner instructions in receipts.
                 db.execute("INSERT INTO receipts VALUES(?,?,'{}')", params![id, key])?;
                 Ok(())

@@ -542,26 +542,30 @@ pub async fn respond(
         p = app.models.acquire() => p?,
     };
     timing.admitted = Some(Instant::now());
-    let mut files = if public {
-        None
-    } else {
-        Some(RequestFiles::load(app, r).await?)
-    };
     // A new message can arrive while reading an attachment. Re-enter the
     // transaction with the bytes we have, recheck the run, and select the
     // current inbox. Only the successful pass consumes it and registers a call.
     let mut research = research;
     let mut queued = uploads::Intake::default();
     let (mut request, recall, base, started) = loop {
+        // Owner instructions can change while we read the attachments.
+        // Reload on every pass and reject a stale read before consuming mail.
+        let generation = app.instruction_writer.generation();
+        let files = if public {
+            None
+        } else {
+            Some(RequestFiles::load(app, r).await?)
+        };
         let ready = app.transaction(|db| {
             r.check(db)?;
             ensure!(!cancel.is_cancelled(), "Cancelled");
-            if !public && !runtime::receive_ready(app, db, r, &mut queued)? {
+            if !public && (generation != app.instruction_writer.generation()
+                || !runtime::receive_ready(app, db, r, &mut queued)?) {
                 return Ok(None);
             }
             let (body, recall) = match research.take() {
                 Some(query) => (query, None),
-                None => intake(db, r, app, files.take().context("Missing request inputs")?)?,
+                None => intake(db, r, app, files.context("Missing request inputs")?)?,
             };
             let base = r.history(db, &app.root).revision()?;
             ensure!(!cancel.is_cancelled(), "Cancelled");
