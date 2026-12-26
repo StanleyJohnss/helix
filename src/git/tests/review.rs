@@ -270,6 +270,25 @@ async fn repository_names_that_end_in_whitespace_stay_distinct() -> Result<()> {
 }
 
 #[tokio::test]
+async fn discard_uses_worktree_coordinates_after_an_unselected_insertion() -> Result<()> {
+    let world = World::new().await?;
+    let block = "prefix\nA\nB\nC\nold\nD\nE\nF\nsuffix\n";
+    let changed = block.replace("old", "new");
+    let added = "extra\n".repeat(9);
+    world.put("file", &block.repeat(3))?;
+    world.commit("Base").await?;
+    world.put("file", &format!("{added}{block}{changed}{changed}"))?;
+    let diff = world.diff("file", false).await?;
+    world.act("discard_hunk", hunk(&diff, 2)).await?;
+    assert_eq!(
+        fs::read_to_string(world.dir().join("file"))?,
+        format!("{added}{block}{changed}{block}")
+    );
+    assert_eq!(world.index_text("file")?, block.repeat(3));
+    Ok(())
+}
+
+#[tokio::test]
 async fn overlapping_discard_cannot_drift_to_the_next_matching_hunk() -> Result<()> {
     let world = World::new().await?;
     let other = World::new().await?;

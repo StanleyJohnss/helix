@@ -207,7 +207,10 @@ impl Repo<'_> {
         } else {
             Selection::Hunk(a["hunk"].as_u64().context("Choose a hunk")? as usize)
         };
-        let chosen = select(&patch.text, selection, staged)?;
+        // Discard starts on the worktree side, just as unstage starts on
+        // the index side. Preserve its offsets even for skipped insertions.
+        let reverse = staged || discard;
+        let chosen = select(&patch.text, selection, reverse)?;
         let mut args = vec![
             "-c",
             "apply.ignoreWhitespace=no",
@@ -218,7 +221,7 @@ impl Repo<'_> {
         if !discard {
             args.push("--cached");
         }
-        if staged || discard {
+        if reverse {
             args.push("--reverse");
         }
         self.write(&args, Some(chosen.into_bytes())).await
