@@ -24,6 +24,7 @@ USER_FEED = ".helix-update-feed.noindex"
 INSTALL_RECORD = "installation.json"
 DEV_FOLDER = ".development.noindex"
 VIEWER = ROOT / "macos/Workspace/Viewer"
+ENTITLEMENTS = ROOT / "macos/Helix.entitlements"
 ACTIONS = "HelixActions/Metadata.appintents"
 
 
@@ -328,10 +329,12 @@ def helpers(build, local_wake, identity):
     return result
 
 
-def sign(path, identity, role=None):
+def sign(path, identity, role=None, *, entitlements=None):
     args = ["codesign", "--force", "--sign", identity, "--options", "runtime"]
     if role:
         args.extend(["--identifier", "org.helix.desktop." + role])
+    if entitlements:
+        args.extend(["--entitlements", entitlements])
     run(*args, path)
 
 
@@ -355,7 +358,7 @@ def build_bundle(app, info, binaries, resources, components, identity, actions):
         dest.chmod(0o755)
         if path.name in ROLES:
             sign(dest, identity, ROLES[path.name])
-    sign(app, identity)
+    sign(app, identity, entitlements=ENTITLEMENTS)
     run("codesign", "--verify", "--deep", "--strict", app)
     run(contents / "MacOS/Helix", "--check-interface")
     subprocess.check_output([contents / "MacOS/rg", "--version"])
@@ -447,7 +450,7 @@ def package(build, tools, out, private, keys, fixture, requested, installed_copy
     components = helpers(build, local_wake, signer)
     viewer = sorted(path for path in VIEWER.rglob("*") if path.is_file()) if VIEWER.is_dir() else []
     actions = sorted(path for path in (build / ACTIONS).rglob("*") if path.is_file())
-    digest = fingerprint([Path(__file__), ROOT / "scripts/build.sh"] + resources + viewer + actions + binaries,
+    digest = fingerprint([Path(__file__), ROOT / "scripts/build.sh", ENTITLEMENTS] + resources + viewer + actions + binaries,
                          info, signer, [cache.name for cache, _ in components.values()])
     installed = int(old.get("HelixBuild", 0))
     pending = pending_inputs(private, feed, installed)
