@@ -210,6 +210,7 @@ impl Parquet {
             let mut batch = Batch {
                 schema: self.metadata.file_metadata().schema(),
                 start: end - self.metadata.row_group_num_rows(index)?,
+                end,
                 requests: &requests[..size],
                 rows: &mut rows,
                 cancel,
@@ -259,6 +260,7 @@ fn valid_pages(metadata: &ParquetMetaData, cancel: &CancellationToken) -> Result
 struct Batch<'a> {
     schema: &'a Schema,
     start: usize,
+    end: usize,
     requests: &'a [(usize, usize)],
     rows: &'a mut [Row],
     cancel: &'a CancellationToken,
@@ -323,13 +325,16 @@ impl Batch<'_> {
             let count = end - first;
             definitions.clear();
             repetitions.clear();
+            // At the group boundary ask for one more row. Otherwise a
+            // short footer can make an overlong data page look complete.
+            let at_end = row + count == self.end;
             let (read, _, _) = reader.read_records(
-                count,
+                count + usize::from(at_end),
                 Some(&mut definitions),
                 Some(&mut repetitions),
                 &mut values,
             )?;
-            ensure!(read == count, "Incomplete Parquet column.");
+            ensure!(read == count, "Inconsistent Parquet column length.");
             check(self.cancel)?;
             let mut cells = values.drain(..).map(&format);
             let mut level = 0;
@@ -708,6 +713,44 @@ mod tests {
                 Some("[[3]]")
             ],
         );
+        Ok(())
+    }
+
+    #[test]
+    fn reject_a_short_footer_that_would_hide_rows() -> Result<()> {
+        use parquet::file::metadata::ParquetMetaDataWriter;
+
+        let file = tempfile::NamedTempFile::new()?;
+        let schema = parse_message_type("message data { REQUIRED INT32 id; }")?;
+        let mut writer =
+            SerializedFileWriter::new(file.reopen()?, schema.into(), Default::default())?;
+        let mut group = writer.next_row_group()?;
+        let mut column = group.next_column()?.unwrap();
+        column
+            .typed::<Int32Type>()
+            .write_batch(&[1, 2], None, None)?;
+        column.close()?;
+        group.close()?;
+        let metadata = writer.close()?;
+        let short = metadata
+            .row_group(0)
+            .clone()
+            .into_builder()
+            .set_num_rows(1)
+            .build()?;
+        let broken = metadata
+            .into_builder()
+            .set_row_groups(vec![short])
+            .set_page_index(None)
+            .build();
+        let sink = File::options().append(true).open(file.path())?;
+        ParquetMetaDataWriter::new(sink, &broken)
+            .with_preserve_page_index_locations(false)
+            .finish()?;
+
+        let cancel = CancellationToken::new();
+        let source = Parquet::open(file.path(), &cancel)?;
+        assert!(source.page(0, 2, &cancel).is_err());
         Ok(())
     }
 }
