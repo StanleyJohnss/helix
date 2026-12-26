@@ -394,6 +394,15 @@ struct BrowserChecks {
         let scrolled = try await tab.web.evaluateJavaScript("plan.scrollLeft === 45 && plan.scrollTop === 90 && scrollY === priorY")
         try require((pan["scroll"] as? [String: Any])?["moved"] as? Bool == true && scrolled as? Bool == true,
                     "Scrolling a panel missed its target or moved the page")
+        _ = try await tab.web.evaluateJavaScript("""
+            plan.innerHTML = Array.from({length: 170}, (_, i) => '<button style="display:block">Row ' + i + '</button>').join('');
+            plan.scrollTop = plan.scrollHeight;
+            plan.onclick = e => plan.dataset.row = e.target.textContent;
+            void 0;
+            """)
+        _ = try await action("click", extra: ["element": handle("Row 169")])
+        let lastRow = try await tab.web.evaluateJavaScript("plan.dataset.row")
+        try require(lastRow as? String == "Row 169", "A long form kept returning only its first controls after a scroll")
         _ = try await tab.web.evaluateJavaScript("plan.remove()")
         let details = try await handle("Details")
         _ = try await tab.web.evaluateJavaScript("document.querySelector('#details').value += 'y'; void 0")

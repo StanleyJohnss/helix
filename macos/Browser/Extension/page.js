@@ -165,15 +165,32 @@ function helixPage(request) {
         const readableControls = new Set();
         globalThis.__helixBindings = {handles, href: location.href, lease: request.lease,
             created: performance.now()};
-        // Draw the same 16 random bytes per ID in one call per read.
         const limit = 160;
-        const controls = document.querySelectorAll(blanks ? "input,textarea" : selector);
-        const bytes = crypto.getRandomValues(new Uint8Array(Math.min(limit, controls.length) * 16));
-        const ids = bytes.toHex ? bytes.toHex() : Array.from(bytes, n => n.toString(16).padStart(2, "0")).join("");
-        let scanned = 0, optionBudget = 30000;
+        const candidates = document.querySelectorAll(blanks ? "input,textarea" : selector);
+        const controls = [], offscreen = [];
+        const inView = el => {
+            const r = el.getBoundingClientRect();
+            return r.width >= 1 && r.height >= 1 && r.right > 0 && r.bottom > 0 &&
+                r.left < innerWidth && r.top < innerHeight;
+        };
+        // Looking up .labels on every checkbox scans the whole document
+        // repeatedly in WebKit. Resolve only labels inside the viewport.
+        let labeled;
+        const labelInView = el => {
+            if (!labeled) {
+                labeled = new Set();
+                for (const owner of document.querySelectorAll("label")) {
+                    if (inView(owner) && owner.control) labeled.add(owner.control);
+                }
+            }
+            return labeled.has(el);
+        };
         let truncated = false;
-        for (const el of controls) {
-            if (++scanned > 1200 || elements.length >= limit) { truncated = true; break; }
+        for (let i = 0; i < candidates.length; i++) {
+            if (controls.length === limit) { truncated = true; break; }
+            const el = candidates[i];
+            const visible = candidates.length <= limit || inView(el) || (!blanks && toggle(el) && labelInView(el));
+            if (!visible && (blanks || offscreen.length === limit)) { truncated = true; continue; }
             const style = targetStyle(el);
             if (!style) continue;
             if (blanks) {
@@ -183,6 +200,21 @@ function helixPage(request) {
                 const y = (Math.max(0, box.top) + Math.min(innerHeight, box.bottom)) / 2;
                 if (document.elementFromPoint(x, y) !== el) continue;
             }
+            (visible ? controls : offscreen).push({el, style, i});
+        }
+        // Keep the current viewport reachable in long forms. Fill any
+        // remaining space with earlier controls, preserving document order.
+        if (offscreen.length) {
+            const room = limit - controls.length;
+            if (offscreen.length > room) truncated = true;
+            controls.push(...offscreen.slice(0, room));
+            controls.sort((a, b) => a.i - b.i);
+        }
+        // Draw the same 16 random bytes per ID in one call per read.
+        const bytes = crypto.getRandomValues(new Uint8Array(controls.length * 16));
+        const ids = bytes.toHex ? bytes.toHex() : Array.from(bytes, n => n.toString(16).padStart(2, "0")).join("");
+        let optionBudget = 30000;
+        for (const {el, style} of controls) {
             if (sensitive(el, style)) {
                 elements.push({role: "protected", label: "User input required"});
                 continue;
@@ -240,7 +272,7 @@ function helixPage(request) {
         // read. Always check text exclusions and revalidate before input.
         let previousParent, readable, previousContainer, excluded;
         let text = "", node;
-        scanned = 0;
+        let scanned = 0;
         while ((node = walker.nextNode())) {
             if (++scanned > 5000 || text.length >= 30000) { truncated = true; break; }
             const chunk = node.substringData(0, 2000).trim();
