@@ -129,6 +129,9 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
                 return Ok(json!({"enabled":protected_mode(db)?}));
             }
             let receipt: Value = serde_json::from_str(&v)?;
+            if cmd == "memory.edit" && receipt.get("conflict").is_some() {
+                return notes::replay_conflict(app, db, a);
+            }
             if cmd.starts_with("schedule.") && !matches!(cmd, "schedule.run_now" | "schedule.delete") {
                 return helix_calendar::command(db, "get", receipt, now());
             }
@@ -231,6 +234,7 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
             // Keep idempotency receipts free of prompts, account metadata and removed data.
             let receipt = match cmd {
                 "instructions.set" => json!({}),
+                "memory.edit" if result.get("conflict").is_some() => json!({"conflict":true}),
                 "schedule.create" | "schedule.update" | "schedule.pause" | "schedule.resume" |
                 "schedule.cancel" | "project.create" | "thread.create" | "thread.assign" | "thread.pin" |
                 "followup.retract" => json!({"id":result["id"]}),

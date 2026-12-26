@@ -137,7 +137,7 @@ import SwiftUI
                 if note.isEmpty {
                     Text("This version has no notes.").foregroundStyle(.secondary)
                 } else if source {
-                    Text(verbatim: note).font(.system(size: type.monoSize, design: .monospaced))
+                    Text(verbatim: note).font(type.code(type.monoSize))
                         .lineSpacing(3).textSelection(.enabled)
                 } else {
                     HelixMarkdown(text: note, citations: [], showsCopyButton: false)

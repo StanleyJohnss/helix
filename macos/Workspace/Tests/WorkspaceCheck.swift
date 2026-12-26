@@ -563,13 +563,15 @@ private struct Failure: LocalizedError {
         try require(fetched == "blocked", "fetch was reachable")
         let ink = try await run(web, "return getComputedStyle(document.documentElement).getPropertyValue('--ink')") as? String
         try require(ink?.hasPrefix("rgba(") == true, "theme colors")
-        // An existing editor follows the theme and clears both faces when switching back.
+        // A background tab can receive a save and a theme switch in one update.
+        // Keep its editor, apply the new theme and clear both faces on switching back.
         let ledger = HelixViewerTheme.values(dark: false, contrast: false, reduceMotion: true, size: 14, style: .ledger)
         let themed = try await web.callAsyncJavaScript("""
             const before = V.theme, field = document.querySelector('textarea');
-            workspace.theme(ledger);
+            workspace.load(V.model, { ...V.options, theme: ledger, at: undefined });
             const font = node => getComputedStyle(node).fontFamily;
-            const ok = font(document.body).includes('Iowan Old Style') && font(field).includes('PT Mono') &&
+            const ok = field === document.querySelector('textarea') &&
+                font(document.body).includes('Iowan Old Style') && font(field).includes('PT Mono') &&
                 font(field) === font(document.querySelector('.code-sheet')) &&
                 ['well', 'frame', 'syntaxRemoved'].every(key => ledger[key] &&
                     document.documentElement.style.getPropertyValue('--' + key) === ledger[key]);
@@ -592,6 +594,15 @@ private struct Failure: LocalizedError {
         (tab, service, window, web) = try await page(folder, "a.md",
             ["kind": "text", "markdown": true, "text": "# Title\n\nSome **bold** words.\n"])
         try require(try await run(web, "return document.querySelector('article.markdown h1')?.textContent") as? String == "Title", "markdown")
+        try require(try await run(web, """
+            workspace.comments([{ id: 'note', at: 'line=3', text: 'Comment' }]);
+            workspace.changes([{ change: 'added', at: 'line=3' }]);
+            const y = node => node.getBoundingClientRect().top;
+            const block = V.view.locate(V.parse('line=3'))[0], previous = y(block);
+            workspace.theme({ ...V.theme, size: 22 });
+            return y(block) > previous &&
+                ['.pin', '.change'].every(selector => Math.abs(y(document.querySelector(selector)) - y(block)) < 1);
+            """) as? Bool == true, "the comment and change stayed behind when Markdown reflowed")
         window.close()
         tab.stop()
 

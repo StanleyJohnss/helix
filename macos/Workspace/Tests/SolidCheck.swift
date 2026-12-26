@@ -101,6 +101,8 @@ private struct Failure: LocalizedError {
         let file = folder.appendingPathComponent("enclosure.hcad")
         let stage = try await Stage(service, file)
         let model = stage.model, tab = stage.tab
+        try require(tab.model == nil && !tab.version.isEmpty && tab.shown == tab.version,
+                    "A native CAD tab retained a web page or lost the base for parameter edits")
         try require(model.scene.parts.map(\.id) == ["case", "lid"], "parts \(model.scene.parts.map(\.id))")
         try require(model.scene.parts.allSatisfy { ($0.mesh?.triangles ?? 0) > 100 }, "empty meshes")
 
@@ -222,6 +224,9 @@ private struct Failure: LocalizedError {
         let camera = model.renderer!.camera
         weak var view = stage.view
         weak var kept = stage.model
+        weak var renderer = stage.model.renderer
+        weak var mesh = model.scene.parts.first?.mesh
+        weak var buffer = mesh?.buffer
         stage.window.contentView = nil
         try await wait("the drawing outlives its place") { view == nil }
         stage.window.contentView = NSHostingView(rootView: HelixDocumentView(tab: tab, workspace: stage.workspace, openLink: { _ in }))
@@ -232,15 +237,40 @@ private struct Failure: LocalizedError {
         try await wait("the second drawing outlives its place") { kept?.view == nil }
         stage.close()
         try require(kept?.renderer == nil || kept == nil, "the model outlives its tab")
+        try await wait("CAD renderer, mesh or Metal buffer survived close") {
+            renderer == nil && mesh == nil && buffer == nil
+        }
+    }
+
+    @MainActor private final class MotionProbe: HelixDocumentService {
+        let service: HelixDocumentService
+        var steps = 0
+
+        init(_ service: HelixDocumentService) { self.service = service }
+
+        func send(_ cmd: String, _ args: [String: Any]) async throws -> Any {
+            if cmd == "document.motion", args.string("op") == "step" { steps += 1 }
+            return try await service.send(cmd, args)
+        }
     }
 
     static func moves(_ service: HelixDocumentService, _ folder: URL) async throws {
-        let stage = try await Stage(service, folder.appendingPathComponent("phone-stand.hcad"))
+        let probe = MotionProbe(service)
+        let stage = try await Stage(probe, folder.appendingPathComponent("phone-stand.hcad"))
         let model = stage.model
         model.set(.physics)
         try await wait("physics \(model.note ?? "")") { model.renderer?.look.poses != nil }
         try require(model.motion.contains("Tips over at"), "steadiness: \(model.motion)")
         try await wait("the stand never rests") { !model.playing }
+        // A hidden canvas can still belong to a visible window. It should
+        // resume the same simulation when its tab comes back.
+        let settled = probe.steps
+        stage.window.contentView?.isHidden = true
+        model.togglePlay()
+        try await wait("play did not start") { model.playing || probe.steps > settled }
+        try require(probe.steps == settled && stage.view.isPaused, "the hidden stand kept moving")
+        stage.window.contentView?.isHidden = false
+        try await wait("physics did not resume") { probe.steps > settled && !model.playing }
         guard let (_, hit) = spot(stage, "phone") else { throw Failure(errorDescription: "The phone is not in the picture") }
         let rest = model.renderer!.look.poses![hit.part]
         model.grab(hit)

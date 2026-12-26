@@ -49,6 +49,27 @@ def scenario(home, folder):
     paths = next(event["data"]["paths"] for event in events if event["kind"] == "user")
     assert all(Path(path).is_file() for path in paths), paths
 
+    # Saving a Shortcuts result to a stale destination must leave no
+    # attachments behind. A pre-existing folder belongs to the user.
+    target = folder / "Отчёт.md"
+    target.mkdir()
+    existing = folder / "Отчёт attachments"
+    existing.mkdir()
+    (existing / "notes.txt").write_text("Keep me")
+    export = dict(cmd="exportChat", thread=chat, format="markdown", attachments=True, path=str(target))
+    try:
+        interface(home, [export])
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("The export replaced a directory")
+    copies = folder / "Отчёт attachments 2"
+    assert target.is_dir() and not copies.exists(), "A failed export left a folder of attachments"
+    target.rmdir()
+    interface(home, [export])
+    assert target.is_file() and (copies / "notes.txt").read_text() == "notes"
+    assert (existing / "notes.txt").read_text() == "Keep me"
+
     # A second task in the same project.
     slow = interface(home, [action("start", message="Load test", project=project)])[0]["chat"]
     assert interface(home, [action("reply", chat=slow, wait=True)])[0].get("text")

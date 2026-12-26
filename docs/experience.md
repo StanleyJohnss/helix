@@ -44,7 +44,7 @@ Hover over a chat to reveal **…**. Use the shortcut menu to pin, unpin or rena
 | ⌘4 | Switch between the archive and the regular chat list. |
 | `/` at the start of a line | Open [commands and saved prompts](design/commands/README.md). |
 
-**Quick Entry…** in the File menu or the menu bar starts a chat without opening the window. Choose a shortcut for it in **Settings → Background** to use it from any app. Return sends the message with your default model, ⇧Return adds a line and Esc closes the panel and keeps the text. Drop or paste files and images as in a chat, and pick a project below the message.
+**Quick Entry…** in the File menu or the menu bar starts a chat without opening the window. Choose a shortcut for it in **Settings → Background** to use it from any app. Drop or paste files and images, then choose a project. Click the model beside Send to choose the model, reasoning effort and any available speed for this chat. Return sends and ⇧Return adds a line. Esc closes the panel and keeps the draft and its choices. The next message after a successful send starts with your defaults.
 
 Each group, section and project folder collapses independently. Search matches chat, section and project names and temporarily expands matches. A chat shown outside its project folder carries the project name.
 

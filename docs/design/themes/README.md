@@ -36,7 +36,7 @@ The code is in `macos/UI`. `Theme.swift` defines values, `Surfaces.swift` draws 
 
 ## Contrast
 
-Body and secondary text in the new themes is at least 4.5:1 on canvas, sidebar and code well. The default is left as it is: its light mint, azure, rose and moss sit between 4.08 and 4.44 on the sidebar or well, where they mostly draw marks. `check-theme.sh` checks them, including Increase Contrast.
+`check-theme.sh` checks all built-in themes, including Instrument, in each supported mode with and without Increase Contrast. The 4.5:1 minimum covers 11 foreground colors on the canvas, sidebar, composer and code well, five syntax colors on the well, message bubbles, selected rows and their icons, and the send button. In Workspace, selected Markdown uses the theme’s main text color so links stay legible against the selection.
 
 ## Sources and licenses
 
