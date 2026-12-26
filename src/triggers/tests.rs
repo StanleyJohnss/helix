@@ -225,6 +225,16 @@ async fn a_folder_reports_saves_renames_and_changes_made_while_the_service_was_o
     assert!(inspect(&app, at).await?);
     fs::write(inbox.join(".git/index"), "x")?;
     fs::write(inbox.join(".DS_Store"), "x")?;
+    // A replacement with the same contents and timestamp is quiet, but
+    // the rename below must still use its new file identity.
+    let old = inbox.join("old.txt");
+    let replacement = inbox.join("old.tmp");
+    fs::write(&replacement, "old")?;
+    fs::File::options()
+        .write(true)
+        .open(&replacement)?
+        .set_modified(old.metadata()?.modified()?)?;
+    fs::rename(replacement, old)?;
     inspect(&app, at + 1).await?;
     assert!(scheduled(&app)?.is_empty());
 
@@ -466,8 +476,17 @@ async fn macos_reports_a_change_below_the_folder() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(30), events.recv())
         .await?
         .context("No event")?;
+    // A read may still be queued on another thread when the owner
+    // cancels the schedule. It must not keep the stream alive.
+    let watch = Folder {
+        stream: Arc::new(Mutex::new(Some(stream))),
+        plan: folder::Plan::new(tokio::time::Instant::now()),
+    };
+    let (sender, _unused) = tokio::sync::mpsc::unbounded_channel();
+    let pending = watch.reader(folder.to_string_lossy().into_owned(), uuid(), sender);
+    drop(watch);
+    assert!(matches!(pending(&folder, tmp.path()), Err(folder::MISSING)));
     // Dropping the stream frees the callback, which closes the channel.
-    drop(stream);
     tokio::time::timeout(Duration::from_secs(30), async {
         while events.recv().await.is_some() {}
     })
