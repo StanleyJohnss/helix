@@ -195,6 +195,9 @@ fn skipped(list: Vec<(String, String)>) -> Vec<Value> {
 }
 
 pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
+    if let Some(changes) = git::worktree::changes(app, cmd, a).await? {
+        return Ok(changes);
+    }
     let id = required(a, "project")?.to_owned();
     let path = match a["folder"].as_str() {
         Some(path) => PathBuf::from(path),

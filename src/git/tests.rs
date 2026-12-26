@@ -594,3 +594,4 @@ async fn protected_mode_and_other_folders_are_refused() -> Result<()> {
 }
 
 mod review;
+mod worktrees;

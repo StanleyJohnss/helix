@@ -15,6 +15,7 @@ use tokio::{
 
 mod patch;
 mod review;
+pub(crate) mod worktree;
 
 const READ: Duration = Duration::from_secs(30);
 /// Commits run hooks and pushes send data. The interface waits as long.
@@ -63,18 +64,21 @@ impl Default for Tools {
 }
 
 pub async fn command(app: &App, op: &str, a: &Value) -> Result<Value> {
-    let (protected, folder) = {
-        let db = app.db.lock();
-        (protected_mode(&db)?, folder(&db, a)?)
-    };
-    if protected {
-        ensure!(op == "status", "Git is off in Protected Mode");
+    if protected_mode(&app.db.lock())? {
+        ensure!(
+            matches!(op, "status" | "worktree_status" | "worktree_list"),
+            "Git is off in Protected Mode"
+        );
         return Ok(json!({"protected":true}));
     }
     let tools = Tools {
         stop: app.shutdown.clone(),
         ..Default::default()
     };
+    if op.starts_with("worktree_") {
+        return worktree::command(app, &tools, op, a).await;
+    }
+    let (folder, _lease) = worktree::git_folder(&app.db.lock(), a)?;
     act(&tools, op, &folder, a).await
 }
 

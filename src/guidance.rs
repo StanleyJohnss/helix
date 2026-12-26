@@ -124,7 +124,7 @@ pub fn project(db: &Connection, app: &Service, original: &Path, cwd: &Path) -> R
     let mut dirs = vec![cwd];
     // A working copy may have its own .git. Locate the repository above
     // the selected folder using the original path, but read edits in the copy.
-    if !original.starts_with(&app.root)
+    if (!original.starts_with(&app.root) || original.starts_with(app.home.join("worktrees")))
         && let Some(root) = original.ancestors().find(|dir| dir.join(".git").exists())
     {
         dirs.extend(

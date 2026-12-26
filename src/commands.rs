@@ -511,6 +511,7 @@ fn remove(
     } else {
         ("t.id", required(a, "thread")?)
     };
+    git::worktree::before_delete(app, db, id, project)?;
     let owned = rows(
         db,
         &format!(
@@ -697,7 +698,10 @@ fn send(
         a.get("project").is_none_or(|project| project == &scope[0]),
         "The selected project changed. Check the folder and send again."
     );
-    let path = if scope[0].is_null() {
+    let worktree = git::worktree::cwd(db, a, &scope[0])?;
+    let path = if let Some(cwd) = &worktree {
+        cwd.clone()
+    } else if scope[0].is_null() {
         let task = if scheduled {
             Some(required(a, "id")?)
         } else {
@@ -711,7 +715,12 @@ fn send(
     };
     ensure!(path.is_dir(), "Project folder has moved");
     helix_worker::project_root(&path, &app.root)?;
-    let original = scope[1].as_str().map(Path::new).unwrap_or(&path);
+    // Read parent AGENTS.md files from this branch, including when the
+    // selected folder is a subdirectory of a repository.
+    let original = worktree
+        .as_deref()
+        .or_else(|| scope[1].as_str().map(Path::new))
+        .unwrap_or(&path);
     let instructions = guidance::project(db, app, original, &path)?;
     for p in &prior {
         ensure!(
