@@ -7,6 +7,21 @@ import SwiftUI
     @Published var selected: String?
     @Published var query = PlannerQuery()
     @Published var listPosition: String?
+    private var records: NSArray?
+    private(set) var tasks: [PlannerSchedule]?
+
+    /// Decode only when the service reports different records. The session
+    /// owns snapshot publication, so this does not publish a second update.
+    func receive(_ snapshot: [String: Any]) {
+        guard let rows = (snapshot["schedules"] ?? []) as? NSArray else {
+            records = nil
+            tasks = nil
+            return
+        }
+        guard records != rows else { return }
+        records = rows
+        tasks = try? plannerDecode([PlannerSchedule].self, rows)
+    }
 }
 
 @MainActor
@@ -46,7 +61,7 @@ struct ScheduledTasksView: View {
         self.onRun = onRun
         self.onSettings = onSettings
         context = PlannerContext(snapshot)
-        tasks = try? plannerDecode([PlannerSchedule].self, snapshot["schedules"] ?? [])
+        tasks = state.tasks
         threadCount = (snapshot["threads"] as? [PlannerContext.Object])?.count ?? 0
     }
 
