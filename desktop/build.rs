@@ -67,6 +67,12 @@ fn main() -> std::io::Result<()> {
         "x86_64" => "x86_64-apple-macosx14.4",
         arch => panic!("Unsupported Mac architecture {arch}"),
     };
+    // Keep the four-worker ceiling and honor a smaller Cargo job count.
+    let jobs = env::var("NUM_JOBS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(4)
+        .clamp(1, 4);
     let mut compiler = Command::new("xcrun");
     compiler
         .args([
@@ -82,7 +88,7 @@ fn main() -> std::io::Result<()> {
             "-incremental",
             "-enable-batch-mode",
             "-j",
-            "4",
+            &jobs.to_string(),
             "-emit-const-values",
             "-Xfrontend",
             "-const-gather-protocols-file",
@@ -97,9 +103,17 @@ fn main() -> std::io::Result<()> {
     if env::var("PROFILE").as_deref() == Ok("release") {
         compiler.arg("-O");
     }
-    let status = compiler.args(&sources).status()?;
+    let mut compilation = compiler.args(&sources).spawn()?;
+    // Shortcuts needs the Xcode build number. Look it up while Swift compiles.
+    let lookup = Command::new("xcrun")
+        .args(["xcodebuild", "-version"])
+        .output();
+    let status = compilation.wait()?;
     assert!(status.success(), "Could not compile the Helix interface");
-    actions(&out, target, &sources, &constants)?;
+    let output = lookup?;
+    let version = String::from_utf8_lossy(&output.stdout);
+    let xcode = version.split_whitespace().last().unwrap_or("0");
+    actions(&out, target, xcode, &sources, &constants)?;
     // Link the objects directly to retain hardened library validation with ad hoc signatures.
     println!("cargo::rustc-link-arg-bin=Helix=-Wl,-rpath,/usr/lib/swift");
     println!("cargo::rustc-link-arg-bin=Helix=-mmacosx-version-min=14.4");
@@ -113,6 +127,7 @@ fn main() -> std::io::Result<()> {
 fn actions(
     out: &Path,
     target: &str,
+    xcode: &str,
     sources: &[PathBuf],
     constants: &[PathBuf],
 ) -> std::io::Result<()> {
@@ -128,11 +143,6 @@ fn actions(
     };
     let compiler = PathBuf::from(xcrun(&["--find", "swiftc"])?);
     let toolchain = compiler.ancestors().nth(3).unwrap();
-    let version = Command::new("xcrun")
-        .args(["xcodebuild", "-version"])
-        .output()?;
-    let version = String::from_utf8_lossy(&version.stdout).into_owned();
-    let xcode = version.split_whitespace().last().unwrap_or("0").to_owned();
     // OUT_DIR is somewhere below <target>/<profile>/build. How deep depends on Cargo.
     let build = out.ancestors().find(|path| path.ends_with("build"));
     let folder = build.unwrap().with_file_name("HelixActions");
@@ -146,7 +156,7 @@ fn actions(
         .args(["--module-name", "HelixUI", "--platform-family", "macOS"])
         .args(["--deployment-target", "14.4", "--target-triple", target])
         .args(["--bundle-identifier", "org.helix.desktop"])
-        .args(["--xcode-version", &xcode])
+        .args(["--xcode-version", xcode])
         .args(["--sdk-root", &xcrun(&["--show-sdk-path"])?])
         .arg("--toolchain-dir")
         .arg(toolchain)
