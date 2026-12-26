@@ -349,9 +349,9 @@ impl Step {
         // no step may be narrower than its widest one.
         for &(a, b) in &boundary {
             if corners[a].id != corners[b].id {
-                for k in 0..2 {
-                    if step[k].is_finite() {
-                        step[k] = step[k].max(1.2 * (corners[a].at[k] - corners[b].at[k]).abs());
+                for (k, limit) in step.iter_mut().enumerate() {
+                    if limit.is_finite() {
+                        *limit = limit.max(1.2 * (corners[a].at[k] - corners[b].at[k]).abs());
                     }
                 }
             }
