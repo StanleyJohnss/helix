@@ -479,12 +479,13 @@ mod tests {
         edit["id"] = reply["id"].clone();
         let transition = |state: &str| {
             app.transaction(|db| {
-            db.execute(
-                "UPDATE inbox SET payload=json_set(payload,'$.status',?) WHERE run=? AND kind='followup'",
-                params![state, r.id],
-            )?;
-            Ok(())
-        })
+                db.execute(
+                    "UPDATE inbox SET payload=json_set(payload,'$.status',?)
+                     WHERE run=? AND kind='followup'",
+                    params![state, r.id],
+                )?;
+                Ok(())
+            })
         };
         transition("steering")?;
         commands::handle(&app, "followup.edit", &edit, &uuid()).await?;
@@ -593,6 +594,33 @@ mod tests {
                 .is_err()
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn retract_preserves_the_captured_file_when_the_original_has_changed() -> Result<()> {
+        let (_tmp, app, r) = start().await?;
+        let file = r.cwd.join("report.txt");
+        std::fs::write(&file, "Original report")?;
+        let mut a = args(&r, "Review this");
+        a["files"] = json!([file]);
+        a["context"] = json!([{"path":file,"quote":"Original selection"}]);
+        let queued = commands::handle(&app, "followup.queue", &a, &uuid()).await?;
+        std::fs::write(&file, "Changed report")?;
+        a["id"] = queued["id"].clone();
+        let draft = commands::handle(&app, "followup.retract", &a, &uuid()).await?;
+        assert_eq!(draft["context"], a["context"]);
+        assert_eq!(
+            std::fs::read_to_string(s(&draft["files"][0]))?,
+            "Original report"
+        );
+        assert_eq!(std::fs::read_to_string(file)?, "Changed report");
+        a["files"] = draft["files"].clone();
+        commands::handle(&app, "followup.queue", &a, &uuid()).await?;
+        app.transaction(|db| {
+            let sent = request(&app, db, &r)?["input"].to_string();
+            assert!(sent.contains("Original report") && !sent.contains("Changed report"));
+            Ok(())
+        })
     }
 
     #[tokio::test]

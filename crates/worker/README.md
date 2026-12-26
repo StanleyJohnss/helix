@@ -73,7 +73,7 @@ Daily cleanup skips projects with open work. After 30 days of inactivity, unpinn
 
 ## Helix tools in Code Mode
 
-`tool(name, args = {})` runs one Helix function synchronously and returns its JSON result. Pass the same arguments as in a direct call, including an optional `status` for the activity feed. For example, with Protected Mode off, `tool("help", {name: "screen", topic: "mac"})` returns the Mac controls. To work on several tasks at once, start background jobs or agents and keep their IDs.
+`tool(name, args = {})` runs one Helix function synchronously and returns its JSON result. In a foreground script, an object reply with `_user_message_pending: true` means a new message is waiting. Return when it is safe to let Astra read it. Pass the same arguments as in a direct call, including an optional `status` for the activity feed. For example, with Protected Mode off, `tool("help", {name: "screen", topic: "mac"})` returns the Mac controls. To work on several tasks at once, start background jobs or agents and keep their IDs.
 
 ```js
 const stats = tool("memory", {op: "stats"});

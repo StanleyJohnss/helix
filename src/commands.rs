@@ -161,6 +161,11 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
     } else {
         Ok(Vec::new())
     };
+    let draft = if cmd == "followup.retract" {
+        uploads::DraftFiles::prepare(app, a).await
+    } else {
+        Ok(uploads::DraftFiles::default())
+    };
     let attached = files.as_ref().is_ok_and(|files| !files.is_empty());
     let _project = if matches!(cmd, "project.folders" | "project.delete") {
         Some(copies::lease(required(a, "project")?).await)
@@ -274,7 +279,11 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
             "memory.edit" | "memory.undo" => notes::command(app, db, cmd, a, &excerpts?)?,
             "followup.queue" => followups::queue(app, db, a, files, id, folder)?,
             "followup.edit" => followups::edit(db, a)?,
-            "followup.retract" => followups::retract(db, a)?,
+            "followup.retract" => {
+                let reply = followups::retract(db, a)?;
+                if let Err(error) = &draft { bail!("{error}"); }
+                reply
+            },
             "answer" => {
                 answer(db, a)?;
                 json!({})
@@ -360,7 +369,10 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
             app.diagnostics.error("uploads.unsent", &e);
         }
     }
-    let value = committed?;
+    let mut value = committed?;
+    if let Ok(draft) = draft {
+        draft.publish(&mut value);
+    }
     if matches!(cmd, "followup.queue" | "followup.retract" | "followup.edit") {
         app.followup_changed.notify_waiters();
     }

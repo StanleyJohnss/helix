@@ -644,6 +644,9 @@ def chat_shortcuts_and_paste(home):
         {"cmd": "show", "page": "scheduled"}, shortcut("1"), view,
         {"cmd": "toggleBrowser"}, shortcut("w"),
     ]
+    # The controls probe deliberately sets alphaValue to 1 for 400 ms.
+    if "--offscreen" in sys.argv:
+        tasks.remove({"cmd": "controls"})
     for action in [{"cmd": "wake"}, shortcut("."), {"cmd": "pasteImage"}]:
         tasks.extend([{"cmd": "compose", "text": timer}, {"cmd": "wait", "status": "waiting"}])
         if action["cmd"] == "wake":
@@ -665,7 +668,9 @@ def chat_shortcuts_and_paste(home):
     assert not list((home / "draft-images").glob("*/*.png"))
     with sqlite3.connect(home / "history.sqlite3") as db:
         assert db.execute("SELECT count(*) FROM memory_blocks WHERE label='Pasted image.png' AND binary=1").fetchone()[0] == 1
-    print("Passed window controls behind another app, Chat, Find, Close Tab, Stop, Queue After Current Task, Wake and TIFF paste")
+    if "--offscreen" not in sys.argv:
+        print("Passed window controls behind another app")
+    print("Passed Chat, Find, Close Tab, Stop, Queue After Current Task, Wake and TIFF paste")
 
 
 def main():

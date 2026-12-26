@@ -1007,14 +1007,26 @@ pub struct Held {
 }
 
 impl Held {
-    /// The first bytes of the copy, up to `limit`.
-    pub fn read(&self, root: &Path, limit: u64) -> Result<Vec<u8>> {
+    fn open(&self, root: &Path) -> Result<File> {
         let file = private_file(&object_path(root, &self.id)?)
             .context("The saved attachment is unavailable.")?;
         ensure!(
             file.metadata()?.len() == self.size,
             "The saved attachment changed."
         );
+        Ok(file)
+    }
+
+    /// Stream a withdrawn attachment to a draft without loading a video into RAM.
+    pub fn copy_to(&self, root: &Path, target: &mut File) -> Result<()> {
+        let copied = io::copy(&mut self.open(root)?, target)?;
+        ensure!(copied == self.size, "The saved attachment changed.");
+        Ok(())
+    }
+
+    /// The first bytes of the copy, up to `limit`.
+    pub fn read(&self, root: &Path, limit: u64) -> Result<Vec<u8>> {
+        let file = self.open(root)?;
         let mut bytes = Vec::with_capacity(self.size.min(limit) as usize);
         file.take(limit).read_to_end(&mut bytes)?;
         Ok(bytes)

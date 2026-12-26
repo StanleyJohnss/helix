@@ -163,6 +163,12 @@ fn claim(app: &App) -> Result<()> {
                 .is_some_and(|v| matches!(v.as_str(), "failed" | "completed" | "cancelled"))
             {
                 app.cancel_tasks(&id);
+                if let Some(provider) = &app.provider
+                    && let Ok(Some(account)) =
+                        find(&app.db.lock(), "SELECT account FROM runs WHERE id=?", [&id])
+                {
+                    provider.finish_run(&account, &id);
+                }
             }
             // Keep deletion from removing the run before its sessions are released.
             app.active.lock().remove(&id);
@@ -190,9 +196,13 @@ pub(super) fn receive_ready(
     intake: &mut uploads::Intake,
 ) -> Result<bool> {
     let history = r.history(db, &app.root);
+    let wake = pending_signal(db, &r.id)?;
+    followups::release_on_wake(db, &r.id)?;
     let incoming = rows(
         db,
-        "SELECT json_object('id',seq,'kind',kind,'source',source,'data',json(payload)) FROM inbox WHERE run=? AND consumed=0 ORDER BY seq",
+        "SELECT json_object('id',seq,'kind',kind,'source',source,'data',json(payload)) FROM inbox WHERE run=? AND consumed=0
+         AND (kind!='followup' OR json_extract(payload,'$.delivery') IS NOT 'after_turn')
+         ORDER BY CASE WHEN kind='followup' AND json_extract(payload,'$.status')='accepted' THEN 0 ELSE 1 END,seq",
         [&r.id],
     )?;
     if incoming
@@ -202,11 +212,6 @@ pub(super) fn receive_ready(
     {
         return Ok(false);
     }
-    let wake = if incoming.is_empty() {
-        None
-    } else {
-        pending_signal(db, &r.id)?
-    };
     for row in incoming {
         let key = format!("signal:{}", s(&row["source"]));
         match s(&row["kind"]) {
@@ -653,6 +658,15 @@ async fn execute_turn(
                 )?;
                 return Ok(false);
             }
+            // The check and the transition to executing share the writer.
+            // A later retraction cannot resurrect part of a deferred batch.
+            if followups::pending_safe(db, &r.id)? {
+                db.execute(
+                    "UPDATE calls SET status='skipped',result=? WHERE turn=? AND status='pending'",
+                    params![json!({"deferred":true,"reason":"Deferred because the user sent a new message. Read the user message that follows before deciding whether to run this call."}).to_string(),turn],
+                )?;
+                return Ok(false);
+            }
             db.execute(
                 "UPDATE calls SET status='executing',started=? WHERE id=?",
                 params![now_ms, id],
@@ -661,6 +675,9 @@ async fn execute_turn(
             Ok(true)
         })?;
         if !active {
+            if revision == r.revision {
+                break;
+            }
             continue;
         }
         let tool_start = std::time::Instant::now();
@@ -810,19 +827,19 @@ async fn execute_turn(
             // Providers can omit the message phase or mark a pre-wait update
             // as final. Keep the original output in replay, but present this
             // turn's messages as progress when the run actually goes to sleep.
-            for (index, item) in output.iter().enumerate() {
-                if item["type"] == "message" && item["phase"] != "commentary" {
-                    db.execute(
-                        "UPDATE events SET kind='commentary', data=json_set(data,'$.phase','commentary')
-                         WHERE run=? AND source=? AND kind='assistant'",
-                        params![r.id, format!("{turn}:{index}")],
-                    )?;
-                }
-            }
+            db.execute(
+                "UPDATE events SET kind='commentary', data=json_set(data,'$.phase','commentary')
+                 WHERE run=? AND source LIKE ? AND kind='assistant'",
+                params![r.id, format!("{turn}:%")],
+            )?;
             waits::enter(db, &r.id, wait_note.as_deref())?;
         } else if !answered(output) && request_answer(db, r, &app.root)? {
             return Ok(true);
         } else {
+            if followups::release(db, &r.id)? {
+                *repeats = Repeats::default();
+                return Ok(true);
+            }
             finish(db, &r.id, "completed", None)?;
         }
         Ok(false)
@@ -1378,6 +1395,176 @@ mod tests {
         assert_eq!(meta, json!({"source_id":"one","mime_type":"image/png"}));
         assert_eq!(first.observed, capture("two", "AQ==")?.observed);
         assert_ne!(first.observed, capture("three", "Ag==")?.observed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_steer_survives_restart_and_follows_required_tool_results() -> Result<()> {
+        let (tmp, app, r) = crate::tests::setup().await?;
+        let args = json!({"run":r.id, "account":r.account, "revision":r.revision, "text":"Use those results"});
+        let id = uuid();
+        commands::handle(&app, "followup.queue", &args, &id).await?;
+        let turn = uuid();
+        let calls =
+            [json!({"type":"function_call","name":"jobs","arguments":"{}","call_id":"required"})];
+        app.transaction(|db| {
+            db.execute(
+                "UPDATE inbox SET payload=json_set(payload,'$.status','accepted') WHERE source=?",
+                [format!("followup:{id}")],
+            )?;
+            db.execute(
+                "INSERT INTO turns VALUES(?,?,1,?)",
+                params![turn, r.id, serde_json::to_string(&calls)?],
+            )?;
+            enqueue_calls(db, &r, &turn, &calls)
+        })?;
+        drop(app);
+        let app = Service::open(tmp.path().canonicalize()?, true).await?;
+        app.transaction(|db| {
+            db.execute("UPDATE runs SET status='running' WHERE id=?", [&r.id])?;
+            assert_eq!(
+                followups::list(db, Some(&r.thread))?[0]["status"],
+                "accepted"
+            );
+            Ok(())
+        })?;
+        assert!(
+            execute_turn(
+                &app,
+                &r,
+                &turn,
+                &mut Repeats::default(),
+                &CancellationToken::new()
+            )
+            .await?
+        );
+        app.transaction(|db| {
+            receive(&app, db, &r)?;
+            let history = r.history(db, &app.root).replay_items()?;
+            let result = history
+                .iter()
+                .position(|v| v["type"] == "function_call_output")
+                .unwrap();
+            assert_eq!(history[result]["call_id"], "required");
+            assert!(!s(&history[result]["output"]).contains("deferred"));
+            assert_eq!(history[result + 1]["content"], "Use those results");
+            assert_eq!(
+                history
+                    .iter()
+                    .filter(|v| v["content"] == "Use those results")
+                    .count(),
+                1
+            );
+            Ok(())
+        })
+    }
+
+    #[tokio::test]
+    async fn followups_between_calls_keep_live_work_and_pair_every_result() -> Result<()> {
+        for delivery in ["next_safe", "after_turn"] {
+            let (_tmp, app, r) = crate::tests::setup().await?;
+            app.broker.arrived(&app, &uuid())?;
+            let cancel = CancellationToken::new();
+            let child = uuid();
+            if delivery == "next_safe" {
+                tools::execute(
+                    &app,
+                    &r,
+                    &child,
+                    "agent",
+                    json!({"task":"Check a source"}),
+                    &cancel,
+                )
+                .await?;
+            }
+            let turn = uuid();
+            let script = r#"const r = tool("screen",{surface:"browser",action:"snapshot",tab:"fixture"});
+                return r._user_message_pending ? "yield" : "continue";"#;
+            let calls = [
+                json!({"type":"function_call","name":"workspace","arguments":json!({"op":"code","script":script}).to_string(),"call_id":"first"}),
+                json!({"type":"function_call","name":"jobs","arguments":"{}","call_id":"second"}),
+                json!({"type":"function_call","name":"jobs","arguments":"{}","call_id":"third"}),
+            ];
+            let before = app.transaction(|db| {
+                db.execute(
+                    "INSERT INTO turns VALUES(?,?,1,?)",
+                    params![turn, r.id, serde_json::to_string(&calls)?],
+                )?;
+                enqueue_calls(db, &r, &turn, &calls)?;
+                inference::request(&r, db, &app)
+            })?;
+            let inbound = async {
+                let next = app.broker.next(&app, Some(15000)).await;
+                assert_eq!(next["request"]["action"], "snapshot");
+                let message = json!({"run":r.id,"account":r.account,"revision":r.revision,"text":"Change course","delivery":delivery});
+                commands::handle(&app, "followup.queue", &message, &uuid()).await?;
+                app.broker
+                    .reply(json!({"id":next["id"],"result":{"ok":true}}))?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let mut repeats = Repeats::default();
+            let (more, _) = tokio::try_join!(
+                execute_turn(&app, &r, &turn, &mut repeats, &cancel),
+                inbound
+            )?;
+            assert!(more && !cancel.is_cancelled());
+            let safe = delivery == "next_safe";
+            app.transaction(|db| {
+                receive(&app, db, &r)?;
+                let next = inference::request(&r, db, &app)?;
+                assert_eq!(before["instructions"], next["instructions"]);
+                let input = next["input"].as_array().unwrap();
+                assert!(input.starts_with(before["input"].as_array().unwrap()));
+                let results: Vec<_> = input
+                    .iter()
+                    .filter(|item| item["type"] == "function_call_output")
+                    .collect();
+                assert_eq!(results.len(), 3);
+                for (i, item) in results.iter().enumerate() {
+                    assert_eq!(item["call_id"], calls[i]["call_id"]);
+                    let result: Value = serde_json::from_str(s(&item["output"]))?;
+                    assert_eq!(result["deferred"] == true, safe && i > 0);
+                    if i == 0 {
+                        assert!(
+                            s(&result["preview"]).contains(if safe { "yield" } else { "continue" }),
+                            "{result}"
+                        );
+                    }
+                }
+                assert_eq!(
+                    input
+                        .iter()
+                        .filter(|item| item["content"] == "Change course")
+                        .count(),
+                    usize::from(safe)
+                );
+                if safe {
+                    assert_eq!(Run::get(db, &child)?.status, "ready");
+                }
+                Ok(())
+            })?;
+            if !safe {
+                let final_turn = uuid();
+                let output = json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done"}]}]);
+                app.transaction(|db| {
+                    db.execute(
+                        "INSERT INTO turns VALUES(?,?,1,?)",
+                        params![final_turn, r.id, output.to_string()],
+                    )?;
+                    Ok(())
+                })?;
+                assert!(execute_turn(&app, &r, &final_turn, &mut repeats, &cancel).await?);
+                app.transaction(|db| {
+                    receive(&app, db, &r)?;
+                    let next = inference::request(&r, db, &app)?;
+                    assert_eq!(
+                        next["input"].as_array().unwrap().last().unwrap()["content"],
+                        "Change course"
+                    );
+                    Ok(())
+                })?;
+            }
+        }
         Ok(())
     }
 

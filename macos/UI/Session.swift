@@ -1569,7 +1569,9 @@ extension Transport: HelixDocumentService {}
             draft.context += Self.places(message["context"] == nil ? item : message)
             HelixBrowserBroker.shared.workspace.refreshComments()
             let files = message["files"] as? [String] ?? item.strings("files")
-            draft.attach(files.map { URL(fileURLWithPath: $0) })
+            let urls = files.map { URL(fileURLWithPath: $0) }
+            for url in urls { self.pastes.trackRestored(url) }
+            draft.attach(urls)
             draft.focus += 1
         }
     }

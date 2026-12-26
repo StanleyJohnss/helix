@@ -3,6 +3,8 @@ use rusqlite::OptionalExtension;
 use std::time::Instant;
 use tokio::sync::mpsc;
 
+mod steering;
+
 // Public Astra model reference. Plan or workspace policy may impose a smaller limit.
 const REFERENCE_WINDOW: u64 = 1_050_000;
 const RESERVE: u64 = 65_536;
@@ -335,19 +337,35 @@ async fn provider(
     request: Value,
     sender: mpsc::Sender<Value>,
     cancel: &CancellationToken,
-    public: bool,
+    inbox: Option<mpsc::Receiver<helix_provider::Steer>>,
     attempts: helix_provider::Attempts,
 ) -> Result<Value> {
     if let Some(p) = &app.provider {
+        if let Some(inbox) = inbox
+            && r.parent.is_none()
+        {
+            return p
+                .respond_steered(
+                    &r.account,
+                    request,
+                    sender,
+                    cancel.clone(),
+                    attempts,
+                    helix_provider::Steering {
+                        run: r.id.clone(),
+                        inbox,
+                    },
+                )
+                .await;
+        }
         return p
             .respond_tracked(&r.account, request, sender, cancel.clone(), attempts)
             .await;
     }
     #[cfg(any(test, feature = "fixture"))]
     if app.fixture {
-        return fixture::response(app, r, sender, public, &request).await;
+        return fixture::response(app, r, sender, inbox.is_none(), &request).await;
     }
-    let _ = public;
     bail!("ChatGPT is disconnected")
 }
 
@@ -622,6 +640,11 @@ pub async fn respond(
     drop(queued);
     drop(excerpts);
     let (sender, mut rx) = mpsc::channel::<Value>(64);
+    let (steer, inbox) = mpsc::channel(1);
+    let mut delivery = steering::Delivery::new(app, r, turn);
+    let offer = || steering::Delivery::offer(app, r, &steer, cancel);
+    let candidate = offer();
+    tokio::pin!(candidate);
     let attempts = timing.attempts.insert(helix_provider::Attempts::default());
     let size = std::sync::atomic::AtomicU64::new(0);
     // Read the files off the database lock. The usual cancellation and request
@@ -632,15 +655,23 @@ pub async fn respond(
         }
         if public {
             timing.sending = Some(Instant::now());
-            return provider(app, r, request, sender, cancel, public, attempts.clone()).await;
+            return provider(app, r, request, sender, cancel, None, attempts.clone()).await;
         }
         // This is the payload as sent, with new messages and recalled text.
         let sent = fit::check(app, r, base, &request)?;
         size.store(sent, std::sync::atomic::Ordering::Relaxed);
         timing.sending = Some(Instant::now());
-        provider(app, r, request, sender, cancel, public, attempts.clone())
-            .await
-            .map_err(|error| fit::refused(error, base, sent))
+        provider(
+            app,
+            r,
+            request,
+            sender,
+            cancel,
+            Some(inbox),
+            attempts.clone(),
+        )
+        .await
+        .map_err(|error| fit::refused(error, base, sent))
     };
     tokio::pin!(response);
     let mut stream = Stream::default();
@@ -649,12 +680,21 @@ pub async fn respond(
     let mut closed = false;
     let mut first_event = true;
     let mut stage = None;
-    let result = loop {
+    let mut result = loop {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break Err(anyhow::anyhow!("Cancelled")),
             _ = interval.tick(), if !stream.pending.is_empty() => {
                 stream.flush(app, r, turn, public)?;
+            }
+            prepared = &mut candidate, if delivery.listening => {
+                delivery.listening = false;
+                match prepared {
+                    Ok(value) => delivery.offered = Some(value),
+                    // A failed preview must not abort an unrelated stream.
+                    Err(error) => app.diagnostics.error("steer.prepare",&error),
+                }
+                candidate.set(offer());
             }
             result = &mut response => break result,
             item = rx.recv(), if !closed => {
@@ -680,7 +720,7 @@ pub async fn respond(
                             Ok(())
                         })?;
                     }
-                    stream.push(&item);
+                    delivery.event(&mut stream,&item)?;
                 } else {
                     closed = true;
                 }
@@ -693,8 +733,9 @@ pub async fn respond(
     // The provider can complete in the same poll that delivered its last
     // deltas. Finish any public summary even if the final item omits it.
     while let Ok(item) = rx.try_recv() {
-        stream.push(&item);
+        delivery.event(&mut stream, &item)?;
     }
+    delivery.settle(&mut result)?;
     if result.is_err() || !stream.summaries.is_empty() {
         stream.flush(app, r, turn, public)?;
     }
@@ -845,6 +886,18 @@ pub(super) fn fragment(part: &Value) -> &str {
 }
 
 pub fn record(db: &Connection, r: &Run, turn: &str, response: &Value, public: bool) -> Result<()> {
+    let offset = response["helix_offset"].as_u64().unwrap_or_default() as usize;
+    record_at(db, r, turn, response, public, offset)
+}
+
+fn record_at(
+    db: &Connection,
+    r: &Run,
+    turn: &str,
+    response: &Value,
+    public: bool,
+    offset: usize,
+) -> Result<()> {
     let mut has_deadline = false;
     for (i, item) in response["output"]
         .as_array()
@@ -852,7 +905,7 @@ pub fn record(db: &Connection, r: &Run, turn: &str, response: &Value, public: bo
         .iter()
         .enumerate()
     {
-        let source = format!("{turn}:{i}");
+        let source = format!("{turn}:{}", offset + i);
         match s(&item["type"]) {
             "reasoning_deadline" if !public && r.mode == "persistent" => {
                 let end = deadline(item).context("Invalid Persistent deadline")?;
