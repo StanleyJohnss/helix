@@ -8,7 +8,7 @@ The service reads table windows on demand. Opening a table records its path in R
 - JSONL and NDJSON use the union of keys across records. A period separates nested keys. A literal period in a key is escaped as `\.`. Arrays stay together. Invalid JSON stays in the **Unparsed line** column.
 - Logs accept line-delimited JSON, timestamped messages and `key=value` fields. Plain log lines keep their original text.
 - Parquet uses the Apache Rust reader with Snappy, gzip and Zstandard enabled. Scans fetch just the columns needed by each query. The reader skips whole pages where offset indexes are available.
-- SQLite opens the selected file read-only. An index of row IDs allows deep seeks without keeping a read transaction open between requests. Views and tables without an accessible row ID use a temporary result file.
+- SQLite opens the selected file read-only. An index of row IDs allows deep seeks without keeping a read transaction open between requests. Views and tables without an accessible row ID use a temporary result file. When a database uses write-ahead logging and its sidecars are missing, the reader uses a private temporary copy so SQLite cannot create files beside the original. Any surviving write-ahead log accompanies the copy.
 
 ## Requests
 

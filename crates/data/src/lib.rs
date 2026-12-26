@@ -29,6 +29,18 @@ use std::{
     time::Duration,
 };
 
+// The Mac transport supports 64 MiB replies. Keep the dense Rust window
+// within the same budget before allocating sparse rows. The viewer retries
+// a smaller window without shortening a cell or changing the file.
+const WINDOW_BYTES: usize = 64 << 20;
+const LARGE_PAGE: &str = "This data page is too large. Request fewer rows.";
+
+fn check_window(width: usize, count: usize) -> Result<()> {
+    let row = size_of::<Row>().saturating_add(width.saturating_mul(size_of::<Option<String>>()));
+    ensure!(row.saturating_mul(count) <= WINDOW_BYTES, LARGE_PAGE);
+    Ok(())
+}
+
 /// Preserve the original spelling of a cell, including large integer IDs.
 pub type Row = Vec<Option<String>>;
 
@@ -212,6 +224,10 @@ impl Studio {
         let query = Query::new(request, schema.columns.len())?;
         let (offset, limit) = (request.offset, request.limit.unwrap_or(120));
         let rows = if query.empty() {
+            check_window(
+                schema.columns.len(),
+                limit.min(schema.total.saturating_sub(offset)),
+            )?;
             source.page(offset, limit, None, cancel)?
         } else {
             let cached = self.cache.lock().order(loaded.id, &query);
@@ -225,8 +241,10 @@ impl Studio {
             };
             schema.total = order.len();
             let start = offset.min(order.len());
+            let count = limit.min(order.len() - start);
+            check_window(schema.columns.len(), count)?;
             let ids = order
-                .slice(start, limit.min(order.len() - start))?
+                .slice(start, count)?
                 .into_iter()
                 .map(|i| i as usize)
                 .collect::<Vec<_>>();

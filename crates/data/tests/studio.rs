@@ -219,3 +219,207 @@ fn changed_files_discard_cached_orders_and_a_preview_does_not_hide_later_rows() 
     assert!(studio.evict_idle(std::time::Duration::from_secs(60)));
     Ok(())
 }
+
+#[test]
+fn source_line_numbers_survive_empty_lines_and_crlf_at_an_index_boundary() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let studio = Studio::default();
+    for (name, first, third) in [("events.log", "a", "b"), ("events.jsonl", "1", "2")] {
+        let path = dir.path().join(name);
+        let padding = " ".repeat((256 << 10) - first.len() - 1);
+        fs::write(&path, format!("{first}{padding}\r\n\r\n{third}\n\nlast\n"))?;
+        let table = run(&studio, &path, json!({}))?;
+        assert_eq!(table.schema.total, 5);
+        assert_eq!(table.rows[2][0].as_deref(), Some(third));
+    }
+    Ok(())
+}
+
+#[test]
+fn timezone_offsets_order_instants_instead_of_local_clock_labels() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("events.csv");
+    fs::write(
+        &path,
+        "id,at\n1,2024-01-01T12:00:00+12:00\n2,2024-01-01T04:00:00+00:00\n",
+    )?;
+    let page = run(
+        &Studio::default(),
+        &path,
+        json!({"sort":[{"column":1}],"profile":1}),
+    )?;
+    assert_eq!(page.rows[0][0].as_deref(), Some("1"));
+    assert_eq!(
+        page.profile.unwrap().median.as_deref(),
+        Some("2024-01-01T02:00:00Z")
+    );
+    Ok(())
+}
+
+#[test]
+fn a_closed_wal_database_stays_sidecar_free_and_an_orphaned_wal_stays_visible() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let writer = Connection::open(dir.path().join("live.db"))?;
+    writer.execute_batch(
+        "PRAGMA journal_mode=WAL;
+        CREATE TABLE rows (id INTEGER);
+        PRAGMA wal_checkpoint(TRUNCATE);
+        INSERT INTO rows VALUES(3);",
+    )?;
+    let path = dir.path().join("saved.db");
+    fs::copy(dir.path().join("live.db"), &path)?;
+    let studio = Studio::default();
+    assert_eq!(run(&studio, &path, json!({}))?.schema.total, 0);
+    let wal = dir.path().join("saved.db-wal");
+    let shm = dir.path().join("saved.db-shm");
+    assert!(!wal.exists() && !shm.exists());
+    fs::copy(dir.path().join("live.db-wal"), &wal)?;
+    let before = fs::read(&wal)?;
+    let current = run(&studio, &path, json!({"sql":"SELECT id FROM rows"}))?;
+    assert_eq!(current.rows[0][0].as_deref(), Some("3"));
+    assert_eq!(fs::read(&wal)?, before);
+    assert!(!shm.exists());
+    Ok(())
+}
+
+#[test]
+fn a_bad_closing_quote_does_not_hide_the_last_field() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("bad.csv");
+    fs::write(&path, "id,note\n1,\"left,right\"oops\n2,end\n")?;
+    let page = run(&Studio::default(), &path, json!({}))?;
+    let first = page.rows[0].iter().flatten().cloned().collect::<Vec<_>>();
+    assert_eq!(first.join(","), "1,\"left,right\"oops");
+    assert_eq!(page.rows[1][1].as_deref(), Some("end"));
+    Ok(())
+}
+
+#[test]
+fn fts_internal_metadata_reads_do_not_enable_user_pragmas() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("search.sqlite3");
+    let db = Connection::open(&path)?;
+    db.execute_batch(
+        "CREATE VIRTUAL TABLE a_docs USING fts5(doc);
+         INSERT INTO a_docs VALUES('summary');
+         CREATE TABLE b_ok(x INTEGER);
+         CREATE VIEW bad AS SELECT * FROM missing;",
+    )?;
+    let studio = Studio::default();
+    let page = run(&studio, &path, json!({}))?;
+    assert_eq!(page.rows[0][0].as_deref(), Some("summary"));
+    let query = run(
+        &studio,
+        &path,
+        json!({"sql":"SELECT doc FROM a_docs WHERE a_docs MATCH 'summary'"}),
+    )?;
+    assert_eq!(query.schema.total, 1);
+    assert!(run(&studio, &path, json!({"sql":"PRAGMA main.data_version"})).is_err());
+    let broken = run(&studio, &path, json!({"table":"bad"}))?;
+    assert!(broken.schema.tables.contains(&"b_ok".to_owned()));
+    assert!(!broken.schema.warnings.is_empty());
+    Ok(())
+}
+
+#[test]
+fn sparse_rows_retry_at_a_smaller_window_and_keep_sort_and_profile_available() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("sparse.csv");
+    let studio = Studio::default();
+    // A ragged export with one row wider than SQLite's column limit.
+    let mut text = "id,note\n1,hello\n".to_owned();
+    text.push_str(&"2,world\n".repeat(258));
+    text.push_str(&",".repeat(24_000));
+    text.push_str("last\n");
+    fs::write(&path, text)?;
+    let error = run(&studio, &path, json!({"limit":128}))
+        .err()
+        .expect("oversized page");
+    assert!(error.to_string().contains("Request fewer rows"));
+    let page = run(
+        &studio,
+        &path,
+        json!({"limit":1,"sort":[{"column":24_000,"descending":true}],"profile":24_000}),
+    )?;
+    assert_eq!(page.rows[0][24_000].as_deref(), Some("last"));
+    assert_eq!(page.profile.unwrap().nulls, 259);
+    Ok(())
+}
+
+#[test]
+fn an_untyped_sqlite_column_orders_numbers_the_same_way_as_a_select() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("untyped.db");
+    Connection::open(&path)?.execute_batch(
+        "CREATE TABLE amounts(\"\" , \"amount\");
+        INSERT INTO amounts VALUES ('a', 10), ('b', 2);",
+    )?;
+    let studio = Studio::default();
+    for sql in [None, Some("SELECT * FROM amounts")] {
+        let page = run(
+            &studio,
+            &path,
+            json!({"sql":sql,"sort":[{"column":1}],"profiles":[0,1]}),
+        )?;
+        assert_eq!(page.rows[0][0].as_deref(), Some("b"));
+        assert_eq!(page.profiles[0].distinct, 2);
+        assert_eq!(page.profiles[1].median.as_deref(), Some("6"));
+    }
+    Ok(())
+}
+
+#[test]
+fn seeded_csv_windows_keep_escaped_fields_and_physical_newlines() -> Result<()> {
+    use std::fmt::Write;
+    let dir = tempfile::tempdir()?;
+    let mut seed = 0x57d4_112bu32;
+    let mut choose = |size: usize| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 8) as usize % size
+    };
+    let fragments = [
+        "",
+        "ё",
+        "\"",
+        "Пример",
+        ",",
+        ";",
+        "\t",
+        "\n",
+        "\r\n",
+        "東京",
+        "😀",
+    ];
+    for separator in [',', ';', '\t', '|'] {
+        let path = dir.path().join(format!("export-{}.csv", separator as u8));
+        let mut csv = format!("id{separator}comment{separator}score\r\n");
+        let mut expected = Vec::new();
+        for id in 0..512 {
+            let text: String = (0..choose(30))
+                .map(|_| fragments[choose(fragments.len())])
+                .collect();
+            let newline = ["\r", "\n", "\r\n"][choose(3)];
+            write!(
+                csv,
+                "{id}{separator}\"{}\"{separator}5{newline}",
+                text.replace('"', "\"\"")
+            )?;
+            expected.push(text);
+        }
+        fs::write(&path, csv)?;
+        let studio = Studio::default();
+        for offset in (0..expected.len()).step_by(77) {
+            let page = run(&studio, &path, json!({"offset":offset,"limit":77}))?;
+            assert_eq!(page.schema.total, expected.len());
+            for (i, row) in page.rows.iter().enumerate() {
+                assert_eq!(
+                    row[1].as_ref(),
+                    Some(&expected[offset + i]),
+                    "delimiter {separator:?}, row {}",
+                    offset + i
+                );
+            }
+        }
+    }
+    Ok(())
+}

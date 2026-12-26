@@ -34,6 +34,9 @@ fn flatten(path: String, value: Value, emit: &mut impl FnMut(String, Option<Stri
 
 pub(super) fn fields(line: &str, log: bool, mut emit: impl FnMut(String, Option<String>)) -> bool {
     let trimmed = line.trim();
+    if trimmed.is_empty() && !log {
+        return true;
+    }
     if (!log || trimmed.starts_with('{'))
         && let Ok(value) = serde_json::from_str(trimmed)
     {

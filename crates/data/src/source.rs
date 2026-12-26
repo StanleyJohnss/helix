@@ -86,9 +86,7 @@ impl Source {
             Storage::Text(reader) => {
                 reader.page(start, count, self.schema.columns.len(), projection, cancel)?
             }
-            Storage::Database(reader) => {
-                reader.page(start, count, &self.schema.columns, projection, cancel)?
-            }
+            Storage::Database(reader) => reader.page(start, count, projection, cancel)?,
         };
         ensure!(
             rows.len() == count,

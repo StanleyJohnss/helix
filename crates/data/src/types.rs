@@ -1,21 +1,25 @@
 //! Inference is for sorting, SQL affinity and profiles. The viewer gets the
 //! source spelling, even for numbers and dates.
 use chrono::{DateTime, NaiveDate, NaiveDateTime};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub fn unique(columns: &mut [String]) {
     let mut seen = HashSet::new();
+    let mut duplicates = HashMap::new();
     for (i, column) in columns.iter_mut().enumerate() {
         if column.trim().is_empty() {
             *column = format!("Column {}", i + 1);
         }
         if !seen.insert(column.to_ascii_lowercase()) {
             let base = column.clone();
-            let mut suffix = 2;
+            let suffix = duplicates
+                .entry(base.to_ascii_lowercase())
+                .or_insert(2usize);
             while !seen.insert(format!("{base} {suffix}").to_ascii_lowercase()) {
-                suffix += 1;
+                *suffix += 1;
             }
             *column = format!("{base} {suffix}");
+            *suffix += 1;
         }
     }
 }

@@ -44,7 +44,7 @@ impl Profile {
             kind: source.schema.types[column].clone(),
             ..Self::default()
         };
-        let db = vtab::connection(source, Some(query), cancel, None)?;
+        let db = vtab::connection(source, Some((query, vec![column])), cancel, None)?;
         let name = format!("c{column}");
         let by = match profile.kind.as_str() {
             "datetime" | "date" => format!("julianday({name}), {name}"),

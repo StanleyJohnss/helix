@@ -1,7 +1,9 @@
 //! Read-only connections are scoped to each query or window. Never hold a
 //! transaction (or a WAL reader) while the user is looking at a page.
 use crate::{
-    Request, Row, Schema, check, index,
+    Request, Row, Schema,
+    cache::sidecar,
+    check, index,
     source::{Source, Storage},
     text::Results,
     types,
@@ -15,6 +17,9 @@ use rusqlite::{
     types::ValueRef,
 };
 use std::{
+    fs,
+    io::Read,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -26,18 +31,30 @@ pub fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-fn authorize(ctx: AuthContext<'_>) -> Authorization {
-    match ctx.action {
-        AuthAction::Select | AuthAction::Read { .. } | AuthAction::Recursive => {
-            Authorization::Allow
+fn select_only(db: &mut Connection) -> Result<()> {
+    let mut selecting = false;
+    db.authorizer(Some(move |ctx: AuthContext<'_>| {
+        match ctx.action {
+            AuthAction::Select => {
+                selecting = true;
+                Authorization::Allow
+            }
+            AuthAction::Read { .. } | AuthAction::Recursive => Authorization::Allow,
+            AuthAction::Function { function_name }
+                if !function_name.eq_ignore_ascii_case("load_extension") =>
+            {
+                Authorization::Allow
+            }
+            // FTS5 consults data_version while connecting a table during a
+            // SELECT. A top-level PRAGMA or any assignment is still denied.
+            AuthAction::Pragma {
+                pragma_name: "data_version",
+                pragma_value: None,
+            } if selecting => Authorization::Allow,
+            _ => Authorization::Deny,
         }
-        AuthAction::Function { function_name }
-            if !function_name.eq_ignore_ascii_case("load_extension") =>
-        {
-            Authorization::Allow
-        }
-        _ => Authorization::Deny,
-    }
+    }))?;
+    Ok(())
 }
 
 /// SQLite invokes the progress callback even before a query emits its first row.
@@ -49,7 +66,7 @@ pub fn guard(
     let cancel = cancel.clone();
     db.pragma_update(None, "query_only", true)?;
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
-    db.authorizer(Some(authorize))?;
+    select_only(db)?;
     db.progress_handler(
         1024,
         Some(move || cancel.is_cancelled() || deadline.is_some_and(|end| Instant::now() >= end)),
@@ -72,23 +89,57 @@ fn connect(
     Ok(db)
 }
 
+/// Opening a WAL database without its sidecars can create both of them
+/// beside the original, even in read-only mode. Use a private snapshot in
+/// that case only. A surviving WAL may contain committed rows absent from
+/// the main file; never discard it by declaring a live database immutable.
+fn location(
+    path: &Path,
+    cancel: &CancellationToken,
+) -> Result<(PathBuf, Option<tempfile::TempDir>)> {
+    let mut header = Vec::new();
+    fs::File::open(path)?.take(20).read_to_end(&mut header)?;
+    let wal = sidecar(path, "-wal");
+    if !header.starts_with(b"SQLite format 3\0")
+        || header.get(18..20) != Some(&[2, 2])
+        || wal.try_exists()? && sidecar(path, "-shm").try_exists()?
+    {
+        return Ok((path.to_owned(), None));
+    }
+    let dir = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let copy = dir.path().join("snapshot.db");
+    fs::copy(path, &copy)?;
+    check(cancel)?;
+    if wal.try_exists()? {
+        fs::copy(wal, sidecar(&copy, "-wal"))?;
+    }
+    Ok((copy, Some(dir)))
+}
+
 pub struct Database {
     path: PathBuf,
+    _snapshot: Option<tempfile::TempDir>,
     table: String,
+    columns: Vec<String>,
     key: &'static str,
     ids: index::Index,
 }
 
 impl Database {
     pub fn weight(&self) -> usize {
-        self.path.capacity() + self.table.capacity() + self.ids.weight()
+        self.path.capacity()
+            + self.table.capacity()
+            + self.ids.weight()
+            + self.columns.capacity() * size_of::<String>()
+            + self.columns.iter().map(String::capacity).sum::<usize>()
     }
 
     pub fn page(
         &self,
         start: usize,
         count: usize,
-        columns: &[String],
         projection: Option<&[usize]>,
         cancel: &CancellationToken,
     ) -> Result<Vec<Row>> {
@@ -98,7 +149,7 @@ impl Database {
             || "*".to_owned(),
             |ids| {
                 ids.iter()
-                    .map(|&i| quote(&columns[i]))
+                    .map(|&i| quote(&self.columns[i]))
                     .collect::<Vec<_>>()
                     .join(",")
             },
@@ -175,8 +226,9 @@ fn describe(stmt: &Statement<'_>, schema: &mut Schema) {
 }
 
 pub fn open(path: &Path, request: &Request, cancel: &CancellationToken) -> Result<Source> {
+    let (path, snapshot) = location(path, cancel)?;
     let deadline = Instant::now() + TIMEOUT;
-    let db = connect(path, cancel, Some(deadline))?;
+    let mut db = connect(&path, cancel, Some(deadline))?;
     let mut tables = Vec::new();
     let mut views = Vec::new();
     {
@@ -205,6 +257,8 @@ pub fn open(path: &Path, request: &Request, cancel: &CancellationToken) -> Resul
         ..Schema::default()
     };
     if let Some(sql) = &request.sql {
+        // The catalog read is separate from the user's statement.
+        select_only(&mut db)?;
         return execute(&db, sql, schema, cancel, deadline);
     }
     if schema.tables.is_empty() {
@@ -218,7 +272,20 @@ pub fn open(path: &Path, request: &Request, cancel: &CancellationToken) -> Resul
         "This table is no longer in the database."
     );
     let table = quote(&schema.table);
-    let stmt = db.prepare(&format!("SELECT * FROM {table}"))?;
+    let mut stmt = match db.prepare(&format!("SELECT * FROM {table}")) {
+        Ok(stmt) => stmt,
+        Err(error) => {
+            // Broken views and unavailable virtual-table modules should not
+            // strand the viewer without its table switcher.
+            schema
+                .warnings
+                .push(format!("Could not read {}. {error}", schema.table));
+            return Ok(Source {
+                storage: Storage::Text(Results::new()?.finish()?),
+                schema,
+            });
+        }
+    };
     describe(&stmt, &mut schema);
     // A real rowid provides an indexed seek for a deep scroll, even with gaps,
     // negative keys, or a user column named "rowid".
@@ -239,9 +306,21 @@ pub fn open(path: &Path, request: &Request, cancel: &CancellationToken) -> Resul
             ids.push(row.get::<_, i64>(0)? as u64)?;
         }
         schema.total = ids.len();
+        // A SQLite column need not have a declared type. Sample storage
+        // classes just as for an explicit SELECT result.
+        let unknown = untyped(&schema);
+        if !unknown.is_empty() {
+            let mut sample = stmt.query([])?;
+            for _ in 0..256 {
+                let Some(record) = sample.next()? else { break };
+                infer(&mut schema, &unknown, record)?;
+            }
+        }
         types::finish(&mut schema.types);
         let reader = Database {
-            path: path.to_owned(),
+            columns: stmt.column_names().map(str::to_owned).collect(),
+            path,
+            _snapshot: snapshot,
             table,
             key,
             ids: ids.finish()?,
@@ -278,6 +357,32 @@ pub fn execute(
     collect(stmt, schema, cancel, deadline, None)
 }
 
+fn untyped(schema: &Schema) -> Vec<usize> {
+    schema
+        .types
+        .iter()
+        .enumerate()
+        .filter_map(|(i, kind)| kind.is_empty().then_some(i))
+        .collect()
+}
+
+fn infer(schema: &mut Schema, unknown: &[usize], record: &rusqlite::Row<'_>) -> Result<()> {
+    for &i in unknown {
+        if schema.types[i] == "text" {
+            continue;
+        }
+        let kind = match record.get_ref(i)? {
+            ValueRef::Null => continue,
+            ValueRef::Integer(_) => "integer",
+            ValueRef::Real(_) => "number",
+            ValueRef::Blob(_) => "binary",
+            ValueRef::Text(bytes) => types::infer(&String::from_utf8_lossy(bytes)),
+        };
+        types::include(&mut schema.types[i], kind);
+    }
+    Ok(())
+}
+
 fn collect(
     mut stmt: Statement<'_>,
     mut schema: Schema,
@@ -287,12 +392,7 @@ fn collect(
 ) -> Result<Source> {
     describe(&stmt, &mut schema);
     schema.total = 0;
-    let unknown: Vec<usize> = schema
-        .types
-        .iter()
-        .enumerate()
-        .filter_map(|(i, kind)| kind.is_empty().then_some(i))
-        .collect();
+    let unknown = untyped(&schema);
     let mut rows = stmt.query([])?;
     let mut out = Results::new()?;
     while let Some(record) = rows.next()? {
@@ -307,21 +407,8 @@ fn collect(
                 "This query took more than 30 seconds."
             );
         }
-        let values = row(record)?;
-        for &i in &unknown {
-            if let Some(value) = &values[i]
-                && schema.types[i] != "text"
-            {
-                let kind = match record.get_ref(i)? {
-                    ValueRef::Integer(_) => "integer",
-                    ValueRef::Real(_) => "number",
-                    ValueRef::Blob(_) => "binary",
-                    _ => types::infer(value),
-                };
-                types::include(&mut schema.types[i], kind);
-            }
-        }
-        out.push(&values)?;
+        infer(&mut schema, &unknown, record)?;
+        out.push(&row(record)?)?;
         schema.total += 1;
     }
     types::finish(&mut schema.types);

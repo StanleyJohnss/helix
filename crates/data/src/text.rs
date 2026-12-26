@@ -88,7 +88,13 @@ impl Text {
                 if record.quoted {
                     return Ok(false);
                 }
-                dirty += usize::from(record.dirty);
+                if record.dirty {
+                    dirty += 1;
+                    // The decoder treats a misplaced closing quote as literal.
+                    // Count separators in that field too, or the last cell vanishes.
+                    let line = encoding.decode_without_bom_handling(line).0;
+                    delimited::fields(&line, delimiter, |i, _| record.fields = i + 1);
+                }
                 let done = add(beginning, record.fields)?;
                 record = delimited::Record::default();
                 Ok(done)
@@ -152,35 +158,38 @@ impl Text {
             parser,
             encoding,
         };
-        if matches!(text.parser, Parser::Delimited(_)) {
-            let sample = text.page(
-                0,
-                schema.total.min(SAMPLE_ROWS),
-                schema.columns.len(),
-                None,
-                cancel,
-            )?;
-            let has_header = sample
-                .first()
-                .is_some_and(|first| header.unwrap_or_else(|| delimited::is_header(first)));
-            schema.header = Some(has_header);
-            if has_header {
-                text.skip = 1;
-                schema.total -= 1;
-                for (label, cell) in schema.columns.iter_mut().zip(&sample[0]) {
-                    *label = cell.as_deref().unwrap_or_default().trim().to_owned();
-                }
-            }
+        if let Parser::Delimited(delimiter) = text.parser {
+            // A single very wide, malformed record must not cause a dense
+            // sample of SAMPLE_ROWS × that width. Infer from actual fields.
+            let mut has_header = false;
             schema.types.resize(schema.columns.len(), String::new());
-            for row in &sample[text.skip..] {
-                for (kind, cell) in schema.types.iter_mut().zip(row) {
-                    if let Some(value) = cell
-                        && kind != "text"
-                    {
-                        types::include(kind, types::infer(value));
+            text.visit(0, schema.total.min(SAMPLE_ROWS), cancel, |id, line| {
+                if id == 0 {
+                    let mut first = Vec::new();
+                    delimited::fields(line, delimiter, |_, cell| {
+                        first.push(cell.map(|s| s.into_owned()));
+                    });
+                    has_header = header.unwrap_or_else(|| delimited::is_header(&first));
+                    if has_header {
+                        for (label, cell) in schema.columns.iter_mut().zip(first) {
+                            *label = cell.as_deref().unwrap_or_default().trim().to_owned();
+                        }
+                        return Ok(());
                     }
                 }
-            }
+                delimited::fields(line, delimiter, |i, value| {
+                    if let Some(value) = value
+                        && let Some(kind) = schema.types.get_mut(i)
+                        && kind != "text"
+                    {
+                        types::include(kind, types::infer(&value));
+                    }
+                });
+                Ok(())
+            })?;
+            schema.header = Some(has_header);
+            text.skip = usize::from(has_header);
+            schema.total -= text.skip;
         }
         types::unique(&mut schema.columns);
         types::finish(&mut schema.types);
@@ -197,22 +206,28 @@ impl Text {
         self.positions.weight() + names
     }
 
-    pub fn page(
+    /// Limit input per scan batch independently of column count. One long
+    /// record can still be read without making all its neighbors resident.
+    pub fn batch(&self, start: usize, count: usize) -> Result<usize> {
+        let start = self.skip + start;
+        let count = count.min(self.positions.len().saturating_sub(start + 1));
+        let offsets = self.positions.slice(start, count + 1)?;
+        Ok(offsets[1..]
+            .partition_point(|&end| end - offsets[0] <= 4 << 20)
+            .max(1))
+    }
+
+    fn visit(
         &self,
         start: usize,
         count: usize,
-        width: usize,
-        columns: Option<&[usize]>,
         cancel: &CancellationToken,
-    ) -> Result<Vec<Row>> {
-        if count == 0 {
-            return Ok(Vec::new());
-        }
+        mut visit: impl FnMut(usize, &str) -> Result<()>,
+    ) -> Result<()> {
         let offsets = self.positions.slice(self.skip + start, count + 1)?;
-        let mut rows = Vec::with_capacity(count);
         let mut bytes = Vec::new();
         let mut after = 0;
-        for pair in offsets.windows(2) {
+        for (id, pair) in offsets.windows(2).enumerate() {
             let (a, b) = (pair[0], pair[1]);
             if b > after {
                 check(cancel)?;
@@ -226,8 +241,28 @@ impl Text {
                 .encoding
                 .decode_without_bom_handling(&bytes[from..to])
                 .0;
-            rows.push(self.parse(line.trim_end_matches(['\r', '\n']), width, columns)?);
+            visit(id, line.trim_end_matches(['\r', '\n']))?;
         }
+        Ok(())
+    }
+
+    pub fn page(
+        &self,
+        start: usize,
+        count: usize,
+        width: usize,
+        columns: Option<&[usize]>,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Row>> {
+        let mut rows = Vec::with_capacity(count);
+        let mut size = 0usize;
+        self.visit(start, count, cancel, |_, line| {
+            let row = self.parse(line, width, columns)?;
+            size += row.iter().flatten().map(String::len).sum::<usize>();
+            ensure!(size <= crate::WINDOW_BYTES, crate::LARGE_PAGE);
+            rows.push(row);
+            Ok(())
+        })?;
         Ok(rows)
     }
 
@@ -238,13 +273,22 @@ impl Text {
         cancel: &CancellationToken,
     ) -> Result<Vec<Row>> {
         let mut rows = Vec::with_capacity(positions.len());
+        let mut size = 0usize;
         let mut from = 0;
         while from < positions.len() {
             let mut end = from + 1;
             while end < positions.len() && positions[end] == positions[end - 1] + 1 {
                 end += 1;
             }
-            rows.extend(self.page(positions[from], end - from, width, None, cancel)?);
+            let group = self.page(positions[from], end - from, width, None, cancel)?;
+            size += group
+                .iter()
+                .flatten()
+                .flatten()
+                .map(String::len)
+                .sum::<usize>();
+            ensure!(size <= crate::WINDOW_BYTES, crate::LARGE_PAGE);
+            rows.extend(group);
             from = end;
         }
         Ok(rows)
@@ -338,13 +382,18 @@ fn lines(
     let mut bytes = vec![0; (end - start).min(CHUNK as u64) as usize];
     let mut tail = Vec::new();
     let mut at = start;
+    let mut after_cr = false;
     while at < end {
         check(cancel)?;
         let n = (end - at).min(CHUNK as u64) as usize;
         file.read_exact_at(&mut bytes[..n], at)?;
         let mut from = 0;
         for to in memchr::memchr2_iter(b'\r', b'\n', &bytes[..n]) {
-            if to > from || !tail.is_empty() {
+            // Empty records still occupy a physical line. Treat a CRLF pair
+            // as one separator even when it straddles two input chunks.
+            let paired = after_cr && bytes[to] == b'\n' && to == from && tail.is_empty();
+            after_cr = bytes[to] == b'\r';
+            if !paired {
                 let offset = at + from as u64 - tail.len() as u64;
                 let stop = if tail.is_empty() {
                     visit(offset, &bytes[from..to])?

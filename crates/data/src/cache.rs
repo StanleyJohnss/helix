@@ -59,14 +59,21 @@ fn stamp(meta: &fs::Metadata) -> String {
     )
 }
 
+pub(super) fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
 pub fn revision(path: &Path, format: &str) -> Result<String> {
     let mut value = stamp(&fs::metadata(path)?);
     if format == "sqlite" {
         // Committed rows can be in the WAL while the main file is unchanged.
-        let mut wal = path.as_os_str().to_owned();
-        wal.push("-wal");
-        match fs::metadata(wal) {
-            Ok(meta) if meta.len() > 0 => value.push_str(&format!(":{}", stamp(&meta))),
+        if sidecar(path, "-shm").try_exists()? {
+            value.push_str(":shm");
+        }
+        match fs::metadata(sidecar(path, "-wal")) {
+            Ok(meta) => value.push_str(&format!(":{}", stamp(&meta))),
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
             _ => {}
         }

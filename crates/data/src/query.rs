@@ -61,16 +61,18 @@ impl Query {
                 index.push(position as u64)?;
             }
         } else {
-            let db = vtab::connection(source, Some(self), cancel, None)?;
+            let columns = self.sort.iter().map(|s| s.column).collect();
+            let db = vtab::connection(source, Some((self, columns)), cancel, None)?;
             let mut sort = self
                 .sort
                 .iter()
                 .map(|s| {
-                    format!(
-                        "c{} {}",
-                        s.column,
-                        if s.descending { "DESC" } else { "ASC" }
-                    )
+                    let name = format!("c{}", s.column);
+                    let key = match source.schema.types[s.column].as_str() {
+                        "date" | "datetime" => format!("COALESCE(julianday({name}), {name})"),
+                        _ => name,
+                    };
+                    format!("{key} {}", if s.descending { "DESC" } else { "ASC" })
                 })
                 .collect::<Vec<_>>();
             sort.push("rowid".into());
@@ -152,7 +154,10 @@ impl Scan {
                 } else {
                     BATCH
                 };
-                let batch = goal.min((BATCH_CELLS / self.columns.len().max(1)).max(1));
+                let mut batch = goal.min((BATCH_CELLS / self.columns.len().max(1)).max(1));
+                if let crate::source::Storage::Text(reader) = &self.source.storage {
+                    batch = reader.batch(self.position, batch)?;
+                }
                 self.batch = self
                     .source
                     .page(self.position, batch, columns, &self.cancel)?

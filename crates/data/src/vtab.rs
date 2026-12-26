@@ -24,20 +24,33 @@ struct Reader {
     source: Arc<Source>,
     query: Query,
     internal: bool,
+    columns: Arc<[usize]>,
     cancel: CancellationToken,
 }
 
 pub fn connection(
     source: &Arc<Source>,
-    query: Option<&Query>,
+    query: Option<(&Query, Vec<usize>)>,
     cancel: &CancellationToken,
     deadline: Option<Instant>,
 ) -> anyhow::Result<Connection> {
     let mut db = Connection::open_in_memory()?;
+    // A wide file may contain more fields than SQLite can declare in one
+    // table. Sorting and profiling require only their own output columns.
+    let internal = query.is_some();
+    let (query, columns) = match query {
+        Some((query, mut columns)) => {
+            columns.sort_unstable();
+            columns.dedup();
+            (query.clone(), columns)
+        }
+        None => (Query::default(), (0..source.schema.columns.len()).collect()),
+    };
     let reader = Reader {
         source: source.clone(),
-        query: query.cloned().unwrap_or_default(),
-        internal: query.is_some(),
+        query,
+        internal,
+        columns: columns.into(),
         cancel: cancel.clone(),
     };
     const MODULE: Module<Table> = Module::eponymous_only_module();
@@ -73,12 +86,11 @@ unsafe impl VTab<'_> for Table {
         if schema.columns.is_empty() {
             return Err(Error::ModuleError("This file has no columns.".into()));
         }
-        let definitions = schema
+        let definitions = reader
             .columns
             .iter()
-            .zip(&schema.types)
-            .enumerate()
-            .map(|(i, (column, kind))| {
+            .map(|&i| {
+                let (column, kind) = (&schema.columns[i], &schema.types[i]);
                 let label = if reader.internal {
                     format!("c{i}")
                 } else {
@@ -134,8 +146,12 @@ unsafe impl VTabCursor for Cursor {
     fn filter(&mut self, _: i32, mask: Option<&str>, _: &Filters<'_>) -> Result<()> {
         let mask = mask.and_then(|s| s.parse::<u64>().ok()).unwrap_or(u64::MAX);
         // SQLite uses bit 63 to request any column past 62.
-        let columns = (0..self.reader.source.schema.columns.len())
-            .filter(|&i| mask & (1 << i.min(63)) != 0)
+        let columns = self
+            .reader
+            .columns
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &column)| (mask & (1 << i.min(63)) != 0).then_some(column))
             .collect::<Vec<_>>();
         self.scan = Some(Scan::new(
             self.reader.source.clone(),
@@ -161,7 +177,11 @@ unsafe impl VTabCursor for Cursor {
     }
 
     fn column(&self, ctx: &mut Context, i: i32) -> Result<()> {
-        let id = i as usize;
+        let id = *self
+            .reader
+            .columns
+            .get(i as usize)
+            .ok_or(Error::QueryReturnedNoRows)?;
         let scan = self.scan.as_ref().ok_or(Error::QueryReturnedNoRows)?;
         let row = &self.current.as_ref().ok_or(Error::QueryReturnedNoRows)?.1;
         let Some(value) = scan
