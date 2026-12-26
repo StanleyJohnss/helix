@@ -185,8 +185,8 @@ private struct HelixThemeSwitch: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(only != .both)
-                .help(only == .both ? theme.rawValue.capitalized : appearance.style.name + " is " + appearance.style.modeNote)
+                .disabled(only != .both && theme != .system)
+                .help(only == .both || theme == .system ? theme.rawValue.capitalized : appearance.style.name + " is " + appearance.style.modeNote)
                 .accessibilityLabel(theme.rawValue.capitalized + " theme")
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }

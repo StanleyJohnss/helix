@@ -80,6 +80,8 @@ struct GmailPanel: View {
                 accessActions
             }
         }
+        .preference(key: HelixUnsavedForm.self,
+                    value: !clientID.isEmpty || !secret.isEmpty || !address.isEmpty || selection != nil && selection != granted)
         .onChange(of: status.access) {
             selection = nil
             address = ""
