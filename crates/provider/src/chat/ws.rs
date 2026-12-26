@@ -1,0 +1,662 @@
+//! Connection-local Responses state. Durable history always comes from the
+//! service. A socket is checked out exclusively, so dropping a cancelled future
+//! can never leave the next request reading the tail of a cancelled response.
+use super::*;
+use futures_util::SinkExt;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::{sleep_until, timeout_at},
+};
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{
+        Message,
+        handshake::{client::generate_key, derive_accept_key},
+        protocol::Role,
+    },
+};
+
+pub struct Steering {
+    pub run: String,
+    pub inbox: mpsc::Receiver<Steer>,
+}
+
+/// Submit only after a response.created with helix_steer=true. Acknowledge
+/// response.steer.accepted after the durable inbox transition. If a concurrent
+/// edit or retraction won, reply false and discard this connection's successor.
+pub struct Steer {
+    pub id: String,
+    pub input: Vec<Value>,
+    pub revoke: CancellationToken,
+    pub accepted: oneshot::Receiver<bool>,
+}
+
+type Socket = WebSocketStream<reqwest::Upgraded>;
+const LIFETIME: Duration = Duration::from_secs(60 * 60);
+const IDLE: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Default)]
+pub(crate) struct Pool(Mutex<HashMap<String, Lane>>);
+
+struct Lane {
+    model: String,
+    expires: Instant,
+    compression: Option<String>,
+    connected: Option<Connection>,
+}
+
+struct Connection {
+    socket: Socket,
+    // A credential rotation starts a fresh authenticated connection.
+    grant: [u8; 32],
+    previous: String,
+    prefix: Prefix,
+    pending: Option<Prefix>,
+}
+
+// Avoid retaining attachment bytes in an idle connection. Continue only when
+// the service supplied exactly the same items, including all provider output.
+struct Prefix {
+    count: usize,
+    digest: [u8; 32],
+}
+
+impl Prefix {
+    fn new(items: &[Value]) -> Self {
+        let mut hash = Sha256::new();
+        for item in items {
+            serde_json::to_writer(&mut hash, item).expect("JSON value");
+        }
+        Self {
+            count: items.len(),
+            digest: hash.finalize().into(),
+        }
+    }
+
+    fn matches(&self, input: &[Value]) -> bool {
+        input
+            .get(..self.count)
+            .is_some_and(|v| Self::new(v).digest == self.digest)
+    }
+}
+
+impl Connection {
+    fn delta(&self, input: &[Value]) -> Option<Vec<Value>> {
+        if !self.prefix.matches(input) {
+            return None;
+        }
+        let tail = &input[self.prefix.count..];
+        let mut delta = Vec::new();
+        if let Some(pending) = &self.pending {
+            // The server prepends the steer to the matching tool results.
+            // Locally the exchange is atomic, followed by the user block.
+            let user = tail.iter().position(|item| item["role"] == "user")?;
+            if !pending.matches(&tail[user..]) {
+                return None;
+            }
+            delta.extend_from_slice(&tail[..user]);
+            delta.extend_from_slice(&tail[user + pending.count..]);
+        } else {
+            delta.extend_from_slice(tail);
+        }
+        Some(delta)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Replay {
+    pub output: Vec<Value>,
+    steers: Vec<Value>,
+}
+
+impl Replay {
+    pub(super) fn finish(&mut self, terminal: &mut Terminal) {
+        if terminal.failure.is_none() {
+            let response = &mut terminal.event["response"];
+            if !self.output.is_empty() {
+                self.output
+                    .append(response["output"].as_array_mut().expect("validated output"));
+                response["output"] = Value::Array(std::mem::take(&mut self.output));
+            }
+            if !self.steers.is_empty() {
+                response["helix_steers"] = Value::Array(std::mem::take(&mut self.steers));
+            }
+        }
+    }
+
+    async fn extend(
+        &mut self,
+        events: &Sender<Value>,
+        body: &mut Value,
+        output: &[Value],
+        steer: Option<Steer>,
+    ) -> Result<()> {
+        let mut event = json!({"type":"helix.partial","index":self.output.len(),"output":output});
+        let input = body["input"].as_array_mut().expect("prepared input");
+        input.extend_from_slice(output);
+        self.output.extend_from_slice(output);
+        if let Some(steer) = steer {
+            event["type"] = "helix.steered".into();
+            event["helix_id"] = json!(steer.id);
+            self.steers
+                .push(json!({"id":steer.id,"index":self.output.len(),"pending":false}));
+            input.extend(steer.input);
+        }
+        send(events, event).await
+    }
+}
+
+pub(super) struct Turn<'a> {
+    pub provider: &'a Provider,
+    pub account: &'a Account,
+    pub model: &'a Model,
+    pub events: &'a Sender<Value>,
+    pub attempts: &'a Attempts,
+    pub credentials: &'a Credentials,
+}
+
+enum Outcome {
+    Reply(Box<Terminal>),
+    Reconnect,
+    Http,
+}
+
+impl Turn<'_> {
+    async fn availability(
+        &self,
+        websocket: Availability,
+        steering: Option<Availability>,
+    ) -> Result<()> {
+        self.provider
+            .0
+            .state
+            .update(self.account, |account| {
+                if let Some(model) = account
+                    .models
+                    .iter_mut()
+                    .find(|m| m.slug == self.model.slug)
+                {
+                    model.capabilities.websocket = websocket;
+                    if let Some(status) = steering {
+                        model.capabilities.steering = status;
+                    }
+                }
+            })
+            .await
+    }
+
+    async fn connect(&self) -> Result<Option<Socket>> {
+        // HTTPS GET + HTTP/1.1 upgrade is wss://api.openai.com/v1/responses.
+        // Reuse reqwest's TLS, trust roots, proxy discovery and redirect policy.
+        let http = &self.provider.0.http;
+        let key = generate_key();
+        let Ok(response) = http
+            .upgrade
+            .get(format!("{}/responses", http.resource))
+            .bearer_auth(&self.credentials.access_token)
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Key", &key)
+            .header("Sec-WebSocket-Version", "13")
+            .header("Accept-Encoding", "identity")
+            .timeout(SHORT)
+            .send()
+            .await
+        else {
+            return Ok(None);
+        };
+        self.account
+            .session
+            .limits
+            .headers(response.headers(), Some(&self.model.slug));
+        if response.status() != reqwest::StatusCode::SWITCHING_PROTOCOLS {
+            if matches!(
+                response.status().as_u16(),
+                400 | 403 | 404 | 405 | 426 | 501
+            ) {
+                self.availability(Availability::Unavailable, None).await?;
+            }
+            return Ok(None);
+        }
+        let headers = response.headers();
+        let has_token = |name: &str, token: &str| {
+            headers
+                .get_all(name)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .any(|s| s.split(',').any(|v| v.trim().eq_ignore_ascii_case(token)))
+        };
+        if !has_token("Upgrade", "websocket")
+            || !has_token("Connection", "upgrade")
+            || headers.contains_key("Sec-WebSocket-Extensions")
+            || headers.contains_key("Sec-WebSocket-Protocol")
+            || !headers
+                .get("Sec-WebSocket-Accept")
+                .is_some_and(|v| v == derive_accept_key(key.as_bytes()).as_str())
+        {
+            return Ok(None);
+        }
+        let Ok(stream) = response.upgrade().await else {
+            return Ok(None);
+        };
+        Ok(Some(
+            WebSocketStream::from_raw_socket(stream, Role::Client, None).await,
+        ))
+    }
+
+    async fn begin(&self, body: &Value) -> Result<()> {
+        self.provider
+            .0
+            .state
+            .start_attempt(self.account, &self.model.slug, &body["reasoning"])
+            .await?;
+        self.provider.current(self.account)?.check_inference()?;
+        self.attempts.begin();
+        Ok(())
+    }
+
+    async fn settle(&self, usage: &Value) -> Result<()> {
+        self.attempts.settle(usage);
+        self.provider
+            .0
+            .state
+            .update(self.account, |a| {
+                a.usage.settle(usage);
+            })
+            .await
+    }
+
+    pub(super) async fn request(
+        &self,
+        body: &mut Value,
+        steering: &mut Steering,
+        replay: &mut Replay,
+    ) -> Result<Option<Terminal>> {
+        let session = &self.account.session;
+        let mut lane = session
+            .sockets
+            .0
+            .lock()
+            .expect("sockets")
+            .remove(&steering.run)
+            .filter(|lane| lane.model == self.model.slug && lane.expires > Instant::now())
+            .unwrap_or_else(|| Lane {
+                model: self.model.slug.clone(),
+                expires: Instant::now() + LIFETIME,
+                compression: None,
+                connected: None,
+            });
+        let grant: [u8; 32] = Sha256::digest(&self.credentials.access_token).into();
+        let mut reply = None;
+        let supported = !matches!(self.model.capabilities.websocket, Availability::Unavailable)
+            && !matches!(self.model.capabilities.steering, Availability::Unavailable);
+        if supported {
+            for retry in [false, true] {
+                let mut connection = lane.connected.take().filter(|c| c.grant == grant);
+                let delta = connection
+                    .as_ref()
+                    .and_then(|c| c.delta(body["input"].as_array().unwrap()));
+                if delta.is_none() && connection.as_ref().is_some_and(|c| c.pending.is_some()) {
+                    connection = None;
+                }
+                let mut connection = if let Some(connection) = connection {
+                    connection
+                } else {
+                    lane.expires = Instant::now() + LIFETIME;
+                    let Some(socket) = self.connect().await? else {
+                        break;
+                    };
+                    Connection {
+                        socket,
+                        grant,
+                        previous: String::new(),
+                        prefix: Prefix::new(&[]),
+                        pending: None,
+                    }
+                };
+                let mut create = body
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .filter(|(k, _)| !matches!(k.as_str(), "input" | "stream"))
+                    .map(|(k, v)| (k.to_owned(), v.clone()))
+                    .collect::<serde_json::Map<_, _>>();
+                create.insert("type".into(), json!("response.create"));
+                create.insert("stream_id".into(), json!("main"));
+                create.insert(
+                    "previous_response_id".into(),
+                    if delta.is_some() {
+                        json!(connection.previous)
+                    } else {
+                        Value::Null
+                    },
+                );
+                create.insert(
+                    "input".into(),
+                    delta
+                        .map(Value::Array)
+                        .unwrap_or_else(|| body["input"].clone()),
+                );
+                let frame = Message::text(serde_json::to_string(&create)?);
+                drop(create);
+                self.begin(body).await?;
+                let outcome = if write(&mut connection.socket, frame, lane.expires).await {
+                    self.drive(body, steering, replay, &mut connection, &mut lane)
+                        .await?
+                } else {
+                    Outcome::Reconnect
+                };
+                match outcome {
+                    Outcome::Reply(terminal) => {
+                        if terminal.failure.is_none() && !connection.previous.is_empty() {
+                            lane.connected = Some(connection);
+                        }
+                        reply = Some(*terminal);
+                        break;
+                    }
+                    Outcome::Reconnect if !retry => continue,
+                    _ => break,
+                }
+            }
+        }
+        if reply.is_none()
+            && let Some(compression) = &lane.compression
+        {
+            body["image"]["context_compression"] = json!(compression);
+        }
+        if lane.connected.is_some() || lane.compression.is_some() {
+            let expires = lane.expires;
+            let run = steering.run.clone();
+            session
+                .sockets
+                .0
+                .lock()
+                .expect("sockets")
+                .insert(run.clone(), lane);
+            let session = Arc::downgrade(session);
+            tokio::spawn(async move {
+                sleep_until(expires).await;
+                if let Some(session) = session.upgrade() {
+                    let mut pool = session.sockets.0.lock().expect("sockets");
+                    if pool
+                        .get(&run)
+                        .is_some_and(|lane| lane.expires <= Instant::now())
+                    {
+                        pool.remove(&run);
+                    }
+                }
+            });
+        }
+        Ok(reply)
+    }
+
+    async fn drive(
+        &self,
+        body: &mut Value,
+        steering: &mut Steering,
+        replay: &mut Replay,
+        connection: &mut Connection,
+        lane: &mut Lane,
+    ) -> Result<Outcome> {
+        let mut completed = Completed::default();
+        let mut active = None;
+        let mut sent: Option<Steer> = None;
+        let mut accepted: Option<String> = None;
+        let mut terminal: Option<Terminal> = None;
+        let mut eligible = true;
+        let mut first = true;
+        let mut recover = Outcome::Http;
+        // A previous pending steer was omitted from this delta. A late refusal
+        // invalidates that optimization and requires the complete local input.
+        let pending = connection.pending.take();
+        connection.previous.clear();
+        let socket = &mut connection.socket;
+        loop {
+            let until = if terminal.is_some() { SHORT } else { IDLE };
+            let frame = tokio::select! {
+                Some(msg) = steering.inbox.recv(), if active.is_some() && sent.is_none() && eligible && terminal.is_none() => {
+                    if msg.revoke.is_cancelled() { continue; }
+                    let frame = json!({"type":"response.steer","previous_response_id":active,"input":msg.input});
+                    sent = Some(msg);
+                    if !write(socket,Message::text(frame.to_string()), lane.expires).await { break; }
+                    continue;
+                }
+                result = timeout_at(lane.expires.min(Instant::now()+until),socket.next()) => result,
+            };
+            let data = match frame {
+                Ok(Some(Ok(Message::Text(text)))) => text,
+                Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => continue,
+                _ => {
+                    if active.is_none() && terminal.is_none() {
+                        recover = Outcome::Reconnect;
+                    }
+                    break;
+                }
+            };
+            if first {
+                self.attempts.first_byte();
+                first = false;
+            }
+            let mut event: Value =
+                serde_json::from_str(&data).context("Malformed ChatGPT socket event.")?;
+            ensure!(
+                event.get("stream_id").is_none_or(|s| s == "main"),
+                "Unexpected ChatGPT response stream."
+            );
+            self.account.session.limits.event(&event, &self.model.slug);
+            match event["type"].as_str() {
+                Some("response.created") => {
+                    if let Some(done) = terminal.take() {
+                        let Some(msg) = sent.take().filter(|_| accepted.take().is_some()) else {
+                            bail!("Unexpected ChatGPT continuation.")
+                        };
+                        self.settle(&done.usage).await?;
+                        self.begin(body).await?;
+                        replay
+                            .extend(
+                                self.events,
+                                body,
+                                output(&done.event["response"]),
+                                Some(msg),
+                            )
+                            .await?;
+                        completed = Completed::default();
+                    } else {
+                        ensure!(active.is_none(), "Overlapping ChatGPT responses.");
+                        if !matches!(self.model.capabilities.websocket, Availability::Verified) {
+                            self.availability(Availability::Verified, None).await?;
+                        }
+                    }
+                    active = Some(
+                        event["response"]["id"]
+                            .as_str()
+                            .context("Missing ChatGPT response ID.")?
+                            .to_owned(),
+                    );
+                    event["helix_steer"] = json!(eligible);
+                    send(self.events, event).await?;
+                    continue;
+                }
+                Some("response.steer.accepted") => {
+                    let Some(msg) = sent.as_mut() else { continue };
+                    ensure!(
+                        accepted.is_none()
+                            && event["steer"]["previous_response_id"] == json!(active),
+                        "Unexpected steering acknowledgement."
+                    );
+                    accepted = Some(
+                        event["steer"]["id"]
+                            .as_str()
+                            .context("Missing steering ID.")?
+                            .to_owned(),
+                    );
+                    event["helix_id"] = json!(msg.id);
+                    send(self.events, event).await?;
+                    if !(&mut msg.accepted).await.unwrap_or(false) || msg.revoke.is_cancelled() {
+                        // The service has already applied a retraction or edit.
+                        // Finish the predecessor, but never dispatch the successor.
+                        sent = None;
+                        eligible = false;
+                        accepted = None;
+                    } else {
+                        self.availability(Availability::Verified, Some(Availability::Verified))
+                            .await?;
+                        continue;
+                    }
+                }
+                Some("response.steer.failed") => {
+                    let reason = event["error"]["code"]
+                        .as_str()
+                        .or_else(|| event["steer"]["error"]["code"].as_str());
+                    if matches!(reason, Some("steering_not_supported" | UNSUPPORTED)) {
+                        self.availability(Availability::Verified, Some(Availability::Unavailable))
+                            .await?;
+                    }
+                    if pending.is_some() && sent.is_none() {
+                        break;
+                    }
+                    let Some(msg) = sent.take() else { continue };
+                    ensure!(
+                        accepted.is_none() || event["steer"]["id"] == json!(accepted),
+                        "Unexpected rejected steering ID."
+                    );
+                    accepted = None;
+                    eligible = false;
+                    event["helix_id"] = json!(msg.id);
+                    send(self.events, event).await?;
+                }
+                Some("response.steer.pending") => {
+                    ensure!(
+                        event["reason"] == "waiting_for_required_input"
+                            && accepted.is_some()
+                            && event["steer"]["id"] == json!(accepted),
+                        "Unexpected pending steering ID."
+                    );
+                    let msg = sent.take().context("Missing steering input.")?;
+                    let done = terminal
+                        .as_ref()
+                        .context("Missing response for pending steering.")?;
+                    connection.pending = Some(Prefix::new(&msg.input));
+                    event["helix_id"] = json!(msg.id);
+                    send(self.events, event).await?;
+                    replay.steers.push(json!({"id":msg.id,"index":replay.output.len()+output(&done.event["response"]).len(),"pending":true}));
+                }
+                _ => {
+                    let steered = event["type"] == "response.incomplete"
+                        && event["response"]["incomplete_details"]["reason"] == "steered";
+                    if steered {
+                        ensure!(sent.is_some() || !eligible, "Unexpected steered response.");
+                        send(self.events, event.clone()).await?;
+                        event["type"] = json!("response.completed");
+                        event["response"]["status"] = json!("completed");
+                        if let Some(items) = event["response"]["output"].as_array_mut() {
+                            items.retain(|v| v.get("status").is_none_or(|s| s == "completed"));
+                        } else {
+                            event["response"]["output"] = json!([]);
+                        }
+                    }
+                    let status = event["status"]
+                        .as_u64()
+                        .and_then(|n| n.try_into().ok())
+                        .unwrap_or(200);
+                    let Some(mut done) =
+                        completed.consume(&mut event, status, None, self.credentials)?
+                    else {
+                        forward(self.events, event, replay.output.len()).await?;
+                        continue;
+                    };
+                    if let Some(error) = &mut done.failure {
+                        match error.code.as_str() {
+                            "previous_response_not_found"
+                            | "websocket_connection_limit_reached"
+                            | "websocket_stream_limit_reached" => {
+                                recover = Outcome::Reconnect;
+                                break;
+                            }
+                            UNSUPPORTED | "steering_not_supported" | "invalid_stream_id"
+                                if done.usage.is_null() =>
+                            {
+                                self.availability(Availability::Unavailable, None).await?;
+                                break;
+                            }
+                            _ if active.is_none() && done.usage.is_null() => {
+                                error.before_work = true;
+                                done.event = Value::Null;
+                            }
+                            _ => {}
+                        }
+                        return Ok(Outcome::Reply(Box::new(done)));
+                    }
+                    let response = &done.event["response"];
+                    ensure!(
+                        active.is_some() && response["id"] == json!(active),
+                        "Unexpected ChatGPT completion ID."
+                    );
+                    if let Some(ModeError::InvalidReply(reason)) = check_mode(body, &done, None) {
+                        self.settle(&done.usage).await?;
+                        bail!("{reason}");
+                    }
+                    if let Some(compression @ ("enabled" | "disabled")) =
+                        response["image"]["context_compression"].as_str()
+                    {
+                        lane.compression = Some(compression.to_owned());
+                    }
+                    terminal = Some(done);
+                }
+            }
+            if sent.is_none()
+                && let Some(done) = terminal.take()
+            {
+                if eligible {
+                    connection.previous = active.context("Missing active response.")?;
+                    let input = body["input"].as_array_mut().expect("prepared input");
+                    input.extend_from_slice(output(&done.event["response"]));
+                    connection.prefix = Prefix::new(input);
+                }
+                return Ok(Outcome::Reply(Box::new(done)));
+            }
+        }
+        if let Some(msg) = sent {
+            send(self.events,json!({"type":"response.steer.failed","helix_id":msg.id,"error":{"code":"connection_lost"}})).await?;
+        }
+        if let Some(done) = terminal {
+            // The complete predecessor can still run its client calls. Local
+            // intake owns the unapplied user message on the next request.
+            return Ok(Outcome::Reply(Box::new(done)));
+        }
+        if active.is_some() {
+            let partial: Vec<_> = completed
+                .0
+                .into_iter()
+                .enumerate()
+                .take_while(|(pos, (index, item))| {
+                    *pos as u64 == *index
+                        && item.get("status").is_none_or(|s| s == "completed")
+                        && item["type"] != "function_call"
+                        && item["execution"] != "client"
+                })
+                .map(|(_, (_, item))| item)
+                .collect();
+            if !partial.is_empty() {
+                replay.extend(self.events, body, &partial, None).await?;
+            }
+            send(
+                self.events,
+                json!({"type":"helix.replay","index":replay.output.len()}),
+            )
+            .await?;
+        }
+        Ok(recover)
+    }
+}
+
+async fn write(socket: &mut Socket, frame: Message, expires: Instant) -> bool {
+    matches!(
+        timeout_at(expires.min(Instant::now() + IDLE), socket.send(frame)).await,
+        Ok(Ok(()))
+    )
+}

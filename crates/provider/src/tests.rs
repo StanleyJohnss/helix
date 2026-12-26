@@ -176,13 +176,15 @@ impl Server {
         }
     }
     fn http(&self) -> Http {
+        let client = reqwest::Client::builder()
+            .unix_socket(self.root.path().join("http"))
+            .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
         Http {
-            client: reqwest::Client::builder()
-                .unix_socket(self.root.path().join("http"))
-                .timeout(Duration::from_secs(10))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap(),
+            upgrade: client.clone(),
+            client,
             issuer: self.url.clone(),
             resource: format!("{}/v1", self.url),
         }

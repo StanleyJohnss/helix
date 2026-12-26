@@ -18,6 +18,8 @@ use std::time::Duration;
 use tokio::{sync::mpsc::Sender, time::Instant};
 use tokio_util::sync::CancellationToken;
 
+pub(crate) mod ws;
+
 const UNSUPPORTED: &str = "subscription_sharing_unsupported_capability";
 const EXCEEDED: &str = "subscription_sharing_usage_limit_exceeded";
 const SOURCES: &str = "web_search_call.action.sources";
@@ -934,6 +936,7 @@ async fn consume(
     credentials: &Credentials,
     model: &str,
     attempts: &Attempts,
+    offset: usize,
 ) -> Result<Terminal> {
     limits.headers(response.headers(), Some(model));
     let id = request_id(&response);
@@ -982,7 +985,7 @@ async fn consume(
             })
         })
         .eventsource();
-    let mut completed = std::collections::BTreeMap::new();
+    let mut completed = Completed::default();
     while let Some(frame) = stream.next().await {
         let data = frame
             .map_err(|error| match error {
@@ -997,10 +1000,44 @@ async fn consume(
         }
         let mut event: Value =
             serde_json::from_str(&data).map_err(|_| anyhow!("Malformed ChatGPT stream event."))?;
+        limits.event(&event, model);
+        if let Some(terminal) = completed.consume(&mut event, status, id.clone(), credentials)? {
+            return Ok(terminal);
+        }
+        forward(events, event, offset).await?;
+    }
+    Err(NetworkError {
+        message: "ChatGPT stream interrupted before response.completed.".into(),
+        sent: true,
+    }
+    .into())
+}
+
+async fn forward(events: &Sender<Value>, mut event: Value, offset: usize) -> Result<()> {
+    if let Some(index) = event["output_index"].as_u64() {
+        event["output_index"] = json!(
+            index
+                .checked_add(offset as u64)
+                .context("Invalid output index.")?
+        );
+    }
+    send(events, event).await
+}
+
+#[derive(Default)]
+struct Completed(std::collections::BTreeMap<u64, Value>);
+
+impl Completed {
+    fn consume(
+        &mut self,
+        event: &mut Value,
+        status: u16,
+        id: Option<String>,
+        credentials: &Credentials,
+    ) -> Result<Option<Terminal>> {
         let kind = event["type"]
             .as_str()
             .context("ChatGPT event type missing.")?;
-        limits.event(&event, model);
         let failure = match kind {
             "response.completed" => {
                 ensure!(
@@ -1012,12 +1049,13 @@ async fn consume(
                 );
                 // SIWC can finish with an empty output array. Only trust
                 // completed items, and never dispatch a partially received call.
-                if output(&event["response"]).is_empty() && !completed.is_empty() {
+                if output(&event["response"]).is_empty() && !self.0.is_empty() {
                     ensure!(
-                        completed.keys().copied().eq(0..completed.len() as u64),
+                        self.0.keys().copied().eq(0..self.0.len() as u64),
                         "ChatGPT omitted a response item."
                     );
-                    event["response"]["output"] = Value::Array(completed.into_values().collect());
+                    event["response"]["output"] =
+                        Value::Array(std::mem::take(&mut self.0).into_values().collect());
                 }
                 None
             }
@@ -1035,7 +1073,7 @@ async fn consume(
                 "response.incomplete",
                 credentials,
             )),
-            "error" => Some(Failure::parse(&event, status, id, "error", credentials)),
+            "error" => Some(Failure::parse(event, status, id, "error", credentials)),
             _ => {
                 if kind == "response.output_item.done" {
                     let index = event["output_index"]
@@ -1043,26 +1081,20 @@ async fn consume(
                         .context("Missing response item index.")?;
                     ensure!(
                         event["item"]["type"].is_string()
-                            && completed.insert(index, event["item"].clone()).is_none(),
+                            && self.0.insert(index, event["item"].clone()).is_none(),
                         "Invalid or duplicate ChatGPT response item."
                     );
                 }
-                send(events, event).await?;
-                continue;
+                return Ok(None);
             }
         };
         let usage = event["response"]["usage"].clone();
-        return Ok(Terminal {
-            event,
+        Ok(Some(Terminal {
+            event: event.take(),
             failure,
             usage,
-        });
+        }))
     }
-    Err(NetworkError {
-        message: "ChatGPT stream interrupted before response.completed.".into(),
-        sent: true,
-    }
-    .into())
 }
 
 #[derive(PartialEq)]
@@ -1188,6 +1220,16 @@ impl Provider {
                             }
                             continue;
                         }
+                        if refresh == Catalog::CheckAgain {
+                            for feature in [
+                                &mut model.capabilities.websocket,
+                                &mut model.capabilities.steering,
+                            ] {
+                                if matches!(feature, Availability::Unavailable) {
+                                    *feature = Availability::NotTested;
+                                }
+                            }
+                        }
                         // A catalog refresh allows a fresh attempt. Only an
                         // actual response can verify support for these features.
                         if matches!(model.capabilities.persistent, Availability::Unavailable) {
@@ -1236,12 +1278,13 @@ impl Provider {
         events: Sender<Value>,
         cancel: CancellationToken,
         attempts: Attempts,
+        steering: Option<ws::Steering>,
     ) -> Result<Value> {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => bail!("ChatGPT request cancelled."),
             _ = account.session.end.cancelled() => bail!("ChatGPT session ended."),
-            result = self.infer(account,request,&events,&attempts) => result,
+            result = self.infer(account,request,&events,&attempts,steering) => result,
         }
     }
 
@@ -1251,6 +1294,7 @@ impl Provider {
         request: Value,
         events: &Sender<Value>,
         attempts: &Attempts,
+        steering: Option<ws::Steering>,
     ) -> Result<Value> {
         self.current(account)?.check_inference()?;
         self.catalog(account, Catalog::IfStale).await?;
@@ -1297,50 +1341,73 @@ impl Provider {
         };
         let http = &self.0.http;
         let mut credentials = self.credentials(account).await?;
+        let mut replay = ws::Replay::default();
+        let mut first = if let Some(mut steering) =
+            steering.filter(|_| !persistent && slug.starts_with("gpt-6"))
+        {
+            ws::Turn {
+                provider: self,
+                account,
+                model,
+                events,
+                attempts,
+                credentials: &credentials,
+            }
+            .request(&mut body, &mut steering, &mut replay)
+            .await?
+        } else {
+            None
+        };
         let mut retries = AdmissionRetries::default();
         loop {
-            let request = http
-                .client
-                .post(format!("{}/responses", http.resource))
-                .bearer_auth(&credentials.access_token)
-                .json(&body)
-                .header("Accept", "text/event-stream")
-                // Avoid waiting for an intermediary to flush compressed deltas.
-                .header("Accept-Encoding", "identity");
-            // A refresh or backoff can cross the native cutoff.
-            ensure!(
-                prior.is_none_or(|end| end > Utc::now()),
-                "The native Persistent deadline has expired. Start a new run."
-            );
-            self.0
-                .state
-                .start_attempt(account, slug, &body["reasoning"])
-                .await?;
-            self.current(account)?.check_inference()?;
-            ensure!(
-                prior.is_none_or(|end| end > Utc::now()),
-                "The native Persistent deadline has expired. Start a new run."
-            );
-            attempts.begin();
-            let response = request
-                .send()
-                .await
-                .map_err(|e| network_error("ChatGPT could not start a response.", e))?;
-            // Only admission failures may retry. Release replay data before
-            // waiting for a potentially long stream, retaining mode metadata.
-            if response.status().is_success() {
-                body["input"] = Value::Null;
-                body["instructions"] = Value::Null;
-            }
-            let mut terminal = consume(
-                response,
-                events,
-                &account.session.limits,
-                &credentials,
-                slug,
-                attempts,
-            )
-            .await?;
+            let mut terminal = if let Some(reply) = first.take() {
+                reply
+            } else {
+                let request = http
+                    .client
+                    .post(format!("{}/responses", http.resource))
+                    .bearer_auth(&credentials.access_token)
+                    .json(&body)
+                    .header("Accept", "text/event-stream")
+                    // Avoid waiting for an intermediary to flush compressed deltas.
+                    .header("Accept-Encoding", "identity");
+                // A refresh or backoff can cross the native cutoff.
+                ensure!(
+                    prior.is_none_or(|end| end > Utc::now()),
+                    "The native Persistent deadline has expired. Start a new run."
+                );
+                self.0
+                    .state
+                    .start_attempt(account, slug, &body["reasoning"])
+                    .await?;
+                self.current(account)?.check_inference()?;
+                ensure!(
+                    prior.is_none_or(|end| end > Utc::now()),
+                    "The native Persistent deadline has expired. Start a new run."
+                );
+                attempts.begin();
+                let response = request
+                    .send()
+                    .await
+                    .map_err(|e| network_error("ChatGPT could not start a response.", e))?;
+                // Only admission failures may retry. Release replay data before
+                // waiting for a potentially long stream, retaining mode metadata.
+                if response.status().is_success() {
+                    body["input"] = Value::Null;
+                    body["instructions"] = Value::Null;
+                }
+                consume(
+                    response,
+                    events,
+                    &account.session.limits,
+                    &credentials,
+                    slug,
+                    attempts,
+                    replay.output.len(),
+                )
+                .await?
+            };
+            replay.finish(&mut terminal);
             let response = &terminal.event["response"];
             attempts.settle(&terminal.usage);
             if let Some(error) = &mut terminal.failure {

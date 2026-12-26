@@ -156,6 +156,10 @@ pub(crate) struct Capabilities {
     /// A completed request accepted the field. Only usage can show a cache hit.
     #[serde(default)]
     pub prompt_cache_key: Availability,
+    #[serde(default)]
+    pub websocket: Availability,
+    #[serde(default)]
+    pub steering: Availability,
 }
 
 /// A speed the account's catalog offers for a model. The catalog names and
@@ -280,6 +284,7 @@ impl Model {
 #[derive(Default)]
 pub(crate) struct Session {
     pub end: CancellationToken,
+    pub sockets: crate::chat::ws::Pool,
     pub renew: tokio::sync::Mutex<()>,
     pub catalog: tokio::sync::Mutex<Option<tokio::time::Instant>>,
     pub limits: PlanLimits,
