@@ -101,6 +101,9 @@ import SwiftUI
                 first = grown.content.rows[0][0]
             }
         }
+        let copied = table("| A | B |\n|---|---|\n| one, two | say \"hi\" |\n| | 3 |")
+        guard copied.text(separator: "\t") == "A\tB\none, two\tsay \"hi\"\n\t3",
+              copied.text(separator: ",") == "A,B\n\"one, two\",\"say \"\"hi\"\"\"\n,3" else { fail("Copied table differs: \(copied.text(separator: ","))") }
         // Blocks inside a list stand and take room as in SwiftUI.
         for source in ["- Point\n\n  ```swift\n  let a = 1\n  ```\n- Next", "10. Point\n\n    | A | B |\n    |---|---|\n    | 1 | 2 |\n\nAfter.", "Text\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n## Next"] {
             for width in widths {
