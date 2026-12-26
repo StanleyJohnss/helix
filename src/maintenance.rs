@@ -157,11 +157,9 @@ const DAY: i64 = 86400;
 
 pub fn daily(app: &App) -> Result<()> {
     let day = now() / DAY;
-    let db = Connection::open_with_flags(
-        app.root.join("history.sqlite3"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
-    )?;
-    db.busy_timeout(Duration::from_millis(250))?;
+    // A second writer can invalidate a deferred service transaction between
+    // its first read and write (SQLITE_BUSY_SNAPSHOT). Use the same writer.
+    let db = app.db.lock();
     let last: i64 = db.query_row("SELECT day FROM disk_maintenance", [], |r| r.get(0))?;
     if last == day {
         return Ok(());
@@ -176,6 +174,7 @@ pub fn daily(app: &App) -> Result<()> {
         }
         db.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM")?;
     }
+    drop(db);
     documents::sweep(app);
     for category in ["spool", "working-memory"] {
         let base = app.root.join(category);
@@ -195,7 +194,9 @@ pub fn daily(app: &App) -> Result<()> {
             }
             if category == "spool" && canonical_id(name) && meta.is_file() {
                 // An interrupted command may still need its only transcript.
-                if !db
+                if !app
+                    .db
+                    .lock()
                     .prepare(
                         "SELECT 1 FROM jobs WHERE id=?1 UNION ALL SELECT 1 FROM calls WHERE id=?1",
                     )?
@@ -214,9 +215,14 @@ pub fn daily(app: &App) -> Result<()> {
             }
         }
     }
+    let db = app.db.lock();
     db.execute_batch("PRAGMA incremental_vacuum(2048); PRAGMA optimize")?;
     db.execute("UPDATE disk_maintenance SET day=?", [day])?;
-    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    // An open reader can pin the WAL. Never wait on it holding the writer.
+    db.busy_timeout(Duration::ZERO)?;
+    let checkpoint = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+    db.busy_timeout(Duration::from_secs(4))?;
+    checkpoint?;
     Ok(())
 }
 
