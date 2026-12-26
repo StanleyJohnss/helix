@@ -151,6 +151,8 @@ footer { flex: none; border-top: 1px solid var(--line); padding: 6px 14px max(10
 #decisionBody .row .choice { flex: none }
 #decisionBody .choice small { display: block; color: var(--muted); font-weight: 400 }
 #decisionBody pre { white-space: pre-wrap; overflow-wrap: anywhere }
+#destination { color: var(--attention); overflow-wrap: anywhere; padding: 4px 0; font-size: .88rem }
+#retarget { margin-top: 6px; text-align: left }
 #composer { align-items: flex-end; gap: 6px; padding: 6px 0 2px }
 #message { border: 0; border-radius: 16px; padding: 10px 14px; line-height: 1.5 }
 #send { flex: none; min-width: 44px; padding: 8px; max-width: 42%; border-radius: 16px }
@@ -242,6 +244,10 @@ footer { flex: none; border-top: 1px solid var(--line); padding: 6px 14px max(10
       </div>
       <div id="decisionBody" class="stack"></div>
     </fieldset>
+    <div id="destination" role="status" hidden>
+      <p id="targetNote"></p>
+      <button id="retarget" class="soft" hidden></button>
+    </div>
     <form class="row" id="composer" autocomplete="off">
       <textarea class="grow" rows="1" id="message" aria-label="Message" placeholder="Message Astra"></textarea>
       <button class="primary" id="send" aria-label="Send">
@@ -307,7 +313,7 @@ history.replaceState(null, "", "/");
 ui.device.value = /iPhone/.test(navigator.userAgent) ? "iPhone" :
   /iPad/.test(navigator.userAgent) ? "iPad" : "My device";
 
-let route = {view: "list"}, snapshot, page = [], earlier = false, epoch = 0, paired = false;
+let route = {view: "list"}, snapshot, page = [], kept = [], earlier = false, epoch = 0, paired = false;
 let online = false, stream, retryTimer, delay = 1000, reading, dirty = false, pending;
 let filter = 0, decisionId, decisionKey, collapsed = false, chatListScroll = 0;
 const drafts = new Map(), answers = new Map();
@@ -361,6 +367,7 @@ function pairPage(reason = "") {
   paired = false;
   snapshot = pending = decisionId = decisionKey = null;
   page = [];
+  kept = [];
   drafts.clear();
   answers.clear();
   route = {view: "list"};
@@ -368,8 +375,10 @@ function pairPage(reason = "") {
   ui.message.value = "";
   ui.title.textContent = "Helix";
   ui.subtitle.textContent = "";
+  ui.subtitle.removeAttribute("title");
   for (const el of [ui.chats, ui.messages, ui.files, ui.live, ui.decisionBody,
-                    ui.projectFilter, ui.project, ui.folder, ui.diffStatus, ui.newModel, ui.status]) el.replaceChildren();
+                    ui.projectFilter, ui.project, ui.folder, ui.diffStatus, ui.newModel, ui.status,
+                    ui.targetNote, ui.retarget]) el.replaceChildren();
   ui.main.hidden = ui.header.hidden = ui.dock.hidden = true;
   ui.pairPage.hidden = false;
   ui.linkLabel.hidden = !!scanned;
@@ -454,6 +463,38 @@ function mergeSnapshot(fresh) {
   if (fresh.runs_after != null && fresh.runs_after === snapshot.cursor)
     fresh.runs = mergeById(snapshot.runs, fresh.runs);
 }
+// Kept messages belong to turns that span pages. They appear above the
+// loaded activity but never become the boundary for Load Earlier.
+function mergeHistory(fresh) {
+  const previous = page.at(-1)?.id;
+  if (fresh.events_after == null || fresh.events_after !== previous) {
+    page = fresh.events ?? [];
+    earlier = !!fresh.has_earlier;
+    kept = earlier ? fresh.kept ?? [] : [];
+    return;
+  }
+  const first = page[0].id;
+  if (kept.length) {
+    const edits = new Map(fresh.events.map(event => [event.id, event]));
+    kept = kept.map(event => edits.get(event.id) ?? event);
+  }
+  // A delta can edit an older event we have never loaded. Sorting it into
+  // this page would skip every record between that edit and our first ID.
+  const visible = earlier ? fresh.events.filter(event => event.id >= first) : fresh.events;
+  page = mergeById(page, visible, [], eventOrder);
+  const count = fresh.page_events;
+  if (!(count > 0) || page.length < 2 * count || page.at(-1).id === previous ||
+      ui.earlier.disabled || !nearEnd() || document.getSelection()?.isCollapsed === false ||
+      ui.messages.querySelector("details[open]")) return;
+  const runs = new Map(fresh.runs.map(run => [run.id, run]));
+  const turn = event => runs.get(event.run)?.root_run ?? event.run;
+  const preserve = new Set([turn(page.at(-count)), fresh.runs.findLast(run => !run.parent)?.id]);
+  kept = [...kept, ...page.slice(0, -count)].filter(event => preserve.has(turn(event)) &&
+    (["ask", "error"].includes(event.kind) ||
+     (event.run === turn(event) && ["user", "answer", "assistant"].includes(event.kind))));
+  page = page.slice(-count);
+  earlier = true;
+}
 async function refresh() {
   if (document.hidden || !ui.pairPage.hidden) return;
   if (reading) { dirty = true; return; }
@@ -481,12 +522,7 @@ async function refresh() {
     paired = online = true;
     if (!ui.retry.hidden) notice();
     if (!fresh.unchanged) {
-      if (fresh.events_after != null && fresh.events_after === page.at(-1)?.id) {
-        page = mergeById(page, fresh.events, [], eventOrder);
-      } else {
-        page = fresh.events ?? [];
-        earlier = !!fresh.has_earlier;
-      }
+      mergeHistory(fresh);
       snapshot = fresh;
       render();
     }
@@ -527,6 +563,7 @@ function navigate(next, replace = false, fromHistory = false) {
   if (old.thread !== route.thread || !snapshot) {
     snapshot = null;
     page = [];
+    kept = [];
     ui.messages.replaceChildren();
     ui.decisionBody.replaceChildren();
     ui.live.replaceChildren();
@@ -535,10 +572,17 @@ function navigate(next, replace = false, fromHistory = false) {
     ui.subtitle.textContent = "";
     ui.loading.hidden = false;
   }
-  ui.message.value = drafts.get(draftId()) ?? "";
+  const draft = drafts.get(draftId());
+  if (next.view === "new") {
+    // An explicit Standalone draft has a null project. Seed from the
+    // list filter only for an entirely new draft, never a restored one.
+    const selected = draft ? draft.project ?? "" : ui.projectFilter.value;
+    ui.project.replaceChildren(new Option("", selected));
+    ui.mode.value = draft?.mode ?? "local";
+  }
+  ui.message.value = draft?.text ?? "";
   ui.message.style.height = "auto";
   if (snapshot) render();
-  if (next.view === "new" && !ui.project.value && ui.projectFilter.value) ui.project.value = ui.projectFilter.value;
   refresh();
 }
 ui.dismiss.onclick = () => notice();
@@ -562,6 +606,7 @@ function render() {
   ui[route.view + "Page"].hidden = false;
   ui.dock.hidden = !["chat", "new"].includes(route.view);
   const project = thread()?.project;
+  ui.subtitle.removeAttribute("title");
   ui.changesButton.hidden = route.view !== "chat" || !project;
   if (route.view !== "chat") ui.actions.hidden = ui.decision.hidden = true;
   if (route.view === "list") {
@@ -577,7 +622,8 @@ function render() {
     if (ui.project.value && !projects.some(([id]) => id === ui.project.value))
       projects.push([ui.project.value, "Project unavailable"]);
     options(ui.project, [["", "Standalone"], ...projects]);
-    ui.newModel.textContent = snapshot.provider?.model || "Choose an available model on your Mac.";
+    ui.newModel.textContent = [snapshot.provider?.label, snapshot.provider?.model].filter(Boolean).join(" · ") ||
+      "Choose an available ChatGPT account and model on your Mac.";
     ui.composer.hidden = false;
   } else if (route.view === "changes") {
     ui.title.textContent = "Changes";
@@ -591,7 +637,10 @@ function render() {
     }
   } else {
     ui.title.textContent = thread().title || "Untitled chat";
-    ui.subtitle.textContent = projectName(project);
+    const selected = destination();
+    ui.subtitle.textContent = [selected.projectName, selected.owner, selected.model, selected.effort, selected.speed]
+      .filter(Boolean).join(" · ");
+    ui.subtitle.title = ui.subtitle.textContent;
     renderEvents();
     showDecision();
   }
@@ -713,7 +762,7 @@ function eventRow(event, child) {
   const row = element("article", user ? "user" : kind);
   const author = user ? "You" : child ? "Agent" : kind === "error" ? "Error" : "Astra";
   const heading = element("div", "meta");
-  heading.append(element("b", "", author), when(at));
+  heading.append(element("b", "", author), when(event.data?.sent_at ?? at));
   row.append(heading);
   if (user || kind === "error") row.append(text);
   else {
@@ -723,18 +772,29 @@ function eventRow(event, child) {
   }
   return row;
 }
+// Keep a collapsed activity cheap even during a long sequence of tools.
+// Opening it creates the rows once. Streaming updates reuse existing nodes.
+function stepRows(details) {
+  const labels = details.open ? details.steps : [];
+  for (let i = 0; i < labels.length; i++) {
+    const row = details.children[i + 1];
+    if (row) write(row, labels[i]);
+    else details.append(element("p", "", labels[i]));
+  }
+  while (details.children.length > labels.length + 1) details.lastElementChild.remove();
+}
 function renderEvents() {
   ui.earlier.hidden = !earlier;
   const children = new Set(snapshot.runs.filter(run => run.parent).map(run => run.id));
   const rows = [];
   let activity;
-  for (const event of page) {
+  for (const event of kept.length ? [...kept, ...page] : page) {
     const {kind, text, id, data, run} = event;
     const child = children.has(run);
     if (text && (["user", "answer", "assistant", "commentary", "error", "ask"].includes(kind) &&
         (!child || ["error", "ask", "answer"].includes(kind)))) {
       activity = null;
-      rows.push({id, key: kind + text, make: () => eventRow(event, child)});
+      rows.push({id, key: kind + (data?.sent_at ?? event.at) + text, make: () => eventRow(event, child)});
     } else if (["tool", "status", "activity", "job", "summary", "result"].includes(kind) || child) {
       const label = data?.title || text;
       if (!label || label === "Result") continue;
@@ -750,17 +810,21 @@ function renderEvents() {
   for (let i = 0; i < rows.length; i++) {
     const {id, key, items, make} = rows[i];
     const row = host.children[i];
-    const version = items ? JSON.stringify(items) : key;
-    if (row?.eventID === id && row.version === version) continue;
+    if (!items && row?.eventID === id && row.version === key) continue;
     let next;
     if (items) {
-      next = element("details", "activity");
-      next.open = row?.eventID === id && row.open;
-      next.append(element("summary", "", items.length === 1 ? "1 step" : items.length + " steps"));
-      for (const item of items) next.append(element("p", "", item));
+      next = row?.eventID === id && row.steps ? row : element("details", "activity");
+      if (next !== row) {
+        next.append(element("summary"));
+        next.ontoggle = () => stepRows(next);
+      }
+      next.steps = items;
+      write(next.firstElementChild, items.length === 1 ? "1 step" : items.length + " steps");
+      if (next.open) stepRows(next);
+      if (next === row) continue;
     } else next = make();
     next.eventID = id;
-    next.version = version;
+    next.version = key;
     if (row) row.replaceWith(next); else host.append(next);
   }
   while (host.children.length > rows.length) host.lastElementChild.remove();
@@ -783,6 +847,8 @@ ui.earlier.onclick = async () => {
     const height = ui.main.scrollHeight;
     page = mergeById(page, result.events, [], eventOrder);
     earlier = result.has_earlier;
+    kept = earlier ? mergeById(kept, result.kept ?? [], [], eventOrder)
+      .filter(event => event.id < page[0].id) : [];
     renderEvents();
     ui.main.scrollTop += ui.main.scrollHeight - height;
   } catch (error) {
@@ -949,10 +1015,53 @@ function progress(run) {
     return run.wake_at ? "Waiting until " + clock.format(new Date(run.wake_at * 1000)) : "Waiting";
   }
   if (run.stage === "streaming") return "Writing";
+  if (run.stage === "thinking") return "Thinking";
   if (["command", "tool", "agent", "search"].includes(run.stage) ||
       snapshot.runs.some(item => item.parent && item.status === "running")) return "Working";
   return "Thinking";
 }
+// Keep a typed message attached to the account, project and model it
+// was written for. Incoming snapshots cannot make that choice for its owner.
+function destination() {
+  const run = root(), provider = snapshot?.provider;
+  const account = run?.account ?? provider?.account;
+  const project = route.view === "new" ? ui.project.value || null : thread()?.project ?? null;
+  const tree = thread()?.worktree;
+  return {
+    account, project, worktree: tree?.id ?? null, model: run?.model ?? provider?.model,
+    projectName: [projectName(project), tree?.branch].filter(Boolean).join(" · "),
+    owner: account === provider?.account ? provider?.label || "ChatGPT" : "Another ChatGPT account",
+    mode: run?.mode ?? (route.view === "new" ? ui.mode.value : "local"),
+    speed: run?.speed ?? null, effort: run?.effort ?? null, run: run?.id
+  };
+}
+function checkDraft(running) {
+  const draft = drafts.get(draftId()), target = destination(), provider = snapshot?.provider;
+  let problem = "", choice = "";
+  if (!running && (!provider?.account || provider.connected === false || !target.model))
+    problem = "Choose a ChatGPT account and model on your Mac to send a message.";
+  else if (!running && target.account !== provider?.account)
+    problem = "Switch to this chat’s ChatGPT account on your Mac before sending.";
+  else if (target.project && !snapshot?.projects.some(project => project.id === target.project))
+    problem = "That project is no longer available.";
+  else if (draft && ["account","project","worktree","model","mode","speed","effort","run"].some(field => draft[field] !== target[field])) {
+    const label = item => [item.projectName, item.owner, item.model, item.effort, item.speed].filter(Boolean).join(" · ");
+    problem = draft.run !== target.run ? "A new task started while you were writing." : "Draft for " + label(draft);
+    choice = "Use " + label(target);
+  }
+  ui.destination.hidden = !problem || ui.composer.hidden || !snapshot;
+  write(ui.targetNote, problem);
+  ui.retarget.hidden = !choice;
+  write(ui.retarget, choice);
+  ui.retarget.disabled = !!pending || !online;
+  return !problem;
+}
+ui.retarget.onclick = () => {
+  if (!ui.retarget.hidden && !pending && online) {
+    drafts.set(draftId(), {...destination(), text: ui.message.value});
+    controls();
+  }
+};
 function controls() {
   const run = root(), running = active(run), locked = !!pending || !online;
   ui.actions.hidden = !running || route.view !== "chat" || (!ui.decision.hidden && !collapsed);
@@ -962,10 +1071,9 @@ function controls() {
   }
   ui.decision.disabled = ui.cancel.disabled = ui.wake.disabled = locked;
   ui.message.readOnly = !!pending;
-  const unavailable = route.view === "new" && ui.project.value &&
-    !snapshot?.projects.some(project => project.id === ui.project.value);
+  const available = checkDraft(running);
   ui.mode.disabled = ui.project.disabled = !!pending;
-  ui.send.disabled = locked || !ui.message.value.trim() || !!unavailable;
+  ui.send.disabled = locked || !ui.message.value.trim() || !available;
   const label = !running ? "Send" : canWake(run) ? "Wake & Send" : "Queue";
   ui.send.setAttribute("aria-label", label);
   ui.send.querySelector("svg").style.display = running ? "none" : "block";
@@ -1018,9 +1126,18 @@ function sizeMessage() {
   ui.message.style.height = "auto";
   ui.message.style.height = ui.message.scrollHeight + "px";
 }
-ui.project.onchange = controls;
+ui.project.onchange = ui.mode.onchange = () => {
+  const draft = drafts.get(draftId());
+  if (draft) {
+    const {project, projectName, mode} = destination();
+    Object.assign(draft, {project, projectName, mode});
+  }
+  controls();
+};
 ui.message.oninput = () => {
-  drafts.set(draftId(), ui.message.value);
+  const key = draftId();
+  if (!ui.message.value) drafts.delete(key);
+  else drafts.set(key, {...(drafts.get(key) ?? destination()), text: ui.message.value});
   const pinned = nearEnd();
   sizeMessage();
   controls();
@@ -1028,23 +1145,25 @@ ui.message.oninput = () => {
 };
 ui.composer.onsubmit = event => {
   event.preventDefault();
-  if (ui.send.disabled || ui.composer.hidden) return;
+  if (ui.send.disabled || ui.composer.hidden || !checkDraft(active(root()))) return;
   const key = draftId(), text = ui.message.value, run = root();
+  const selected = drafts.get(key) ?? destination();
   const done = () => {
-    if (drafts.get(key) === text) drafts.delete(key);
+    if (drafts.get(key)?.text === text) drafts.delete(key);
     if (draftId() === key && ui.message.value === text) {
       ui.message.value = "";
       sizeMessage();
     }
   };
   if (route.view === "new") {
-    action("chat.start", {thread: uuid(), project: ui.project.value || null, text, mode: ui.mode.value,
-      model: snapshot.provider.model, account: snapshot.provider.account}, done);
+    action("chat.start", {thread: uuid(), project: selected.project, text, mode: selected.mode,
+      model: selected.model, account: selected.account}, done);
   } else if (route.view === "chat" && thread()) {
-    if (active(run)) action("followup.queue", {...target(run), text}, done);
-    else action("send", {thread: route.thread, project: thread().project ?? null, last_run: thread().last_run ?? null, text,
-      mode: run?.mode ?? "local", model: run?.model ?? snapshot.provider.model,
-      account: run?.account ?? snapshot.provider.account}, done);
+    if (active(run)) action("followup.queue", {...target(run), text, ...(canWake(run) ? {wait_id:run.wait_id} : {})}, done);
+    else action("send", {thread: route.thread, project: selected.project, worktree: selected.worktree,
+      last_run: thread().last_run ?? null, text,
+      mode: selected.mode, model: selected.model, account: selected.account,
+      effort: selected.effort, speed: selected.speed}, done);
   }
 };
 

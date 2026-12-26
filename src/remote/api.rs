@@ -27,6 +27,8 @@ fn display(mut data: Value) -> Value {
             "unchanged",
             "thread",
             "events_after",
+            "page_events",
+            "kept",
             "has_earlier",
             "lists_after",
             "threads_removed",
@@ -46,7 +48,7 @@ fn display(mut data: Value) -> Value {
         return data;
     }
     if let Some(provider) = data.get_mut("provider") {
-        keep(provider, &["account", "model"]);
+        keep(provider, &["account", "model", "label", "connected"]);
     }
     keep_rows(
         &mut data,
@@ -76,6 +78,8 @@ fn display(mut data: Value) -> Value {
             "started",
             "ended",
             "mode",
+            "effort",
+            "speed",
             "model",
             "account",
             "wait_for",
@@ -100,12 +104,15 @@ fn display(mut data: Value) -> Value {
             keep_rows(row, "items", &["id", "title", "options", "recommended"]);
         }
     }
-    if let Some(rows) = data.get_mut("events").and_then(Value::as_array_mut) {
+    for field in ["events", "kept"] {
+        let Some(rows) = data.get_mut(field).and_then(Value::as_array_mut) else {
+            continue;
+        };
         for event in rows {
             keep(event, &["id", "run", "at", "kind", "text", "data"]);
             keep(
                 &mut event["data"],
-                &["title", "status", "question", "phase", "tool"],
+                &["title", "status", "question", "phase", "tool", "sent_at"],
             );
         }
     }
@@ -178,10 +185,16 @@ pub(super) async fn action(app: &App, mut request: Value) -> Result<Value> {
         "approval.decide" => &["thread", "run", "id", "decision"],
         _ => bail!("This action is unavailable on a phone."),
     };
+    let optional: &[&str] = match cmd {
+        "send" => &["effort", "speed", "worktree"],
+        "followup.queue" => &["wait_id"],
+        _ => &[],
+    };
     ensure!(
-        args.as_object().is_some_and(
-            |a| a.len() == fields.len() && fields.iter().all(|key| a.contains_key(*key))
-        ),
+        args.as_object()
+            .is_some_and(|a| fields.iter().all(|key| a.contains_key(*key))
+                && a.keys()
+                    .all(|key| fields.contains(&key.as_str()) || optional.contains(&key.as_str()))),
         "Reopen the chat before sending."
     );
     if fields.contains(&"account") {
@@ -197,22 +210,39 @@ pub(super) async fn action(app: &App, mut request: Value) -> Result<Value> {
 
 /// Check the observed chat and task in the same transaction as the mutation,
 /// after receipt lookup so an already committed send remains replayable.
-pub(crate) fn check_target(db: &Connection, cmd: &str, args: &Value) -> Result<()> {
+pub(crate) fn check_target(app: &App, db: &Connection, cmd: &str, args: &Value) -> Result<()> {
     let thread = required(args, "thread")?;
-    if cmd == "chat.start" {
-        return Ok(());
-    }
-    if cmd == "send" {
-        let latest = find(
-            db,
-            "SELECT id FROM runs WHERE thread=? AND parent IS NULL ORDER BY rowid DESC LIMIT 1",
-            [thread],
-        )?;
+    if matches!(cmd, "chat.start" | "send") {
+        let latest = if cmd == "chat.start" {
+            None
+        } else {
+            let latest = find(
+                db,
+                "SELECT id FROM runs WHERE thread=? AND parent IS NULL ORDER BY rowid DESC LIMIT 1",
+                [thread],
+            )?;
+            ensure!(
+                args["last_run"] == json!(latest),
+                "The chat changed. Read the latest reply before sending."
+            );
+            latest
+        };
+        // Native background jobs can retain an inactive registration.
+        // A phone's new turn, like a Mac draft, needs the active profile.
+        let profiles = app.profiles.lock();
+        let provider = &profiles["provider"];
         ensure!(
-            args["last_run"] == json!(latest),
-            "The chat changed. Read the latest reply before sending."
+            args["account"] == provider["account"] && provider["connected"] == true,
+            "The ChatGPT account changed. Check the account on your Mac before sending."
+        );
+        ensure!(
+            args["model"].is_string() && (latest.is_some() || args["model"] == provider["model"]),
+            "The ChatGPT model changed. Check the model before sending."
         );
         return Ok(());
+    }
+    if cmd == "followup.queue" && args.get("wait_id").is_some() {
+        waits::checked_wait(db, args)?;
     }
     let run = required(args, "run")?;
     let matched = match cmd {

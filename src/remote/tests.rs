@@ -344,8 +344,19 @@ async fn wake_and_send_resumes_the_same_wait_and_keeps_the_message() -> Result<(
         )?;
         waits::enter(db, &run.id, Some("Check later"))
     })?;
-    let args = json!({"thread":run.thread,"run":run.id,"revision":run.revision,
-        "account":run.account,"text":"Check now"});
+    let waiting = phone
+        .call(&format!("/api/snapshot?thread={}", run.thread), None)
+        .await?
+        .data;
+    let wait = waiting["runs"][0]["wait_id"].as_i64().unwrap();
+    let mut args = json!({"thread":run.thread,"run":run.id,"revision":run.revision,
+        "account":run.account,"text":"Check now","wait_id":wait - 1});
+    assert_eq!(
+        phone.action("followup.queue", args.clone()).await?.status,
+        400
+    );
+    assert_eq!(Run::get(&app.db.lock(), &run.id)?.status, "waiting");
+    args["wait_id"] = json!(wait);
     assert_eq!(phone.action("followup.queue", args).await?.status, 200);
     let snapshot = phone
         .call(&format!("/api/snapshot?thread={}", run.thread), None)
@@ -516,5 +527,52 @@ async fn changing_address_revokes_sessions_even_when_it_resolves_to_the_same_soc
     assert_eq!(next["devices"], json!([]));
     assert_eq!(phone.call("/api/snapshot", None).await?.status, 401);
     local(&app, "remote.set", json!({"enabled":false})).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_phone_draft_never_switches_account_or_default_model_on_send() -> Result<()> {
+    let (_tmp, app, run) = crate::tests::setup().await?;
+    let thread = uuid();
+    let args = json!({"thread":thread,"project":null,"account":run.account,"mode":"local",
+        "model":"gpt-6.3-astra","text":"Private draft"});
+    let send = || api::action(&app, json!({"id":uuid(),"cmd":"chat.start","args":args}));
+    app.profiles.lock()["provider"]["model"] = json!("fixture-mini");
+    assert!(
+        send()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("model changed")
+    );
+    app.profiles.lock()["provider"]["model"] = args["model"].clone();
+    app.profiles.lock()["provider"]["account"] = json!("other");
+    assert!(
+        send()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("account changed")
+    );
+    assert!(
+        find(
+            &app.db.lock(),
+            "SELECT id FROM threads WHERE id=?",
+            [&thread]
+        )?
+        .is_none()
+    );
+    // A running task stays attached to its original owner after a switch.
+    let followup = json!({"thread":run.thread,"run":run.id,"revision":run.revision,
+        "account":run.account,"text":"Keep going"});
+    api::action(
+        &app,
+        json!({"id":uuid(),"cmd":"followup.queue","args":followup}),
+    )
+    .await?;
+    assert_eq!(
+        followups::list(&app.db.lock(), Some(&run.thread))?[0]["text"],
+        "Keep going"
+    );
     Ok(())
 }
