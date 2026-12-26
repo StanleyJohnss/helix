@@ -198,8 +198,8 @@ pub(super) async fn inspect(tools: &Tools, tree: &Tree) -> Result<Value> {
 }
 
 /// Git's own clean check ignores assume-unchanged and skip-worktree edits.
-/// Check the actual files against a fresh index only on removal. Deleted
-/// paths in a sparse checkout contain no local bytes and are safe to skip.
+/// Check the actual files against a fresh index only on removal. Check
+/// deletions separately with the real index so sparse paths may stay absent.
 pub(super) async fn check_hidden_edits(repo: &Repo<'_>, head: &str) -> Result<()> {
     let scratch = tempfile::tempdir()?;
     let index = scratch.path().join("index");
@@ -229,5 +229,23 @@ pub(super) async fn check_hidden_edits(repo: &Repo<'_>, head: &str) -> Result<()
             "Git could not verify that all tracked files are clean. Check for edits hidden by assume-unchanged or skip-worktree."
         );
     }
+    // A clean filter or an editor can create files during the diff. Do not
+    // apply ignore rules here: Git's own worktree removal skips ignored files.
+    // ls-files --deleted honors skip-worktree, but not assume-unchanged.
+    let extra = repo
+        .read(&[
+            "ls-files",
+            "--deleted",
+            "--others",
+            "--directory",
+            "--no-empty-directory",
+            "-z",
+        ])
+        .await?
+        .check()?;
+    ensure!(
+        extra.out.is_empty(),
+        "Check for deleted, untracked or ignored files before removing this worktree."
+    );
     Ok(())
 }

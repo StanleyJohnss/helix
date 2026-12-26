@@ -222,6 +222,46 @@ async fn removal_keeps_local_work_and_leaves_the_published_branch() -> Result<()
 }
 
 #[tokio::test]
+async fn removal_detects_hidden_deletions_but_accepts_sparse_paths() -> Result<()> {
+    let (world, app, project) = fixture("").await?;
+    let tree = create(&app, &project, &uuid(), "helix/missing").await?;
+    let path = Path::new(required(&tree, "path")?);
+    let args = scope(&tree);
+    world.git_in(path, &["update-index", "--assume-unchanged", "notes.txt"])?;
+    fs::remove_file(path.join("notes.txt"))?;
+    assert!(call(&app, "git.worktree_remove", &args).await.is_err());
+    assert!(path.exists() && !path.join("notes.txt").exists());
+    world.git_in(
+        path,
+        &["update-index", "--no-assume-unchanged", "notes.txt"],
+    )?;
+    world.git_in(path, &["update-index", "--skip-worktree", "notes.txt"])?;
+    call(&app, "git.worktree_remove", &args).await?;
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn removal_keeps_ignored_files_created_during_the_final_diff() -> Result<()> {
+    let (world, app, project) = fixture("").await?;
+    let tree = create(&app, &project, &uuid(), "helix/filter").await?;
+    let path = Path::new(required(&tree, "path")?);
+    world.put(".git/info/attributes", "notes.txt filter=late\n")?;
+    // Only write when checking the temporary index, after the status scan.
+    world.git(&[
+        "config",
+        "filter.late.clean",
+        r#"case "$GIT_INDEX_FILE" in ""|*/worktrees/*/index) ;; *) printf keep > private.local ;; esac; cat"#,
+    ])?;
+    let args = scope(&tree);
+    let status = call(&app, "git.worktree_status", &args).await?;
+    assert_eq!(status["worktree"]["removable"], true, "{status}");
+    assert!(call(&app, "git.worktree_remove", &args).await.is_err());
+    assert_eq!(fs::read_to_string(path.join("private.local"))?, "keep");
+    Ok(())
+}
+
+#[tokio::test]
 async fn deleting_a_chat_detaches_its_dirty_checkout_without_deleting_files() -> Result<()> {
     let (world, app, project) = fixture("").await?;
     let chat = call(&app, "thread.create", &json!({"project":project})).await?;
