@@ -319,9 +319,11 @@ async fn the_summary_is_stable_bounded_and_local() -> Result<()> {
     };
     let before = counted(&app.db.lock())?;
     let busy = app.models.available_permits();
-    let summary = call(&app, "usage.workflow_summary", json!({})).await?;
+    // Both reads must describe the same rolling 30-day window.
+    let at = now();
+    let summary = summary_at(&app, &json!({}), at).await?;
     get(&app).await?;
-    let again = call(&app, "usage.workflow_summary", json!({})).await?;
+    let again = summary_at(&app, &json!({}), at).await?;
     // Nothing was requested, recorded or written.
     assert_eq!(counted(&app.db.lock())?, before);
     assert_eq!(app.models.available_permits(), busy);
