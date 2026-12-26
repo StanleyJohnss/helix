@@ -268,3 +268,67 @@ async fn repository_names_that_end_in_whitespace_stay_distinct() -> Result<()> {
     assert_eq!(world.git(&["ls-files"])?, "");
     Ok(())
 }
+
+#[tokio::test]
+async fn overlapping_discard_cannot_drift_to_the_next_matching_hunk() -> Result<()> {
+    let world = World::new().await?;
+    let other = World::new().await?;
+    let block = "prefix\nA\nB\nC\nold\nD\nE\nF\nsuffix\n";
+    let changed = block.replace("old", "new");
+    world.put("file", &block.repeat(2))?;
+    world.commit("Base").await?;
+    world.put("file", &changed.repeat(2))?;
+    world.put("another", "data")?;
+    other.put("another", "data")?;
+    let selection = hunk(&world.diff("file", false).await?, 0);
+
+    // Stop the first request after it verified the revision. Without exclusion
+    // both requests pass verification and Git applies the second one at an offset.
+    let wrapper = world.tmp.path().join("pause-git");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+case " $* " in
+  *' apply '*)
+    dir=${0%/*}
+    touch "$dir/ready"
+    while [ ! -e "$dir/go" ]; do sleep 0.02; done;;
+esac
+exec git "$@"
+"#,
+    )?;
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))?;
+    let paused = Tools {
+        git: wrapper,
+        ..Default::default()
+    };
+    let dir = world.dir();
+    let first = act(&paused, "discard_hunk", &dir, &selection);
+    let others = async {
+        let outcome = tokio::time::timeout(Duration::from_secs(30), async {
+            while !world.tmp.path().join("ready").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let args = json!({"paths":["another"]});
+            let duplicate = world.act("discard_hunk", selection.clone()).await;
+            let stage = world.act("stage", args.clone()).await;
+            let independent = other.act("stage", args).await;
+            (duplicate, stage, independent)
+        })
+        .await;
+        fs::write(world.tmp.path().join("go"), "")?;
+        outcome.map_err(anyhow::Error::from)
+    };
+    let (result, others) = tokio::join!(first, others);
+    result?;
+    let (duplicate, stage, independent) = others?;
+    independent?;
+    assert_eq!(
+        fs::read_to_string(dir.join("file"))?,
+        format!("{block}{changed}")
+    );
+    assert!(duplicate.is_err());
+    assert!(stage.is_err());
+    world.act("stage", json!({"paths":["another"]})).await?;
+    Ok(())
+}

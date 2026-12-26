@@ -1,7 +1,42 @@
 //! The client selects rows from the diff it saw. Never take patch text from
 //! the client. Read it again, compare the revision and let Git apply it once.
 use super::*;
-use std::{collections::HashSet, fmt::Write};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write,
+};
+
+/// Two readers can verify the same patch before either writes. A second
+/// reverse apply can then match an unrelated hunk at an offset. Keep the
+/// whole verification and edit together, independently for each checkout.
+static EDITS: std::sync::LazyLock<Mutex<HashMap<PathBuf, &'static str>>> =
+    std::sync::LazyLock::new(Mutex::default);
+
+pub(super) struct Editing<'a>(&'a Path);
+
+impl<'a> Editing<'a> {
+    pub(super) fn begin(root: &'a Path, op: &str) -> Result<Option<Self>> {
+        let action = match op {
+            "stage" | "stage_hunk" | "stage_lines" => "staging changes",
+            "unstage" | "unstage_hunk" | "unstage_lines" => "unstaging changes",
+            "discard_hunk" => "discarding a hunk",
+            "commit" => "committing changes",
+            _ => return Ok(None),
+        };
+        let mut active = EDITS.lock();
+        if let Some(ongoing) = active.get(root) {
+            bail!("Git is already {ongoing} in this worktree. Refresh when it finishes.");
+        }
+        active.insert(root.to_owned(), action);
+        Ok(Some(Self(root)))
+    }
+}
+
+impl Drop for Editing<'_> {
+    fn drop(&mut self) {
+        EDITS.lock().remove(self.0);
+    }
+}
 
 /// Explicit names and prefixes keep the patch consumable regardless of the
 /// owner's color, mnemonic prefix, blank-line and external diff settings.
