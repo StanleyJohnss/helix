@@ -444,6 +444,16 @@ struct BrowserChecks {
         window.contentView?.addSubview(draftEditor)
         try require(window.makeFirstResponder(draftEditor), "The draft did not get focus")
         let draftResponder = window.firstResponder
+        let download = await run("open", ["url": root + "/attachment"])
+        guard let id = download["tab"] as? String, let fileTab = broker.agentTab else {
+            throw HelixBrowserError("The attachment did not open in a task tab")
+        }
+        for _ in 0..<100 where fileTab.transfer.isEmpty { try await Task.sleep(for: .milliseconds(20)) }
+        let fileStatus = await run("status", ["tab": id])
+        try require((fileStatus["file_status"] as? String)?.contains("Watch Browser") == true &&
+                    fileTab.web.window?.isVisible == false,
+                    "A hidden download failed silently or opened a dialog")
+        _ = await run("close", ["tab": id])
         let first = await run("open", ["url": root + "/redirect"])
         try require(!broker.isPresented && window.firstResponder === draftResponder,
                     "Opening a task page displaced the draft or opened the panel")
@@ -488,8 +498,10 @@ struct BrowserChecks {
             document.body.append(mark);
             return true;
             """)
-        for moving in [false, true] {
-            var wall: [Double] = [], bytes = 0, misses = 0
+        for (moving, compare) in [(false, false), (false, true), (true, false), (true, true)] {
+            var wall: [Double] = [], bytes = 0, misses = 0, skipped = 0
+            var request: [String: Any] = target
+            if compare { request["compare"] = "start" }
             let cpu = clock()
             for i in 0..<30 {
                 let x = moving ? 20 + i * 7 : 20
@@ -502,13 +514,19 @@ struct BrowserChecks {
                         """, args: ["x": x])
                 }
                 let start = ProcessInfo.processInfo.systemUptime
-                let shot = await run("snapshot", target)
+                let shot = await run("snapshot", request)
                 wall.append((ProcessInfo.processInfo.systemUptime - start) * 1000)
+                if compare { request["compare"] = shot["snapshot_id"] }
+                if shot["unchanged"] as? Bool == true {
+                    try require(compare && !moving && i > 0, "A changed frame was skipped")
+                    skipped += 1
+                    continue
+                }
                 guard let payload = shot["image_base64"] as? HelixSnapshotPayload, let scale = shot["scale_x"] as? CGFloat,
                       let data = Data(base64Encoded: payload.base64), let bitmap = NSBitmapImageRep(data: data) else {
                     throw HelixBrowserError(shot["error"] as? String ?? "No snapshot")
                 }
-                bytes = payload.base64.count
+                bytes += payload.base64.count
                 func red(_ point: Int) -> Bool {
                     let color = bitmap.colorAt(x: Int(CGFloat(point) * scale), y: Int(10 * scale))?.usingColorSpace(.sRGB)
                     return (color?.redComponent ?? 0) > 0.8 && (color?.greenComponent ?? 1) < 0.4
@@ -517,7 +535,8 @@ struct BrowserChecks {
             }
             wall.sort()
             print("30 \(moving ? "changed" : "unchanged") snapshots, median \(wall[15]) ms, worst \(wall[29]) ms,",
-                  "\(bytes) base64 bytes, \(Double(clock() - cpu) / Double(CLOCKS_PER_SEC)) s client CPU with checks, \(misses) misplaced")
+                  "\(skipped) skipped, \(bytes) base64 bytes total, \(Double(clock() - cpu) / Double(CLOCKS_PER_SEC)) s client CPU with checks, \(misses) misplaced")
+            try require(misses == 0, "A snapshot missed the current marker position")
         }
         _ = try await scriptResult("document.querySelector('#mark').remove(); return true;")
         #endif
@@ -525,19 +544,38 @@ struct BrowserChecks {
         _ = try await scriptResult("""
             const board = document.createElement("canvas");
             board.id = "board";
+            board.width = 270;
+            board.height = 110;
             board.style = "position:fixed;left:40px;top:65px;width:270px;height:110px;z-index:5";
+            board.getContext("2d").fillRect(0, 0, 270, 110);
             document.body.append(board);
             window.touches = [];
             for (const type of ["pointerdown", "pointermove", "pointerup", "click"]) {
                 board.addEventListener(type, e => {
-                    if (e.isTrusted) touches.push([type, e.clientX, e.clientY].join(":"));
+                    const held = type === "pointerdown" || type === "pointermove";
+                    if (e.isTrusted && e.buttons === (held ? 1 : 0)) touches.push([type, e.clientX, e.clientY].join(":"));
                 });
             }
             """)
+        let crop = ["x": 41, "y": 66, "width": 260, "height": 100]
+        func capture(_ compare: String) async -> [String: Any] {
+            await run("snapshot", ["tab": target["tab"]!, "compare": compare, "rect": crop])
+        }
+        let before = await capture("start")
+        guard let token = before["snapshot_id"] as? String, before["image_base64"] is HelixSnapshotPayload else {
+            throw HelixBrowserError("Could not start watching the canvas")
+        }
         let coordinate = await run("click", ["tab": target["tab"]!, "x": 71, "y": 98, "element": NSNull()])
         let pressed = try await scriptResult("return touches.includes('click:71:98');")
         try require(coordinate["posted"] as? Bool == true && pressed as? Bool == true &&
                     !viewer.isVisible && window.firstResponder === draftResponder, "A background click missed the canvas")
+        let same = await capture(token)
+        try require(same["unchanged"] as? Bool == true && same["image_base64"] == nil,
+                    "The click marker changed the captured pixels")
+        _ = try await scriptResult("document.querySelector('#board').getContext('2d').clearRect(5, 5, 1, 1);")
+        let changed = await capture(token)
+        try require(changed["snapshot_id"] as? String != token && changed["image_base64"] is HelixSnapshotPayload,
+                    "A one-pixel change on the canvas was missed")
         let path = [["x": 50, "y": 80], ["x": 100, "y": 90], ["x": 160, "y": 150]]
         let dragged = await run("drag", ["tab": target["tab"]!, "path": path])
         let dragEvents = try await scriptResult("""
@@ -547,6 +585,11 @@ struct BrowserChecks {
             """)
         try require(dragged["posted"] as? Bool == true && dragEvents as? Bool == true,
                     "An in-page drag lost the start, intermediate point or release")
+        viewer.setContentSize(NSSize(width: 760, height: 580))
+        viewer.contentView?.layoutSubtreeIfNeeded()
+        let stalePoint = await run("click", ["tab": target["tab"]!, "x": 71, "y": 98])
+        try require(stalePoint["ok"] as? Bool == false && stalePoint["outcome_unknown"] as? Bool == false,
+                    "A point from a different viewport reached the page")
         let draft = await run("read", target)
         guard let fields = draft["elements"] as? [[String: Any]],
               let initial = fields.first(where: { $0["label"] as? String == "Name" })?["id"] as? String else {

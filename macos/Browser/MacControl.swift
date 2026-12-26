@@ -1,6 +1,5 @@
 import AppKit
 import ApplicationServices
-import CryptoKit
 import ScreenCaptureKit
 
 struct HelixMacFocus<Element: Equatable>: Equatable {
@@ -75,38 +74,7 @@ final class HelixMacControl {
     private var observed: Target?
     private var captured: ScreenWindow?
     private var pointer: HelixMacPointerPanel?
-    // Keep one comparison token per control session. No pixels or capture
-    // resources survive the request. A missing baseline always gives a PNG.
-    private struct Comparison: Equatable {
-        let window: ScreenWindow
-        let area: CGRect
-        let format: CGBitmapInfo
-        let space: CGColorSpace
-        let pixels: SHA256.Digest
-
-        @concurrent static func make(_ image: CGImage, window: ScreenWindow, area: CGRect) async -> Self? {
-            guard !Task.isCancelled, image.bitsPerPixel == 32, image.bitsPerComponent == 8,
-                  image.width == Int(area.width), image.height == Int(area.height),
-                  image.decode == nil, let space = image.colorSpace, space.model == .rgb,
-                  let bytes = image.dataProvider?.data, CFDataGetLength(bytes) >= image.height * image.bytesPerRow
-                else { return nil }
-            // ScreenCaptureKit pads both the rows and the end of an IOSurface.
-            // Only visible pixels should affect this comparison.
-            let width = image.width * 4
-            let data = Data(referencing: bytes as NSData)
-            var hash = SHA256()
-            if width == image.bytesPerRow {
-                hash.update(data: data.prefix(width * image.height))
-            } else {
-                for y in 0..<image.height {
-                    let offset = y * image.bytesPerRow
-                    hash.update(data: data[offset..<(offset + width)])
-                }
-            }
-            return Self(window: window, area: area, format: image.bitmapInfo, space: space, pixels: hash.finalize())
-        }
-    }
-    private var comparison: (id: String, frame: Comparison)?
+    private var comparison: HelixSnapshotComparison<ScreenWindow>?
     /// Set when the app did not answer an Accessibility request in time.
     private var unanswered = false
     private let inactiveApp = HelixBrowserError("The requested app is not in front. Check status, then focus the intended app before reading it again.")
@@ -665,21 +633,12 @@ final class HelixMacControl {
             throw HelixBrowserError("The foreground window is unavailable. Check status and request another snapshot.")
         }
         guard active() else { throw CancellationError() }
-        let token = request["compare"] as? String
-        let frame = token == nil ? nil : await Comparison.make(image, window: target, area: rect)
-        guard active() else { throw CancellationError() }
-        var result: [String: Any]
-        if let frame, let comparison, token == comparison.id, comparison.frame == frame {
-            result = ["ok": true, "unchanged": true, "snapshot_id": comparison.id]
-        } else {
-            result = try await HelixBrowserSafety.png(image, rect: rect)
-        }
+        let exact = image.width == Int(rect.width) && image.height == Int(rect.height)
+        let shotResult = try await HelixSnapshotComparison.capture(image, rect: rect, source: target,
+            token: exact ? request["compare"] as? String : nil, previous: comparison, active: active)
         guard current() else { throw focusError }
-        if let frame, result["snapshot_id"] == nil {
-            let id = UUID().uuidString
-            comparison = (id, frame)
-            result["snapshot_id"] = id
-        }
+        comparison = shotResult.comparison
+        var result = shotResult.result
         observed = nil
         captured = target
         result["window_width"] = target.frame.width

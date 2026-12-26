@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import CryptoKit
 import Foundation
 import ImageIO
 import Network
@@ -32,6 +33,62 @@ struct HelixSnapshotPayload {
     let base64: Data
 
     init(png: NSData) { base64 = png.base64EncodedData() }
+}
+
+/// Retain only the geometry and a digest. WebKit can return several pixels
+/// per point on a Retina screen. Check both the point and pixel dimensions.
+struct HelixSnapshotComparison<Source: Equatable & Sendable> {
+    private let id = UUID().uuidString
+    private let source: Source
+    private let rect: CGRect
+    private let frame: Frame
+
+    private struct Frame: Equatable {
+        let width: Int
+        let height: Int
+        let format: CGBitmapInfo
+        let space: CGColorSpace
+        let pixels: SHA256.Digest
+
+        @concurrent static func make(_ image: CGImage) async -> Self? {
+            guard !Task.isCancelled, image.bitsPerPixel == 32, image.bitsPerComponent == 8,
+                  image.decode == nil, let space = image.colorSpace, space.model == .rgb,
+                  let bytes = image.dataProvider?.data, CFDataGetLength(bytes) >= image.height * image.bytesPerRow
+                else { return nil }
+            // ScreenCaptureKit pads both the rows and the end of an IOSurface.
+            // Only visible pixels should affect this comparison.
+            let width = image.width * 4
+            let data = Data(referencing: bytes as NSData)
+            var hash = SHA256()
+            if width == image.bytesPerRow {
+                hash.update(data: data.prefix(width * image.height))
+            } else {
+                for y in 0..<image.height {
+                    let offset = y * image.bytesPerRow
+                    hash.update(data: data[offset..<(offset + width)])
+                }
+            }
+            return Self(width: image.width, height: image.height, format: image.bitmapInfo,
+                        space: space, pixels: hash.finalize())
+        }
+    }
+
+    /// Commit the new comparison only after rechecking the target on return.
+    @MainActor static func capture(_ image: CGImage, rect: CGRect, source: Source, token: String?,
+                                   previous: Self?, active: () -> Bool) async throws
+        -> (result: [String: Any], comparison: Self?) {
+        let frame = token == nil ? nil : await Frame.make(image)
+        guard active() else { throw CancellationError() }
+        if let frame, let previous, previous.id == token, previous.source == source,
+           previous.rect == rect, previous.frame == frame {
+            return (["ok": true, "unchanged": true, "snapshot_id": previous.id], previous)
+        }
+        var result = try await HelixBrowserSafety.png(image, rect: rect)
+        guard let frame else { return (result, previous) }
+        let comparison = Self(source: source, rect: rect, frame: frame)
+        result["snapshot_id"] = comparison.id
+        return (result, comparison)
+    }
 }
 
 enum HelixBrowserSafety {

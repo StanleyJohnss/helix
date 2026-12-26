@@ -9,12 +9,14 @@ struct HelixWebGesture {
     private let bounds: CGRect
     private let window: NSWindow
     private let web: WKWebView
+    private let zoom: CGFloat
 
     init(_ request: [String: Any], in web: WKWebView) throws {
         guard let window = web.window else { throw HelixBrowserError("Select the tab first.") }
         self.window = window
         self.web = web
         bounds = web.bounds
+        zoom = web.pageZoom
         let button = request.screenOption("button") ?? "left"
         let modifiers = request.screenOption("modifiers") ?? [String]()
         let count = request.screenOption("count") ?? 1
@@ -47,8 +49,17 @@ struct HelixWebGesture {
     }
 
     func post(pointer: HelixAgentPointer?, current: () -> Bool) async throws -> [String: Any] {
+        func ready() -> Bool {
+            current() && web.window === window && web.bounds == bounds && web.pageZoom == zoom
+        }
+        let finished = UUID().uuidString
+        defer {
+            web.callAsyncJavaScript("window.dispatchEvent(new Event(finished))",
+                arguments: ["finished": finished], in: nil, in: .page, completionHandler: nil)
+        }
+        try await prepareButtons(until: finished)
         let down = try event(.leftMouseDown, path[0])
-        guard current(), web.window === window, web.bounds == bounds else {
+        guard ready() else {
             throw HelixBrowserError("The page changed. Check the tab before clicking.")
         }
         pointer?.show(at: path[0])
@@ -58,7 +69,7 @@ struct HelixWebGesture {
                 // Give WebKit a chance to process each waypoint. A page's
                 // requestAnimationFrame may never fire in the background.
                 try await Task.sleep(for: .milliseconds(16))
-                guard current(), web.window === window, web.bounds == bounds else { throw CancellationError() }
+                guard ready() else { throw CancellationError() }
                 pointer?.show(at: point, click: false)
                 web.mouseDragged(with: try event(.leftMouseDragged, point))
             }
@@ -76,5 +87,39 @@ struct HelixWebGesture {
         // a dependent read can overtake the release. A link can navigate now.
         _ = try? await web.evaluateJavaScript("0", in: nil, contentWorld: .defaultClient)
         return ["ok": true, "posted": true]
+    }
+
+    // WebKit takes MouseEvent.buttons from the Mac's physical button mask,
+    // even for a view-local drag. Keep the virtual button state on these
+    // individual events. Do not change AppKit or the page's event prototypes.
+    private func prepareButtons(until finished: String) async throws {
+        let script = """
+        const controller = new AbortController();
+        const options = {capture: true, signal: controller.signal};
+        const stop = () => controller.abort();
+        window.addEventListener(finished, stop, options);
+        window.addEventListener("pagehide", stop, options);
+        let index = 0, started = false;
+        const adjust = e => {
+            if (!e.isTrusted || e.button > 0) return;
+            const down = e.type.endsWith("down"), up = e.type.endsWith("up");
+            if (!started && !down) return;
+            const next = up ? points.length - 1 : index;
+            const hit = i => i < points.length && Math.abs(points[i][0] - e.clientX) < 1
+                && Math.abs(points[i][1] - e.clientY) < 1;
+            if (hit(next)) index = next;
+            else if (!down && hit(index + 1)) ++index;
+            else return;
+            started = true;
+            const buttons = up ? 0 : 1;
+            if (e.buttons !== buttons) Object.defineProperty(e, "buttons", {value: buttons, configurable: true});
+            if (e.type === "mouseup") stop();
+        };
+        for (const kind of ["pointerdown", "pointermove", "pointerup", "mousedown", "mousemove", "mouseup"])
+            window.addEventListener(kind, adjust, options);
+        """
+        let points = path.map { [$0.x / zoom, $0.y / zoom] }
+        _ = try await web.callAsyncJavaScript(script, arguments: ["points": points, "finished": finished],
+                                              in: nil, contentWorld: .page)
     }
 }

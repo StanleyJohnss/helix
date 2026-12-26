@@ -561,7 +561,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         if action == "close" { close(tab); return ["ok": true] }
         if action == "status" {
             return ["ok": true, "loading": tab.loading, "selected": agentTab === tab,
-                    "visible": visible(tab),
+                    "visible": visible(tab) && tab.web.window?.isOnActiveSpace == true,
                     "file_status": tab.transfer, "origin": tab.origin ?? ""]
         }
         guard ["read", "type", "key", "js", "click", "drag", "snapshot", "scroll", "upload"].contains(action)

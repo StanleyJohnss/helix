@@ -51,6 +51,14 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     private var navigation = UUID()
     private var bindings = UUID()
     private var pendingScript: String?
+    private struct Viewport: Equatable {
+        let page: UUID
+        let lease: String
+        let bounds: CGRect
+        let zoom: CGFloat
+    }
+    private var captured: Viewport?
+    private var comparison: HelixSnapshotComparison<Viewport>?
     private var picker: NSSavePanel?
     private var activeDownload: (task: WKDownload, file: BrowserDownloadFile)?
     @Published private(set) var transfer = ""
@@ -149,6 +157,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
 
     func stop() {
         pointer?.dismiss()
+        comparison = nil
         dismissPicker()
         cancelJavaScript()
         if let (download, file) = activeDownload {
@@ -250,9 +259,14 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
 
     func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String,
                   completionHandler: @escaping (URL?) -> Void) {
-        guard isSelected(), let window = web.window, window.isVisible, !window.isMiniaturized, HelixBrowserSafety.unlocked(),
+        guard isSelected(), let window = web.window, HelixBrowserSafety.unlocked(),
               let site = HelixBrowserSafety.origin(response.url), activeDownload == nil, picker == nil
             else { completionHandler(nil); return }
+        guard window.isVisible, !window.isMiniaturized, owner == nil || (window.isOnActiveSpace && !NSApp.isHidden) else {
+            if owner != nil { transfer = "Open Watch Browser and start the download again." }
+            completionHandler(nil)
+            return
+        }
         let panel = NSSavePanel()
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: " .-_"))
         let name = String(String.UnicodeScalarView(suggestedFilename.unicodeScalars.filter { allowed.contains($0) }))
@@ -362,6 +376,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
                  initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
         guard isSelected(), frame.isMainFrame, let site = origin, let window = webView.window, window.isVisible, !window.isMiniaturized,
+              owner == nil || (window.isOnActiveSpace && !NSApp.isHidden),
               picker == nil, HelixBrowserSafety.unlocked() else { completionHandler(nil); return }
         let panel = NSOpenPanel()
         picker = panel
@@ -467,25 +482,36 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             throw HelixBrowserError("Wait for the intended page to finish loading.")
         }
         let page = navigation
+        func viewport() -> Viewport {
+            Viewport(page: navigation, lease: lease, bounds: web.bounds, zoom: web.pageZoom)
+        }
         func current() -> Bool { active() && page == navigation && site == origin && !loading }
         let action = request["action"] as? String
         if action == "js" { return try await javaScript(request, site: site, current: current) }
         if action == "drag" || (action == "click" && request.screenOption("element") == nil) {
+            if let captured, captured != viewport() {
+                throw HelixBrowserError("The page or its size changed. Read or capture it again before using coordinates.")
+            }
             let gesture = try HelixWebGesture(request, in: web)
             bindings = UUID()
             return try await gesture.post(pointer: pointer, current: current)
         }
         if action == "snapshot" {
             // Capture the page as rendered, including WebKit's password masking.
+            let source = viewport()
             let config = WKSnapshotConfiguration()
-            config.rect = try HelixBrowserSafety.crop(for: request, bounds: web.bounds)
+            config.rect = try HelixBrowserSafety.crop(for: request, bounds: source.bounds)
             let image = try await web.takeSnapshot(configuration: config)
-            guard current(), let bitmap = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-                throw HelixBrowserError("The page changed. Check the visible tab.")
+            guard current(), viewport() == source,
+                  let bitmap = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+                throw HelixBrowserError("The page changed. Check the selected tab.")
             }
-            let encoded = try await HelixBrowserSafety.png(bitmap, rect: config.rect)
-            guard current() else { throw HelixBrowserError("The page changed.") }
-            return encoded
+            let shot = try await HelixSnapshotComparison.capture(bitmap, rect: config.rect, source: source,
+                token: request["compare"] as? String, previous: comparison, active: active)
+            guard current(), viewport() == source else { throw HelixBrowserError("The page changed.") }
+            captured = source
+            comparison = shot.comparison
+            return shot.result
         }
         guard hasAdapter else { throw HelixBrowserError("The browser interaction resource is missing. Rebuild Helix.") }
         let key = action == "key" ? try keys(request) : nil
@@ -501,7 +527,10 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             in: nil, contentWorld: world) as? [String: Any], result["ok"] is Bool
         else { throw HelixBrowserError("The page did not confirm this action.") }
         // A successful click can start a navigation. Reads must describe the same document.
-        if action == "read", !current() { throw HelixBrowserError("The page changed.") }
+        if action == "read" {
+            guard current() else { throw HelixBrowserError("The page changed.") }
+            if result["ok"] as? Bool == true { captured = nil }
+        }
         if let hit = result.removeValue(forKey: "_pointer") as? [String: NSNumber],
            let x = hit["x"], let y = hit["y"], current() {
             pointer?.show(at: CGPoint(x: x.doubleValue * web.pageZoom, y: y.doubleValue * web.pageZoom),
