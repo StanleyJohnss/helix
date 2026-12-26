@@ -354,10 +354,12 @@ private struct Checks {
     /// could leak the project. A plain web view must be able to create a
     /// peer and connect over TCP. Some headless hosts never emit a UDP packet.
     static func checkNetwork(headless: Bool) async throws {
-        let trap = NetworkTrap()
+        // WebKit can retry a control connection after stopLoading. Keep its
+        // ports distinct from the preview for the entire observation window.
+        let positive = NetworkTrap(), trap = NetworkTrap()
         // One name per page, because the system repeats and caches lookups.
         let control = LookupTrap(), lookups = LookupTrap()
-        func hostile(_ host: String) -> [String: String] { [
+        func hostile(_ host: String, _ trap: NetworkTrap) -> [String: String] { [
             "html": """
             <link rel="preconnect" href="http://127.0.0.1:\(trap.tcpPort)/">
             <link rel="dns-prefetch" href="http://\(host).local/">
@@ -384,18 +386,18 @@ private struct Checks {
             window.helixArtifact?.save({openedPeer}, 'done');
             """
         ] }
-        let plain = hostile(control.name), html = plain["html"]!, js = plain["js"]!
+        let plain = hostile(control.name, positive), html = plain["html"]!, js = plain["js"]!
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         configuration.preferences.inactiveSchedulingPolicy = .none
         let open = WKWebView(frame: CGRect(x: 0, y: 0, width: 300, height: 200), configuration: configuration)
         open.loadHTMLString("<body>\(html)<script>\(js)</script>", baseURL: nil)
         let deadline = ContinuousClock.now + .seconds(10)
-        while !trap.bothReady(), ContinuousClock.now < deadline {
+        while !positive.bothReady(), ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(50))
         }
         let canOpenPeer = try await open.evaluateJavaScript("openedPeer") as? Bool
-        let result = trap.sprung()
+        let result = positive.sprung()
         guard canOpenPeer == true, result.tcp, result.udp || headless else {
             throw CheckFailure(message: "WebKit control failed, peer \(canOpenPeer == true), UDP \(result.udp), TCP \(result.tcp)")
         }
@@ -406,11 +408,9 @@ private struct Checks {
         let observed = control.sprung()
         open.stopLoading()
         open.loadHTMLString("", baseURL: nil)
-        try await Task.sleep(for: .seconds(1))
-        _ = trap.sprung()
 
         let manifest: [String: Any] = [
-            "type": "html", "title": "Network", "description": "Tries to reach the network.", "data": hostile(lookups.name),
+            "type": "html", "title": "Network", "description": "Tries to reach the network.", "data": hostile(lookups.name, trap),
             "entrypoint": "webkit.html", "resources": [], "state_version": 1, "exports": ["html", "png"]
         ]
         let doc = try Artifact(["artifact_id": "net", "revision": 1, "manifest": manifest])
