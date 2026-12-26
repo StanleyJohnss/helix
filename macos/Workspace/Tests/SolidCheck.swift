@@ -34,6 +34,12 @@ private struct Failure: LocalizedError {
                 try await mends(transport, folder)
                 try await opens(transport, folder)
                 try await speed(transport, folder)
+                if let cycles = ProcessInfo.processInfo.environment["HELIX_SOLID_CYCLES"] {
+                    guard let count = Int(cycles), count > 0 else {
+                        throw Failure(errorDescription: "HELIX_SOLID_CYCLES must be a positive number.")
+                    }
+                    try await repeatGearbox(transport, folder, count)
+                }
                 if !CommandLine.arguments[2].isEmpty { try await render(transport, folder, CommandLine.arguments[2]) }
                 print("3D viewer checks passed")
             } catch {
@@ -449,6 +455,32 @@ private struct Failure: LocalizedError {
                 line("\(name) \(param.name) to a new shape", waits)
             }
             stage.close()
+        }
+    }
+
+    /// An offscreen window may never present a drawable. Finish one Metal
+    /// render and readback for every assembly before tearing down the tab.
+    static func repeatGearbox(_ service: HelixDocumentService, _ folder: URL, _ count: Int) async throws {
+        guard let gpu = await HelixSolidDevice.shared.value else { throw Failure(errorDescription: "No Metal device") }
+        let file = folder.appendingPathComponent("gearbox.hcad")
+        for cycle in 1...count {
+            let stage = try await Stage(service, file, dark: cycle.isMultiple(of: 2))
+            weak var view = stage.view
+            weak var renderer = stage.model.renderer
+            let released = stage.model.scene.parts.compactMap(\.mesh).map { mesh in
+                { [weak mesh, weak buffer = mesh.buffer] in mesh == nil && buffer == nil }
+            }
+            let drawn = autoreleasepool {
+                renderer?.picture(CGSize(width: 800, height: 600), scale: 1) != nil
+            }
+            try require(!released.isEmpty && drawn, "No gearbox frame at cycle \(cycle)")
+            let loaded = gpu.device.currentAllocatedSize
+            stage.window.contentView = nil
+            stage.close()
+            try await wait("The gearbox kept Metal resources after cycle \(cycle)") {
+                view == nil && renderer == nil && released.allSatisfy { $0() }
+            }
+            print("Gearbox \(cycle) Metal bytes loaded \(loaded), closed \(gpu.device.currentAllocatedSize)")
         }
     }
 
