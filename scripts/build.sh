@@ -82,6 +82,11 @@ if ! $rg_ready || [[ scripts/notices.py -nt "$rg_notices" ]]; then
     /usr/bin/python3 -I -B scripts/notices.py "${sources[0]}" "$rg_notices"
     printf '%s' "$remap" > "$tools/flags"
 fi
+# Keep function names in Cargo's output for matching crash reports. The packager
+# strips the app copies just before signing, including for incremental builds.
+if [[ "$profile" == release ]]; then
+    cargo_args+=(--config 'profile.release.strip="debuginfo"')
+fi
 cargo build "${cargo_args[@]}" --target-dir "$build_target"
 /usr/bin/python3 -I -B scripts/notices.py Cargo.toml "$tools/THIRD-PARTY-NOTICES.txt"
 standard=$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html
