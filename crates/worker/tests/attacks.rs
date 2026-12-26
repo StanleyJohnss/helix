@@ -455,9 +455,11 @@ async fn posix_shared_memory_is_blocked() -> Result<()> {
     let code = format!(
         "import _posixshmem,os; _posixshmem.shm_open(\"{name}\", os.O_CREAT|os.O_RDWR, 0o600)"
     );
+    // Use the worker's selected developer tools. The /usr/bin shim can
+    // invoke xcodebuild just to locate Python on a clean macOS runner.
     let script = format!(
-        "/usr/bin/python3 -c 'import _posixshmem' && echo has-module\n{}{LEGIT}",
-        probe("shm", &format!("/usr/bin/python3 -c '{code}'"))
+        "python3 -c 'import _posixshmem' && echo has-module\n{}{LEGIT}",
+        probe("shm", &format!("python3 -c '{code}'"))
     );
     let lines = f.bash("shm", &script).await?;
     assert!(lines.contains(&"has-module".to_owned()), "{lines:?}");
