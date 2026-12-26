@@ -81,11 +81,31 @@ pub fn run(source: &str) -> Result<()> {
         })?)?;
         ctx.eval::<(), _>(r#"
             ((dispatch) => {
+                let captures;
                 function call(name, args) {
-                    const [ok, result, operation_id] = JSON.parse(dispatch(JSON.stringify([name, args ?? {}])));
+                    const [ok, result, operation_id, images] = JSON.parse(dispatch(JSON.stringify([name, args ?? {}])));
                     if (!ok) throw Object.assign(new Error(result), {operation_id});
+                    if (images && result?.source_id && typeof result.image_base64 === "string") {
+                        (captures ??= new WeakMap()).set(result, [result.source_id, result.image_base64]);
+                    }
                     return {result, operation_id};
                 }
+                // Only print/return of the actual capture object selects an image.
+                // Keep explicit JSON.stringify and access to the original bytes intact.
+                globalThis.print = (...items) => {
+                    const snapshots = [];
+                    function output(key, value) {
+                        if (key !== "image_base64") return value;
+                        const capture = captures.get(this);
+                        if (!capture || this.source_id !== capture[0] || value !== capture[1]) return value;
+                        snapshots.push(capture[0]);
+                        return undefined;
+                    }
+                    writeLine(items.map(x => typeof x === 'string' ? x :
+                        JSON.stringify(x, captures && output) ?? String(x)).join(' '));
+                    // A failed serialization (for example a cycle) emits nothing.
+                    if (snapshots.length) dispatch(JSON.stringify({snapshots}));
+                };
                 globalThis.tool = (name, args = {}) => call(name, args).result;
                 globalThis.screen = args => {
                     const {result, operation_id} = call("screen", args);
@@ -103,8 +123,6 @@ pub fn run(source: &str) -> Result<()> {
                 if (!Number.isFinite(ms) || ms < 0) throw new RangeError("Use a non-negative delay in milliseconds.");
                 Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
             };
-            globalThis.print = (...items) => writeLine(items.map(x =>
-                typeof x === 'string' ? x : JSON.stringify(x) ?? String(x)).join(' '));
             globalThis.console = { log: print, warn: print, error: print };
         "#)?;
         let code = format!("(async () => {{ 'use strict';\n{source}\n}})().then(value => {{ if (value !== undefined) print(value) }})");

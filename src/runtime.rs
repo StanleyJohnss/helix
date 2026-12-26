@@ -800,6 +800,40 @@ fn single_copy(result: &mut Value) {
     result["structuredContent"] = SAME.into();
 }
 
+/// Move the pixels out of tool metadata before serializing that metadata as text.
+fn take_image(result: &mut Value) -> Option<Value> {
+    let fields = result.as_object_mut()?;
+    let image = fields.get("image_base64")?.as_str()?;
+    let mime = fields
+        .get("mime_type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let mut url = format!("data:{mime};base64,");
+    url.push_str(image);
+    fields.remove("image_base64");
+    let mut picture = json!({"type":"input_image"});
+    picture["image_url"] = Value::String(url);
+    Some(picture)
+}
+
+fn local_output(name: &str, mut result: Value) -> Value {
+    let mut images = Vec::new();
+    if name == "workspace"
+        && let Some(frames) = result.get_mut("frames").and_then(Value::as_array_mut)
+    {
+        images.extend(frames.iter_mut().filter_map(take_image));
+    } else if let Some(image) = take_image(&mut result) {
+        images.push(image);
+    }
+    let text = result.to_string();
+    if images.is_empty() {
+        Value::String(text)
+    } else {
+        images.insert(0, json!({"type":"input_text","text":text}));
+        Value::Array(images)
+    }
+}
+
 fn turn_results(db: &Connection, turn: &str) -> Result<TurnResults> {
     // Read one result directly from SQLite. Wrapping an image in json_array
     // first would reparse and reserialize its entire base64 payload.
@@ -845,22 +879,8 @@ fn turn_results(db: &Connection, turn: &str) -> Result<TurnResults> {
                 parts.push(json!({"type":"input_text","text":json!({"hook":note}).to_string()}));
             }
             parts
-        } else if let Value::Object(meta) = &mut result
-            && let Some(Value::String(image)) = meta.get("image_base64")
-        {
-            let mime = meta
-                .get("mime_type")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let mut url = format!("data:{mime};base64,");
-            url.push_str(image);
-            meta.remove("image_base64");
-            let text = result.to_string();
-            let mut picture = json!({"type":"input_image"});
-            picture["image_url"] = Value::String(url);
-            Value::Array(vec![json!({"type":"input_text","text":text}), picture])
         } else {
-            Value::String(result.to_string())
+            local_output(name, result)
         };
         results.push(item);
     }
@@ -1036,6 +1056,78 @@ fn activity(tool: &str, args: &Value) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn code_mode_returns_printed_snapshots_as_images_in_the_next_request() -> Result<()> {
+        let (_tmp, app, r) = crate::tests::setup().await?;
+        app.broker.arrived(&app, &uuid())?;
+        let turn = uuid();
+        let script = r#"
+            const grab = () => screen({surface:"browser",action:"snapshot",tab:"fixture"});
+            const skipped = {frame: grab()};
+            skipped.cycle = skipped;
+            try { print(skipped) } catch {}
+            const frame = grab();
+            print("Frame", frame);
+            return {view: frame, bytes: frame.image_base64.length};
+        "#;
+        let args = json!({"op":"code","script":script});
+        let calls = [json!({"type":"function_call","name":"workspace",
+                            "arguments":args.to_string(),"call_id":"visual"})];
+        app.transaction(|db| {
+            db.execute(
+                "INSERT INTO turns VALUES(?,?,1,?)",
+                params![turn, r.id, serde_json::to_string(&calls)?],
+            )?;
+            enqueue_calls(db, &r, &turn, &calls)
+        })?;
+        let image = STANDARD.encode(include_bytes!("../docs/images/helix-icon.png"));
+        let interface = async {
+            for index in 0..2 {
+                let next = app.broker.next(&app, Some(15000)).await;
+                assert_eq!(next["request"]["action"], "snapshot");
+                let result = json!({"ok":true,"mime_type":"image/png","image_base64":image,
+                                    "scale_x":2,"rect":{"x":index,"y":0,"width":128,"height":128}});
+                app.broker.reply(json!({"id":next["id"],"result":result}))?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let mut repeats = Repeats::default();
+        let cancel = CancellationToken::new();
+        let script = execute_turn(&app, &r, &turn, &mut repeats, &cancel);
+        tokio::try_join!(script, interface)?;
+        let db = app.db.lock();
+        let request = inference::request(&r, &db, &app)?;
+        let result = request["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "function_call_output" && item["call_id"] == "visual")
+            .unwrap();
+        let parts = result["output"]
+            .as_array()
+            .context("Code Mode returned only text")?;
+        assert_eq!(parts.len(), 2, "Send only the printed capture, once");
+        let text: Value = serde_json::from_str(s(&parts[0]["text"]))?;
+        let preview = s(&text["preview"]);
+        assert!(!preview.contains("image_base64") && !preview.contains("omitted"));
+        let returned: Value = serde_json::from_str(preview.lines().last().unwrap())?;
+        assert_eq!(returned["bytes"], image.len());
+        assert_eq!(returned["view"]["rect"]["x"], 1);
+        let source = required(&returned["view"], "source_id")?;
+        assert_eq!(text["frames"][0]["source_id"], source);
+        assert_eq!(text["frames"][0]["rect"], returned["view"]["rect"]);
+        assert_eq!(
+            r.history(&db, &app.root).image(source)?.unwrap()["image_base64"],
+            image
+        );
+        assert_eq!(parts[1]["type"], "input_image");
+        assert_eq!(
+            parts[1]["image_url"],
+            format!("data:image/png;base64,{image}")
+        );
+        Ok(())
+    }
 
     #[test]
     fn browser_actions_read_differently_in_the_timeline() {
