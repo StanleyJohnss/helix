@@ -171,7 +171,7 @@ private struct HelixThemeSwitch: View {
     @ObservedObject var appearance: HelixAppearance
 
     var body: some View {
-        let only = appearance.style.modes
+        let only = appearance.availableModes
         return HStack(spacing: 2) {
             ForEach(HelixTheme.allCases, id: \.self) { theme in
                 // A theme with one mode shows that mode as chosen.

@@ -125,6 +125,14 @@ private struct HelixQuickItem: Identifiable {
         add("Toggle Browser", "⇧⌘B", .globe) { HelixBrowserBroker.shared.toggle() }
         add("Open File…", "⌘O", .file) { HelixBrowserBroker.shared.chooseFile() }
         add("Find Chats", "⌘K", .search) { session.showSidebar(.search) }
+        if !text.isEmpty {
+            for style in HelixStyle.all {
+                items.append(HelixQuickItem(id: "theme-" + style.id, section: "Commands",
+                                           title: "Theme: \(style.name)", detail: style.modeNote, icon: .contrast) {
+                    session.appearance.style = style
+                })
+            }
+        }
         return items
     }
 

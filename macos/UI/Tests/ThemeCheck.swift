@@ -115,6 +115,7 @@ struct ThemeCheck {
         let fresh = HelixAppearance()
         fresh.load(from: defaults)
         expect(fresh.theme == .system && fresh.style.id == "instrument", "empty defaults give the default look")
+        expect(!fresh.selection.paired, "separate themes must be opt-in")
         for style in HelixStyle.all {
             let saved = HelixAppearance()
             saved.theme = .dark
@@ -131,6 +132,34 @@ struct ThemeCheck {
         defaults.set("gone", forKey: HelixAppearance.styleKey)
         fresh.load(from: defaults)
         expect(fresh.style.id == "instrument", "an unknown theme falls back to the default")
+        fresh.theme = .system
+        fresh.selection.light = HelixStyle.zine.id
+        fresh.selection.dark = HelixStyle.nightShift.id
+        fresh.selection.paired = true
+        fresh.save(to: defaults)
+        let pair = HelixAppearance()
+        pair.load(from: defaults)
+        for name in [NSAppearance.Name.aqua, .accessibilityHighContrastDarkAqua, .accessibilityHighContrastAqua, .darkAqua] {
+            pair.follow(NSAppearance(named: name)!)
+            let dark = name == .darkAqua || name == .accessibilityHighContrastDarkAqua
+            expect(pair.style == (dark ? .nightShift : .zine) && HelixStyle.current == pair.style, "wrong theme for \(name)")
+            expect(pair.selection.appearance == nil && pair.availableModes == .both, "a one-mode member locked the system pair")
+        }
+        pair.theme = .light
+        expect(pair.style == .zine && pair.selection.appearance?.bestMatch(from: [.aqua, .darkAqua]) == .aqua,
+               "Light did not pin the daytime theme")
+        pair.theme = .system
+        expect(pair.style == .nightShift, "System did not resume following macOS")
+        pair.style = .washi
+        pair.save(to: defaults)
+        fresh.load(from: defaults)
+        expect(!fresh.selection.paired && fresh.style == .washi, "a direct theme change did not persist")
+        fresh.selection.paired = true
+        expect(fresh.style == .zine, "a manual theme change erased the pair")
+        defaults.set("phosphor", forKey: HelixAppearance.lightKey)
+        defaults.set("zine", forKey: HelixAppearance.darkKey)
+        pair.load(from: defaults)
+        expect(pair.selection.dark == "instrument" && pair.selection.light == "instrument", "incompatible modes are unsafe")
         defaults.removePersistentDomain(forName: suite)
 
         guard failures.isEmpty else {

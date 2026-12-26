@@ -19,6 +19,19 @@ struct AppearancePanel: View {
         let style = appearance.style
         VStack(alignment: .leading, spacing: 10) {
             Text("Theme").font(.headline).accessibilityAddTraits(.isHeader)
+            if appearance.theme == .system || appearance.selection.paired {
+                Toggle("Match System with Separate Themes", isOn: $appearance.selection.paired)
+                    .toggleStyle(.switch)
+                if appearance.selection.paired {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 22) { pair }
+                        VStack(alignment: .leading, spacing: 8) { pair }
+                    }
+                    Text("Choosing a theme below turns off matching. Your pair is saved.")
+                        .font(.callout).foregroundStyle(Color.helixMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 128), spacing: 12)], spacing: 14) {
                 ForEach(HelixStyle.all) { choice in
                     StyleChoice(style: choice, selected: style.id == choice.id) {
@@ -32,7 +45,7 @@ struct AppearancePanel: View {
             Text("Mode").font(.headline).accessibilityAddTraits(.isHeader)
             HStack(spacing: 14) {
                 ForEach(HelixTheme.allCases, id: \.self) { theme in
-                    let selected = switch style.modes {
+                    let selected = switch appearance.availableModes {
                     case .both: appearance.theme == theme
                     case .light: theme == .light
                     case .dark: theme == .dark
@@ -42,9 +55,9 @@ struct AppearancePanel: View {
                     }
                 }
             }
-            .disabled(style.modes != .both)
-            .opacity(style.modes == .both ? 1 : 0.5)
-            if style.modes != .both {
+            .disabled(appearance.availableModes != .both)
+            .opacity(appearance.availableModes == .both ? 1 : 0.5)
+            if appearance.availableModes != .both {
                 Text("\(style.name) is \(style.modeNote). Your mode choice applies to other themes.")
                     .font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -105,6 +118,17 @@ struct AppearancePanel: View {
             .padding(20)
             .overlay(HelixShape(12).strokeBorder(Color.helixLine))
         }
+    }
+
+    @ViewBuilder private var pair: some View {
+        Picker("Light", selection: $appearance.selection.light) {
+            ForEach(HelixStyle.all.filter { $0.modes != .dark }) { Text($0.name).tag($0.id) }
+        }
+        .accessibilityLabel("Light theme")
+        Picker("Dark", selection: $appearance.selection.dark) {
+            ForEach(HelixStyle.all.filter { $0.modes != .light }) { Text($0.name).tag($0.id) }
+        }
+        .accessibilityLabel("Dark theme")
     }
 }
 
