@@ -466,6 +466,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn acceptance_locks_edits_until_a_lost_stream_is_recovered() -> Result<()> {
+        let (tmp, app, r) = start().await?;
+        let file = r.cwd.join("report.txt");
+        std::fs::write(&file, "Archived report")?;
+        let mut message = args(&r, "Original draft");
+        message["files"] = json!([file]);
+        message["context"] = json!([{"path":file,"quote":"Keep the selection"}]);
+        let reply = commands::handle(&app, "followup.queue", &message, &uuid()).await?;
+        std::fs::remove_file(&file)?;
+        let mut edit = args(&r, "Edited message");
+        edit["id"] = reply["id"].clone();
+        let transition = |state: &str| {
+            app.transaction(|db| {
+            db.execute(
+                "UPDATE inbox SET payload=json_set(payload,'$.status',?) WHERE run=? AND kind='followup'",
+                params![state, r.id],
+            )?;
+            Ok(())
+        })
+        };
+        transition("steering")?;
+        commands::handle(&app, "followup.edit", &edit, &uuid()).await?;
+        assert!(pending_safe(&app.db.lock(), &r.id)?);
+        transition("accepted")?;
+        assert!(!pending_safe(&app.db.lock(), &r.id)?);
+        for cmd in ["followup.edit", "followup.retract"] {
+            assert!(commands::handle(&app, cmd, &edit, &uuid()).await.is_err());
+        }
+        drop(app);
+        let app = Service::open(tmp.path().canonicalize()?, true).await?;
+        app.transaction(|db| {
+            assert!(pending_safe(db, &r.id)?);
+            db.execute("UPDATE runs SET status='running' WHERE id=?", [&r.id])?;
+            let input = request(&app, db, &r)?["input"].to_string();
+            assert!(!input.contains("Original draft"));
+            for item in ["Edited message", "Archived report", "Keep the selection"] {
+                assert_eq!(input.matches(item).count(), 1, "{item}");
+            }
+            Ok(())
+        })
+    }
+
+    #[tokio::test]
     async fn next_request_takes_a_followup_once_without_interrupting_the_current_work() -> Result<()>
     {
         let (tmp, app, r) = start().await?;
