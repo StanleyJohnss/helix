@@ -93,7 +93,7 @@ import SwiftUI
                     .fixedSize(horizontal: false, vertical: true)
             }
             TextEditor(text: $draft.text)
-                .font(.system(size: type.monoSize, design: .monospaced))
+                .font(type.code(type.monoSize))
                 .lineSpacing(3)
                 .autocorrectionDisabled()
                 .scrollContentBackground(.hidden)
@@ -111,7 +111,7 @@ import SwiftUI
                 if draft.base.isEmpty {
                     Text("This version has no notes.").foregroundStyle(.secondary)
                 } else {
-                    Text(verbatim: draft.base).font(.system(size: type.monoSize, design: .monospaced))
+                    Text(verbatim: draft.base).font(type.code(type.monoSize))
                         .lineSpacing(3).textSelection(.enabled)
                 }
             }
