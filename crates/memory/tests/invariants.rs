@@ -838,3 +838,31 @@ fn a_streamed_copy_that_fails_or_never_commits_leaves_no_file() -> Result<()> {
     assert_eq!(read["text"], "body");
     Ok(())
 }
+
+#[test]
+fn interrupted_message_sync_recovers_only_committed_pending_copies() -> Result<()> {
+    let (dir, db) = setup()?;
+    db.execute_batch("BEGIN")?;
+    let memory = Memory::new(&db, dir.path(), "project", "thread", "run").defer_record_sync();
+    let source = memory.user("first", "Original text")?;
+    db.execute_batch("COMMIT")?;
+    assert_eq!(
+        fs::metadata(dir.path().join("evidence").join(&source))?.len(),
+        0
+    );
+    assert_eq!(memory.preview(&source)?, "Original text");
+    db.execute_batch("BEGIN")?;
+    memory.signal("discarded", &json!({"value":"discarded"}))?;
+    db.execute_batch("ROLLBACK")?;
+    let path = dir.path().join("evidence").join(&source);
+    fs::write(&path, "Orig")?;
+    drop(db);
+    let db = Connection::open(dir.path().join("service.sqlite"))?;
+    helix_memory::RecordSync::recover(&db, dir.path())?;
+    assert_eq!(fs::read_to_string(&path)?, "Original text");
+    assert!(!helix_memory::RecordSync::pending(&db)?);
+    fs::remove_file(&path)?;
+    helix_memory::RecordSync::recover(&db, dir.path())?;
+    assert!(!path.exists());
+    Ok(())
+}

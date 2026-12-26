@@ -113,6 +113,7 @@ struct Service {
     cursor: AtomicI64,
     /// Signalled after each cursor step.
     moved: Notify,
+    record_sync: Notify,
     instance: i64,
     updates: updates::Updates,
     shutdown: CancellationToken,
@@ -210,6 +211,7 @@ impl Service {
             diagnostics,
             cursor: AtomicI64::new(instance),
             moved: Notify::new(),
+            record_sync: Notify::new(),
             instance,
             updates,
             shutdown,
@@ -282,7 +284,9 @@ impl Service {
         let inbox = self.job_events.before(&tx)?;
         let result = f(&tx)?;
         let mut signals = vec![];
+        let mut sync_records = false;
         if before != tx.total_changes() {
+            sync_records = helix_memory::RecordSync::pending(&tx)?;
             if let Some(after) = inbox {
                 signals = self.job_events.changed(&tx, after)?;
             }
@@ -297,6 +301,9 @@ impl Service {
             }
         }
         tx.commit()?;
+        if sync_records {
+            self.record_sync.notify_one();
+        }
         if before != db.total_changes() {
             self.changed();
             for signal in signals {
@@ -380,6 +387,7 @@ async fn serve() -> Result<Option<std::time::Instant>> {
     tokio::spawn(triggers::run(app.clone()));
     tokio::spawn(updates::monitor(app.clone()));
     tokio::spawn(scratch::monitor(app.clone()));
+    tokio::spawn(store::sync_records(app.clone()));
     tokio::spawn(hooks::monitor(app.clone()));
     tokio::spawn(availability::monitor(app.clone()));
     let runtime = tokio::spawn(runtime::dispatch(app.clone()));

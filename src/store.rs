@@ -80,6 +80,9 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
         tx.execute("UPDATE service_settings SET protected=0", [])?;
     }
     helix_memory::init(&tx)?;
+    if let Err(error) = helix_memory::RecordSync::recover(&tx, root) {
+        diagnostics::startup_error(root, "archive.recover", &error);
+    }
     if (1..6).contains(&version) {
         tx.execute_batch(include_str!("migration_006_archive.sql"))?;
     }
@@ -500,6 +503,7 @@ impl Run {
             },
             &self.id,
         )
+        .defer_record_sync()
     }
 }
 
@@ -761,4 +765,40 @@ pub fn answer(db: &Connection, a: &Value) -> Result<()> {
     event(db, run, "answer", &text.join("\n"), info.clone())?;
     notify(db, run, &format!("question:{id}"), "answer", &info)?;
     Ok(())
+}
+
+/// Drain committed text copies on demand. A failed sync stays queued for
+/// the next write or startup. Bookkeeping must not advance the UI cursor.
+pub async fn sync_records(app: App) {
+    if !app.updates.wait_for_window(&app.shutdown).await {
+        return;
+    }
+    loop {
+        let service = app.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<()> {
+            let _activity = service.updates.activity()?;
+            let records = helix_memory::RecordSync::batch(&service.db.lock())?;
+            for record in records {
+                if service.shutdown.is_cancelled() || service.updates.draining() {
+                    break;
+                }
+                let Some((items, digest)) = record.load(&service.db.lock())? else {
+                    continue;
+                };
+                match record.sync(&service.root, &items, &digest) {
+                    Ok(()) => record.finish(&service.db.lock())?,
+                    Err(error) => service.diagnostics.error("archive.sync", &error),
+                }
+            }
+            Ok(())
+        })
+        .await;
+        if let Err(error) = result.map_err(anyhow::Error::from).and_then(|r| r) {
+            app.diagnostics.error("archive.sync", &error);
+        }
+        tokio::select! {
+            _ = app.shutdown.cancelled() => break,
+            _ = app.record_sync.notified() => {}
+        }
+    }
 }
