@@ -43,6 +43,8 @@ final class Transport {
             return ["enabled": claude]
         case "tip.get":
             return ["enabled": false]
+        case "workflow.get":
+            return ["enabled": true]
         case "wake.refresh":
             return [:]
         case "mcp.status", "mcp.login", "mcp.logout":
@@ -207,7 +209,7 @@ struct ConnectionTests {
         let model = HelixSettingsModel(transport: transport, onChange: {}, onStop: {})
         model.open("chatgpt")
         let window = window(model)
-        until { transport.sent.contains("tip.get") }
+        until { model.tip.enabled == false && model.workflow.enabled == true }
         model.open("gmail")
         until { transport.sent.contains("gmail.status") }
         // Opening Background can only inspect the connection. The normal send
@@ -216,7 +218,7 @@ struct ConnectionTests {
         until { transport.serviceChecks > 0 }
         model.open("")
         precondition(model.pane == .background)
-        precondition(transport.sent == ["provider.status", "tip.get", "gmail.status"])
+        precondition(transport.sent == ["provider.status", "tip.get", "workflow.get", "gmail.status"])
         window.close()
     }
 

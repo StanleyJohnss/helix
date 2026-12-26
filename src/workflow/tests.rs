@@ -402,6 +402,63 @@ async fn only_the_signed_in_account_is_counted_and_summarised() -> Result<()> {
 }
 
 #[tokio::test]
+async fn filtering_accounts_and_reading_commands_share_one_snapshot() -> Result<()> {
+    let (_dir, app) = service().await?;
+    chat_with(&app, "Mine", "completed", &[("ls", 100)])?;
+    let mut batch = window(&app, &mut load(&app), now())?;
+    let db = reader(&app.root.join("history.sqlite3"))?;
+    batch.skip_other_accounts(&db)?;
+
+    // A scheduled task can write another account's history during a review.
+    let other = chat_with(&app, "Theirs", "completed", &[("cat log", 10_000)])?;
+    app.db
+        .lock()
+        .execute("UPDATE runs SET account='someone' WHERE thread=?", [&other])?;
+    let found = history(&db, batch.since, &batch.skip, None)?;
+    assert_eq!(found.total.calls, 1);
+    assert!(!found.chats.contains_key(&other));
+    Ok(())
+}
+
+#[tokio::test]
+async fn switching_accounts_invalidates_actions_on_the_previous_card() -> Result<()> {
+    let (_dir, app) = service().await?;
+    let args = json!({"account":current(&app),"thread":uuid()});
+    app.profiles.lock()["provider"]["account"] = json!("someone");
+    assert!(
+        call(&app, "usage.workflow_summary", args.clone())
+            .await
+            .is_err()
+    );
+    assert!(call(&app, "workflow.later", args).await.is_err());
+    assert!(!app.root.join(FILE).exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_review_draft_sent_under_another_account_does_not_clear_this_batch() -> Result<()> {
+    let (_dir, app) = service().await?;
+    let thread = review_chat(&app, "completed").await?;
+    app.db.lock().execute(
+        "UPDATE runs SET account='someone' WHERE thread=?",
+        [&thread],
+    )?;
+    assert_eq!(get(&app).await?["reviewed"], false);
+    Ok(())
+}
+
+#[tokio::test]
+async fn malformed_account_state_does_not_reenable_the_card_or_break_later() -> Result<()> {
+    let (_dir, app) = service().await?;
+    std::fs::write(app.root.join(FILE), r#"{"accounts":[],"enabled":"false"}"#)?;
+    assert_eq!(get(&app).await?["enabled"], false);
+    let later = call(&app, "workflow.later", json!({})).await?;
+    assert_eq!(later["enabled"], false);
+    assert!(saved(&app)["snoozed_until"].as_i64().is_some());
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_stopped_review_that_is_continued_still_counts() -> Result<()> {
     let (_dir, app) = service().await?;
     chat_with(&app, "Logs", "completed", &[("cat log", 20_000); 50])?;

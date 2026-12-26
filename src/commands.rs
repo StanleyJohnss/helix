@@ -61,7 +61,7 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         "usage.workflow_summary" => return workflow::summary(app, a).await,
         "workflow.get" => return workflow::status(app).await,
         "workflow.set" => return workflow::set(app, a),
-        "workflow.later" => return workflow::later(app).await,
+        "workflow.later" => return workflow::later(app, a).await,
         "prompt.list" | "prompt.save" | "prompt.delete" => return prompts::command(app, cmd, a),
         "chat.export" => return export::chat(app, a).await,
         "memory.history" => return sources::memory_history(app, a),

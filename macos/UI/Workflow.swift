@@ -1,13 +1,10 @@
 import AppKit
 import SwiftUI
 
-extension Notification.Name {
-    static let helixWorkflow = Notification.Name("HelixWorkflow")
-}
-
 /// What the service counted since the last routine review. Counting stays on
 /// this Mac and costs no tokens.
 struct HelixWorkflow: Equatable {
+    let account: String
     let chats: Int64
     let tokens: Int64
     /// The count starts at the last review, not 30 days back.
@@ -18,6 +15,7 @@ struct HelixWorkflow: Equatable {
 
     init?(_ reply: Any) {
         guard let reply = reply as? HelixObject, reply["chats"] is NSNumber else { return nil }
+        account = reply.string("account")
         chats = reply.number("chats")
         tokens = reply.number("output_tokens")
         reviewed = reply.flag("reviewed")
@@ -65,33 +63,49 @@ enum HelixWorkflowRequest {
 @MainActor final class HelixWorkflowModel: ObservableObject {
     static let shared = HelixWorkflowModel()
     @Published private(set) var state: HelixWorkflow? {
-        didSet { if state?.due != true { HelixDaily.shared.cover = nil } }
+        didSet { if state?.due != true, HelixDaily.shared.cover != nil { HelixDaily.shared.cover = nil } }
     }
     @Published private(set) var starting = false
     private var request = 0
 
-    /// Asked afresh, for work that must not run ahead of the card.
+    /// Showing the offer already proves it covers the pad. The slot will
+    /// refresh the count and uncover the pad when the offer is dismissed.
     static func due(_ transport: Transport) async -> Bool {
+        if HelixDaily.shared.cover != nil { return true }
         let reply = await Task { try? await transport.send("workflow.get") }.value
-        return reply.flatMap(HelixWorkflow.init)?.due == true
+        return HelixDaily.shared.cover != nil || reply.flatMap(HelixWorkflow.init)?.due == true
     }
 
     /// Without the service the last count stays hidden rather than stale.
-    func refresh(_ transport: Transport, later: Bool = false) async {
+    func refresh(_ transport: Transport) async {
         request += 1
         let current = request
         // The count belongs to the model. A view that goes away must not cancel it.
-        let reply = await Task { try? await transport.send(later ? "workflow.later" : "workflow.get") }.value
+        let reply = await Task { try? await transport.send("workflow.get") }.value
         // A slower, older answer must not bring a dismissed card back.
         guard current == request else { return }
-        state = reply.flatMap(HelixWorkflow.init)
+        let count = reply.flatMap(HelixWorkflow.init)
+        if state != count { state = count }
+    }
+
+    func later(_ session: HelixSession, account: String) async {
+        do {
+            let reply = try await session.transport.send("workflow.later", ["account": account])
+            guard session.provider.string("account") == account else { return }
+            request += 1
+            state = HelixWorkflow(reply)
+            AccessibilityNotification.Announcement("The suggestion will come back later.").post()
+        } catch {
+            session.failure = error.localizedDescription
+        }
     }
 
     func start(_ session: HelixSession) {
         guard !starting else { return }
         starting = true
+        let account = session.provider.string("account")
         Task {
-            await session.startRoutineReview()
+            if session.provider.string("account") == account { await session.startRoutineReview() }
             await refresh(session.transport)
             starting = false
         }
@@ -102,14 +116,21 @@ extension HelixSession {
     /// Opens the review in a new chat of its own and sends it.
     func startRoutineReview() async {
         guard connected else { openWindow(); return }
-        guard provider.flag("plan_enabled"), !provider.flag("usage_limited"), !needsModelSelection else {
+        let account = provider.string("account")
+        guard !account.isEmpty, provider.flag("plan_enabled"), !provider.flag("usage_limited"), !needsModelSelection else {
             openSettings("chatgpt")
             return
         }
         let id = UUID().uuidString.lowercased()
         do {
-            guard let reply = try await transport.send("usage.workflow_summary", ["thread": id]) as? HelixObject
+            let args = ["thread": id, "account": account]
+            guard let reply = try await transport.send("usage.workflow_summary", args) as? HelixObject
             else { throw CocoaError(.coderReadCorrupt) }
+            // The history was counted for the account that started the review.
+            guard provider.string("account") == account else {
+                failure = "Your ChatGPT account changed. Start the review again."
+                return
+            }
             let running = reply.string("reviewing")
             if !running.isEmpty { show(.chat(running)); return }
             openBlankChat(id)
@@ -130,15 +151,22 @@ extension HelixSession {
     @ObservedObject private var model = HelixWorkflowModel.shared
     @ObservedObject private var daily = HelixDaily.shared
 
+    private var due: Bool {
+        session.connected && model.state?.due == true && model.state?.account == session.provider.string("account")
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             // A view with nothing in it never appears, so it would never count.
             Color.clear.frame(height: 0).accessibilityHidden(true)
-            if model.state?.due == true, !daily.shown, height >= 460 { HelixWorkflowOffer(session: session) }
+            if due, !daily.shown, height >= 460 { HelixWorkflowOffer(session: session) }
         }
-        .task(id: "\(session.threadID ?? "") \(session.connected) \(session.threads.count)") { await refresh() }
-        .onChange(of: model.state?.due == true, initial: true) { _, due in
+        .task(id: "\(session.threadID ?? "") \(session.connected) \(session.threads.count) \(session.provider.string("account"))") {
+            await refresh()
+        }
+        .onChange(of: due, initial: true) { _, due in
             if due { daily.cover = AnyView(HelixWorkflowOffer(session: session)) }
+            else if daily.cover != nil { daily.cover = nil }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in Task { await refresh() } }
         .onReceive(NotificationCenter.default.publisher(for: .helixWorkflow)) { _ in Task { await refresh() } }
@@ -156,14 +184,11 @@ extension HelixSession {
     @ObservedObject private var model = HelixWorkflowModel.shared
 
     var body: some View {
-        if let state = model.state {
+        if let state = model.state, session.connected, state.account == session.provider.string("account") {
             HelixWorkflowCard(
                 line: state.line, busy: model.starting,
                 review: { model.start(session) },
-                later: {
-                    Task { await model.refresh(session.transport, later: true) }
-                    AccessibilityNotification.Announcement("The suggestion will come back later.").post()
-                },
+                later: { Task { await model.later(session, account: state.account) } },
                 settings: { session.openSettings("chatgpt") })
         }
     }
