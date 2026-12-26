@@ -1867,8 +1867,10 @@ async fn settings_preserve_an_external_instruction_edit() -> Result<()> {
     let mut edit = commands::handle(&app, "instructions.get", &json!({}), &uuid()).await?;
     edit["previous"] = edit["text"].take();
     edit["text"] = json!("Draft");
+    let pending = guidance::prepare(&app.home, &edit).await?;
     let path = tmp.path().join(".helix/agents.md");
     std::fs::write(&path, "External edit")?;
+    assert!(pending.publish(&app.home).is_err());
     assert!(
         commands::handle(&app, "instructions.set", &edit, &uuid())
             .await
