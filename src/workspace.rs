@@ -28,6 +28,9 @@ pub use retention::collect;
 pub use rewind::{differences, revert};
 
 #[cfg(test)]
+#[path = "../benches/hot_paths/service.rs"]
+mod benchmarks;
+#[cfg(test)]
 mod tests;
 
 pub(super) const BUILD_DIRS: &[&str] = &[
@@ -46,7 +49,7 @@ pub struct Workspaces {
 }
 
 impl Workspaces {
-    fn gate(&self, project: &str) -> Arc<ProjectGate<()>> {
+    pub(crate) fn gate(&self, project: &str) -> Arc<ProjectGate<()>> {
         let mut projects = self.projects.lock();
         if let Some(gate) = projects.get(project).and_then(Weak::upgrade) {
             return gate;
@@ -122,13 +125,15 @@ impl Workspace<'_> {
             ("snapshot", "restore") => {
                 let id = required(a, "id")?;
                 match optional(a, "mode")?.unwrap_or("project") {
-                    "fork" => self.create_fork(Some(id), None, true, |_, receipt| Ok(receipt)),
+                    "fork" => self.create_fork(Some(id), None, true, |_, receipt, _| Ok(receipt)),
                     "project" => self.restore(id, a),
                     _ => bail!("Use mode project or fork"),
                 }
             }
             ("fork", "create") => {
-                self.create_fork(optional(a, "from")?, None, false, |_, receipt| Ok(receipt))
+                self.create_fork(optional(a, "from")?, None, false, |_, receipt, _| {
+                    Ok(receipt)
+                })
             }
             ("fork", "list") => self.forks(),
             ("fork", "apply") => self.apply(a),
@@ -192,6 +197,7 @@ async fn serialized<T: Send + 'static>(
         let _activity = app.updates.activity()?;
         ensure!(!cancel.is_cancelled(), "Cancelled");
         let path = Path::new(&project);
+        git::worktree::verify_run(&app.db.lock(), &run)?;
         check_root(path)?;
         ensure!(
             helix_worker::project_root(path, &app.root)? == path,
@@ -220,14 +226,19 @@ pub async fn agent_fork(
     child: &str,
     config: &Value,
     cancel: &CancellationToken,
-    publish: impl FnOnce(&Connection, Value) -> Result<Value> + Send + 'static,
+    publish: impl FnOnce(&Connection, Value, usize) -> Result<Value> + Send + 'static,
 ) -> Result<Value> {
     let from = optional(config, "from")?.map(str::to_owned);
     let child = child.to_owned();
     serialized(app, r, cancel, move |ws| {
         ws.current()?;
         ws.baseline()?;
-        ws.create_fork(from.as_deref(), Some(&child), false, publish)
+        ws.create_fork(
+            from.as_deref(),
+            Some(&child),
+            false,
+            |db, receipt, limit| publish(db, receipt, limit.context("Missing agent limit")?),
+        )
     })
     .await
 }

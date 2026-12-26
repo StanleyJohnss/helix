@@ -150,6 +150,8 @@ fn selects_option(a: &Value) -> bool {
 fn screen_title(surface: &str, action: &str) -> &'static str {
     match (surface, action) {
         ("browser" | "mac", "sample") => "Read screen colors",
+        (_, "help") => "Loading tool details",
+        ("mac", "fill") => "Fill in a Mac form",
         ("mac", "click") => "Click in a Mac app",
         ("mac", "type" | "set_value") => "Type in a Mac app",
         ("mac", "key") => "Press a key in a Mac app",
@@ -167,6 +169,7 @@ fn screen_title(surface: &str, action: &str) -> &'static str {
         ("browser", "navigate") => "Navigate to a page",
         ("browser", "reload") => "Reload a page",
         (_, "click") => "Click in a page",
+        ("browser", "move" | "hover") => "Move the pointer on a page",
         ("browser", "drag") => "Drag on a page",
         ("browser", "fill") => "Fill in a form",
         (_, "type") => "Type in a page",
@@ -260,6 +263,9 @@ pub async fn execute_with_preview(
         );
         fields.insert("element".into(), target);
     }
+    if name == "screen" && a["surface"] == "browser" && a["action"] == "hover" {
+        a["action"] = json!("move");
+    }
     // A Mac field replacement must never fall back to typing at the cursor.
     // Canonicalize before authorization and the persistent input journal.
     if name == "screen" && a["surface"] == "mac" && a["action"] == "set_value" {
@@ -322,7 +328,7 @@ pub async fn execute_with_preview(
                     );
                 } else {
                     help["code"]["screen"] = json!(
-                        "For dependent actions use screen(args). If it throws, check error.result and error.operation_id before retrying. Example with a known bundle: screen({surface:'mac',action:'focus',bundle}); return screen({surface:'mac',action:'read',bundle})"
+                        "For dependent actions use screen(args). If it throws, check error.result and error.operation_id before retrying. In foreground Code Mode, print or return a screen snapshot object to see the image. For a known browser tab: return screen({surface:'browser',tab,action:'snapshot',resolution:'points'})"
                     );
                 }
                 let shared: &[&str] = match s(topic) {
@@ -383,30 +389,17 @@ pub async fn execute_with_preview(
                        "workspace":if r.standalone() { "A separate task folder shared by this schedule's runs. Include all instructions needed for a fresh start." } else { "The current project folder." }})
             }
             "artifact" => artifact::help(),
-            "screen" => {
-                let topic = &a["topic"];
-                let shared: &[&str] = match s(topic) {
-                    "browser" => &["actions", "web", "key", "js", "snapshot"],
-                    "personal" => &["actions", "web"],
-                    "mac" => &["actions", "key", "snapshot"],
-                    _ => &["actions"],
-                };
-                focused_help(
-                    serde_json::from_str(include_str!("../macos/Browser/help.json"))?,
-                    topic,
-                    shared,
-                )
-            }
+            "screen" => screen_help(&a["topic"])?,
             "extensions" => helix_extensions::help(),
             "agent" => {
                 let mut help = json!({"task":"Give the subagent a concrete assignment, including the user’s constraints.","files":"Optional array of relevant file paths. They guide the subagent in the shared workspace.","budget":"Optional positive number of model decisions, taken from your remaining budget. Defaults to half of what you can share; you keep one request to read results. Unused requests return to you when the agent ends.","workspace":"shared (default) edits the caller’s directory directly. Use fork or {mode:'fork',from?:snapshotOrForkId} for an independent APFS copy. Omitting from copies the current directory.",
                        "results":"Wait for child:ID. A fork receipt gives fork, path and base_snapshot. The child event adds result_snapshot and changes. Inspect workspace fork diff, then apply selected files or discard when idle."});
-                agents::help(app, &app.db.lock(), r, &mut help)?;
+                agents::help(app, r, &mut help).await?;
                 help
             }
             _ => json!(definitions(r)),
         }),
-        "config" => config::tool(app, r, a),
+        "config" => config::tool(app, r, a).await,
         "research" => research::search(app, r, cancel, &a).await,
         "ask" => {
             app.transaction(|db| Ok(json!({"accepted":true,"question":ask(db,r,&a["questions"])?})))
@@ -420,25 +413,31 @@ pub async fn execute_with_preview(
         {
             sources::tool(app, r, &a, cancel).await
         }
-        "memory" => app.transaction(|db| {
-            r.check(db)?;
+        "memory" if matches!(s(&a["op"]), "stats" | "plan") => {
+            let (_publication, settings) = config::snapshot(&app.root);
+            let db = app.db.lock();
+            r.check(&db)?;
             if a["op"] == "stats" {
-                return inference::context_state(db, r, &app.root);
+                inference::context_state(&db, r, &app.root, &settings)
+            } else {
+                inference::context_plan(&db, r, &app.root, &a, &settings)
             }
-            if a["op"] == "plan" {
-                return inference::context_plan(db, r, &app.root, &a);
-            }
-            let replaces = match s(&a["op"]) {
-                "edit" | "compact" => !a["note"].is_null(),
-                "undo" | "restore" => true,
-                _ => false,
-            };
-            // With `base`, the memory compares the version itself.
-            if replaces && a["base"].is_null() {
-                notes::seen(app, db, r)?;
-            }
-            r.context(db, &app.root)?.command(a)
-        }),
+        }
+        "memory" => {
+            sources::edit(app, r, cancel, |db, memory| {
+                let replaces = match s(&a["op"]) {
+                    "edit" | "compact" => !a["note"].is_null(),
+                    "undo" | "restore" => true,
+                    _ => false,
+                };
+                // With `base`, the memory compares the version itself.
+                if replaces && a["base"].is_null() {
+                    notes::seen(app, db, r)?;
+                }
+                memory.command(a.clone())
+            })
+            .await
+        }
         "artifact" => app.transaction(|db| {
             r.check(db)?;
             let manifest = artifact::manifest(&a)?;
@@ -545,7 +544,10 @@ pub async fn execute_with_preview(
                 if path.metadata()?.len() == 0 {
                     return Ok(None);
                 }
-                let slot = r.history(&app.db.lock(), &app.root).reserve_file()?;
+                let slot = r
+                    .history(&app.db.lock(), &app.root)
+                    .reserve_file()?
+                    .on_discard(crate::store::discard_copy);
                 let stderr = path.clone();
                 let copy = tokio::task::spawn_blocking(move || slot.copy(&stderr)).await??;
                 app.transaction(|db| {
@@ -633,11 +635,10 @@ async fn spawn_child(
         .map(Vec::as_slice)
         .unwrap_or_default();
     let config = &args["workspace"];
-    let kind = agents::chosen(app, &app.db.lock(), parent, args)?;
+    let kind = agents::chosen(app, parent, args).await?;
     // Check before cloning, then check again in the transaction that
     // reserves the budget. Concurrent Code Mode calls can fill the last slot.
-    fn available(db: &Connection, root: &Path, parent: &Run) -> Result<i64> {
-        let limit = config::load(root)?.max_subagents;
+    fn available(db: &Connection, limit: usize, parent: &Run) -> Result<i64> {
         ensure!(
             limit > 0,
             "Subagents are disabled. Continue the task yourself."
@@ -661,15 +662,16 @@ async fn spawn_child(
         );
         Ok(remaining)
     }
-    available(&app.db.lock(), &app.root, parent)?;
+    let limit = config::load(&app.root)?.max_subagents;
+    available(&app.db.lock(), limit, parent)?;
     let publish = {
         let (app, parent, id, cancel) =
             (app.clone(), parent.clone(), id.to_owned(), cancel.clone());
         let (task, files) = (task.to_owned(), files.to_vec());
-        move |db: &Connection, mut receipt: Value| {
+        move |db: &Connection, mut receipt: Value, limit: usize| {
             ensure!(!cancel.is_cancelled(), "Cancelled");
             parent.check(db)?;
-            let remaining = available(db, &app.root, &parent)?;
+            let remaining = available(db, limit, &parent)?;
             let id = id.as_str();
             // A linked folder selected for one Code Mode invocation is not
             // the child's primary workspace or its snapshot baseline.
@@ -718,7 +720,9 @@ async fn spawn_child(
     };
     let result = if config.is_null() || config == "shared" {
         workspace::baseline(app, parent, cancel).await?;
-        app.transaction(|db| publish(db, json!({"workspace":"shared"})))?
+        let (_publication, settings) = config::snapshot(&app.root);
+        let limit = settings?.max_subagents;
+        app.transaction(|db| publish(db, json!({"workspace":"shared"}), limit))?
     } else if config == "fork" || config["mode"] == "fork" {
         let mut fork = workspace::agent_fork(app, parent, id, config, cancel, publish).await?;
         fork["workspace"] = json!("fork");
@@ -885,7 +889,29 @@ async fn work(
     selected: Option<&mut String>,
 ) -> Result<Value> {
     let args = auth.into_args();
-    let mut job = code::Job::start(app, r, id, background, args["op"] == "code", cancel).await?;
+    // A restored approval can enqueue a job before runtime dispatch starts.
+    if background
+        && let Some(ready) = app.worker_start.get()
+        && !ready.is_cancelled()
+    {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("Cancelled"),
+            _ = ready.cancelled() => {}
+        }
+    }
+    // Nested callbacks return their text directly to the calling script.
+    // Only model-facing jobs have a separate preview selection.
+    let mut job = code::Job::start(
+        app,
+        r,
+        id,
+        background,
+        args["op"] == "code",
+        selected.is_some(),
+        cancel,
+    )
+    .await?;
     let notes = app.transaction(|db| {
         if background {
             let state = Run::get(db, &r.id)?;
@@ -899,20 +925,26 @@ async fn work(
             r.check(db)?;
         }
         if !background && r.job.is_none() && matches!(args["op"].as_str(), Some("bash" | "code")) {
-            Ok(Some(r.context(db, &app.root)?.checkout()?))
+            Ok(Some(r.context(db, &app.root)?.plan_checkout()?))
         } else {
             Ok(None)
         }
     })?;
-    let worker = if let Some(notes) = &notes {
-        app.worker.with_context_dir(notes.path())?
-    } else {
-        app.worker.clone()
-    };
-    let worker = if helix_worker::needs_scratch(&args) {
-        scratch::worker(app, &r.id, &worker)?
-    } else {
-        worker
+    let (notes, worker) = {
+        let (app, run) = (app.clone(), r.id.clone());
+        let scratch = helix_worker::needs_scratch(&args);
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            let notes = notes.map(helix_memory::CheckoutPlan::create).transpose()?;
+            let mut worker = app.worker.clone();
+            if let Some(checkout) = &notes {
+                worker = worker.with_context_dir(checkout.path())?;
+            }
+            if scratch {
+                worker = scratch::worker(&app, &run, &worker)?;
+            }
+            Ok((notes, worker))
+        })
+        .await??
     };
     // Register before reading the setting: enabling protected mode commits
     // first and then cancels every registered call, so an unconfined call
@@ -956,13 +988,33 @@ async fn work(
         .await;
     app.unconfined.lock().remove(id);
     let mut data = result.unwrap_or_else(|e| json!({"error":e.to_string()}));
-    job.finish(&mut data).await;
+    job.finish(&mut data, cancel).await;
     if r.fork.is_some() {
         data["fork"] = json!(r.fork);
     }
     let image = op == "image" && data["ok"] == true;
     let output = if path.is_file() {
         Some(sources::spool(app, r, &path, image, &mut data, command.zip(selected)).await?)
+    } else {
+        None
+    };
+    let edits = if let Some(notes) = notes {
+        let edit = tokio::task::spawn_blocking(move || notes.finish()).await?;
+        Some(
+            async {
+                let edit = edit?;
+                let excerpts = helix_memory::Excerpts::default();
+                if edit.needs_excerpts() {
+                    let db = app.db.lock();
+                    r.check(&db)?;
+                    r.context(&db, &app.root)?
+                        .with_excerpts(&excerpts)
+                        .prepare_checkout_excerpts(&edit)?;
+                }
+                Ok::<_, anyhow::Error>((edit, sources::read_excerpts(excerpts, cancel).await?))
+            }
+            .await,
+        )
     } else {
         None
     };
@@ -973,16 +1025,16 @@ async fn work(
             let label = if image { "Image" } else { &op };
             data["source_id"] = json!(file.finish(&history, id, label, !image && !r.scheduled)?);
         }
-        if let Some(notes) = notes
+        if let Some(edits) = edits
             && !cancel.is_cancelled()
             && state.revision == r.revision
         {
-            let read = if notes.edits_note() {
-                notes::seen(app, db, r)
-            } else {
-                Ok(())
-            };
-            match read.and_then(|()| history.apply(&notes)) {
+            match edits.and_then(|(edit, excerpts)| {
+                if edit.edits_note() {
+                    notes::seen(app, db, r)?;
+                }
+                history.with_excerpts(&excerpts).apply_checkout(edit)
+            }) {
                 Ok(change) => {
                     if change["changed"] == true {
                         data["memory"] = change;
@@ -1179,28 +1231,56 @@ async fn mail(
     result
 }
 
+fn screen_help(topic: &Value) -> Result<Value> {
+    let shared: &[&str] = match s(topic) {
+        "browser" => &["actions", "web", "key", "js", "snapshot"],
+        "personal" => &["actions", "web"],
+        "mac" => &["actions", "key", "snapshot"],
+        _ => &["actions"],
+    };
+    Ok(focused_help(
+        serde_json::from_str(include_str!("../macos/Browser/help.json"))?,
+        topic,
+        shared,
+    ))
+}
+
 /// Build a separate read so the service can confirm the action first. Never
 /// pass the input payload, element or coordinates on to the observation.
 fn screen_observation(args: &Value) -> Result<Option<Value>> {
+    let action = s(&args["action"]);
+    let surface = s(&args["surface"]);
+    let settle = args.get("settle_ms").filter(|v| !v.is_null());
+    if let Some(ms) = settle {
+        // Check before dispatching a click or a form edit, even though the
+        // delay only applies to the separate observation.
+        ensure!(
+            surface == "browser"
+                && (!args["observe"].is_null() || matches!(action, "read" | "snapshot" | "sample"))
+                && ms.as_f64().is_some_and(|v| (0.0..120_000.0).contains(&v)),
+            "Use settle_ms from 0 to under 120000 with a Helix browser read, snapshot, sample or observe."
+        );
+    }
     let Some(observe) = args.get("observe").filter(|v| !v.is_null()) else {
         return Ok(None);
     };
-    let action = s(&args["action"]);
-    let surface = s(&args["surface"]);
     let supported = matches!(
         (surface, action),
         ("browser" | "mac", "click" | "type" | "key" | "scroll")
             | (
                 "browser",
-                "open" | "navigate" | "reload" | "select" | "fill" | "drag"
+                "open" | "navigate" | "reload" | "select" | "status" | "fill" | "move" | "drag"
             )
-            | ("mac", "focus" | "activate")
+            | ("mac", "focus" | "activate" | "fill")
     );
     ensure!(
         supported && matches!(s(observe), "read" | "snapshot"),
-        "Use observe:'read' or 'snapshot' with Helix browser navigation, Mac focus or input on either surface."
+        "Use observe:'read' or 'snapshot' with Helix browser navigation or status, Mac focus or input on either surface."
     );
     let mut request = json!({"surface":surface,"action":observe});
+    if let Some(ms) = settle {
+        request["settle_ms"] = ms.clone();
+    }
     if surface == "mac" {
         request["bundle"] = args["bundle"].clone();
     } else if action != "open" {
@@ -1208,7 +1288,10 @@ fn screen_observation(args: &Value) -> Result<Option<Value>> {
     }
     if observe == "snapshot" {
         if surface == "browser"
-            && matches!(action, "open" | "navigate" | "reload" | "click" | "drag")
+            && matches!(
+                action,
+                "open" | "navigate" | "reload" | "click" | "move" | "drag"
+            )
             && args["rect"].is_null()
             && args["compare"].is_null()
         {
@@ -1218,6 +1301,13 @@ fn screen_observation(args: &Value) -> Result<Option<Value>> {
             args["format"].is_null() || matches!(s(&args["format"]), "png" | "jpeg"),
             "Use png or jpeg for the snapshot format."
         );
+        if !args["resolution"].is_null() {
+            ensure!(
+                surface == "browser" && matches!(s(&args["resolution"]), "native" | "points"),
+                "Use resolution:'points' or 'native' for Helix browser snapshots."
+            );
+            request["resolution"] = args["resolution"].clone();
+        }
         for key in ["rect", "compare", "format"] {
             if !args[key].is_null() {
                 request[key] = args[key].clone();
@@ -1261,13 +1351,14 @@ async fn fill_form(
         #[serde(alias = "value")]
         text: String,
     }
-    ensure!(
-        args["surface"] == "browser",
-        "Use fill in the Helix browser."
-    );
+    let target = match s(&args["surface"]) {
+        "browser" => "tab",
+        "mac" => "bundle",
+        _ => bail!("Use fill in the Helix browser or a Mac app."),
+    };
     let fields: Vec<Field> = serde_json::from_value(args["fields"].take())
         .context("Pass fields as an array of {element, text} pairs.")?;
-    let tab = required(&args, "tab")?;
+    let destination = required(&args, target)?;
     let mut seen = std::collections::HashSet::new();
     ensure!(
         !fields.is_empty()
@@ -1278,8 +1369,11 @@ async fn fill_form(
     );
     for (i, field) in fields.iter().enumerate() {
         let operation = format!("{id}:field:{i}");
-        let edit = json!({"surface":"browser","action":"type","tab":tab,
-                          "element":field.element,"text":field.text});
+        let mut edit = json!({"surface":args["surface"],"action":"type",(target):destination,
+                              "element":field.element,"text":field.text});
+        if target == "bundle" {
+            edit["focus_field"] = json!(true);
+        }
         let mut data = screen_action(app, r, Some(&operation), edit, cancel)
             .await
             .map_err(|error| {
@@ -1316,12 +1410,38 @@ async fn screen(
         "Unknown control surface"
     );
     let action = required(&a, "action")?;
+    ensure!(
+        surface != "mac" || action != "type" || a["focus_field"].is_null(),
+        "Use fill with explicit field IDs to move focus. Plain type requires the focused field."
+    );
+    if action == "help" {
+        let mut help = screen_help(&a["surface"])?;
+        help["ok"] = json!(true);
+        return Ok(help);
+    }
+    if surface == "browser" && matches!(action, "keydown" | "keyup" | "key_down" | "key_up") {
+        bail!(
+            "Use action:'key' with key or simultaneous keys and duration_ms. Helix releases them automatically."
+        );
+    }
+    if matches!(surface, "browser" | "personal") && action == "click" && !a["element"].is_null() {
+        // Both web adapters activate an element with a DOM click, ignoring pointer options.
+        let modifiers = &a["modifiers"];
+        ensure!(
+            (a["button"].is_null() || a["button"] == "left")
+                && (modifiers.is_null() || modifiers.as_array().is_some_and(Vec::is_empty))
+                && (a["count"].is_null() || a["count"].as_f64() == Some(1.0))
+                && (a["duration_ms"].is_null() || a["duration_ms"].as_f64() == Some(0.0)),
+            "An element ID supports only a single plain left click. For a right click, modifiers or a hold, use x,y without an ID in the Helix browser."
+        );
+    }
     let observation = screen_observation(&a)?;
     let may_submit = matches!(action, "click" | "key");
+    let tab_status = surface == "browser" && action == "status";
     if !app.broker.available()
         && app.transaction(|db| {
             r.check_effect(db)?;
-            if app.broker.available() {
+            if !app.broker.arm_wait() {
                 return Ok(false);
             }
             if r.job.is_some() {
@@ -1353,6 +1473,7 @@ async fn screen(
         action,
         "type"
             | "click"
+            | "move"
             | "drag"
             | "upload"
             | "close"
@@ -1374,10 +1495,17 @@ async fn screen(
         if data["ok"] != true || data["loading"] == true || data["download"] == true {
             return Ok(data);
         }
+        // A passive status query can address an unselected tab. Never
+        // select it or dispatch a capture against the current tab instead.
+        if tab_status && data["selected"] != true {
+            data["observation_error"] = json!("Select this tab before requesting a view.");
+            return Ok(data);
+        }
         if request["surface"] == "browser" && request["tab"].is_null() {
             request["tab"] = data["tab"].clone();
         }
-        if may_submit {
+        if may_submit && request["settle_ms"].is_null() {
+            // An explicit delay runs in WebKit so hidden pages keep animating.
             // Give asynchronous form responses and short transitions a chance
             // to land. The input is already recorded and the broker is free.
             tokio::select! {

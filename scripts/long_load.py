@@ -11,6 +11,7 @@ import tempfile
 import time
 
 from load import BUNDLE, Monitor, call, children, wait_for
+from load_baseline import Baseline, parse_args
 from recovery import service, tool
 
 
@@ -41,7 +42,7 @@ def seed(home):
     return thread
 
 
-def measure(home, parallel):
+def measure(home, parallel, baseline):
     thread = seed(home)
     with service(home) as process:
         def snapshot(**args):
@@ -110,14 +111,17 @@ def measure(home, parallel):
         if monitor is polls:
             result["median_ms"] = round(statistics.median(latencies), 2)
         print(json.dumps(dict(phase=phase, **result)), flush=True)
+        baseline.record(phase, result)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--parallel", action="store_true", help="run three waves of five chats")
-    args = parser.parse_args()
+    args = parse_args(parser)
+    baseline = Baseline(args, "long_load", parallel=args.parallel)
     with (BUNDLE / "Contents/Info.plist").open("rb") as stream:
         if plistlib.load(stream).get("HelixFixture") is not True:
             raise SystemExit("Build the isolated test bundle first")
     with tempfile.TemporaryDirectory(prefix="hl-long-", dir="/tmp") as directory:
-        measure(Path(directory).resolve(), args.parallel)
+        measure(Path(directory).resolve(), args.parallel, baseline)
+    baseline.finish()

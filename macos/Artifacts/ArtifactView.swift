@@ -26,12 +26,16 @@ struct ArtifactView: View {
         _model = StateObject(wrappedValue: model)
     }
 
-    /// The large view for a side panel. One page serves it for as long as the
-    /// returned builder is kept, with the same isolation as in the chat.
+    /// A side panel keeps its own model. Recreate an evicted page from the
+    /// latest saved state, with the same isolation as in the chat.
     static func panel(artifact: [String: Any], onState: @escaping ([String: Any]) -> Void,
-                      onFollowUp: @escaping (String) -> Void) -> () -> AnyView {
+                      onFollowUp: @escaping (String) -> Void)
+        -> (view: () -> AnyView, live: () -> Bool, wake: () -> Void, park: () -> Bool) {
         let model = ArtifactController(artifact, save: onState)
-        return { AnyView(ArtifactView(artifact: artifact, model: model, onFollowUp: onFollowUp)) }
+        return ({ AnyView(ArtifactView(artifact: artifact, model: model, onFollowUp: onFollowUp)) },
+                { model.browser != nil },
+                { if model.document?.kind == .html, model.browser == nil { model.reloadPage() } },
+                { model.park() })
     }
 
     var body: some View {
@@ -198,6 +202,14 @@ private final class ArtifactController: ObservableObject {
         }
         stored = state
         reloadPage()
+    }
+
+    func park() -> Bool {
+        guard let browser, browser.web.window == nil, !browser.interacted else { return false }
+        pause()
+        browser.onState = nil
+        self.browser = nil
+        return true
     }
 
     func reloadPage() {

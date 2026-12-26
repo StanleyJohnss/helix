@@ -226,8 +226,11 @@ enum HelixPageMath {
 enum HelixDocumentKind: String {
     case pdf, page, image, html, solid, other, artifact
 
+    /// The grid reads windows of these files. Only the text formats have a document editor.
+    static let dataEditorTypes: Set<String> = ["csv", "tsv", "jsonl", "ndjson", "log"]
+    static let dataTypes = dataEditorTypes.union(["parquet", "sqlite", "sqlite3", "db"])
     static let pageTypes: Set<String> = [
-        "docx", "xlsx", "xlsm", "pptx", "csv", "tsv", "md", "markdown", "txt", "text", "log", "json", "jsonl",
+        "docx", "xlsx", "xlsm", "pptx", "md", "markdown", "txt", "text", "json",
         "yaml", "yml", "toml", "xml", "ini", "cfg", "conf", "plist", "swift", "rs", "py", "js", "mjs", "cjs", "ts",
         "tsx", "jsx", "c", "h", "cpp", "hpp", "cc", "m", "mm", "java", "kt", "go", "rb", "php", "pl", "lua", "sh",
         "zsh", "bash", "sql", "css", "scss", "less", "r", "scala", "cs", "dart", "ex", "exs", "clj", "hs", "tex",
@@ -243,7 +246,7 @@ enum HelixDocumentKind: String {
         else if type == "html" || type == "htm" { self = .html }
         else if Self.imageTypes.contains(type) { self = .image }
         else if Self.solidTypes.contains(type) { self = .solid }
-        else if Self.pageTypes.contains(type)
+        else if Self.pageTypes.contains(type) || Self.dataTypes.contains(type)
                     || ["Makefile", "Dockerfile", "LICENSE", "README", ".gitignore", ".env"].contains(url.lastPathComponent) {
             self = .page
         } else { self = .other }
@@ -252,11 +255,12 @@ enum HelixDocumentKind: String {
     static func icon(_ path: String) -> String {
         switch URL(fileURLWithPath: path).pathExtension.lowercased() {
         case "pdf": return "doc.richtext"
-        case "xlsx", "xlsm", "csv", "tsv": return "tablecells"
+        case "xlsx", "xlsm": return "tablecells"
+        case let type where dataTypes.contains(type): return "tablecells"
         case "pptx": return "play.rectangle"
         case "docx": return "doc.text"
         case "html", "htm": return "globe"
-        case "md", "markdown", "txt", "log": return "text.alignleft"
+        case "md", "markdown", "txt": return "text.alignleft"
         case let type where imageTypes.contains(type): return "photo"
         case let type where solidTypes.contains(type): return "cube"
         case let type where pageTypes.contains(type): return "chevron.left.forwardslash.chevron.right"

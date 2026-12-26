@@ -10,25 +10,40 @@ pub struct Startup {
 
 impl Startup {
     pub fn commit(&self, db: &Connection, root: &Path) -> Result<()> {
-        db.execute_batch("COMMIT")?;
+        // Recovery can unlink raw transcripts. Sync the references first.
+        db.execute_batch("COMMIT; PRAGMA synchronous=NORMAL")?;
+        if let Err(error) = db.execute_batch("PRAGMA optimize") {
+            diagnostics::startup_error(root, "history.optimize", &error.into());
+        }
         // Keep raw transcripts until every archive reference is durable.
         for path in &self.archived {
             let _ = std::fs::remove_file(path);
         }
-        if helix_memory::collect(db, root).is_err() {
-            eprintln!(
-                "Some retired evidence files could not be removed. Helix will retry cleanup."
-            );
+        if let Err(error) = helix_memory::collect(db, root) {
+            diagnostics::startup_error(root, "archive.collect", &error);
         }
+        // Recovery scans cold archive pages. Use SQLite's small default cache
+        // until those scans finish, then give interactive work room to grow.
+        db.execute_batch("PRAGMA shrink_memory; PRAGMA cache_size=-32000")?;
         Ok(())
     }
 }
 
 pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
-    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; PRAGMA busy_timeout=4000;")?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    ensure!(version <= 9, "This database needs a newer Helix version");
+    ensure!(version <= 10, "This database needs a newer Helix version");
+    if version == 0 {
+        db.execute_batch("PRAGMA auto_vacuum=INCREMENTAL")?;
+    }
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY; PRAGMA secure_delete=ON; PRAGMA busy_timeout=4000;")?;
     let mut tx = db.transaction()?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS disk_maintenance(day INTEGER NOT NULL)")?;
+    // A brand-new database has nothing to reclaim. Avoid competing with
+    // its first snapshot for the writer and forcing another WAL sync.
+    tx.execute(
+        "INSERT INTO disk_maintenance SELECT ? WHERE NOT EXISTS (SELECT 1 FROM disk_maintenance)",
+        [if version == 0 { now() / 86400 } else { -1 }],
+    )?;
     if version == 0 {
         tx.execute_batch(include_str!("schema.sql"))?;
     }
@@ -68,13 +83,31 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
         tx.execute("UPDATE service_settings SET protected=0", [])?;
     }
     helix_memory::init(&tx)?;
+    if let Err(error) = helix_memory::RecordSync::recover(&tx, root) {
+        diagnostics::startup_error(root, "archive.recover", &error);
+    }
     if (1..6).contains(&version) {
         tx.execute_batch(include_str!("migration_006_archive.sql"))?;
     }
     helix_calendar::init(&tx)?;
+    if version < 10 {
+        tx.execute_batch(include_str!("migration_010.sql"))?;
+        ensure!(
+            tx.query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))? == "ok",
+            "History integrity check failed"
+        );
+        ensure!(
+            !tx.prepare("PRAGMA foreign_key_check")?.exists([])?,
+            "Invalid history reference"
+        );
+    }
+    tx.execute_batch(include_str!("reader.sql"))?;
+    tx.execute_batch(include_str!("stream.sql"))?;
     find::init(&tx)?;
     folders::init(&tx)?;
+    git::worktree::init(&tx)?;
     fit::init(&tx)?;
+    context_samples::init(&tx)?;
     uploads::init(&tx)?;
     scratch::init(&tx)?;
     titles::init(&tx)?;
@@ -97,7 +130,9 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     )?;
     let archived = recover(&tx, root)?;
     approvals::recover(&tx)?;
+    snapshot::track(&tx)?;
     history::init(&tx)?;
+    notes::forget_legacy_conflicts(&tx)?;
     hooks::init(&tx)?;
     // Defer posting the change until the independently launched UI has read
     // its first snapshot. Ordinary launches commit immediately in Updates::new.
@@ -463,19 +498,18 @@ impl Run {
         Ok(self.history(db, root).with_family_lookup(self))
     }
 
+    /// Root runs share a chat history. Each agent keeps its own across restarts.
+    pub fn history_scope(&self) -> &str {
+        if self.parent.is_some() {
+            &self.id
+        } else {
+            &self.thread
+        }
+    }
+
     pub fn history<'a>(&'a self, db: &'a Connection, root: &'a Path) -> helix_memory::Memory<'a> {
-        // A child's working context is private even when the UI presents it in the parent conversation.
-        helix_memory::Memory::new(
-            db,
-            root,
-            &self.project,
-            if self.parent.is_some() {
-                &self.id
-            } else {
-                &self.thread
-            },
-            &self.id,
-        )
+        helix_memory::Memory::new(db, root, &self.project, self.history_scope(), &self.id)
+            .defer_record_sync()
     }
 }
 
@@ -737,4 +771,72 @@ pub fn answer(db: &Connection, a: &Value) -> Result<()> {
     event(db, run, "answer", &text.join("\n"), info.clone())?;
     notify(db, run, &format!("question:{id}"), "answer", &info)?;
     Ok(())
+}
+
+pub fn discard_copy(file: tempfile::TempPath, ticket: tempfile::TempPath) {
+    // If shutdown interrupts removal, the ticket also covers startup cleanup.
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn_blocking(move || drop((file, ticket)));
+    }
+}
+
+/// Serialize deletion with copying pending records. Both take archive_io
+/// before inspecting current ownership and release the DB before disk I/O.
+pub fn collect_archive(app: &App) -> Result<()> {
+    let _archive = app.archive_io.lock();
+    let plan = helix_memory::Collection::plan(&app.db.lock())?;
+    plan.remove(&app.root, |id| {
+        helix_memory::Collection::retained(&app.db.lock(), id)
+    })?;
+    plan.finish(&app.db.lock())
+}
+
+pub async fn sweep_archive(app: &App) -> Result<()> {
+    let app = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let _activity = app.updates.activity()?;
+        collect_archive(&app)
+    })
+    .await?
+}
+
+/// Drain committed text copies on demand. A failed sync stays queued for
+/// the next write or startup. Bookkeeping must not advance the UI cursor.
+pub async fn sync_records(app: App) {
+    if !app.updates.wait_for_window(&app.shutdown).await {
+        return;
+    }
+    loop {
+        let service = app.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<()> {
+            let _activity = service.updates.activity()?;
+            let records = helix_memory::RecordSync::batch(&service.db.lock())?;
+            let mut saved = Vec::new();
+            for record in records {
+                let _archive = service.archive_io.lock();
+                if service.shutdown.is_cancelled() || service.updates.draining() {
+                    break;
+                }
+                let Some((items, digest)) = record.load(&service.db.lock())? else {
+                    continue;
+                };
+                match record.sync(&service.root, &items, &digest) {
+                    Ok(()) => saved.push(record),
+                    Err(error) => service.diagnostics.error("archive.sync", &error),
+                }
+            }
+            if !saved.is_empty() {
+                helix_memory::RecordSync::finish_batch(&service.db.lock(), &saved)?;
+            }
+            Ok(())
+        })
+        .await;
+        if let Err(error) = result.map_err(anyhow::Error::from).and_then(|r| r) {
+            app.diagnostics.error("archive.sync", &error);
+        }
+        tokio::select! {
+            _ = app.shutdown.cancelled() => break,
+            _ = app.record_sync.notified() => {}
+        }
+    }
 }

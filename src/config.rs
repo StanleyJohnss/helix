@@ -3,7 +3,7 @@ use crate::*;
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Write};
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub context_window: u64,
@@ -41,7 +41,56 @@ pub fn init(root: &Path) -> Result<()> {
     Ok(())
 }
 
+// One installation per service. Never cache failed reads or parse errors.
+// Atomic replacement changes the inode even for equally sized edits.
+#[derive(PartialEq)]
+struct Stamp(u64, u64, u64, i64, i64, i64, i64);
+
+impl Stamp {
+    fn read(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(path).ok()?;
+        Some(Self(
+            m.dev(),
+            m.ino(),
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        ))
+    }
+}
+
+pub(crate) struct Cached<T>(Mutex<Option<(PathBuf, Stamp, T)>>);
+impl<T: Clone> Cached<T> {
+    pub const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+    pub fn read(&self, path: PathBuf, load: impl FnOnce() -> Result<T>) -> Result<T> {
+        let Some(stamp) = Stamp::read(&path) else {
+            return load();
+        };
+        if let Some((key, old, value)) = &*self.0.lock()
+            && key == &path
+            && old == &stamp
+        {
+            return Ok(value.clone());
+        }
+        let value = load()?;
+        if Stamp::read(&path).as_ref() == Some(&stamp) {
+            *self.0.lock() = Some((path, stamp, value.clone()));
+        }
+        Ok(value)
+    }
+}
+
 pub fn load(root: &Path) -> Result<Config> {
+    static CACHE: Cached<Config> = Cached::new();
+    CACHE.read(root.join(FILE), || read(root))
+}
+
+fn read(root: &Path) -> Result<Config> {
     let bytes = match fs::read(root.join(FILE)) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
@@ -52,16 +101,34 @@ pub fn load(root: &Path) -> Result<Config> {
     Ok(config)
 }
 
-pub fn tool(app: &App, r: &Run, mut args: Value) -> Result<Value> {
-    // Serialize partial updates with other calls and owner cancellation. Persist
-    // both fields in one rename, so a restart never sees a half-written file.
-    let db = app.db.lock();
-    r.check(&db)?;
-    let current = load(&app.root)?;
+// Pin a setting across admission without reading the file under the writer.
+// Take this guard before app.db and release it before any await.
+static PUBLICATION: parking_lot::RwLock<()> = parking_lot::const_rwlock(());
+
+pub fn snapshot(root: &Path) -> (parking_lot::RwLockReadGuard<'static, ()>, Result<Config>) {
+    let guard = PUBLICATION.read();
+    (guard, load(root))
+}
+
+pub async fn tool(app: &App, r: &Run, args: Value) -> Result<Value> {
+    let (app, r) = (app.clone(), r.clone());
+    let stopped = CancellationToken::new();
+    let _cancel = stopped.clone().drop_guard();
+    tokio::task::spawn_blocking(move || {
+        let _activity = app.updates.activity()?;
+        change(&app, &r, args, &stopped)
+    })
+    .await?
+}
+
+fn change(app: &Service, r: &Run, mut args: Value, stopped: &CancellationToken) -> Result<Value> {
+    // Keep partial updates ordered while readers use the last published file.
+    static WRITES: Mutex<()> = parking_lot::const_mutex(());
+    r.check(&app.db.lock())?;
     let fields = args.as_object_mut().context("Expected config fields")?;
     let op = fields.remove("op").unwrap_or(json!("get"));
     if op == "get" && fields.is_empty() {
-        return Ok(json!(current));
+        return Ok(json!(load(&app.root)?));
     }
     ensure!(
         op == "set" && !fields.is_empty(),
@@ -71,13 +138,33 @@ pub fn tool(app: &App, r: &Run, mut args: Value) -> Result<Value> {
         r.parent.is_none() && !r.scheduled,
         "Only the interactive lead can change Helix settings."
     );
-    let mut next = json!(current);
+    let _write = WRITES.lock();
+    let path = app.root.join(FILE);
+    let before = Stamp::read(&path);
+    let mut next = json!(load(&app.root)?);
     next.as_object_mut().unwrap().append(fields);
     let config: Config = serde_json::from_value(next)?;
     ensure!(config.context_window > 0, "context_window must be positive");
-    let temp = stage(&app.root, &config)?;
-    temp.persist(app.root.join(FILE))?;
-    app.changed();
+    let temp = stage(&app.root, &config)?.into_temp_path();
+    let _publication = PUBLICATION.write();
+    ensure!(
+        Stamp::read(&path) == before,
+        "Settings changed on disk. Read them again before saving."
+    );
+    // Keep only the atomic rename ordered with cancellation. No stat, file
+    // contents, sync or cleanup of a rejected edit under the database lock.
+    let result = {
+        let db = app.db.lock();
+        r.check(&db)?;
+        ensure!(!stopped.is_cancelled(), "Cancelled");
+        let result = temp.persist(path);
+        if result.is_ok() {
+            app.changed();
+        }
+        result
+    };
+    // An error owns the rejected path. Drop it after releasing the writer.
+    result?;
     Ok(json!(config))
 }
 
@@ -88,18 +175,25 @@ async fn partial_updates_change_the_live_window_without_overwriting_other_prefer
     let (_tmp, app, r) = crate::tests::setup().await?;
     let set = |args| tool(&app, &r, args);
     assert_eq!(
-        set(json!({}))?,
+        set(json!({})).await?,
         json!({"context_window":400000,"max_subagents":4})
     );
-    set(json!({"op":"set","max_subagents":7}))?;
-    set(json!({"op":"set","context_window":64000}))?;
-    assert!(set(json!({"op":"set","context_window":0,"max_subagents":1})).is_err());
+    tokio::try_join!(
+        set(json!({"op":"set","max_subagents":7})),
+        set(json!({"op":"set","context_window":64000}))
+    )?;
+    assert!(
+        set(json!({"op":"set","context_window":0,"max_subagents":1}))
+            .await
+            .is_err()
+    );
     assert_eq!(
-        set(json!({}))?,
+        set(json!({})).await?,
         json!({"context_window":64000,"max_subagents":7})
     );
+    let settings = load(&app.root);
     let db = app.db.lock();
-    let last = |window| inference::last_request(&db, &r.id, r.model.as_deref(), window, &app.root);
+    let last = |window| inference::last_request(&db, &r.id, r.model.as_deref(), window, &settings);
     assert_eq!(last(None)?["context_window"], 64000);
     assert_eq!(last(Some(32000))?["context_window"], 32000);
     Ok(())

@@ -6,6 +6,13 @@ use tokio::sync::SemaphorePermit;
 
 type Slots<'a> = (Option<SemaphorePermit<'a>>, SemaphorePermit<'a>);
 
+#[derive(Default)]
+struct Snapshots {
+    // Keep the source ID and geometry without retaining every bitmap.
+    captured: HashMap<String, Value>,
+    printed: Vec<String>,
+}
+
 pub(super) struct Job<'a> {
     app: &'a App,
     run: &'a Run,
@@ -13,6 +20,7 @@ pub(super) struct Job<'a> {
     background: bool,
     slots: Option<Slots<'a>>,
     wait: Option<Value>,
+    snapshots: Option<Snapshots>,
     observation: Option<workspace::Observation>,
     /// What the observations of this call could not cover.
     unseen: Option<String>,
@@ -26,6 +34,7 @@ impl<'a> Job<'a> {
         id: &'a str,
         background: bool,
         code: bool,
+        model_output: bool,
         cancel: &CancellationToken,
     ) -> Result<Self> {
         let cursor = if code && (background || run.job.is_some()) {
@@ -44,6 +53,7 @@ impl<'a> Job<'a> {
             background,
             slots: None,
             wait: None,
+            snapshots: (code && !background && model_output).then(Snapshots::default),
             observation: None,
             unseen: None,
             cursor,
@@ -88,7 +98,7 @@ impl<'a> Job<'a> {
         Ok(())
     }
 
-    pub async fn finish(mut self, data: &mut Value) {
+    pub async fn finish(mut self, data: &mut Value, cancel: &CancellationToken) {
         self.slots = None;
         if let Err(e) = self.record_edits().await {
             data["workspace_error"] = json!(format!("Could not record command edits. {e}"));
@@ -99,6 +109,29 @@ impl<'a> Job<'a> {
             for key in ["waiting_for", "until", "wait_note"] {
                 data[key] = wait[key].clone();
             }
+        }
+        if let Some(mut snapshots) = self.snapshots.filter(|s| !s.printed.is_empty()) {
+            let mut frames = Vec::with_capacity(snapshots.printed.len());
+            for id in snapshots.printed {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                // Ignore duplicates and references from outside this script.
+                let Some(mut frame) = snapshots.captured.remove(&id) else {
+                    continue;
+                };
+                let request = json!({"op":"image","id":id});
+                // A failed read cannot erase a completed script's result.
+                match sources::tool(self.app, self.run, &request, cancel).await {
+                    Ok(mut image) => {
+                        frame["image_base64"] = image["image_base64"].take();
+                        frame["mime_type"] = image["mime_type"].take();
+                    }
+                    Err(e) => frame["error"] = json!(e.to_string()),
+                }
+                frames.push(frame);
+            }
+            data["frames"] = Value::Array(frames);
         }
     }
 
@@ -111,6 +144,8 @@ impl<'a> Job<'a> {
     ) -> Result<Value> {
         let app = self.app;
         let started = Instant::now();
+        ensure!(!cancel.is_cancelled(), "Cancelled");
+        let command = runtime::prepare_command(app, self.run, &args).await?;
         let run = app.transaction(|db| {
             ensure!(!cancel.is_cancelled(), "Cancelled");
             let mut current = Run::get(db, &self.run.id)?;
@@ -144,7 +179,7 @@ impl<'a> Job<'a> {
                 current.revision,
                 chrono::Utc::now().timestamp_millis()
             ])?;
-            runtime::tool_started(db, &current, &app.root, id, &name, &args)?;
+            runtime::tool_started(db, &current, &app.root, id, &name, &args, command)?;
             Ok(current)
         })?;
         let topic = json!({"name":args["name"]});
@@ -188,6 +223,27 @@ impl<'a> Job<'a> {
             hooks::queue_after(db, &run, id, &after)
         })?;
         let waiting = data["waiting_for"].is_string();
+        if name == "screen"
+            && data["image_base64"].is_string()
+            && let Some(snapshots) = &mut self.snapshots
+            && let Some(id) = data["source_id"].as_str()
+        {
+            // A long command preview can omit the coordinates of a crop.
+            let mut frame = json!({"source_id":id});
+            for key in [
+                "rect",
+                "scale_x",
+                "scale_y",
+                "width",
+                "height",
+                "snapshot_id",
+            ] {
+                if let Some(value) = data.get(key) {
+                    frame[key] = value.clone();
+                }
+            }
+            snapshots.captured.insert(id.to_owned(), frame);
+        }
         if let Some(args) = hooked {
             hooks::after(app, &run, id, (&name, &args, data), &after, cancel).await;
             if let Some(note) = hooks::note(&app.db.lock(), id)? {
@@ -214,6 +270,10 @@ impl<'a> Job<'a> {
 }
 
 impl helix_worker::CodeTools for Job<'_> {
+    fn printed_snapshots(&mut self) -> Option<&mut Vec<String>> {
+        self.snapshots.as_mut().map(|frames| &mut frames.printed)
+    }
+
     fn before_local<'a>(
         &'a mut self,
         name: &'a str,

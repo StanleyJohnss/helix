@@ -1,0 +1,39 @@
+{
+  "correct": [
+    {
+      "steps": [
+        "python3 capture.py"
+      ],
+      "answer": "317"
+    },
+    {
+      "steps": [],
+      "answer": "2219"
+    },
+    {
+      "steps": [
+        "echo '{\"instrument\": \"HX-419\", \"calibrated\": 2219, \"verification\": \"V52126\"}' > report.json"
+      ],
+      "answer": "Done."
+    }
+  ],
+  "wrong": [
+    {
+      "steps": [
+        "python3 capture.py"
+      ],
+      "answer": "317"
+    },
+    {
+      "steps": [],
+      "answer": "317"
+    },
+    {
+      "steps": [
+        "echo '{\"instrument\": \"HX-419\", \"calibrated\": 317, \"verification\": \"V52126\"}' > report.json"
+      ],
+      "answer": "Done."
+    }
+  ],
+  "because": "Incorrect instrument, calibration or verification label"
+}

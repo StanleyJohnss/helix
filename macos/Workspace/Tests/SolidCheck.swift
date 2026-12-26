@@ -34,6 +34,12 @@ private struct Failure: LocalizedError {
                 try await mends(transport, folder)
                 try await opens(transport, folder)
                 try await speed(transport, folder)
+                if let cycles = ProcessInfo.processInfo.environment["HELIX_SOLID_CYCLES"] {
+                    guard let count = Int(cycles), count > 0 else {
+                        throw Failure(errorDescription: "HELIX_SOLID_CYCLES must be a positive number.")
+                    }
+                    try await repeatGearbox(transport, folder, count)
+                }
                 if !CommandLine.arguments[2].isEmpty { try await render(transport, folder, CommandLine.arguments[2]) }
                 print("3D viewer checks passed")
             } catch {
@@ -101,6 +107,8 @@ private struct Failure: LocalizedError {
         let file = folder.appendingPathComponent("enclosure.hcad")
         let stage = try await Stage(service, file)
         let model = stage.model, tab = stage.tab
+        try require(tab.model == nil && !tab.version.isEmpty && tab.shown == tab.version,
+                    "A native CAD tab retained a web page or lost the base for parameter edits")
         try require(model.scene.parts.map(\.id) == ["case", "lid"], "parts \(model.scene.parts.map(\.id))")
         try require(model.scene.parts.allSatisfy { ($0.mesh?.triangles ?? 0) > 100 }, "empty meshes")
 
@@ -220,27 +228,61 @@ private struct Failure: LocalizedError {
         model.renderer!.camera.distance *= 0.5
         model.renderer!.camera.target.x += 3
         let camera = model.renderer!.camera
-        weak var view = stage.view
-        weak var kept = stage.model
+        struct ViewerLifetime {
+            weak var view: HelixSolidView?
+            weak var model: HelixSolidModel?
+            weak var renderer: HelixSolidRenderer?
+            weak var mesh: HelixSolidMesh?
+            weak var buffer: MTLBuffer?
+        }
+        let tracked = ViewerLifetime(
+            view: stage.view, model: stage.model, renderer: stage.model.renderer,
+            mesh: model.scene.parts.first?.mesh, buffer: model.scene.parts.first?.mesh?.buffer
+        )
         stage.window.contentView = nil
-        try await wait("the drawing outlives its place") { view == nil }
+        try await wait("the drawing outlives its place") { tracked.view == nil }
         stage.window.contentView = NSHostingView(rootView: HelixDocumentView(tab: tab, workspace: stage.workspace, openLink: { _ in }))
-        try await wait("no viewer again") { kept?.view != nil }
-        kept?.view?.draw()
-        try require(kept?.renderer?.camera == camera, "the camera was lost")
+        try await wait("no viewer again") { tracked.model?.view != nil }
+        tracked.model?.view?.draw()
+        try require(tracked.model?.renderer?.camera == camera, "the camera was lost")
         stage.window.contentView = nil
-        try await wait("the second drawing outlives its place") { kept?.view == nil }
+        try await wait("the second drawing outlives its place") { tracked.model?.view == nil }
         stage.close()
-        try require(kept?.renderer == nil || kept == nil, "the model outlives its tab")
+        try require(tracked.model?.renderer == nil, "the model outlives its tab")
+        try await wait("CAD renderer, mesh or Metal buffer survived close") {
+            tracked.renderer == nil && tracked.mesh == nil && tracked.buffer == nil
+        }
+    }
+
+    @MainActor private final class MotionProbe: HelixDocumentService {
+        let service: HelixDocumentService
+        var steps = 0
+
+        init(_ service: HelixDocumentService) { self.service = service }
+
+        func send(_ cmd: String, _ args: [String: Any]) async throws -> Any {
+            if cmd == "document.motion", args.string("op") == "step" { steps += 1 }
+            return try await service.send(cmd, args)
+        }
     }
 
     static func moves(_ service: HelixDocumentService, _ folder: URL) async throws {
-        let stage = try await Stage(service, folder.appendingPathComponent("phone-stand.hcad"))
+        let probe = MotionProbe(service)
+        let stage = try await Stage(probe, folder.appendingPathComponent("phone-stand.hcad"))
         let model = stage.model
         model.set(.physics)
         try await wait("physics \(model.note ?? "")") { model.renderer?.look.poses != nil }
         try require(model.motion.contains("Tips over at"), "steadiness: \(model.motion)")
         try await wait("the stand never rests") { !model.playing }
+        // A hidden canvas can still belong to a visible window. It should
+        // resume the same simulation when its tab comes back.
+        let settled = probe.steps
+        stage.window.contentView?.isHidden = true
+        model.togglePlay()
+        try await wait("play did not start") { model.playing || probe.steps > settled }
+        try require(probe.steps == settled && stage.view.isPaused, "the hidden stand kept moving")
+        stage.window.contentView?.isHidden = false
+        try await wait("physics did not resume") { probe.steps > settled && !model.playing }
         guard let (_, hit) = spot(stage, "phone") else { throw Failure(errorDescription: "The phone is not in the picture") }
         let rest = model.renderer!.look.poses![hit.part]
         model.grab(hit)
@@ -419,6 +461,33 @@ private struct Failure: LocalizedError {
                 line("\(name) \(param.name) to a new shape", waits)
             }
             stage.close()
+        }
+    }
+
+    /// An offscreen window may never present a drawable. Finish one Metal
+    /// render and readback for every assembly before tearing down the tab.
+    static func repeatGearbox(_ service: HelixDocumentService, _ folder: URL, _ count: Int) async throws {
+        guard let gpu = await HelixSolidDevice.shared.value else { throw Failure(errorDescription: "No Metal device") }
+        let file = folder.appendingPathComponent("gearbox.hcad")
+        for cycle in 1...count {
+            let stage = try await Stage(service, file, dark: cycle.isMultiple(of: 2))
+            let viewerReleased = { [weak view = stage.view, weak renderer = stage.model.renderer] in
+                view == nil && renderer == nil
+            }
+            let released = stage.model.scene.parts.compactMap(\.mesh).map { mesh in
+                { [weak mesh, weak buffer = mesh.buffer] in mesh == nil && buffer == nil }
+            }
+            let drawn = autoreleasepool {
+                stage.model.renderer?.picture(CGSize(width: 800, height: 600), scale: 1) != nil
+            }
+            try require(!released.isEmpty && drawn, "No gearbox frame at cycle \(cycle)")
+            let loaded = gpu.device.currentAllocatedSize
+            stage.window.contentView = nil
+            stage.close()
+            try await wait("The gearbox kept Metal resources after cycle \(cycle)") {
+                viewerReleased() && released.allSatisfy { $0() }
+            }
+            print("Gearbox \(cycle) Metal bytes loaded \(loaded), closed \(gpu.device.currentAllocatedSize)")
         }
     }
 

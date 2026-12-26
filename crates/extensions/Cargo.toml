@@ -1,6 +1,6 @@
 [package]
 name = "helix-extensions"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 license.workspace = true
 
@@ -18,11 +18,18 @@ serde-saphyr = { version = "3", default-features = false, features = ["deseriali
 serde_json.workspace = true
 sha2 = "0.10"
 tempfile = "3"
-tokio.workspace = true
+tokio = { workspace = true, features = ["net", "process", "rt-multi-thread", "time"] }
 tokio-util.workspace = true
+
+[dev-dependencies.tokio]
+workspace = true
+features = ["test-util"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
 hyper-util = { version = "0.1", features = ["client-proxy", "client-proxy-system"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSWorkspace"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSString", "NSURL"] }
+
+[dev-dependencies]
+flate2 = "1"

@@ -852,7 +852,7 @@ fn workspace_upgrade_preserves_both_schema_sevens_and_existing_preferences() -> 
             store::init(&mut db, home.path())?.commit(&db, home.path())?;
             assert_eq!(
                 db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-                9
+                10
             );
             assert_eq!(protected_mode(&db)?, source == "workspace");
             assert!(db.table_exists(None, "approvals")?);

@@ -29,7 +29,9 @@ mod chats;
 mod commands;
 mod config;
 mod connections;
+mod context_samples;
 mod copies;
+mod diagnostics;
 mod documents;
 mod export;
 mod find;
@@ -44,18 +46,21 @@ mod history;
 mod hooks;
 mod inference;
 mod ipc;
+mod maintenance;
 mod media;
 mod notes;
 mod policy;
 #[path = "../macos/System/power.rs"]
 mod power;
 mod prompts;
+mod remote;
 mod research;
 mod rewind;
 #[cfg(test)]
 mod rewind_tests;
 mod runtime;
 mod scratch;
+mod snapshot;
 mod sources;
 mod store;
 mod tips;
@@ -97,13 +102,25 @@ fn digest(bytes: impl AsRef<[u8]>) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+const MODELS: usize = 5;
+const PROCESSES: usize = 8;
+const CPU: usize = 3;
+const BACKGROUND_PROCESSES: usize = 32;
+const BACKGROUND_CPU: usize = 3;
+
 struct Service {
     root: PathBuf,
     home: PathBuf,
-    db: Mutex<Connection>,
+    db: diagnostics::Database,
+    diagnostics: Arc<diagnostics::Diagnostics>,
     cursor: AtomicI64,
     /// Signalled after each cursor step.
     moved: Notify,
+    #[cfg(test)]
+    retrying_storage: Notify,
+    record_sync: Notify,
+    instruction_writer: guidance::Writer,
+    archive_io: Mutex<()>,
     instance: i64,
     updates: updates::Updates,
     shutdown: CancellationToken,
@@ -112,7 +129,9 @@ struct Service {
     profiles: Mutex<Value>,
     login: Mutex<HashMap<String, CancellationToken>>,
     worker: helix_worker::Worker,
+    worker_start: std::sync::OnceLock<CancellationToken>,
     workspaces: workspace::Workspaces,
+    remote: remote::Remote,
     /// Chats being rewound. New work waits until the move is done.
     rewinding: Mutex<std::collections::HashSet<String>>,
     /// Cursor of the last rewind. Older clients reload the whole window.
@@ -128,6 +147,7 @@ struct Service {
     unconfined: Mutex<HashMap<String, CancellationToken>>,
     tips: tips::Tips,
     documents: documents::Documents,
+    snapshots: Mutex<snapshot::Reader>,
     searches: find::Searches,
     schedule: Notify,
     triggers: triggers::Changes,
@@ -144,9 +164,17 @@ struct Service {
 
 impl Service {
     async fn open(root: PathBuf, fixture: bool) -> Result<App> {
-        config::init(&root)?;
+        let diagnostics = diagnostics::Diagnostics::new(&root);
+        #[cfg(not(test))]
+        diagnostics.install();
         let mut db = Connection::open(root.join("history.sqlite3"))?;
-        let startup = store::init(&mut db, &root)?;
+        // First-run config sync is independent of schema creation. Always
+        // join it before allowing the startup transaction to commit.
+        let directory = root.clone();
+        let settings = tokio::task::spawn_blocking(move || config::init(&directory));
+        let startup = store::init(&mut db, &root);
+        settings.await??;
+        let startup = startup?;
         let home = guidance::init(&db, &root, fixture || cfg!(feature = "eval"))?;
         // Existing tests exercise every tool. Protected mode has its own tests.
         #[cfg(test)]
@@ -154,7 +182,9 @@ impl Service {
         let updates = updates::Updates::new(&root, &db, startup)?;
         let shutdown = CancellationToken::new();
         let (provider, gmail, power, profiles) = if !fixture {
-            let p = helix_provider::Provider::new(&root)?;
+            let storage = root.clone();
+            let p = tokio::task::spawn_blocking(move || helix_provider::Provider::new(&storage))
+                .await??;
             let g = helix_gmail::Gmail::new(&root)?;
             let ps = p.status();
             let gs = json!({"loading":true,"connected":false});
@@ -186,14 +216,20 @@ impl Service {
         #[cfg(not(any(feature = "fixture", test)))]
         let sign_ins = helix_extensions::SignIns::new(&root);
         let worker = helix_worker::Worker::with_private_root(&root)?;
-        worker.stop_orphans();
+        let broker = broker::Broker::restore(&db)?;
         let instance = chrono::Utc::now().timestamp_micros();
         let app = Arc::new(Self {
             root,
             home,
-            db: Mutex::new(db),
+            db: diagnostics::Database::new(db, diagnostics.clone()),
+            diagnostics,
             cursor: AtomicI64::new(instance),
             moved: Notify::new(),
+            #[cfg(test)]
+            retrying_storage: Notify::new(),
+            record_sync: Notify::new(),
+            instruction_writer: Default::default(),
+            archive_io: Mutex::new(()),
             instance,
             updates,
             shutdown,
@@ -202,29 +238,32 @@ impl Service {
             profiles: Mutex::new(profiles),
             login: Mutex::default(),
             worker,
+            worker_start: Default::default(),
             workspaces: workspace::Workspaces::default(),
+            remote: remote::Remote::default(),
             rewinding: Default::default(),
             rewound: AtomicI64::new(0),
             extensions: Mutex::default(),
             sign_ins,
             power,
             wake: Mutex::new(json!({"ok":false,"status":"unavailable"})),
-            broker: broker::Broker::default(),
+            broker,
             active: Mutex::default(),
             jobs: Mutex::default(),
             unconfined: Mutex::default(),
             tips: tips::Tips::default(),
             documents: documents::Documents::default(),
+            snapshots: Default::default(),
             searches: find::Searches::default(),
             schedule: Notify::new(),
             triggers: triggers::Changes::default(),
             dispatch: Notify::new(),
             job_events: waits::Listeners::default(),
-            models: Semaphore::new(5),
-            processes: Semaphore::new(8),
-            cpu: Semaphore::new(3),
-            background_processes: Semaphore::new(32),
-            background_cpu: Semaphore::new(3),
+            models: Semaphore::new(MODELS),
+            processes: Semaphore::new(PROCESSES),
+            cpu: Semaphore::new(CPU),
+            background_processes: Semaphore::new(BACKGROUND_PROCESSES),
+            background_cpu: Semaphore::new(BACKGROUND_CPU),
             power_lock: tokio::sync::Mutex::default(),
             fixture,
         });
@@ -250,20 +289,25 @@ impl Service {
                 }
             });
         }
+        remote::restore(&app).await;
         Ok(app)
     }
     fn changed(&self) {
         self.cursor.fetch_add(1, Ordering::Release);
         self.moved.notify_waiters();
     }
+    #[track_caller]
     fn transaction<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let mut db = self.db.lock();
+        let _timer = self.diagnostics.transaction();
         let before = db.total_changes();
         let tx = db.transaction()?;
         let inbox = self.job_events.before(&tx)?;
         let result = f(&tx)?;
         let mut signals = vec![];
+        let mut sync_records = false;
         if before != tx.total_changes() {
+            sync_records = helix_memory::RecordSync::pending(&tx)?;
             if let Some(after) = inbox {
                 signals = self.job_events.changed(&tx, after)?;
             }
@@ -278,6 +322,9 @@ impl Service {
             }
         }
         tx.commit()?;
+        if sync_records {
+            self.record_sync.notify_one();
+        }
         if before != db.total_changes() {
             self.changed();
             for signal in signals {
@@ -338,9 +385,13 @@ fn main() -> Result<()> {
 
 /// A Keychain prompt can block a thread for as long as nobody answers. Other
 /// blocking work gets the rest of the window, or a last second.
+fn stop_budget(now: std::time::Instant, end: std::time::Instant) -> Duration {
+    end.saturating_duration_since(now)
+        .max(Duration::from_secs(1))
+}
+
 fn wind_down(runtime: tokio::runtime::Runtime, end: std::time::Instant) {
-    let rest = end.saturating_duration_since(std::time::Instant::now());
-    runtime.shutdown_timeout(rest.max(Duration::from_secs(1)));
+    runtime.shutdown_timeout(stop_budget(std::time::Instant::now(), end));
 }
 
 const STOP_WINDOW: Duration = Duration::from_secs(7);
@@ -349,19 +400,42 @@ const STOP_WINDOW: Duration = Duration::from_secs(7);
 /// finishing work.
 async fn serve() -> Result<Option<std::time::Instant>> {
     let (root, fixture) = ipc::storage()?;
-    let Some((listener, _lease)) = ipc::listen(&root)? else {
+    let Some((listener, lease)) = ipc::listen(&root)? else {
         return Ok(None);
     };
-    let app = Service::open(root, fixture).await?;
+    let app = Service::open(root.clone(), fixture)
+        .await
+        .inspect_err(|error| diagnostics::startup_error(&root, "service.open", error))?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let calendar = tokio::spawn(calendar::run(app.clone()));
     tokio::spawn(triggers::run(app.clone()));
     tokio::spawn(updates::monitor(app.clone()));
     tokio::spawn(scratch::monitor(app.clone()));
+    tokio::spawn(store::sync_records(app.clone()));
     tokio::spawn(hooks::monitor(app.clone()));
     tokio::spawn(availability::monitor(app.clone()));
-    let runtime = tokio::spawn(runtime::dispatch(app.clone()));
+    // Accept IPC during cleanup. Keep the lease even if accept fails or
+    // shutdown runs out of time before the blocking scan has finished.
+    let lease = Arc::new(lease);
+    let scanning = lease.clone();
+    let service = app.clone();
+    let ready = app.worker_start.get_or_init(CancellationToken::new).clone();
+    let runtime = tokio::spawn(async move {
+        let worker = service.worker.clone();
+        if tokio::task::spawn_blocking(move || {
+            let _lease = scanning;
+            worker.stop_orphans();
+        })
+        .await
+        .is_err()
+        {
+            service.shutdown.cancel();
+            return;
+        }
+        ready.cancel();
+        runtime::dispatch(service).await;
+    });
     let slots = Arc::new(Semaphore::new(64));
     loop {
         tokio::select! {
@@ -374,11 +448,15 @@ async fn serve() -> Result<Option<std::time::Instant>> {
                     // These pass, and running tasks go on. After any other
                     // error launchd starts the service again.
                     Err(error) if passing(&error) => {
-                        eprintln!("Unable to accept a connection: {error}");
+                        app.diagnostics.error("socket.accept", &error.into());
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         continue;
                     }
-                    Err(error) => return Err(error.into()),
+                    Err(error) => {
+                        let error = error.into();
+                        app.diagnostics.error("socket.accept", &error);
+                        return Err(error);
+                    }
                 };
                 if !ipc::authorized(&stream, app.fixture) {
                     continue;
@@ -387,7 +465,9 @@ async fn serve() -> Result<Option<std::time::Instant>> {
                 let app = app.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let _ = ipc::serve(app, stream).await;
+                    if let Err(error) = ipc::serve(app.clone(), stream).await {
+                        app.diagnostics.transport(&error);
+                    }
                 });
             }
         }
@@ -414,3 +494,7 @@ async fn serve() -> Result<Option<std::time::Instant>> {
 mod attacks;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "../scripts/fuzz.rs"]
+mod fuzz;

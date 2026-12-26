@@ -130,8 +130,22 @@ fn partial(path: &Path) -> PathBuf {
 }
 
 fn set_aside(path: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
     unlock_folder(path);
-    match std::fs::rename(path, partial(path)) {
+    let destination = partial(path);
+    match std::fs::rename(path, &destination) {
+        // macOS 15 can require access to the copy root even for a rename.
+        // Recover the same permissions as the pending cleanup, only on denial.
+        Err(error)
+            if error.kind() == std::io::ErrorKind::PermissionDenied
+                && path
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.is_dir() && meta.mode() & 0o700 != 0o700) =>
+        {
+            prepare_removal(path)?;
+            unlock_folder(path);
+            Ok(std::fs::rename(path, destination)?)
+        }
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
         _ => Ok(()),
     }
@@ -183,7 +197,7 @@ fn stat_of(fd: &OwnedFd) -> Result<libc::stat> {
 }
 
 /// Some tools keep read-only folders, which must be unlocked first.
-fn remove_tree(path: &Path) -> Result<()> {
+fn prepare_removal(path: &Path) -> Result<()> {
     let entry = cstr(path.as_os_str())?;
     // SAFETY: valid path; a link is not followed.
     unsafe {
@@ -194,6 +208,11 @@ fn remove_tree(path: &Path) -> Result<()> {
             libc::AT_SYMLINK_NOFOLLOW,
         )
     };
+    Ok(())
+}
+
+fn remove_tree(path: &Path) -> Result<()> {
+    prepare_removal(path)?;
     empty(&open_root(path)?)?;
     Ok(std::fs::remove_dir(path)?)
 }

@@ -4,6 +4,7 @@ use crate::{
     *,
 };
 use parking_lot::Mutex;
+use reqwest::redirect::Policy;
 use serde_json::{Value, json};
 use std::{
     fs::File,
@@ -33,6 +34,22 @@ enum Channel {
     Secure(Url, reqwest::Client),
 }
 
+// GitHub resolves "latest" to a tagged release, then to a signed asset URL.
+// Keep other HTTPS channels on their existing direct-download policy.
+fn github_redirect(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && match url.host_str() {
+            Some("github.com") => url
+                .path()
+                .starts_with("/StanleyJohnss/helix/releases/download/"),
+            Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com") => true,
+            _ => false,
+        }
+}
+
 /// One updater per service. The background checker cannot trigger installation.
 pub struct Updater {
     app: PathBuf,
@@ -50,9 +67,23 @@ impl Updater {
         let root = root.canonicalize()?;
         manifest::private(&root)?;
         let service = if let Some(endpoint) = &info.feed {
+            let redirects = if *endpoint == github_feed() {
+                Policy::custom(|attempt| {
+                    if github_redirect(attempt.url()) {
+                        Policy::default().redirect(attempt)
+                    } else {
+                        attempt.stop()
+                    }
+                })
+            } else {
+                Policy::none()
+            };
             let http = reqwest::Client::builder()
+                // Keep the signed archive's original bytes and Content-Length.
+                .no_gzip()
                 .https_only(true)
-                .redirect(reqwest::redirect::Policy::none())
+                .redirect(redirects)
+                .referer(false)
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(180))
                 .build()?;
@@ -322,6 +353,32 @@ impl Updater {
 mod tests {
     use super::*;
     use crate::manifest::{Release, filename, hash, public_key};
+
+    #[test]
+    fn github_release_assets_keep_their_repository_and_transport() -> Result<()> {
+        let feed = Url::parse(&github_feed())?;
+        let archive = feed.join(&filename(42))?;
+        for asset in [feed, archive] {
+            let tagged = asset
+                .as_str()
+                .replace("/latest/download/", "/download/v1.0/");
+            assert!(github_redirect(&Url::parse(&tagged)?));
+            assert!(!github_redirect(&Url::parse(
+                &tagged.replace("/helix/", "/other/")
+            )?));
+        }
+        assert!(github_redirect(&Url::parse(
+            "https://release-assets.githubusercontent.com/asset?sig=test"
+        )?));
+        for other in [
+            "http://release-assets.githubusercontent.com/asset",
+            "https://release-assets.githubusercontent.com.example.org/asset",
+            "https://user@objects.githubusercontent.com/asset",
+        ] {
+            assert!(!github_redirect(&Url::parse(other)?));
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn a_refused_archive_is_prepared_once_until_the_owner_retries() -> Result<()> {

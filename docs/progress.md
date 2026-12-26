@@ -1,5 +1,7 @@
 # Helix implementation log
 
+Helix 0.3.0 is the current version of the [Rust service](../Cargo.toml) and the [Mac app](../macos/Info.plist). The checks below refer to the builds named in each entry.
+
 20 December 2026 · Apple silicon · macOS 27.0.1 · Rust 1.98.0 · Swift 6.4 in Swift 5 language mode for the app.
 
 The initial checkpoint was [`6085e890f`](https://github.com/StanleyJohnss/helix/commit/6085e890f6741cf113912069df3f8f967558e61b). The first integrated path was project creation, a test response, a real command, then a UI restart with the same service and saved result. The [Rust service](../src/main.rs) owns the inbox, SQLite, recovery, questions, calendar and execution. [Workspace crates](../crates/) implement providers, storage, tools, extensions and the updater. The [desktop launcher](../desktop/) links the [native macOS client](../macos/UI/README.md). The [GPUI trial](gpui.md) explains the accessibility finding and the additional Swift build step.
@@ -30,9 +32,17 @@ These checks exercised the named Mac or public network boundary. Plan requests u
 
 ### Browser and Mac controls, 26 December 2026
 
-A signed local update preserved the ChatGPT sign-in, development signer and update channel on macOS 27.3.1. GPT-6.3 Astra used the built-in browser in a separate Space for a form, a canvas drag, changing visual targets and Cloudflare’s interactive test widget. Each task produced one submission and a matching receipt while its page was hidden. Switching to the browser window during a game and returning to chat did not interrupt input. The model reached level 14 of [I'm Not a Robot](https://neal.fun/not-a-robot/) over multiple runs. The widget used a [Cloudflare test key](https://developers.cloudflare.com/turnstile/troubleshooting/testing/). The game later opened directly, so these results cannot establish production Cloudflare access.
+A signed local update preserved the ChatGPT sign-in, development signer and update channel on macOS 27.3.1. GPT-6.3 Astra used the built-in browser in a separate Space for a form, a canvas drag, changing visual targets and Cloudflare’s interactive test widget. Each task produced one submission and a matching receipt while its page was hidden. Switching to the browser window during a game and returning to chat did not interrupt input. The model reached level 14 of [I'm Not a Robot](https://neal.fun/not-a-robot/) over multiple runs. The widget used a [Cloudflare test key](https://developers.cloudflare.com/turnstile/troubleshooting/testing/). The game opened directly in that earlier series.
 
 On the same unlocked Mac, the model edited a disposable AppKit form and reported its preview code. A variant hid the app after a click. The service recorded the click once and returned an observation error without reading the app that took focus. The personal Chrome profile was not attached. The extension had separate isolated tests. See the [measurements](load.md#browser-and-mac-controls-26-december-2026) and [live checks](../macos/Browser/README.md#live-astra-checks).
+
+[Follow-up runs](load.md#follow-up-runs-on-the-installed-app) used the installed app with the same model and plan. Astra read an image returned from Code Mode, held two keys together, filled three native fields and completed a two-tab order after availability changed. The receiving fixtures checked each submission and receipt. A separate playback fixture confirmed that pausing task media stopped both the page and its embedded player.
+
+In a [later series](load.md#continued-game-on-the-installed-app), the game showed a live access check. With permission, Astra used its visible confirmation control and the site opened. This one observation cannot establish access on other sites. Across several chats Astra progressed from level 14 to level 22, including both parking stages and a task that used secondary clicks. In separate local exercises it read a tooltip without pressing the tile, transferred a record between the browser and a Mac form, and kept a note while omitting four old screenshots from the next request.
+
+### Working memory, 26 December 2026
+
+The [live comparison](context-benchmark.md#live-measurements-on-26-december-2026) used an isolated ChatGPT plan sign-in. Both service builds passed four attempts each. Two controlled note sizes gave 32 correct readings with no provider cache reads. An indexed rejection of a working note was tested with a local HTTP fixture. No live request triggered recovery.
 
 ### Tool guidance, 22 December 2026
 

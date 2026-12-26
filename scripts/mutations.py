@@ -35,7 +35,7 @@ MUTATIONS = [
      SERVICE, "attacks::commands_reach"),
     ("write-anywhere", "original", [(SANDBOX, "(allow pseudo-tty)", "(allow pseudo-tty)\n(allow file-write*)")],
      SERVICE, "attacks::commands_reach"),
-    ("no-copy", "original", [("src/copies.rs", "!path.starts_with(&app.root) && !trusted(app, id)", "!path.starts_with(&app.root) && trusted(app, id)")],
+    ("no-copy", "original", [("src/copies.rs", "!path.starts_with(&app.root) && !trusted", "!path.starts_with(&app.root) && trusted")],
      SERVICE, "attacks::commands_reach"),
     ("replace-folder", "original", [(SANDBOX, '"deny file-write-create file-write-unlink"', '"allow file-write-create file-write-unlink"')],
      ATTACKS, "the_project_folder"),

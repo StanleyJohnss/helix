@@ -1,7 +1,7 @@
 //! Only flat, signed Helix application bundles are eligible for local installation.
 use crate::manifest::{self, LIMIT, MANIFEST_LIMIT, Manifest, Release};
 use crate::*;
-use ring::digest;
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::{Read, Seek, Write},
@@ -114,7 +114,8 @@ pub fn check_user_build(private: &Path, app: &Path) -> Result<String> {
             "The application must contain only user-owned, unlinked files and directories."
         );
     }
-    architecture(app)?;
+    // Existing installations can predate the separate command-line client.
+    architecture(app, app.join("Contents/MacOS/helix-cli").try_exists()?)?;
     signed_by(app, &info)
 }
 
@@ -173,15 +174,15 @@ fn relative<'a>(file: &'a Path, app: &Path) -> Result<&'a str> {
 }
 
 fn digest(app: &Path) -> Result<String> {
-    let mut hash = digest::Context::new(&digest::SHA256);
+    let mut hash = Sha256::new();
     for file in paths(app)? {
         let name = relative(&file, app)?;
         let mut input = manifest::file(&file, LIMIT)?;
         let metadata = input.metadata()?;
-        hash.update(&(name.len() as u64).to_be_bytes());
+        hash.update((name.len() as u64).to_be_bytes());
         hash.update(name.as_bytes());
-        hash.update(&[u8::from(metadata.mode() & 0o111 != 0)]);
-        hash.update(&metadata.len().to_be_bytes());
+        hash.update([u8::from(metadata.mode() & 0o111 != 0)]);
+        hash.update(metadata.len().to_be_bytes());
         manifest::hash_input(&mut hash, &mut input)?;
     }
     Ok(manifest::finish(hash))
@@ -298,7 +299,7 @@ fn signing_requirement(info: &Info, details: &str) -> Result<(String, String)> {
     }
 }
 
-fn architecture(app: &Path) -> Result<()> {
+fn architecture(app: &Path, require_cli: bool) -> Result<()> {
     let cpu = match std::env::consts::ARCH {
         "aarch64" => 0x0100_000c_u32,
         "x86_64" => 0x0100_0007_u32,
@@ -306,6 +307,7 @@ fn architecture(app: &Path) -> Result<()> {
     };
     for bin in [
         "Helix",
+        "helix-cli",
         "helix-service",
         "helix-update",
         "helix-worker",
@@ -314,6 +316,9 @@ fn architecture(app: &Path) -> Result<()> {
         "helix-tab",
         "rg",
     ] {
+        if bin == "helix-cli" && !require_cli {
+            continue;
+        }
         let mut f = manifest::file(&app.join("Contents/MacOS").join(bin), LIMIT)?;
         ensure!(
             f.metadata()?.mode() & 0o100 != 0,
@@ -350,7 +355,7 @@ pub(crate) fn verify(live: &Path, info: &Info, next: &Path, release: &Release) -
         digest(next)? == release.bundle_sha256,
         "Update contents changed after signing."
     );
-    architecture(next)?;
+    architecture(next, true)?;
     ensure!(
         signed_by(live, info)? == signed_by(next, &update)?,
         "Unexpected signing type or developer team."
@@ -417,7 +422,7 @@ pub fn stage(private: &Path, app: &Path, feed: &Path) -> Result<()> {
     );
     let app = app.canonicalize()?;
     let info = Info::load(&app)?;
-    architecture(&app)?;
+    architecture(&app, true)?;
     signed_by(&app, &info)?;
     fs::create_dir_all(feed)?;
     ensure!(
@@ -425,7 +430,11 @@ pub fn stage(private: &Path, app: &Path, feed: &Path) -> Result<()> {
         "Select a real update directory."
     );
     let feed = feed.canonicalize()?;
-    let latest = feed.join("latest.json");
+    let latest = if info.feed.as_ref().is_some_and(|url| *url == github_feed()) {
+        feed.join(github_manifest())
+    } else {
+        feed.join("latest.json")
+    };
     let lease = File::options()
         .write(true)
         .create(true)

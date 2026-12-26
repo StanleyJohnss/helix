@@ -366,12 +366,15 @@ async fn a_list_without_a_ttl_is_read_before_each_call() -> Result<()> {
 #[tokio::test]
 async fn a_list_is_reused_only_while_its_ttl_lasts() -> Result<()> {
     let server = Server::start(false).await?;
-    server.change(|b| b.ttl_ms = Some(2_000));
+    server.change(|b| b.ttl_ms = Some(20_000));
     let mut project = http(&server)?;
     project.call("save").await?;
     project.call("save").await?;
     assert_eq!(server.seen(), [LIST, CALL, CALL]);
-    tokio::time::sleep(Duration::from_millis(2_100)).await;
+    // Advance only between requests. Real loopback I/O has its own timeout.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(20)).await;
+    tokio::time::resume();
     project.call("save").await?;
     assert_eq!(server.seen(), [LIST, CALL]);
     Ok(())
@@ -450,7 +453,7 @@ while IFS= read -r line; do
                 rm change
                 tool=store
                 notice
-                echo changed > changed
+                /usr/bin/nc -dU changed
             fi
             continue ;;
         *) continue ;;
@@ -484,15 +487,11 @@ async fn a_change_notice_between_calls_is_read_before_the_next() -> Result<()> {
         project.call("save").await?;
         project.call("save").await?;
         assert_eq!(lines(&project, "lists.txt")?, 1);
+        let changed = tokio::net::UnixListener::bind(project.cwd.join("changed"))?;
         fs::write(project.cwd.join("change"), "")?;
         project.call("save").await?;
         // The notice follows the answer, while nothing is being read.
-        timeout(Duration::from_secs(5), async {
-            while !project.cwd.join("changed").exists() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await?;
+        drop(timeout(Duration::from_secs(5), changed.accept()).await??);
         // A change that the server announced does not restart it, which
         // would bring the old tools back.
         project.call("store").await?;

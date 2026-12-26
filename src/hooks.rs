@@ -32,7 +32,7 @@ pub fn init(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Hooks {
     before_tool: Vec<Hook>,
@@ -52,6 +52,11 @@ pub struct Hook {
 }
 
 fn load(home: &Path) -> Result<Option<Hooks>> {
+    static CACHE: config::Cached<Option<Hooks>> = config::Cached::new();
+    CACHE.read(home.join("hooks.json"), || read_hooks(home))
+}
+
+fn read_hooks(home: &Path) -> Result<Option<Hooks>> {
     let bytes = match fs::read(home.join("hooks.json")) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -422,14 +427,22 @@ pub async fn monitor(app: App) {
     }
     let mut seen = -1;
     loop {
+        // Register before checking the cursor. Coalesce bursts and retry
+        // failures as before, without a recurring timer on an idle service.
+        let moved = app.moved.notified();
+        tokio::pin!(moved);
+        moved.as_mut().enable();
+        if app.cursor.load(Ordering::Acquire) == seen {
+            tokio::select! {
+                _ = app.shutdown.cancelled() => return,
+                _ = &mut moved => {}
+            }
+        }
         tokio::select! {
             _ = app.shutdown.cancelled() => return,
             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
         let cursor = app.cursor.load(Ordering::Acquire);
-        if cursor == seen {
-            continue;
-        }
         match lifecycle(&app).await {
             Ok(()) => seen = cursor,
             Err(error) => eprintln!("Unable to run hooks: {error:#}"),
@@ -458,8 +471,9 @@ async fn lifecycle(app: &App) -> Result<()> {
                FROM runs WHERE parent IS NULL AND status IN ('completed','failed','cancelled') AND ended>=?1
              UNION ALL
              SELECT json_array('needs_you',q.id,q.run,json_object('question',q.id,'title',e.text))
-               FROM questions q CROSS JOIN events e ON e.run=q.run AND e.kind='ask' AND json_extract(e.data,'$.question')=q.id
-               WHERE q.status='open' AND e.at>=?1",
+               FROM questions q CROSS JOIN runs r ON r.id=q.run
+               CROSS JOIN events e ON e.run=q.run AND e.kind='ask' AND json_extract(e.data,'$.question')=q.id
+               WHERE q.status='open' AND r.parent IS NULL AND e.at>=?1",
             [since],
         )?;
         (protected_mode(&db)?, found)
@@ -759,6 +773,35 @@ mod tests {
             texts(&app, &r.id)?
                 .iter()
                 .any(|t| t.contains("outcome is unknown"))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_subagent_question_does_not_run_the_owners_notification_hook() -> Result<()> {
+        let (_tmp, app, lead) = crate::tests::setup().await?;
+        set(&app, json!({"needs_you":[{"command":"true"}]}))?;
+        let child = uuid();
+        tools::execute(
+            &app,
+            &lead,
+            &child,
+            "agent",
+            json!({"task":"Read the sample."}),
+            &CancellationToken::new(),
+        )
+        .await?;
+        app.transaction(|db| {
+            db.execute("UPDATE runs SET status='running' WHERE id=?", [&child])?;
+            let agent = Run::get(db, &child)?;
+            store::ask(db, &agent, &json!([{"id":"scope","title":"Which period?"}]))?;
+            Ok(())
+        })?;
+        lifecycle(&app).await?;
+        assert!(statuses(&app)?.is_empty());
+        assert_eq!(
+            chats::result(&app.db.lock(), &lead.thread)?["questions"],
+            json!(["Which period?"])
         );
         Ok(())
     }

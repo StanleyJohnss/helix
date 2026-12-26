@@ -613,7 +613,8 @@ async fn context_usage_excludes_research_and_preserves_unknown_cache() -> Result
         )?;
         Ok(())
     })?;
-    let stats = inference::context_state(&app.db.lock(), &run, &app.root)?;
+    let config = config::load(&app.root);
+    let stats = inference::context_state(&app.db.lock(), &run, &app.root, &config)?;
     let last = &stats["last_request"];
     assert_eq!(last["input_tokens"], 80);
     assert_eq!(last["cached_tokens"], 60);
@@ -628,7 +629,7 @@ async fn context_usage_excludes_research_and_preserves_unknown_cache() -> Result
     app.db
         .lock()
         .execute("UPDATE requests SET cached=NULL WHERE kind='model'", [])?;
-    let unknown = inference::context_state(&app.db.lock(), &run, &app.root)?;
+    let unknown = inference::context_state(&app.db.lock(), &run, &app.root, &config)?;
     assert!(unknown["last_request"]["cache_share"].is_null());
     Ok(())
 }
@@ -882,7 +883,7 @@ fn failed_update_before_window_health_does_not_commit_a_new_schema() -> Result<(
     let _startup = store::init(&mut db, tmp.path())?;
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        9
+        10
     );
     drop(db);
     let restored = Connection::open(file)?;
@@ -1146,7 +1147,7 @@ async fn standalone_chat_keeps_its_folder_after_detach_and_project_deletion() ->
         )?
         .is_none()
     );
-    assert!(workspace.is_dir());
+    assert!(!workspace.exists());
     Ok(())
 }
 
@@ -1412,6 +1413,20 @@ async fn screen_advertises_the_fields_required_by_the_mac_broker() -> Result<()>
         assert!(chrome[section].is_string(), "missing {section}");
     }
     assert!(chrome.get("mac").is_none() && chrome.get("js").is_none());
+
+    // Astra can ask the surface for help before a tab or interface exists.
+    let browser = tools::execute(
+        &app,
+        &run,
+        &uuid(),
+        "screen",
+        json!({"surface":"browser","action":"help"}),
+        &CancellationToken::new(),
+    )
+    .await?;
+    assert_eq!(browser["ok"], true);
+    assert!(s(&browser["key"]).contains("duration_ms"));
+    assert!(browser.get("mac").is_none());
     Ok(())
 }
 
@@ -1466,6 +1481,11 @@ async fn screen_intent_starts_at_dispatch_and_an_explicit_refusal_is_retryable()
 
 #[tokio::test]
 async fn a_changed_form_field_stops_the_batch_and_keeps_the_first_receipt() -> Result<()> {
+    check_changed_field("browser", "tab", "form").await?;
+    check_changed_field("mac", "bundle", "org.helix.fixture.form").await
+}
+
+async fn check_changed_field(surface: &str, key: &str, target: &str) -> Result<()> {
     let (_tmp, app, r) = setup().await?;
     app.broker.arrived(&app, &uuid())?;
     let id = uuid();
@@ -1475,7 +1495,7 @@ async fn a_changed_form_field_stops_the_batch_and_keeps_the_first_receipt() -> R
         &r,
         &id,
         "screen",
-        json!({"surface":"browser","action":"fill","tab":"form","observe":"read","fields":[
+        json!({"surface":surface,"action":"fill",(key):target,"observe":"read","fields":[
             {"element":"city","text":"Leeds"},{"element":"date","text":"2027-01-10"},
             {"element":"guests","text":"2"}
         ]}),
@@ -1489,6 +1509,9 @@ async fn a_changed_form_field_stops_the_batch_and_keeps_the_first_receipt() -> R
             let edit = app.broker.next(&app, Some(1000)).await;
             assert_eq!(edit["request"]["action"], "type");
             assert_eq!(edit["request"]["element"], field);
+            assert_eq!(edit["request"][key], target);
+            assert_eq!(edit["request"]["surface"], surface);
+            assert_eq!(edit["request"]["focus_field"] == true, surface == "mac");
             app.broker.reply(json!({"id":edit["id"],"result":result}))?;
         }
         Ok::<_, anyhow::Error>(())
@@ -1550,29 +1573,89 @@ async fn a_mac_edit_reads_its_own_app_without_replaying_the_input() -> Result<()
 }
 
 #[tokio::test]
+async fn browser_status_observes_only_the_already_selected_tab() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    app.broker.arrived(&app, &uuid())?;
+    let cancel = CancellationToken::new();
+    for selected in [true, false] {
+        let id = uuid();
+        let status = tools::execute(
+            &app,
+            &r,
+            &id,
+            "screen",
+            json!({"surface":"browser","action":"status","tab":"mine","observe":"snapshot","resolution":"points"}),
+            &cancel,
+        );
+        let interface = async {
+            let pass = app.broker.next(&app, Some(1000)).await;
+            assert_eq!(pass["request"]["action"], "status");
+            assert_eq!(pass["request"]["tab"], "mine");
+            app.broker.reply(json!({"id":pass["id"],"result":{
+                "ok":true,"media_paused":true,"selected":selected,"visible":false
+            }}))?;
+            if selected {
+                let capture = app.broker.next(&app, Some(1000)).await;
+                assert_eq!(
+                    capture["request"],
+                    json!({"owner":r.id,"surface":"browser","action":"snapshot","tab":"mine","resolution":"points"})
+                );
+                app.broker.reply(
+                    json!({"id":capture["id"],"result":{"ok":true,"image_base64":"AQID"}}),
+                )?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::try_join!(status, interface)
+        })
+        .await??;
+        assert_eq!(result["media_paused"], true);
+        assert_eq!(result["source_id"].is_string(), selected);
+        assert_eq!(result["observation_error"].is_string(), !selected);
+    }
+    assert!(find(&app.db.lock(), "SELECT status FROM effects", [])?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_failed_followup_read_preserves_the_confirmed_browser_click() -> Result<()> {
+    check_failed_observation(
+        json!({"action":"click","element":"submit","observe":"read","settle_ms":320}),
+        json!({"action":"read","settle_ms":320}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_browser_move_can_request_a_cropped_snapshot_without_replaying_input() -> Result<()> {
+    let rect = json!({"x":12,"y":24,"width":125,"height":80});
+    check_failed_observation(
+        json!({"action":"move","x":85,"y":53,"observe":"snapshot","resolution":"points","rect":rect}),
+        json!({"action":"snapshot","resolution":"points","rect":rect}),
+    )
+    .await
+}
+
+async fn check_failed_observation(mut args: Value, mut expected: Value) -> Result<()> {
     let (_tmp, app, r) = setup().await?;
     app.broker.arrived(&app, &uuid())?;
     let id = uuid();
     let cancel = CancellationToken::new();
-    let input = tools::execute(
-        &app,
-        &r,
-        &id,
-        "screen",
-        json!({"surface":"browser","action":"click","tab":"form","element":"submit","observe":"read"}),
-        &cancel,
-    );
+    for request in [&mut args, &mut expected] {
+        request["surface"] = json!("browser");
+        request["tab"] = json!("form");
+    }
+    expected["owner"] = json!(r.id);
+    let action = args["action"].clone();
+    let input = tools::execute(&app, &r, &id, "screen", args, &cancel);
     let interface = async {
-        let click = app.broker.next(&app, Some(1000)).await;
-        assert_eq!(click["request"]["action"], "click");
+        let gesture = app.broker.next(&app, Some(1000)).await;
+        assert_eq!(gesture["request"]["action"], action);
         app.broker
-            .reply(json!({"id":click["id"],"result":{"ok":true,"clicked":true}}))?;
+            .reply(json!({"id":gesture["id"],"result":{"ok":true,"posted":true}}))?;
         let read = app.broker.next(&app, Some(1000)).await;
-        assert_eq!(
-            read["request"],
-            json!({"surface":"browser","action":"read","tab":"form","owner":r.id})
-        );
+        assert_eq!(read["request"], expected);
         assert_eq!(
             find(
                 &app.db.lock(),
@@ -1589,7 +1672,7 @@ async fn a_failed_followup_read_preserves_the_confirmed_browser_click() -> Resul
     let (result, ()) = tokio::try_join!(input, interface)?;
     assert_eq!(
         result,
-        json!({"ok":true,"clicked":true,"observation_error":"Page changed"})
+        json!({"ok":true,"posted":true,"observation_error":"Page changed"})
     );
     Ok(())
 }
@@ -1626,6 +1709,26 @@ async fn conflicting_screen_handles_never_reach_input() -> Result<()> {
     .await
     .unwrap_err();
     assert!(error.to_string().contains("Conflicting element"));
+    assert!(find(&app.db.lock(), "SELECT status FROM effects", [])?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn web_element_gestures_never_fall_back_to_a_plain_click() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let cancel = CancellationToken::new();
+    for mut args in [
+        json!({"surface":"browser","element":"e1","button":"right"}),
+        json!({"surface":"browser","id":"e1","modifiers":["shift"]}),
+        json!({"surface":"personal","id":"e1","count":2}),
+        json!({"surface":"personal","element":"e1","duration_ms":500}),
+    ] {
+        args["action"] = json!("click");
+        let error = tools::execute(&app, &r, &uuid(), "screen", args, &cancel)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("single plain left click"));
+    }
     assert!(find(&app.db.lock(), "SELECT status FROM effects", [])?.is_none());
     Ok(())
 }
@@ -2207,13 +2310,35 @@ async fn copied_subfolder_inherits_git_rules_and_prefers_the_local_override() ->
 }
 
 #[tokio::test]
+async fn an_instruction_save_cannot_share_a_receipt_with_another_command() -> Result<()> {
+    let (_tmp, app, _) = setup().await?;
+    let key = uuid();
+    let old = guidance::settings(&app.home)?;
+    let (save, create) = tokio::join!(
+        commands::dispatch(&app, "instructions.set", json!({"text":"New text"}), &key),
+        commands::dispatch(&app, "thread.create", json!({"title":"Same id"}), &key)
+    );
+    assert_ne!(save.is_ok(), create.is_ok());
+    let current = guidance::settings(&app.home)?;
+    if let Ok(saved) = save {
+        assert_eq!(current, saved);
+        assert_eq!(current["text"], "New text");
+    } else {
+        assert_eq!(current, old);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn settings_preserve_an_external_instruction_edit() -> Result<()> {
     let (tmp, app, _) = setup().await?;
     let mut edit = commands::handle(&app, "instructions.get", &json!({}), &uuid()).await?;
     edit["previous"] = edit["text"].take();
     edit["text"] = json!("Draft");
+    let pending = guidance::prepare(&app.home, &edit)?;
     let path = tmp.path().join(".helix/agents.md");
     std::fs::write(&path, "External edit")?;
+    assert!(pending.publish(&app.home).is_err());
     assert!(
         commands::handle(&app, "instructions.set", &edit, &uuid())
             .await
@@ -2304,10 +2429,8 @@ async fn replacing_a_reviewed_copy_cannot_reuse_its_old_mcp_process() -> Result<
         current
     );
     commands::handle(&app, "project.delete", &args, &uuid()).await?;
-    assert_eq!(
-        std::fs::read_to_string(copy.join("closed.txt"))?.trim(),
-        current
-    );
+    assert!(!copy.exists());
+    assert!(original.is_dir());
     assert!(!original.join("calls.txt").exists());
     Ok(())
 }
@@ -2315,8 +2438,9 @@ async fn replacing_a_reviewed_copy_cannot_reuse_its_old_mcp_process() -> Result<
 #[tokio::test]
 async fn enabling_protected_mode_stops_unconfined_calls_and_applies_to_the_rest_of_a_turn()
 -> Result<()> {
-    let (_tmp, app, open) = setup().await?;
+    let (tmp, app, open) = setup().await?;
     assert!(!open.protected);
+    let (gate, command) = held_command(tmp.path())?;
     let running = {
         let (app, open) = (app.clone(), open.clone());
         tokio::spawn(async move {
@@ -2325,18 +2449,14 @@ async fn enabling_protected_mode_stops_unconfined_calls_and_applies_to_the_rest_
                 &open,
                 &uuid(),
                 "workspace",
-                json!({"op":"bash","command":"sleep 30; echo finished"}),
+                json!({"op":"bash","command":format!("{command}; echo finished")}),
                 &CancellationToken::new(),
             )
             .await
         })
     };
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while app.unconfined.lock().is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?;
+    let _held = tokio::time::timeout(Duration::from_secs(5), gate.accept()).await??;
+    assert!(!app.unconfined.lock().is_empty());
     commands::handle(&app, "protected.set", &json!({"enabled":true}), &uuid()).await?;
     let result = tokio::time::timeout(Duration::from_secs(10), running).await???;
     assert!(!result.to_string().contains("finished"), "{result}");
@@ -2411,6 +2531,7 @@ async fn project_folders_run_in_a_working_copy_until_changes_are_applied() -> Re
     let changes =
         commands::handle(&app, "project.changes", &json!({"project":id}), &uuid()).await?;
     assert_eq!(changes["copy"], true);
+    assert_eq!(changes["workspace"], json!(run.cwd));
     let file = &changes["files"][0];
     assert_eq!(
         (s(&file["path"]), s(&file["status"])),
@@ -2532,6 +2653,7 @@ async fn decide(app: &App, receipt: &Value, decision: &str) -> Result<Value> {
 async fn job_done(app: &App, receipt: &Value) -> (String, String) {
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
+            let moved = app.moved.notified();
             let (status, result): (String, Option<String>) = app
                 .db
                 .lock()
@@ -2544,7 +2666,7 @@ async fn job_done(app: &App, receipt: &Value) -> (String, String) {
             if !matches!(status.as_str(), "approval" | "queued" | "running") {
                 return (status, result.unwrap_or_default());
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            moved.await;
         }
     })
     .await
@@ -2818,6 +2940,18 @@ async fn open_requests_end_with_the_task_an_expiry_or_an_upgrade() -> Result<()>
     Ok(())
 }
 
+/// Subscribe before reading so a commit between the read and await wakes us.
+async fn wait_for_run(app: &App, id: &str, done: impl Fn(&str) -> bool) -> Result<Run> {
+    loop {
+        let moved = app.moved.notified();
+        let run = Run::get(&app.db.lock(), id)?;
+        if done(&run.status) {
+            return Ok(run);
+        }
+        moved.await;
+    }
+}
+
 /// Let the fixture model play `script`, one array of items per turn, until the
 /// task stops.
 async fn play(script: Value) -> Result<(tempfile::TempDir, App, Run)> {
@@ -2827,92 +2961,79 @@ async fn play(script: Value) -> Result<(tempfile::TempDir, App, Run)> {
     let started = commands::handle(&app, "chat.start", &args, &uuid()).await?;
     let id = required(&started, "run")?;
     let dispatch = tokio::spawn(runtime::dispatch(app.clone()));
-    let run = tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            let run = Run::get(&app.db.lock(), id)?;
-            if !matches!(run.status.as_str(), "ready" | "running" | "waiting") {
-                return Ok::<_, anyhow::Error>(run);
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .context("The task did not stop")??;
+    let stopped = wait_for_run(&app, id, |status| {
+        !matches!(status, "ready" | "running" | "waiting")
+    });
+    let run = tokio::time::timeout(Duration::from_secs(60), stopped)
+        .await
+        .context("The task did not stop")??;
     dispatch.abort();
     Ok((tmp, app, run))
 }
 
-/// Let `work` reach its end while the database refuses writes, as on a full disk.
-async fn finish_without_writes(app: &App, go: PathBuf, settled: impl Fn() -> bool) -> Result<()> {
-    app.db.lock().pragma_update(None, "query_only", true)?;
-    std::fs::write(go, b"")?;
-    let _ = tokio::time::timeout(Duration::from_millis(1500), async {
-        while !settled() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await;
-    app.db.lock().pragma_update(None, "query_only", false)?;
-    Ok(())
+/// The shell connects after it starts and waits until the test drops its end.
+fn held_command(tmp: &Path) -> Result<(tokio::net::UnixListener, String)> {
+    let socket = tmp.join("job.sock");
+    let gate = tokio::net::UnixListener::bind(&socket)?;
+    let path = socket.to_string_lossy().replace('\'', "'\\''");
+    Ok((gate, format!("/usr/bin/nc -dU '{path}'")))
 }
 
-const HELD: &str = "touch started; while [ ! -e go ]; do sleep 0.05; done; echo done";
-
-async fn exists(path: PathBuf) -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while !path.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .context("The command did not start")
+/// Release the command while the database refuses writes, as on a full disk.
+async fn finish_without_writes(
+    app: &App,
+    gate: tokio::net::UnixListener,
+    blocked: impl FnOnce(),
+) -> Result<()> {
+    let (command, _) = tokio::time::timeout(Duration::from_secs(20), gate.accept()).await??;
+    app.db.lock().pragma_update(None, "query_only", true)?;
+    drop(command);
+    tokio::time::timeout(Duration::from_secs(10), app.retrying_storage.notified())
+        .await
+        .context("No failed write to retry")?;
+    blocked();
+    app.db.lock().pragma_update(None, "query_only", false)?;
+    Ok(())
 }
 
 #[tokio::test]
 async fn a_run_settles_once_the_database_accepts_writes_again() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let app = Service::open(tmp.path().canonicalize()?, true).await?;
-    let script = json!([[{"name":"workspace","args":{"op":"bash","command":HELD}}]]);
+    let (gate, command) = held_command(tmp.path())?;
+    let script = json!([[{"name":"workspace","args":{"op":"bash","command":format!("{command}; echo done")}}]]);
     let args = json!({"thread":uuid(),"text":format!("fixture:{script}")});
     let started = commands::handle(&app, "chat.start", &args, &uuid()).await?;
     let run = Run::get(&app.db.lock(), required(&started, "run")?)?;
     let dispatch = tokio::spawn(runtime::dispatch(app.clone()));
-    exists(run.cwd.join("started")).await?;
-    let service = app.clone();
-    finish_without_writes(&app, run.cwd.join("go"), move || {
-        service.active.lock().is_empty()
+    finish_without_writes(&app, gate, || {
+        assert!(app.active.lock().contains_key(&run.id));
     })
     .await?;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while Run::get(&app.db.lock(), &run.id).unwrap().status == "running" {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .context("The run kept its slot without a driver")?;
-    assert_eq!(Run::get(&app.db.lock(), &run.id)?.status, "failed");
+    let stopped = wait_for_run(&app, &run.id, |status| status != "running");
+    let run = tokio::time::timeout(Duration::from_secs(10), stopped)
+        .await
+        .context("The run kept its slot without a driver")??;
+    assert_eq!(run.status, "failed");
     dispatch.abort();
     Ok(())
 }
 
 #[tokio::test]
 async fn a_background_result_is_stored_once_the_database_accepts_writes_again() -> Result<()> {
-    let (_tmp, app, r) = setup().await?;
+    let (tmp, app, r) = setup().await?;
+    let (gate, command) = held_command(tmp.path())?;
     let receipt = workspace(
         &app,
         &r,
-        json!({"op":"bash","command":HELD,"background":true}),
+        json!({"op":"bash","command":format!("{command}; echo done"),"background":true}),
     )
     .await?;
-    exists(r.cwd.join("started")).await?;
-    let (service, start) = (app.clone(), std::time::Instant::now());
-    finish_without_writes(&app, r.cwd.join("go"), move || {
-        let jobs = service.jobs.lock();
-        // Stopping jobs long after this one ended does not change its outcome.
-        if start.elapsed() > Duration::from_secs(1) {
-            jobs.values().for_each(|job| job.cancel());
-        }
-        jobs.is_empty()
+    finish_without_writes(&app, gate, || {
+        // Stopping a job after it ended must not change its recorded outcome.
+        let jobs = app.jobs.lock();
+        assert_eq!(jobs.len(), 1);
+        jobs.values().for_each(|job| job.cancel());
     })
     .await?;
     // Its output could not be saved, but whoever waits for it is told.
@@ -2942,15 +3063,17 @@ async fn pausing_and_resuming_during_a_response_keeps_it() -> Result<()> {
         )
     };
     tokio::time::timeout(Duration::from_secs(20), async {
-        while answers()?.is_empty() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        loop {
+            let moved = app.moved.notified();
+            if !answers()?.is_empty() {
+                break;
+            }
+            moved.await;
         }
         for command in ["pause", "resume"] {
             commands::handle(&app, command, &run, &uuid()).await?;
         }
-        while Run::get(&app.db.lock(), id)?.status != "completed" {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        wait_for_run(&app, id, |status| status == "completed").await?;
         Ok::<_, anyhow::Error>(())
     })
     .await??;
@@ -2998,6 +3121,14 @@ async fn a_lost_connection_keeps_the_run_and_repeats_only_the_request() -> Resul
     ] {
         let (_tmp, app, run) = play(json!([[step], [drop, "Done."]])).await?;
         assert_eq!((run.status.as_str(), run.turns), (status, turns), "{drop}");
+        let samples = app.diagnostics.turns.snapshot();
+        let samples = samples.as_array().unwrap();
+        assert_eq!(samples[0]["tool_count"], 1);
+        assert_eq!(samples.len() as i64, turns + failed);
+        // Only the calls after the first tool and first lost response are retries.
+        for (index, sample) in samples.iter().enumerate() {
+            assert_eq!(sample["retries"], i64::from(index >= 2));
+        }
         assert_eq!(
             std::fs::read_to_string(run.cwd.join("count.txt"))?,
             "once\n"
@@ -3255,13 +3386,8 @@ async fn calls_after_an_interrupted_one_return_to_the_model_after_a_restart() ->
 
     let app = Service::open(tmp.path().canonicalize()?, true).await?;
     let dispatch = tokio::spawn(runtime::dispatch(app.clone()));
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while Run::get(&app.db.lock(), &r.id)?.status != "completed" {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        Ok::<_, anyhow::Error>(())
-    })
-    .await??;
+    let complete = wait_for_run(&app, &r.id, |status| status == "completed");
+    tokio::time::timeout(Duration::from_secs(20), complete).await??;
     dispatch.abort();
     assert!(!marker.exists());
     let source = find(
@@ -3281,21 +3407,21 @@ async fn a_service_stop_during_a_call_skips_the_rest_of_its_batch() -> Result<()
     let tmp = tempfile::tempdir()?;
     let app = Service::open(tmp.path().canonicalize()?, true).await?;
     let bash = |command: &str| json!({"name":"workspace","args":{"op":"bash","command":command}});
-    let script = json!([[bash("touch first; sleep 30"), bash("touch second")]]);
+    let (gate, command) = held_command(tmp.path())?;
+    let script = json!([[bash(&command), bash("touch second")]]);
     let args = json!({"thread":uuid(),"text":format!("fixture:{script}")});
     let started = commands::handle(&app, "chat.start", &args, &uuid()).await?;
     let r = Run::get(&app.db.lock(), required(&started, "run")?)?;
     let dispatch = tokio::spawn(runtime::dispatch(app.clone()));
     tokio::time::timeout(Duration::from_secs(20), async {
-        while !r.cwd.join("first").exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let _held = gate.accept().await?;
         app.shutdown.cancel();
         while !app.active.lock().is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            app.schedule.notified().await;
         }
+        Ok::<_, std::io::Error>(())
     })
-    .await?;
+    .await??;
     dispatch.await?;
     let statuses = rows(
         &app.db.lock(),
@@ -3487,6 +3613,7 @@ async fn context_planning_preserves_the_prefix_until_a_selected_batch_is_applied
             .unwrap()
             .contains("150000")
     );
+    let config = config::load(&app.root);
     let db = app.db.lock();
     db.execute(
         "INSERT INTO requests(id,run,revision,kind,started_ms,status,input,cached)
@@ -3504,7 +3631,7 @@ async fn context_planning_preserves_the_prefix_until_a_selected_batch_is_applied
          VALUES(?,?,1,'model',200000,'completed',310000,150000)",
         params![uuid(), run.id],
     )?;
-    let near = inference::context_plan(&db, &run, &app.root, &json!({"op":"plan"}))?;
+    let near = inference::context_plan(&db, &run, &app.root, &json!({"op":"plan"}), &config)?;
     assert_eq!(near["estimated_requests_to_reserve"], 0);
     assert_eq!(near["last_request"]["near_limit"], true);
     assert_eq!(near["revision"], 1);
@@ -3530,7 +3657,7 @@ async fn automatic_recall_quotes_only_missing_evidence_from_visible_commands() -
         Ok(source)
     })?;
     let cancel = CancellationToken::new();
-    let (mut body, recall) = app.transaction(|db| inference::prepare_request(db, &run, &app))?;
+    let (mut body, recall, _) = app.transaction(|db| inference::prepare_request(db, &run, &app))?;
     sources::auto_recall(&app, &run, recall.unwrap(), &mut body, &cancel).await?;
     let hint = body["input"].as_array_mut().unwrap().pop().unwrap();
     assert_eq!(hint["role"], "assistant");
@@ -3545,7 +3672,8 @@ async fn automatic_recall_quotes_only_missing_evidence_from_visible_commands() -
         m.command(json!({"op":"edit","hide":[page["outputs"][0]["id"]]}))?;
         Ok(pending)
     })?;
-    let (mut hidden, recall) = app.transaction(|db| inference::prepare_request(db, &run, &app))?;
+    let (mut hidden, recall, _) =
+        app.transaction(|db| inference::prepare_request(db, &run, &app))?;
     assert!(recall.is_none());
     sources::auto_recall(&app, &run, pending, &mut hidden, &cancel).await?;
     assert!(!hidden.to_string().contains("retryDelay=17"));
@@ -3814,16 +3942,10 @@ async fn a_task_names_rules_in_subfolders_before_its_first_request_only() -> Res
         let args =
             json!({"thread":uuid(),"project":project["id"],"text":format!("fixture:{script}")});
         let started = commands::handle(&app, "chat.start", &args, &uuid()).await?;
-        let run = tokio::time::timeout(Duration::from_secs(30), async {
-            loop {
-                let run = Run::get(&app.db.lock(), s(&started["run"]))?;
-                if !matches!(run.status.as_str(), "ready" | "running") {
-                    return Ok::<_, anyhow::Error>(run);
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await??;
+        let finished = wait_for_run(&app, s(&started["run"]), |status| {
+            !matches!(status, "ready" | "running")
+        });
+        let run = tokio::time::timeout(Duration::from_secs(30), finished).await??;
         assert_eq!((run.status.as_str(), run.turns), ("completed", 2));
         inputs.push(inference::request(&run, &app.db.lock(), &app)?["input"].to_string());
     }
@@ -3902,19 +4024,40 @@ async fn an_agent_uses_a_server_only_while_the_owner_is_signed_in() -> Result<()
 #[test]
 fn stopping_finishes_a_store_but_does_not_wait_for_a_prompt() {
     use std::{sync::mpsc, time::Instant};
-    let runtime = || tokio::runtime::Runtime::new().unwrap();
+    let now = Instant::now();
+    assert_eq!(stop_budget(now, now + STOP_WINDOW), STOP_WINDOW);
+    assert_eq!(stop_budget(now, now), Duration::from_secs(1));
+
+    // The blocking store can finish only after shutdown stops the worker.
+    let (stopping, stopped) = mpsc::channel();
+    let store = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .on_thread_stop(move || {
+            let _ = stopping.send(());
+        })
+        .build()
+        .unwrap();
+    let (entered, ready) = mpsc::channel();
+    let writing = entered.clone();
     let (stored, done) = mpsc::channel();
-    let store = runtime();
     store.spawn_blocking(move || {
-        std::thread::sleep(Duration::from_millis(1300));
+        writing.send(()).unwrap();
+        stopped.recv_timeout(STOP_WINDOW).unwrap();
         stored.send(())
     });
-    wind_down(store, Instant::now() + Duration::from_secs(5));
+    ready.recv_timeout(STOP_WINDOW).unwrap();
+    wind_down(store, Instant::now() + STOP_WINDOW);
     assert!(done.try_recv().is_ok());
 
     let (_answer, prompt) = mpsc::channel::<()>();
-    let waiting = runtime();
-    waiting.spawn_blocking(move || prompt.recv());
+    let waiting = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    waiting.spawn_blocking(move || {
+        entered.send(()).unwrap();
+        prompt.recv_timeout(STOP_WINDOW)
+    });
+    ready.recv_timeout(STOP_WINDOW).unwrap();
     let start = Instant::now();
     wind_down(waiting, start);
     assert!(start.elapsed() < Duration::from_secs(4));

@@ -1,7 +1,9 @@
 //! `helix` in a terminal. It starts tasks and reads their results through the
 //! service. The service owns the task, so closing the terminal never stops it.
-use crate::link::{Link, Lost};
+mod link;
+
 use anyhow::{Context, Result, bail, ensure};
+use link::{Link, Lost};
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
@@ -30,7 +32,7 @@ Options
       --no-folder            Start a chat without a project folder
       --model MODEL          Use this model from your ChatGPT catalog
       --effort LEVEL         Use this reasoning effort
-      --json                 Print JSON
+      --json                 Print JSON (before or after the command)
   --                         Treat everything after this as the task
 
 Text piped to standard input is added to the task. A new folder becomes a
@@ -81,7 +83,11 @@ fn parse(args: &[OsString]) -> Result<Options> {
         match text {
             "-h" | "--help" => options.action = Action::Help,
             "-b" | "--background" => options.background = true,
-            "--json" => options.json = true,
+            // Output format alone does not turn a command into a task.
+            "--json" => {
+                options.json = true;
+                continue;
+            }
             "--no-folder" => options.no_folder = true,
             "-c" | "--chat" => options.chat = Some(word(value()?)?),
             "-f" | "--file" => options.files.push(value()?.into()),
@@ -93,7 +99,7 @@ fn parse(args: &[OsString]) -> Result<Options> {
                     options.words.push(word(rest)?);
                 }
             }
-            // Quoted text is always a task, so only a bare word is a command.
+            // Only a bare first word is a command. After -- it is task text.
             "wait" | "status" | "open" | "help" if first => {
                 options.action = match text {
                     "wait" => Action::Wait,
@@ -128,7 +134,12 @@ fn parse(args: &[OsString]) -> Result<Options> {
     Ok(options)
 }
 
-pub fn main(args: &[OsString]) -> i32 {
+fn main() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    std::process::exit(command(&args));
+}
+
+fn command(args: &[OsString]) -> i32 {
     // Reading `helix … | head` must not end in a panic.
     // SAFETY: called before any other thread exists.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
@@ -594,6 +605,21 @@ mod tests {
         let task = options(&["fix", "the", "wait", "-b", "--effort", "low"])?;
         assert_eq!(task.words, ["fix", "the", "wait"]);
         assert!(task.background && task.effort.as_deref() == Some("low"));
+        Ok(())
+    }
+
+    #[test]
+    fn json_does_not_turn_a_status_check_into_a_task() -> Result<()> {
+        let status = options(&["--json", "status"])?;
+        assert_eq!(status, options(&["status", "--json"])?);
+        assert!(status.json && status.action == Action::Status);
+        for args in [
+            &["--json", "--", "status"][..],
+            &["--json", "-c", "chat", "status"],
+            &["--json", "status of the build"],
+        ] {
+            assert_eq!(options(args)?.action, Action::Task);
+        }
         Ok(())
     }
 

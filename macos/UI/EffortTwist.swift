@@ -27,11 +27,11 @@ struct HelixWinding {
     /// that the button does not have.
     var roomy = true
 
-    private static let night = [Color(red: 0.5, green: 0.7, blue: 1), Color(red: 0.62, green: 0.56, blue: 1),
-                                Color(red: 0.86, green: 0.66, blue: 1)]
+    private static let night = [Color(nsColor: HelixTone.srgb(0x80B3FF)), Color(nsColor: HelixTone.srgb(0x9E8FFF)),
+                                Color(nsColor: HelixTone.srgb(0xDBA8FF))]
     /// Persistent on a light button.
-    private static let dusk = [Color(red: 0.2, green: 0.46, blue: 0.9), Color(red: 0.4, green: 0.32, blue: 0.86),
-                               Color(red: 0.6, green: 0.34, blue: 0.86)]
+    private static let dusk = [Color(nsColor: HelixTone.srgb(0x3375E6)), Color(nsColor: HelixTone.srgb(0x6652DB)),
+                               Color(nsColor: HelixTone.srgb(0x9957DB))]
 
     static func shading(_ colors: [Color], width: CGFloat) -> GraphicsContext.Shading {
         .linearGradient(Gradient(colors: colors), startPoint: .zero, endPoint: CGPoint(x: width, y: 0))
@@ -199,7 +199,7 @@ struct HelixWinding {
         var cover = context
         cover.opacity = night
         cover.fill(disc(grown), with: Self.shading(Self.colors(night: true, dark: true), width: size.width))
-        cover.fill(core, with: .color(Color(red: 0.08, green: 0.07, blue: 0.25)))
+        cover.fill(core, with: .color(Color(nsColor: HelixTone.srgb(0x141240))))
     }
 }
 

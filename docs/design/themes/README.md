@@ -1,8 +1,16 @@
 # Themes
 
-Open [index.html](index.html) to switch between the mockups. It shows the window with the sidebar, chat, shelf, composer, effort control, Activity and Appearance settings. It is a sketch of the character of each theme: the app keeps its own layout, navigation and controls.
+Open [the gallery](../../images/themes.png) to see the same chat in all twelve built-in themes. Switch between the [interactive mockups](index.html) to compare the sidebar, chat, composer, effort control, Activity and Appearance settings. The app keeps its native layout, navigation and controls.
 
-A theme answers one question differently: what is this work written on? The strand, its state shapes and the five agent hues stay, so color still says who is working and shape still says the state.
+## Choose a theme
+
+Open **View → Theme** or press ⇧⌘K and type a name such as `Night Shift`. In **Settings → Appearance**, each thumbnail shows the theme’s texture, type and buttons. Picking a theme changes all Helix windows.
+
+To switch when macOS does, choose **System** and turn on **Match System with Separate Themes**. Pick a theme for each mode, such as Washi in daylight and Night Shift after dark. Each list includes only themes that support that mode. Choose **Light** or **Dark** to stay on one side of the pair. A direct choice from the grid, Quick Open or View turns off matching and saves the pair for later.
+
+## Surfaces and type
+
+What is the work written on? Each theme gives a different answer. Across all of them, color identifies the agent and shape shows its state.
 
 | Theme | Modes | Type | Surface | Shape and line | Selection / hover | Composer and effort | Motion |
 |---|---|---|---|---|---|---|---|
@@ -12,17 +20,25 @@ A theme answers one question differently: what is this work written on? The stra
 | Blueprint | light, dark | DIN Alternate, Menlo | 24 pt drafting grid | square, dashed rails and strands, registration ticks | solid ink / blue wash | ticked frame, hairline track, diamond knob | thin dashed strand |
 | Zine | light | Avenir Next, Superclarendon | newsprint with halftone corners | 2 pt ink outlines, pink offset shadow, dotted rail | navy / pink wash | outlined, pink shadow | chunky strand |
 | Ledger | light, dark | Iowan Old Style, PT Mono | plain page | hairlines, no floating panes, the prompt set as a headline | stone tint / lighter stone | one-line track, block knob | strand turns three times slower |
+| Night Shift | dark | Avenir Next, Palatino, Menlo | deep plum with a soft vignette | generous curves | dusk violet / plum | rose send | slow turn |
+| Phosphor | dark | PT Sans, PT Mono caps and code | warm black glass with fine scanlines | narrow corners, amber brackets | amber / umber | glowing marks and amber send | lit strand |
+| Washi | light, dark | Charter, Athelas, PT Mono | horizontal fibers on warm paper or black lacquer | fine double rule | ink or parchment / warm wash | vermilion seal | slow, fine strand |
+| Notebook | light, dark | PT Sans, American Typewriter, PT Mono | cream or slate with 18 pt dots | small rounded corners | indigo / cool wash | teal send | regular turn |
+| Botanical | light, dark | Avenir Next, Baskerville, PT Mono | eucalyptus vellum or deep green with fine grain | double rule | brass / leaf green | ochre send | slow turn |
+| Bauhaus | light, dark | Helvetica Neue, Avenir Next caps, Menlo | chalk or carbon | square corners and 1.5 pt frames | yellow / gray | hard offset shadow and red bar | thick strand |
 
 ## How it maps to SwiftUI
 
 - One `HelixStyle` value per theme: colors per mode, fonts, radii, stroke widths, strand stroke and dash, surface shape (round, painted, cut, square), texture and shadow. `instrument` holds today's numbers. Views read tokens and never test a theme by name.
-- Textures are drawn once into a tile and repeated: grain, halftone, grid and scanlines. Painted and cut corners are `Shape`s with a fixed seed, so nothing redraws while idle.
+- The renderer caches a deterministic 2× tile for each texture and mode. It supports grain, halftone, grid, scanlines, an 18 pt dot grid, paper fibers and fine grain. The Appearance thumbnails reuse the tiles, title effects, frame marks and composer shadows.
+- Each `HelixSwatch` can supply a `HelixSyntaxPalette` for the code well. Without one, strings, literals, keywords, names and removed lines take the moss, amber, iris, azure and error colors. Changes and the document viewer use the same code colors and monospaced face.
+- Quick Entry follows the main composer's type, shape, marks and offset shadow. The shadow belongs to the backing shape so native text stays on its own layer. Fixed-layout Office pages keep their original font metrics.
 - Glow and offset shadows are static layer shadows. The strand keeps its Core Animation loop and stops with Reduce Motion.
-- Increase Contrast drops textures and swatches and uses solid lines. Reduce Transparency drops swatches and corner light.
+- Increase Contrast and Reduce Transparency turn off textures and canvas effects, including the edge vignette. Increase Contrast also strengthens lines and removes title echoes.
 - A theme with one mode sets the window appearance itself. The picker says `dark only` or `light only` and keeps the stored System, Light or Dark choice for the other themes.
 - Chat font keeps two choices. The first is the theme's face, or Inter where a theme names none. System overrides it.
 
-The code is in `macos/UI`: `Theme.swift` (values, `HelixStyle.instrument` and `HelixColors.instrument` are the default), `Surfaces.swift` (shapes, textures, title and frame marks) and `Appearance.swift` (choice and persistence). `Tests/check-theme.sh` checks contrast and persistence.
+The code is in `macos/UI`. `Theme.swift` defines values, `Surfaces.swift` draws shapes, textures, titles and frame marks, and `Appearance.swift` stores the choice. `Tests/check-theme.sh` checks contrast, agent color separation, persistence and the full Russian alphabet in each named font family. It checks the font's own glyphs so system fallback cannot hide a missing letter.
 
 ## Where the app differs from the mockup
 
@@ -34,7 +50,36 @@ The code is in `macos/UI`: `Theme.swift` (values, `HelixStyle.instrument` and `H
 
 ## Contrast
 
-In Instrument, sky blue for Astra and cobalt for the first agent both reach 4.5:1 on the canvas, sidebar and code well in light and dark modes. Rose and moss are mainly used for marks and fall below 4.5:1 on the light code well. For the other themes, `check-theme.sh` checks the 4.5:1 threshold, including Increase Contrast.
+`check-theme.sh` checks all built-in themes, including Instrument, in each supported mode with and without Increase Contrast. The 4.5:1 minimum covers 11 foreground colors on the canvas, sidebar, composer and code well, five syntax colors on the well, message bubbles, selected rows and their icons, and the send button. In Workspace, selected Markdown uses the theme’s main text color so links stay legible against the selection.
+
+## Custom themes
+
+In **Settings → Appearance**, choose **Duplicate as Custom Theme…** to reveal an editable JSON copy of the active theme in Finder. Select the copy in the gallery, then save edits in your text editor to see them in Helix. **Open Themes Folder** shows all the files in `~/.helix/themes/`. The **…** menu imports and exports theme files. Adding a file leaves your current choice and any saved pairing alone.
+
+Each `.json` file describes one theme. You can start with just a few fields. For example, save the following as `tide.json`.
+
+```json
+{
+  "id": "tide",
+  "name": "Tide",
+  "textFace": "Avenir Next",
+  "monoFace": "Menlo",
+  "texture": "dots",
+  "mark": "doubleRule",
+  "radius": 0.6,
+  "light": { "canvas": "#F6FBFC", "mint": "#005C6A" },
+  "dark": { "canvas": "#0D1C24", "mint": "#67DFD4", "syntax": { "string": "#ADE79E" } }
+}
+```
+
+Use a unique `id` so your theme remains selected after a rename. If omitted, the ID comes from the filename. Built-in IDs are reserved. If two files share an ID, Helix leaves both out of the gallery until you give them distinct IDs. A selected theme with a conflicting ID falls back to Instrument. A theme with just a `dark` or `light` palette uses that mode only. Set `modes` to `both` to support both modes even if you only customize one. Custom themes appear in **View → Theme**, Quick Open and the corresponding light or dark choices for system matching.
+
+- Each palette takes `#RRGGBB` values. Missing colors come from Instrument. The `syntax` object accepts `string`, `literal`, `keyword`, `name` and `removed`. A complete copy includes the surface, text, agent, selection and button colors. It also includes `twist` for the effort gradient and, where needed, `alpha`, `contrast` and `extra` for translucent layers, Increase Contrast and additional control colors.
+- `textFace`, `headFace` and `monoFace` take font family names. Set `capitals`, `headScale` and `underline` for headings. Set `corner` to `round`, `cut` or `painted`. A `radius` of zero gives square corners. `frame` and `strand` are in points, `strandDash` is an array of dash and gap lengths, and `turn` is in seconds.
+- For `texture`, choose `none`, `grain`, `scanlines`, `grid`, `halftone`, `dots`, `fiber` or `fineGrain`. For `decor`, choose `none`, `swatches`, `glow` or `vignette`. For `mark`, choose `none`, `stripe`, `ticks`, `brackets`, `doubleRule` or `bar`.
+- `lift` takes a shadow such as `{"color":"#161C27","alpha":0.3,"x":3,"y":4}`. `echo` takes up to two such offsets for headings. Each can also set `darkColor` and `darkAlpha`.
+
+Expand a warning in Appearance to see which file needs attention. Unknown fields are ignored. If a font is missing or lacks Russian letters, Helix uses the default face. You can still choose a theme that falls below 4.5:1 contrast. While you fix invalid JSON, an open app keeps the last working version. Removing a selected file switches that choice to Instrument and keeps the other half of a system pair.
 
 ## Sources and licenses
 
@@ -52,4 +97,4 @@ Nothing below is copied into the repository. The mockup's textures are generated
 | [Gouache guide](https://www.jacksonsart.com/en-us/a-guide-to-gouache), [gouache and watercolor](https://www.dickblick.com/learning-resources/how-to/gouache-vs-watercolor/) | opaque, matte, flat pigment | reference only |
 | [NEONFRAME build notes](https://abbod.de/projects/neonframe), [Cyberpunk UI](https://uilingo.dev/styles/cyberpunk-ui/) | two color channels, cut corners, glow without filters, lift dim text | reference only |
 
-Fonts are the ones macOS ships (PT Serif, Iowan Old Style, DIN, Menlo, Avenir Next, Superclarendon, PT Mono), named at run time and never redistributed. All except Avenir Next Condensed, which is unused, have Cyrillic on this Mac. Inter is already bundled under the [OFL](../../../assets/macos/Fonts/README.md). No brand names, characters or logos from games or films.
+The themes refer to macOS font families by name. Helix ships [Inter under the OFL](../../../assets/macos/Fonts/README.md). Bauhaus uses Avenir Next for headings because Futura on the test Mac lacks Cyrillic glyphs.

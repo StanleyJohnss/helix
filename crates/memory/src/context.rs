@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fs::OpenOptions,
     io::{Read, Write},
@@ -13,7 +14,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use super::{
-    FAMILY_BLOCK, Memory,
+    FAMILY_BLOCK, Memory, ReadPlan, ReadResult,
     archive::{Excerpt, directory, private_file},
     evidence,
 };
@@ -28,6 +29,30 @@ pub(super) struct State {
     pub note: String,
     pub hidden: BTreeSet<String>,
     pub evidence: Vec<Excerpt>,
+    // Pairs of (history block seq, cumulative UTF-8 byte count).
+    // Keep placement private, including in the model's history and checkout.
+    #[serde(skip)]
+    anchors: Vec<(i64, usize)>,
+}
+
+impl State {
+    pub(super) fn fragments(&self) -> Result<Vec<(i64, Value)>> {
+        let mut parts = Vec::with_capacity(self.anchors.len());
+        let mut start = 0;
+        for &(seq, end) in &self.anchors {
+            let label = if start == 0 {
+                "Working memory"
+            } else {
+                "Working memory continued"
+            };
+            parts.push((
+                seq,
+                evidence(label, &json!({"note": &self.note[start..end]}))?,
+            ));
+            start = end;
+        }
+        Ok(parts)
+    }
 }
 
 #[derive(Default)]
@@ -36,6 +61,59 @@ pub(super) struct Revision {
     parent: i64,
     pub state: State,
     pub unavailable: Vec<Excerpt>,
+}
+
+/// One operation's selection. A revision may be reused after rewind, so
+/// compare the ordered ranges as well as the revision before using the bytes.
+#[derive(Default)]
+pub struct Excerpts {
+    pending: RefCell<Option<SelectionRead<ReadPlan>>>,
+    ready: RefCell<Option<SelectionRead<PreparedExcerpt>>>,
+}
+
+struct PreparedExcerpt {
+    read: ReadResult,
+    bytes: usize,
+}
+
+struct SelectionRead<T> {
+    revision: i64,
+    evidence: Vec<Excerpt>,
+    reads: Vec<Result<T>>,
+}
+
+impl Excerpts {
+    pub fn pending(&self) -> bool {
+        self.pending.borrow().is_some()
+    }
+
+    pub fn read(mut self, cancelled: impl Fn() -> bool) -> Result<Self> {
+        if let Some(plan) = self.pending.take() {
+            let mut reads = Vec::with_capacity(plan.reads.len());
+            let mut total = 0;
+            for read in plan.reads {
+                ensure!(!cancelled(), "Cancelled");
+                reads.push(read.and_then(|plan| {
+                    let read = plan.execute(&cancelled)?;
+                    let bytes = read.encoded_len()?;
+                    total += bytes;
+                    Ok(PreparedExcerpt { read, bytes })
+                }));
+                // Keep the first overflowing item so the committing pass
+                // still checks access and reports the original size error.
+                if total > MATERIAL_BYTES {
+                    break;
+                }
+            }
+            ensure!(!cancelled(), "Cancelled");
+            *self.ready.get_mut() = Some(SelectionRead {
+                revision: plan.revision,
+                evidence: plan.evidence,
+                reads,
+            });
+        }
+        Ok(self)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -99,12 +177,34 @@ pub enum Fit {
 
 /// Dedicated, disposable work area. Neither the database nor archive is mounted.
 pub struct Checkout {
+    _lease: std::fs::File,
     temp: TempDir,
+    plan: CheckoutPlan,
+    abbreviated: bool,
+}
+
+/// Owned snapshot of the revision checked out inside the run transaction.
+pub struct CheckoutPlan {
+    root: std::path::PathBuf,
     project: String,
     thread: String,
     run: String,
     original: Revision,
-    abbreviated: bool,
+}
+
+pub struct CheckoutEdit {
+    plan: CheckoutPlan,
+    state: State,
+}
+
+impl CheckoutEdit {
+    pub fn needs_excerpts(&self) -> bool {
+        !self.state.evidence.is_empty() && self.state != self.plan.original.state
+    }
+
+    pub fn edits_note(&self) -> bool {
+        self.state.note != self.plan.original.state.note
+    }
 }
 
 impl Checkout {
@@ -113,7 +213,7 @@ impl Checkout {
         let mut note = Vec::new();
         private_file(&self.path().join("memory.md"))
             .and_then(|file| Ok(file.take(NOTE_BYTES as u64 + 1).read_to_end(&mut note)?))
-            .is_ok_and(|_| note != self.original.state.note.as_bytes())
+            .is_ok_and(|_| note != self.plan.original.state.note.as_bytes())
     }
 
     pub fn path(&self) -> &Path {
@@ -126,14 +226,14 @@ impl Memory<'_> {
         self.version(None)
     }
 
-    fn version(&self, revision: Option<i64>) -> Result<Revision> {
+    pub(super) fn version(&self, revision: Option<i64>) -> Result<Revision> {
         if revision == Some(0) {
             return Ok(Revision::default());
         }
         let row = self
             .db
             .query_row(
-                "SELECT revision,parent,state,coalesce(through_revision,0)
+                "SELECT revision,parent,state,coalesce(through_revision,0),note_anchors
                  FROM memory_revisions LEFT JOIN memory_scope_limits USING(project,thread)
                  WHERE project=?1 AND thread=?2 AND (?3 IS NULL OR revision=?3)
                  ORDER BY revision DESC LIMIT 1",
@@ -144,15 +244,19 @@ impl Memory<'_> {
                         row.get(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, i64>(3)?,
+                        row.get::<_, Option<String>>(4)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((number, parent, state, boundary)) = row else {
+        let Some((number, parent, state, boundary, anchors)) = row else {
             ensure!(revision.is_none(), "Unknown revision.");
             return Ok(Revision::default());
         };
         let mut state: State = serde_json::from_str(&state)?;
+        if let Some(raw) = anchors {
+            state.anchors = self.note_anchors(&raw, &state.note)?;
+        }
         let mut unavailable = vec![];
         if !state.evidence.is_empty() {
             // Keep historical pointers visible without auto-selecting a source
@@ -186,19 +290,105 @@ impl Memory<'_> {
         })
     }
 
+    // A rewind can move individual blocks to a different chat. When boundaries
+    // are missing, preserve the whole note at the end rather than guessing.
+    fn note_anchors(&self, raw: &str, note: &str) -> Result<Vec<(i64, usize)>> {
+        let Ok(anchors) = serde_json::from_str::<Vec<(i64, usize)>>(raw) else {
+            return Ok(vec![]);
+        };
+        let mut previous = (0, 0);
+        for &(seq, end) in &anchors {
+            if seq <= previous.0 || end <= previous.1 || !note.is_char_boundary(end) {
+                return Ok(vec![]);
+            }
+            previous = (seq, end);
+        }
+        if previous.1 != note.len() {
+            return Ok(vec![]);
+        }
+        let count: usize = self.db.query_row(
+            "SELECT count(*) FROM memory_blocks WHERE project=? AND thread=? AND kind<>'file'
+             AND seq IN (SELECT json_extract(value,'$[0]') FROM json_each(?))",
+            params![self.project, self.thread, raw],
+            |row| row.get(0),
+        )?;
+        Ok(if count == anchors.len() {
+            anchors
+        } else {
+            vec![]
+        })
+    }
+
+    fn selection_ready(&self, revision: i64, state: &State) -> Result<bool> {
+        ensure!(state.evidence.len() <= 64, "Select up to 64 excerpts.");
+        let Some(excerpts) = self.excerpts else {
+            return Ok(true);
+        };
+        if state.evidence.is_empty() {
+            return Ok(true);
+        }
+        if excerpts
+            .ready
+            .borrow()
+            .as_ref()
+            .is_some_and(|ready| ready.revision == revision && ready.evidence == state.evidence)
+        {
+            return Ok(true);
+        }
+        excerpts.ready.take();
+        excerpts.pending.replace(Some(SelectionRead {
+            revision,
+            evidence: state.evidence.clone(),
+            reads: self.prepare_excerpts(&state.evidence),
+        }));
+        Ok(false)
+    }
+
+    pub fn prepare_checkout_excerpts(&self, edit: &CheckoutEdit) -> Result<()> {
+        self.selection_ready(edit.plan.original.number, &edit.state)?;
+        Ok(())
+    }
+
+    /// Manual saves and compaction retain the current selection. Undo
+    /// restores the parent, but the edit still compares against the current revision.
+    pub fn prepare_note_excerpts(&self, undo: bool) -> Result<()> {
+        let current = self.current()?;
+        let state = if undo {
+            self.version(Some(current.parent))?.state
+        } else {
+            current.state
+        };
+        self.selection_ready(current.number, &state)?;
+        Ok(())
+    }
+
     /// Changing a version always requires live, valid references. If a previously
     /// selected source was later deleted, replay marks that excerpt unavailable.
     fn material(&self, state: &State, editing: bool) -> Result<Vec<Value>> {
         let mut selected = Vec::new();
         let mut total = 0;
-        ensure!(state.evidence.len() <= 64, "Select up to 64 excerpts.");
+        let mut reads = self
+            .excerpts
+            .and_then(|batch| batch.ready.take())
+            .map(|batch| batch.reads.into_iter());
+        let measure = |value: Value| -> Result<_> {
+            let bytes = serde_json::to_vec(&value)?.len();
+            Ok((value, bytes))
+        };
         for excerpt in &state.evidence {
-            let value = match self.read_excerpt(excerpt) {
+            let result = match &mut reads {
+                Some(reads) => reads
+                    .next()
+                    .context("Missing excerpt.")?
+                    .and_then(|item| Ok((item.read.finish(self)?, item.bytes))),
+                None => self.read_excerpt(excerpt).and_then(measure),
+            };
+            let (value, bytes) = match result {
                 Ok(value) => value,
                 Err(error) if editing => return Err(error),
-                Err(_) => json!({"id":excerpt.id,"unavailable":true}),
+                Err(_) => measure(json!({"id":excerpt.id,"unavailable":true}))?,
             };
-            total += serde_json::to_vec(&value)?.len();
+            total += bytes;
             ensure!(
                 total <= MATERIAL_BYTES,
                 "Selected material exceeds 128 KiB."
@@ -208,12 +398,73 @@ impl Memory<'_> {
         Ok(selected)
     }
 
+    /// Attachment recovery only inspects the replayed user messages. Selected
+    /// excerpts are assistant text and cannot contain native attachments.
+    pub fn replay_items(&self) -> Result<Vec<Value>> {
+        let mut items = Vec::new();
+        self.each_block(&self.current()?.state.hidden, |_, _, mut block| {
+            items.append(&mut block);
+        })?;
+        Ok(items)
+    }
+
     /// Return the Responses input, preserving protocol ordering and opaque items.
     /// Editing a block changes the next input. No policy silently drops old work.
     pub fn input(&self) -> Result<Vec<Value>> {
+        self.input_after(|| Ok(true))?
+            .context("Read selected excerpts before replay.")
+    }
+
+    /// Admit new inbox items only when we can finish replay in this transaction.
+    /// Intake appends blocks and never edits the selected memory revision.
+    pub fn input_after(
+        &self,
+        receive: impl FnOnce() -> Result<bool>,
+    ) -> Result<Option<Vec<Value>>> {
         let rev = self.current()?;
-        let mut items = self.replay(&rev.state.hidden)?;
-        if !rev.state.note.is_empty()
+        if !self.selection_ready(rev.number, &rev.state)? || !receive()? {
+            return Ok(None);
+        }
+        self.project_input(rev, true).map(Some)
+    }
+
+    /// Compare anchored notes with the previous single trailing snapshot.
+    pub fn input_with_anchors(&self, anchored: bool) -> Result<Vec<Value>> {
+        self.selected_input(self.current()?, anchored)
+    }
+
+    /// Apply a saved selection to the current history without writing a revision.
+    pub fn input_at_revision(&self, revision: i64) -> Result<Vec<Value>> {
+        self.selected_input(self.version(Some(revision))?, true)
+    }
+
+    fn selected_input(&self, rev: Revision, anchored: bool) -> Result<Vec<Value>> {
+        ensure!(
+            self.selection_ready(rev.number, &rev.state)?,
+            "Read selected excerpts before replay."
+        );
+        self.project_input(rev, anchored)
+    }
+
+    fn project_input(&self, rev: Revision, anchored: bool) -> Result<Vec<Value>> {
+        let mut items = vec![];
+        let anchored = anchored && !rev.state.anchors.is_empty();
+        let parts = if anchored {
+            rev.state.fragments()?
+        } else {
+            vec![]
+        };
+        let mut parts = parts.into_iter().peekable();
+        // Hidden exchanges leave gaps in seq. Insert after the original
+        // boundary even if that exchange is not part of this replay.
+        self.each_block(&rev.state.hidden, |seq, _, mut block| {
+            while let Some((_, message)) = parts.next_if(|(after, _)| *after < seq) {
+                items.push(message);
+            }
+            items.append(&mut block);
+        })?;
+        items.extend(parts.map(|(_, message)| message));
+        if (!anchored && !rev.state.note.is_empty())
             || !rev.state.evidence.is_empty()
             || !rev.unavailable.is_empty()
         {
@@ -223,12 +474,11 @@ impl Memory<'_> {
                     .iter()
                     .map(|item| json!({"id":item.id,"unavailable":true})),
             );
-            items.push(evidence(
-                "Working memory",
-                &json!({
-                    "revision":rev.number,"note":rev.state.note,"sources":sources
-                }),
-            )?);
+            let mut data = json!({"revision":rev.number,"sources":sources});
+            if !anchored {
+                data["note"] = Value::String(rev.state.note);
+            }
+            items.push(evidence("Working memory", &data)?);
         }
         Ok(items)
     }
@@ -243,7 +493,7 @@ impl Memory<'_> {
         }
         let operation = args["op"].as_str().context("Choose a memory operation.")?;
         let keys: &[&str] = match operation {
-            "edit" => &["note", "hide", "show", "evidence"],
+            "edit" => &["note", "hide", "show", "evidence", "keep_screen_groups"],
             "compact" => &["note", "keep", "evidence"],
             "restore" => &["revision"],
             "undo" => &[],
@@ -257,6 +507,7 @@ impl Memory<'_> {
                         || keys.contains(&name.as_str()))),
             "Unexpected field in memory edit. Check the tool's help."
         );
+        let mut screens = None;
         let mut parent = current.number;
         let mut source = None;
         let mut unavailable = current.unavailable.clone();
@@ -278,6 +529,17 @@ impl Memory<'_> {
                             "Choose an eligible ID from the memory index."
                         );
                     }
+                } else if let Some(keep) = optional(args, "keep_screen_groups") {
+                    ensure!(
+                        ["hide", "show", "note", "evidence"]
+                            .iter()
+                            .all(|key| optional(args, key).is_none()),
+                        "Use keep_screen_groups in a separate edit from hide, show, note or evidence."
+                    );
+                    let keep = keep
+                        .as_u64()
+                        .context("Use a nonnegative integer for keep_screen_groups.")?;
+                    screens = Some(self.hide_older_screens(&mut state.hidden, keep)?);
                 } else {
                     let hide = ids(args, "hide")?;
                     let show = ids(args, "show")?;
@@ -332,7 +594,16 @@ impl Memory<'_> {
             }
             _ => bail!("Unknown edit."),
         }
-        let mut result = self.commit(&current, operation, parent, source, state)?;
+        let mut result = if screens == Some((0, 0)) {
+            // A redundant trim must not take the place of the last edit in undo.
+            json!({"changed":false, "revision":current.number, "prefix_changed":false})
+        } else {
+            self.commit(&current, operation, parent, source, state)?
+        };
+        if let Some((groups, images)) = screens {
+            result["hidden_screen_groups"] = json!(groups);
+            result["hidden_screen_images"] = json!(images);
+        }
         if !unavailable.is_empty() {
             result["unavailable"] = json!(unavailable);
         }
@@ -366,14 +637,14 @@ impl Memory<'_> {
         }
         let mut hidden = base.state.hidden.clone();
         let mut blocks = Vec::new();
-        self.each_block(&hidden, |id, items| {
+        self.each_block(&hidden, |_, id, items| {
             if removable.contains_key(id) {
                 blocks.push((id.to_owned(), size(&items)));
             }
         })?;
         hidden.extend(removable.values().flatten().cloned());
         let mut reduced = BTreeMap::new();
-        self.each_block(&hidden, |id, items| {
+        self.each_block(&hidden, |_, id, items| {
             if removable.contains_key(id) {
                 reduced.insert(id.to_owned(), size(&items));
             }
@@ -423,9 +694,13 @@ impl Memory<'_> {
         operation: &str,
         parent: i64,
         restored_from: Option<i64>,
-        state: State,
+        mut state: State,
     ) -> Result<Value> {
         ensure!(state.note.len() <= NOTE_BYTES, "Notes must fit in 64 KiB.");
+        ensure!(
+            self.selection_ready(base.number, &state)?,
+            "Memory changed. Reopen the index first."
+        );
         // After a rewind, saved revisions may hide outputs that stayed in the
         // other chat. Keep those IDs, so that undoing the rewind hides them again.
         let eligible = self.hideable()?;
@@ -436,6 +711,27 @@ impl Memory<'_> {
             "Only exchanges, tool results, job output and upload bodies in this thread can be hidden."
         );
         self.material(&state, true)?;
+        if restored_from.is_none() && state.note != base.state.note {
+            // Rewrites replace the old fragments. A strict append preserves
+            // all earlier boundaries, folding edits at the same step together.
+            if !state.note.starts_with(&base.state.note) {
+                state.anchors.clear();
+            }
+            if !state.note.is_empty() {
+                let tail: Option<i64> = self.db.query_row(
+                    "SELECT max(seq) FROM memory_blocks WHERE project=? AND thread=? AND kind<>'file'",
+                    [self.project, self.thread], |row| row.get(0),
+                )?;
+                if let Some(seq) = tail {
+                    if state.anchors.last().is_some_and(|a| a.0 == seq)
+                        || state.anchors.len() >= 128
+                    {
+                        state.anchors.pop();
+                    }
+                    state.anchors.push((seq, state.note.len()));
+                }
+            }
+        }
         self.save_revision(base, operation, parent, restored_from, &state)
     }
 
@@ -451,8 +747,8 @@ impl Memory<'_> {
         self.db
             .execute(
                 "INSERT INTO memory_revisions
-             (project,thread,revision,run,operation,parent,restored_from,state)
-             VALUES (?,?,?,?,?,?,?,?)",
+             (project,thread,revision,run,operation,parent,restored_from,state,note_anchors)
+             VALUES (?,?,?,?,?,?,?,?,?)",
                 params![
                     self.project,
                     self.thread,
@@ -461,7 +757,10 @@ impl Memory<'_> {
                     operation,
                     parent,
                     restored_from,
-                    serde_json::to_string(state)?
+                    serde_json::to_string(state)?,
+                    (!state.anchors.is_empty())
+                        .then(|| serde_json::to_string(&state.anchors))
+                        .transpose()?
                 ],
             )
             .context("Could not save this revision. Refresh the memory index.")?;
@@ -615,8 +914,57 @@ impl Memory<'_> {
         Ok(state)
     }
 
+    pub fn plan_checkout(&self) -> Result<CheckoutPlan> {
+        Ok(CheckoutPlan {
+            root: self.root.to_owned(),
+            project: self.project.into(),
+            thread: self.thread.into(),
+            run: self.run.into(),
+            original: self.current()?,
+        })
+    }
+
     pub fn checkout(&self) -> Result<Checkout> {
-        let original = self.current()?;
+        self.plan_checkout()?.create()
+    }
+
+    pub fn apply(&self, checkout: &Checkout) -> Result<Value> {
+        self.apply_files(&checkout.plan, checkout.read()?)
+    }
+
+    pub fn apply_checkout(&self, edit: CheckoutEdit) -> Result<Value> {
+        self.apply_files(&edit.plan, edit.state)
+    }
+
+    fn apply_files(&self, checkout: &CheckoutPlan, state: State) -> Result<Value> {
+        ensure!(
+            checkout.project == self.project
+                && checkout.thread == self.thread
+                && checkout.run == self.run,
+            "This checkout belongs to a different run."
+        );
+        if state == checkout.original.state {
+            return Ok(json!({"changed":false}));
+        }
+        let current = self.current()?;
+        ensure!(
+            current.number == checkout.original.number && current.state == checkout.original.state,
+            "Memory changed. Reopen before applying edits."
+        );
+        self.commit(
+            &checkout.original,
+            "files",
+            checkout.original.number,
+            None,
+            state,
+        )
+    }
+}
+
+impl CheckoutPlan {
+    /// Materialize the files on a blocking worker without a database connection.
+    pub fn create(self) -> Result<Checkout> {
+        let original = &self.original;
         let mut selection = Selection {
             base: original.number,
             hidden: json!(original.state.hidden),
@@ -629,7 +977,7 @@ impl Memory<'_> {
             selection.hidden = summary(original.state.hidden.len());
             encoded = serde_json::to_vec_pretty(&selection)?;
         }
-        let temp = TempDir::new_in(directory(self.root, "working-memory")?)?;
+        let temp = TempDir::new_in(directory(&self.root, "working-memory")?)?;
         for (name, bytes) in [
             ("memory.md", original.state.note.as_bytes()),
             ("context.json", encoded.as_slice()),
@@ -641,31 +989,35 @@ impl Memory<'_> {
                 .open(temp.path().join(name))?
                 .write_all(bytes)?;
         }
+        let lease = std::fs::File::open(temp.path())?;
+        lease.try_lock()?;
         Ok(Checkout {
+            _lease: lease,
             temp,
-            project: self.project.into(),
-            thread: self.thread.into(),
-            run: self.run.into(),
-            original,
+            plan: self,
             abbreviated,
         })
     }
+}
 
-    /// The service invokes this only once a foreground command has completed.
-    pub fn apply(&self, checkout: &Checkout) -> Result<Value> {
+impl Checkout {
+    /// Read and discard the work area before committing any edits.
+    pub fn finish(self) -> Result<CheckoutEdit> {
+        let state = self.read()?;
+        Ok(CheckoutEdit {
+            plan: self.plan,
+            state,
+        })
+    }
+
+    fn read(&self) -> Result<State> {
         ensure!(
-            checkout.project == self.project
-                && checkout.thread == self.thread
-                && checkout.run == self.run,
-            "This checkout belongs to a different run."
-        );
-        ensure!(
-            checkout.path().symlink_metadata()?.is_dir(),
+            self.path().symlink_metadata()?.is_dir(),
             "Invalid checkout directory."
         );
         let read = |name: &str, max: usize| -> Result<String> {
             let mut value = String::new();
-            private_file(&checkout.path().join(name))?
+            private_file(&self.path().join(name))?
                 .take(max as u64 + 1)
                 .read_to_string(&mut value)?;
             ensure!(
@@ -676,15 +1028,15 @@ impl Memory<'_> {
         };
         let selection: Selection = serde_json::from_str(&read("context.json", SELECTION_BYTES)?)?;
         ensure!(
-            selection.base == checkout.original.number,
+            selection.base == self.plan.original.number,
             "Do not change the revision number."
         );
-        let hidden = if checkout.abbreviated {
+        let hidden = if self.abbreviated {
             ensure!(
-                selection.hidden == summary(checkout.original.state.hidden.len()),
+                selection.hidden == summary(self.plan.original.state.hidden.len()),
                 "Use the memory tool to edit the full list of hidden IDs."
             );
-            checkout.original.state.hidden.clone()
+            self.plan.original.state.hidden.clone()
         } else {
             serde_json::from_value(selection.hidden).context("Expected a list of hidden IDs.")?
         };
@@ -692,16 +1044,9 @@ impl Memory<'_> {
             note: read("memory.md", NOTE_BYTES)?,
             hidden,
             evidence: selection.evidence,
+            anchors: self.plan.original.state.anchors.clone(),
         };
-        if state == checkout.original.state {
-            return Ok(json!({"changed":false}));
-        }
-        let current = self.current()?;
-        ensure!(
-            current.number == selection.base && current.state == checkout.original.state,
-            "Memory changed. Reopen before applying edits."
-        );
-        self.commit(&checkout.original, "files", selection.base, None, state)
+        Ok(state)
     }
 }
 

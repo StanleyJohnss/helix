@@ -1,7 +1,11 @@
 import Foundation
 
 @main struct SectionsCheck {
-    @MainActor static func main() throws {
+    @MainActor static func settle() async {
+        await withCheckedContinuation { done in HelixPreferenceWrites.afterWrites { done.resume() } }
+    }
+
+    @MainActor static func main() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("helix-sections-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -17,6 +21,7 @@ import Foundation
         precondition(store.rename(work, to: String(repeating: "x", count: 90)))
         precondition(store.all[0].name.count == HelixSections.nameLimit)
         precondition(store.style(home, icon: "moon", color: "iris"))
+        await settle()
         precondition(HelixSections(root: root).all == store.all && store.all[1].icon == "moon", "Sections survive a relaunch")
         // A file from before icons still opens.
         let old = root.appendingPathComponent("old")
@@ -51,10 +56,13 @@ import Foundation
         let back = arranged([])
         precondition(back.pinned.map(\.recordID) == ["a"] && back.sections[0].threads.map(\.recordID) == ["b"])
 
-        // A failed save changes nothing on screen.
+        // Back-to-back failures restore the last successful write.
+        await settle()
         try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: root.path)
         let before = store.all
-        precondition(!store.add("Lost") && store.all == before)
+        precondition(store.add("Lost") && store.add("Lost too"))
+        await settle()
+        precondition(store.all == before)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
 
         // A file from a later version is set aside, never replaced.
@@ -63,14 +71,15 @@ import Foundation
         precondition(later.all.isEmpty && later.add("New"))
         let kept = try FileManager.default.contentsOfDirectory(atPath: root.path).filter { $0.contains("unreadable") }
         precondition(kept.count == 1)
-        try archive(root)
-        try layout(root)
+        await settle()
+        try await archive(root)
+        try await layout(root)
         print("Passed chat sections: one place per chat, search, failed saves and an unreadable file")
         print("Passed the archive: a new task brings a chat back, undo, search and failed saves")
         print("Passed the layout of groups and tabs: order, hiding, new sections and the tab of each chat")
     }
 
-    @MainActor static func archive(_ root: URL) throws {
+    @MainActor static func archive(_ root: URL) async throws {
         let archive = HelixArchive(root: root)
         func chat(_ id: String, _ run: String, _ status: String = "completed") -> HelixObject {
             ["id": id, "title": "Chat " + id, "last_run": run, "status": status, "pinned": id == "a"]
@@ -86,10 +95,14 @@ import Foundation
         precondition(found.archived.map(\.recordID) == ["a"] && found.threads.isEmpty)
 
         precondition(!archive.contains(chat("a", "9")) && !archive.contains(chat("a", "1", "running")), "News brings a chat back")
+        await settle()
         precondition(HelixArchive(root: root).contains(a), "The archive survives a relaunch")
         precondition(archive.remove(["b"]) && !archive.contains(b) && archive.recent?.chats == ["a"])
+        await settle()
         try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: root.path)
-        precondition(!archive.remove(["a"]) && !archive.add(b, among: [a, b]) && archive.contains(a) && !archive.contains(b))
+        precondition(archive.remove(["a"]) && archive.add(b, among: [a, b]))
+        await settle()
+        precondition(archive.contains(a) && !archive.contains(b))
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
         precondition(archive.remove(["a"]) && archive.recent == nil)
 
@@ -98,7 +111,7 @@ import Foundation
         precondition(HelixSidebarContent.brief(Array(many.prefix(6))) { _ in false }.count == 6, "One more just shows")
     }
 
-    @MainActor static func layout(_ root: URL) throws {
+    @MainActor static func layout(_ root: URL) async throws {
         let oldLayout = #"{"tabs":["usage","activity","changes","memory"],"hiddenTabs":["activity","memory"],"visits":[{"chat":"x","tab":"usage"}]}"#
         try Data(oldLayout.utf8).write(to: root.appendingPathComponent("layout.json"))
         let layout = HelixLayout(root: root)
@@ -129,14 +142,18 @@ import Foundation
         for index in 0..<HelixLayout.visitLimit { layout.remember(.memory, in: String(index)) }
         precondition(layout.tab(in: "x") == nil && layout.tab(in: "0") == .memory)
 
+        await settle()
         let again = HelixLayout(root: root)
         precondition(again.order(["a", "b"]) == order && again.isHidden("chats") && again.compact && again.shownTabs == layout.shownTabs)
         precondition(again.marker("projects") == "iris")
         precondition(again.reset() && again.marker("projects") == nil && !again.isHidden("chats") && !again.compact && again.order(["a"])[0] == "a")
         precondition(again.shownTabs == layout.shownTabs, "Restoring the sidebar keeps the tabs")
 
+        await settle()
         try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: root.path)
-        precondition(!again.setCompact(true) && !again.compact)
+        precondition(again.setCompact(true))
+        await settle()
+        precondition(!again.compact)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
         try Data("[1]".utf8).write(to: root.appendingPathComponent("layout.json"))
         precondition(HelixLayout(root: root).order([]).count == 5)

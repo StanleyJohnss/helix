@@ -99,20 +99,38 @@ pub async fn search(app: &App, r: &Run, cancel: &CancellationToken, args: &Value
         "instructions":instructions,
         "tools":[{"type":"web_search"}],"include":["web_search_call.action.sources"]});
     let response = inference::respond(app, r, &turn, Some(body), cancel).await;
+    let visible = |item: &Value| matches!(s(&item["type"]), "web_search_call" | "message");
+    let prepared = match response {
+        Err(e) => Err(e),
+        Ok(response) => {
+            let slot = r
+                .history(&app.db.lock(), &app.root)
+                .reserve_file()?
+                .on_discard(crate::store::discard_copy);
+            let query = query.to_owned();
+            Ok(tokio::task::spawn_blocking(move || -> Result<_> {
+                let output = response["output"].as_array().context("Missing output")?;
+                let verified = output
+                    .iter()
+                    .any(|i| i["type"] == "web_search_call" && i["status"] == "completed")
+                    && citations(&response).next().is_some();
+                let report =
+                    slot.prepare_research(&query, verified, output.iter().filter(|i| visible(i)))?;
+                Ok((response, verified, report))
+            })
+            .await??)
+        }
+    };
     app.transaction(|db| {
         r.check(db)?;
-        Ok(match response {
-            Ok(mut response) => {
+        Ok(match prepared {
+            Ok((mut response, verified, report)) => {
+                // Keep the original item indices for streamed event IDs.
                 inference::record(db, r, &turn, &response, true)?;
-                let has_citations = citations(&response).next().is_some();
-                let output = response["output"]
+                response["output"]
                     .as_array_mut()
-                    .context("Missing output")?;
-                output.retain(|i| matches!(s(&i["type"]), "web_search_call" | "message"));
-                let searched = output
-                    .iter()
-                    .any(|i| i["type"] == "web_search_call" && i["status"] == "completed");
-                let verified = searched && has_citations;
+                    .context("Missing output")?
+                    .retain(visible);
                 if !verified {
                     event(
                         db,
@@ -122,12 +140,9 @@ pub async fn search(app: &App, r: &Run, cancel: &CancellationToken, args: &Value
                         json!({}),
                     )?;
                 }
-                let source = r.history(db, &app.root).research(
-                    &format!("research:{turn}"),
-                    query,
-                    verified,
-                    output,
-                )?;
+                let source = r
+                    .history(db, &app.root)
+                    .commit_research(&format!("research:{turn}"), report)?;
                 let mut result = json!({"query":query,"cited_search":verified,"source_id":source});
                 result["output"] = response["output"].take();
                 result

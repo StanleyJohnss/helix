@@ -4,6 +4,9 @@ use book::{Book, Keep, Rect, Source};
 use std::collections::HashSet;
 pub use windows::Windows;
 
+#[cfg(test)]
+#[path = "../../../benches/hot_paths/sheets.rs"]
+mod benchmarks;
 mod book;
 mod changes;
 mod chart;

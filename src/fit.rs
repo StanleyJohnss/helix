@@ -1,6 +1,5 @@
-//! Last resort for a request that would not fit into the context window. The
-//! oldest work moves out of the input in a revision that can be undone. Below
-//! the limit nothing here changes a request.
+//! Recovery for context overflow and explicit rejection of a new working note.
+//! Each change is a new revision. The original history stays available.
 use crate::*;
 use helix_memory::{Fit, Oversize};
 use rusqlite::OptionalExtension;
@@ -13,7 +12,12 @@ pub fn init(db: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS context_fit(
            scope TEXT PRIMARY KEY, model TEXT, size INTEGER, input INTEGER, compacted TEXT);
          DELETE FROM context_fit WHERE scope NOT IN (SELECT id FROM threads)
-           AND scope NOT IN (SELECT id FROM runs);",
+           AND scope NOT IN (SELECT id FROM runs);
+         CREATE TEMP TRIGGER IF NOT EXISTS forget_context_fit BEFORE DELETE ON main.threads
+         BEGIN
+             DELETE FROM context_fit WHERE scope=old.id OR scope IN
+                 (SELECT id FROM runs WHERE thread=old.id AND parent IS NOT NULL);
+         END;",
     )?;
     Ok(())
 }
@@ -35,11 +39,6 @@ impl std::fmt::Display for Overflow {
     }
 }
 impl std::error::Error for Overflow {}
-
-/// A subagent's history is separate from the chat it belongs to.
-fn scope(r: &Run) -> &str {
-    if r.parent.is_some() { &r.id } else { &r.thread }
-}
 
 /// A rough number of tokens, at four bytes each. The exact number comes from
 /// the last answer, and this only measures what changed since.
@@ -78,7 +77,7 @@ impl Scale {
             .query_row(
                 "SELECT size,input FROM context_fit
                  WHERE scope=? AND model IS ? AND size>0 AND input>0",
-                params![scope(r), r.model],
+                params![r.history_scope(), r.model],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
@@ -173,7 +172,7 @@ pub fn answered(
     let Some(input) = input.filter(|_| !searched) else {
         db.execute(
             "UPDATE context_fit SET compacted=NULL WHERE scope=?",
-            [scope(r)],
+            [r.history_scope()],
         )?;
         return Ok(());
     };
@@ -181,32 +180,88 @@ pub fn answered(
         "INSERT INTO context_fit(scope,model,size,input) VALUES(?,?,?,?)
          ON CONFLICT(scope) DO UPDATE SET
            model=excluded.model,size=excluded.size,input=excluded.input,compacted=NULL",
-        params![scope(r), r.model, size, input],
+        params![r.history_scope(), r.model, size, input],
     )?;
     Ok(())
 }
 
+/// The provider named the new note before doing any work. Restore only
+/// its text, keeping the latest selections, tool results and user messages.
+/// Requiring a completed predecessor rules out a second recovery attempt.
+pub fn recover_note(app: &Service, db: &Connection, r: &Run, turn: &str) -> Result<bool> {
+    r.check(db)?;
+    let revision: Option<i64> = db
+        .query_row(
+            "SELECT s.revision FROM requests q JOIN context_samples s ON s.request_id=q.id
+             JOIN requests p ON p.rowid=(SELECT max(rowid) FROM requests
+                 WHERE run=q.run AND kind='model' AND rowid<q.rowid)
+             JOIN context_samples prior ON prior.request_id=p.id
+             WHERE q.id=?1 AND q.run=?2 AND q.revision=?3 AND q.kind='model' AND q.status='failed'
+               AND p.revision=q.revision AND p.status='completed' AND prior.revision+1=s.revision",
+            params![turn, r.id, r.revision],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(base) = revision else {
+        return Ok(false);
+    };
+    let memory = r.context(db, &app.root)?;
+    if memory.revision()? != base {
+        return Ok(false);
+    }
+    let (rejected, operation) = memory.note(base)?;
+    if !matches!(operation.as_str(), "edit" | "files") || rejected.is_empty() {
+        return Ok(false);
+    }
+    let previous = if base == 1 {
+        String::new()
+    } else {
+        memory.note(base - 1)?.0
+    };
+    if previous == rejected {
+        return Ok(false);
+    }
+    let saved = memory.command(json!({"op":"edit","base":base,"note":previous}))?;
+    memory.signal(&format!("note_rejected:{turn}"), &json!({
+        "event":"note_rejected","revision":saved["revision"],"rejected":base,
+        "note":"ChatGPT rejected the latest working note. Helix restored the previous note and kept your other changes. The rejected note is available in memory history."
+    }))?;
+    event(
+        db,
+        &r.id,
+        "activity",
+        "Restored the previous working note after ChatGPT rejected the new one",
+        json!({"tool":"memory","op":"edit","revision":saved["revision"],"automatic":true}),
+    )?;
+    Ok(true)
+}
+
 /// Returns true if the run can go on with a new request. This happens between
 /// exchanges, once until the next answer.
-pub fn make_room(
+pub fn make_room(app: &Service, r: &Run, turn: &str, error: &anyhow::Error) -> Result<bool> {
+    let Some(full) = error.downcast_ref::<Overflow>() else {
+        return Ok(false);
+    };
+    let (_publication, settings) = config::snapshot(&app.root);
+    if !enabled(&settings) {
+        return Ok(false);
+    }
+    app.transaction(|db| compact(app, db, r, turn, full, &settings))
+}
+
+fn compact(
     app: &Service,
     db: &Connection,
     r: &Run,
     turn: &str,
-    error: &anyhow::Error,
+    full: &Overflow,
+    settings: &Result<config::Config>,
 ) -> Result<bool> {
-    let Some(full) = error.downcast_ref::<Overflow>() else {
-        return Ok(false);
-    };
-    let settings = config::load(&app.root);
-    if !enabled(&settings) {
-        return Ok(false);
-    }
     if r.check(db).is_err() {
         // A new message or a stop came first. The caller looks again.
         return Ok(true);
     }
-    let scale = Scale::load(db, r, &settings)?;
+    let scale = Scale::load(db, r, settings)?;
     let used = scale.tokens(full.size);
     let (window, limit) = match full.refused {
         // The real window is smaller than what was sent, so stay clearly below.
@@ -223,7 +278,7 @@ pub fn make_room(
     let marker = |memory: i64| format!("{}:{}:{memory}", r.id, r.revision);
     let again: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM context_fit WHERE scope=? AND compacted=?)",
-        [scope(r), &marker(full.base)],
+        [r.history_scope(), &marker(full.base)],
         |row| row.get(0),
     )?;
     ensure!(
@@ -259,7 +314,7 @@ pub fn make_room(
     db.execute(
         "INSERT INTO context_fit(scope,compacted) VALUES(?,?)
          ON CONFLICT(scope) DO UPDATE SET compacted=excluded.compacted",
-        [scope(r), &marker(revision)],
+        [r.history_scope(), &marker(revision)],
     )?;
     event(
         db,
@@ -300,15 +355,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rejected_note_recovers_once_without_overwriting_owner_edits() -> Result<()> {
+        let (_tmp, app, r) = crate::tests::setup().await?;
+        app.transaction(|db| {
+            let memory = r.context(db, &app.root)?;
+            let request = |id: &str, status: &str| -> Result<()> {
+                db.execute(
+                    "INSERT INTO requests(id,run,revision,kind,started_ms,status)
+                     VALUES(?,?,?,'model',0,?)",
+                    params![id, r.id, r.revision, status],
+                )?;
+                db.execute(
+                    "INSERT INTO context_samples(request_id,revision) VALUES(?,?)",
+                    params![id, memory.revision()?],
+                )?;
+                Ok(())
+            };
+            memory.write_note("", "owner")?;
+            request("accepted", "completed")?;
+            memory.command(json!({"op":"edit","note":"draft"}))?;
+            request("refused", "failed")?;
+            assert!(recover_note(&app, db, &r, "refused")?);
+            assert_eq!(memory.note(3)?.0, "owner");
+            assert_eq!(memory.note(2)?.0, "draft");
+            request("retry", "failed")?;
+            assert!(!recover_note(&app, db, &r, "retry")?);
+
+            request("next", "completed")?;
+            memory.command(json!({"op":"edit","note":"another draft"}))?;
+            request("late", "failed")?;
+            memory.write_note("another draft", "correction")?;
+            assert!(!recover_note(&app, db, &r, "late")?);
+            assert_eq!(memory.note(memory.revision()?)?.0, "correction");
+            Ok(())
+        })
+    }
+
+    #[tokio::test]
     async fn a_refused_request_makes_room_once_until_the_next_answer() -> Result<()> {
         let (_tmp, app, r) = crate::tests::setup().await?;
         for name in ["one", "two", "three", "four"] {
             step(&app, &r, name, 40_000)?;
         }
         let size = 50_000;
-        let make = |turn: &str, base, refused| {
-            app.transaction(|db| make_room(&app, db, &r, turn, &overflow(size, base, refused)))
-        };
+        let make =
+            |turn: &str, base, refused| make_room(&app, &r, turn, &overflow(size, base, refused));
         // Far below the known window, so only the refusal tells.
         assert!(make("a", 0, Some("Too long"))?);
         let kept = json!(history(&app, &r)?).to_string();
@@ -349,9 +440,51 @@ mod tests {
 
         // Other errors and the setting leave the run to its usual handling.
         let other = anyhow::anyhow!("Other");
-        assert!(!app.transaction(|db| make_room(&app, db, &r, "d", &other))?);
+        assert!(!make_room(&app, &r, "d", &other)?);
         std::fs::write(app.root.join("config.json"), r#"{"auto_compact":false}"#)?;
         assert!(!make("e", 4, Some("Too long"))?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deleting_a_chat_drops_request_sizes_for_the_lead_and_agents() -> Result<()> {
+        let (_tmp, app, lead) = crate::tests::setup().await?;
+        let agent = uuid();
+        tools::execute(
+            &app,
+            &lead,
+            &agent,
+            "agent",
+            json!({"task":"Check the sample."}),
+            &CancellationToken::new(),
+        )
+        .await?;
+        let kept = uuid();
+        app.transaction(|db| {
+            let child = Run::get(db, &agent)?;
+            for owner in [&lead, &child] {
+                answered(db, owner, 100, &Value::Null, Some(40))?;
+            }
+            chats::insert(db, &kept, &Value::Null, "Other chat")?;
+            db.execute("INSERT INTO context_fit(scope) VALUES(?)", [&kept])?;
+            Ok(())
+        })?;
+        commands::handle(&app, "cancel", &json!({"run":lead.id}), &uuid()).await?;
+        commands::handle(
+            &app,
+            "thread.delete",
+            &json!({"thread":lead.thread}),
+            &uuid(),
+        )
+        .await?;
+        assert_eq!(
+            rows(
+                &app.db.lock(),
+                "SELECT json_quote(scope) FROM context_fit",
+                []
+            )?,
+            vec![json!(kept)]
+        );
         Ok(())
     }
 
@@ -378,8 +511,7 @@ mod tests {
 
         // Messages and instructions are never left out.
         step(&app, &r, "one", 4000)?;
-        let error = app
-            .transaction(|db| make_room(&app, db, &r, "a", &overflow(600_000, 0, None)))
+        let error = make_room(&app, &r, "a", &overflow(600_000, 0, None))
             .unwrap_err()
             .to_string();
         assert!(

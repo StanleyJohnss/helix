@@ -105,10 +105,27 @@ def schedule_sheet(home):
            window="sheet", page="scheduled", text="ab")
 
 
+def theme_sheet(home):
+    """Replacing a theme must wait until a schedule editor is dismissed."""
+    expect(interface(home, {"cmd": "show", "page": "scheduled"}, WIDE, click(772, 467), keys("a", "b"),
+                     {"cmd": "style", "id": "gouache"}, LOOK)[-1], window="sheet", page="scheduled", text="ab")
+
+
+def theme_editor(home):
+    """A theme change preserves native selections and an open search field."""
+    rows = interface(home, WIDE, {"cmd": "newChat"}, {"cmd": "editor", "text": "Мой текст", "focus": True},
+                     {"cmd": "style", "id": "gouache"}, keys("x"), keys("cmd+shift+K", "z", "x"),
+                     {"cmd": "style", "id": "ledger"}, LOOK)
+    expect(rows[4], draft="x")
+    expect(rows[-1], draft="x", text="zx")
+
+
 def question_escape(home):
     """Esc folds a question that Answer question has opened."""
-    *_, folded, opened, last = interface(home, {"cmd": "show", "thread": asking(home)}, WIDE,
-                                         click(1103, 577), click(504, 688), keys("escape"))
+    # Use the live button centers. Font metrics and the title can shift both targets.
+    *_, folded, _, opened, last = interface(home, {"cmd": "show", "thread": asking(home)}, WIDE,
+                                            {"cmd": "pressQuestion", "control": "collapse"}, LOOK,
+                                            {"cmd": "pressQuestion", "control": "expand"}, LOOK, keys("escape"))
     expect(folded, folded=1)
     expect(opened, folded=0)
     expect(last, folded=1)
@@ -150,6 +167,7 @@ def browser_resize(home):
 
 
 CHECKS = {item.__name__: item for item in (quick_open, prompt_fields, prompt_text, prompt_sent, prompt_edit, schedule_sheet,
+                                          theme_sheet, theme_editor,
                                           question_escape, question_search, question_write, narrow_sidebar, browser_resize)}
 
 

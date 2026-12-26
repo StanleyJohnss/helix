@@ -2,11 +2,13 @@
 //! URLs, authorization headers and raw response bodies.
 use crate::{Access, access_for, id, mail, optional, required, strings, write::WriteIntent};
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use futures_util::{StreamExt, stream};
 use reqwest::{Client, Method, Request, RequestBuilder, StatusCode, Url};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 mod batch;
@@ -16,6 +18,7 @@ const MAX_RESPONSE: usize = 48 * 1024 * 1024;
 
 pub(crate) struct Reply {
     pub status: StatusCode,
+    pub retry_after: Option<Duration>,
     pub content_type: String,
     pub body: Vec<u8>,
 }
@@ -34,6 +37,15 @@ pub(crate) struct Api<'a> {
 pub(crate) struct Rejected {
     pub status: StatusCode,
     detail: String,
+    retry_after: Option<Duration>,
+}
+
+pub(super) fn retry_after(value: &str) -> Option<Duration> {
+    if let Ok(seconds) = value.parse() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let date = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    date.signed_duration_since(chrono::Utc::now()).to_std().ok()
 }
 
 impl Rejected {
@@ -106,7 +118,11 @@ impl Rejected {
             Some(code) => code.to_owned(),
             None => message,
         };
-        Self { status, detail }
+        Self {
+            status,
+            detail,
+            retry_after: None,
+        }
     }
 }
 
@@ -186,7 +202,9 @@ impl<'a> Api<'a> {
         };
         if !reply.status.is_success() {
             let body = serde_json::from_slice(&reply.body).unwrap_or_default();
-            return Err(Rejected::new(reply.status, &body, self.token).into());
+            let mut rejected = Rejected::new(reply.status, &body, self.token);
+            rejected.retry_after = reply.retry_after;
+            return Err(rejected.into());
         }
         Ok(reply)
     }
@@ -207,6 +225,7 @@ impl<'a> Api<'a> {
         self.fixture
             .expect("test attempted a live Gmail request")
             .reply(request)
+            .await
     }
 
     #[cfg(not(test))]
@@ -221,6 +240,11 @@ impl<'a> Api<'a> {
             }
         })?;
         let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(retry_after);
         let content_type = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -236,6 +260,7 @@ impl<'a> Api<'a> {
         };
         Ok(Reply {
             status,
+            retry_after,
             content_type,
             body,
         })
@@ -378,41 +403,96 @@ impl<'a> Api<'a> {
         } else {
             selection(args, 50)?
         };
-        let mut items = vec![];
+        let mut items = vec![Value::Null; ids.len()];
         let mut bytes = 0;
-        for item in ids {
-            let format = if args["headers_only"] == true {
-                "metadata"
-            } else {
-                "full"
-            };
-            let request = self
-                .request(Method::GET, &format!("{action}s/{item}"))
-                .query(&[("format", format)]);
-            let response = self.fetch(request).await;
-            let entry = response.and_then(|v| -> Result<Value> {
-                ensure!(v["id"] == item, "Gmail returned a different item.");
-                if action == "message" {
-                    mail::summary(account, &v, args)
-                } else {
-                    let messages = v["messages"]
-                        .as_array()
-                        .context("Gmail thread unavailable.")?
-                        .iter()
-                        .map(|message| mail::summary(account, message, args))
-                        .collect::<Result<Vec<_>>>()?;
-                    Ok(json!({"id":item, "url":link(account, item)?, "messages":messages}))
+        let mut reads = stream::iter(0..ids.len())
+            .map(|index| {
+                let read = self.read_item(account, action, ids[index], args);
+                async move { (index, read.await) }
+            })
+            .buffer_unordered(8);
+        loop {
+            // Drop all pending GETs and retry timers on cancellation. A cancelled
+            // batch must not look like a successful read with per-item errors.
+            let next = if let Some((owner, run)) = self.guards {
+                tokio::select! {
+                    biased;
+                    _ = owner.cancelled() => bail!("Gmail disconnected."),
+                    _ = run.cancelled() => bail!("Gmail operation cancelled."),
+                    next = reads.next() => next,
                 }
-            });
+            } else {
+                reads.next().await
+            };
+            let Some((index, entry)) = next else {
+                break;
+            };
             if one {
                 return entry;
             }
-            let entry = entry.unwrap_or_else(|e| json!({"id":item, "error": e.to_string()}));
+            let entry = entry.unwrap_or_else(|e| json!({"id":ids[index], "error": e.to_string()}));
             bytes += serde_json::to_vec(&entry)?.len();
             ensure!(bytes <= MAX_RESPONSE, "Reduce the Gmail batch size.");
-            items.push(entry);
+            items[index] = entry;
         }
-        Ok(json!({"items": items}))
+        let mut result = json!({});
+        result["items"] = Value::Array(items);
+        Ok(result)
+    }
+
+    async fn read_item(
+        &self,
+        account: &str,
+        action: &str,
+        item: &str,
+        args: &Value,
+    ) -> Result<Value> {
+        let format = if args["headers_only"] == true {
+            "metadata"
+        } else {
+            "full"
+        };
+        let path = format!("{action}s/{item}");
+        let fetch = || {
+            self.fetch(
+                self.request(Method::GET, &path)
+                    .query(&[("format", format)]),
+            )
+        };
+        let mut response = fetch().await;
+        // Retry only a refused read. Never repeat a write or a whole batch.
+        for seconds in [1, 2] {
+            let Some(error) = response
+                .as_ref()
+                .err()
+                .and_then(|e| e.downcast_ref::<Rejected>())
+            else {
+                break;
+            };
+            if error.status != StatusCode::TOO_MANY_REQUESTS {
+                break;
+            }
+            let delay = Duration::from_secs(seconds).max(error.retry_after.unwrap_or_default());
+            if delay > Duration::from_secs(45) {
+                // A longer quota pause outlasts the client's request timeout.
+                break;
+            }
+            tokio::time::sleep(delay).await;
+            response = fetch().await;
+        }
+        let v = response?;
+        ensure!(v["id"] == item, "Gmail returned a different item.");
+        if action == "message" {
+            mail::summary(account, &v, args)
+        } else {
+            let messages = v["messages"]
+                .as_array()
+                .context("Gmail thread unavailable.")?
+                .iter()
+                .map(|message| mail::summary(account, message, args))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(json!({"id":item, "url":link(account, item)?, "messages":messages}))
+        }
     }
 
     async fn label_change(&self, action: &str, args: &Value) -> Result<Value> {

@@ -1,7 +1,6 @@
 import SwiftUI
 
-/// The account row at the foot of the sidebar. The name opens a menu, and the
-/// gear goes straight to Settings.
+/// The account menu and any verified update at the foot of the sidebar.
 @MainActor struct HelixAccountButton: View {
     @ObservedObject private var accountNames = HelixAccountNames.shared
     @ObservedObject var session: HelixSession
@@ -34,8 +33,7 @@ import SwiftUI
             .popover(isPresented: $presented, arrowEdge: .top) {
                 HelixAccountMenu(session: session) { presented = false }
             }
-            HelixIconButton("gearshape", "Settings (⌘,)", size: 36, glyphSize: 18) { session.openSettings() }
-                .foregroundStyle(Color.helixMuted)
+            HelixUpdateButton(session: session, size: 36, glyphSize: 18)
         }
         .onChange(of: session.settingsOpen) { presented = false }
     }
@@ -136,7 +134,6 @@ private struct HelixInitials: View {
             }
             .padding(.leading, 9).padding(.trailing, 5)
             .frame(height: 34)
-            row("Check for Updates…", .reset) { session.checkUpdates() }
         }
         .font(.system(size: 13))
         .foregroundStyle(Color.helixConversation)
@@ -171,7 +168,7 @@ private struct HelixThemeSwitch: View {
     @ObservedObject var appearance: HelixAppearance
 
     var body: some View {
-        let only = appearance.style.modes
+        let only = appearance.availableModes
         return HStack(spacing: 2) {
             ForEach(HelixTheme.allCases, id: \.self) { theme in
                 // A theme with one mode shows that mode as chosen.
@@ -185,8 +182,8 @@ private struct HelixThemeSwitch: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(only != .both)
-                .help(only == .both ? theme.rawValue.capitalized : appearance.style.name + " is " + appearance.style.modeNote)
+                .disabled(only != .both && theme != .system)
+                .help(only == .both || theme == .system ? theme.rawValue.capitalized : appearance.style.name + " is " + appearance.style.modeNote)
                 .accessibilityLabel(theme.rawValue.capitalized + " theme")
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }

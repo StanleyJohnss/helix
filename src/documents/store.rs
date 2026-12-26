@@ -95,6 +95,7 @@ pub struct Documents {
     #[cfg(test)]
     pub hook: Mutex<Option<Hook>>,
     pub solids: super::solid::Solids,
+    pub data: super::data::Data,
     /// What each chat last read of a file: (thread, path) to digest.
     read: Mutex<HashMap<(String, PathBuf), String>>,
 }
@@ -109,6 +110,7 @@ impl Default for Documents {
             #[cfg(test)]
             hook: Mutex::default(),
             solids: Default::default(),
+            data: Default::default(),
             read: Mutex::default(),
         }
     }
@@ -212,6 +214,7 @@ impl Doc {
             .write(true)
             .mode(0o600)
             .open(dir.join("recover.lock"))?;
+        documents.reach("recover:locking");
         lock.lock()?;
         let damaged = match read_state(&dir)? {
             Ok(state) => return Ok(Self { dir, state }),
@@ -774,4 +777,58 @@ pub fn with<T>(app: &Service, id: &str, work: impl FnOnce(&mut Doc) -> Result<T>
     let lock = app.documents.lock(id);
     let _guard = lock.lock();
     work(&mut Doc::load(&app.documents, folder(&app.root, id))?)
+}
+
+// Versions, notes, review state and recoverable writes are user data. Only
+// derived previews of missing local files are candidates for eviction.
+pub fn sweep(app: &Service) {
+    let root = app.root.join("documents");
+    if !root.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return;
+    }
+    let mut missing = Vec::new();
+    for entry in fs::read_dir(&root).into_iter().flatten().flatten() {
+        let Ok(key) = entry.file_name().into_string() else {
+            continue;
+        };
+        if key.len() != 32
+            || !key.bytes().all(|c| c.is_ascii_hexdigit())
+            || !entry.file_type().is_ok_and(|t| t.is_dir())
+        {
+            continue;
+        }
+        let lock = app.documents.lock(&key);
+        let Some(_guard) = lock.try_lock() else {
+            continue;
+        };
+        if let Ok(Ok(state)) = read_state(&entry.path())
+            && let Some(path) = state.path
+            && !state.writing
+            && matches!(Path::new(&path).try_exists(), Ok(false))
+        {
+            missing.push((state.seen, key, path));
+        }
+    }
+    missing.sort_unstable_by_key(|row| std::cmp::Reverse(row.0));
+    for (index, (seen, key, path)) in missing.into_iter().enumerate() {
+        if index < 64 && seen > now() - 30 * 86400 {
+            continue;
+        }
+        let lock = app.documents.lock(&key);
+        let Some(_guard) = lock.try_lock() else {
+            continue;
+        };
+        let dir = root.join(key);
+        if dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+            && let Ok(Ok(state)) = read_state(&dir)
+            && state.seen == seen
+            && state.path.as_ref() == Some(&path)
+            && !state.writing
+            && matches!(Path::new(&path).try_exists(), Ok(false))
+        {
+            for cache in ["text", "media"] {
+                let _ = maintenance::clear_cache(&app.root, &dir.join(cache));
+            }
+        }
+    }
 }

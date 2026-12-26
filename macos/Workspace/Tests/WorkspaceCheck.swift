@@ -29,8 +29,8 @@ private struct Failure: LocalizedError {
         if !value { throw Failure(errorDescription: "Line \(line): \(message)") }
     }
 
-    static func wait(_ message: String, line: Int = #line, _ done: () async -> Bool) async throws {
-        for _ in 0..<200 {
+    static func wait(_ message: String, attempts: Int = 200, line: Int = #line, _ done: () async -> Bool) async throws {
+        for _ in 0..<attempts {
             if await done() { return }
             try await Task.sleep(for: .milliseconds(25))
         }
@@ -54,6 +54,7 @@ private struct Failure: LocalizedError {
                 try addresses()
                 try rules()
                 try await model(folder)
+                try await dataStudio(folder)
                 try await documents(folder)
                 try await panel(folder)
                 try media(folder)
@@ -198,6 +199,69 @@ private struct Failure: LocalizedError {
 
         try require(restored.close(restored.documents[1], web: []) == restored.documents.first?.id
                     && restored.selected?.path == a.path, "close selects neighbour")
+    }
+
+    /// Data files must never be copied into document history by opening or refreshing the grid.
+    static func dataStudio(_ folder: URL) async throws {
+        let file = folder.appendingPathComponent("Отчёт.csv")
+        try Data("city,cost\nМосква,9\n".utf8).write(to: file)
+        let service = Service(), workspace = HelixWorkspace()
+        workspace.service = service
+        let tab = workspace.open(HelixDocumentAddress(path: file.path))
+        defer { tab.stop() }
+        await tab.settled()
+        await tab.diskChanged()
+        try require(tab.model?.string("kind") == "data" && !tab.editable && service.calls.isEmpty,
+                    "opening a dataset went through the full-document editor")
+
+        // A profile calculation can finish after the user has switched chats.
+        final class Delayed: HelixDocumentService {
+            var resume: CheckedContinuation<Any, Never>?
+            var running: String?
+            var cancelled: String?
+            func send(_ cmd: String, _ args: HelixObject) async throws -> Any {
+                if cmd == "document.data" {
+                    running = args.string("request")
+                    return await withCheckedContinuation { resume = $0 }
+                }
+                if cmd == "document.data_cancel" { cancelled = args.string("request") }
+                return HelixObject()
+            }
+        }
+        let delayed = Delayed(), requests = HelixDataRequests()
+        tab.service = delayed
+        var thread = "first", attached = false, answered = false
+        workspace.thread = { thread }
+        workspace.ask = { _, _ in attached = true }
+        let request: HelixObject = ["type": "data", "slot": "ask", "revision": "r", "query": ["limit": 1],
+                                    "selection": ["c1": 0, "c2": 0, "r1": 0, "r2": 0]]
+        let reply: HelixObject = ["revision": "r", "columns": ["city"], "total": 1, "rows": [["Москва"]]]
+        requests.receive(request, tab: tab, workspace: workspace) { _ in answered = true }
+        try await wait("no selection query") { delayed.resume != nil }
+        thread = "second"
+        delayed.resume?.resume(returning: reply)
+        delayed.resume = nil
+        try await wait("no answer to the stale selection") { answered }
+        try require(!attached, "Data Studio attached a selection to a different chat")
+
+        requests.receive(request, tab: tab, workspace: workspace) { _ in attached = true }
+        try await wait("no second selection query") { delayed.resume != nil }
+        requests.cancelAll()
+        delayed.resume?.resume(returning: reply)
+        try await wait("the service kept profiling a closed tab") { delayed.cancelled != nil }
+        try require(delayed.running == delayed.cancelled && !attached, "cancelled query delivered a selection")
+
+        // Trimming an encoded sample by byte count used to cut the last row and split UTF-8.
+        let value = String(repeating: "Я", count: 28)
+        let row = Array(repeating: value, count: 10)
+        let selection: HelixObject = ["revision": "r", "query": HelixObject(),
+                                      "selection": ["c1": 0, "c2": 9, "r1": 0, "r2": 4]]
+        let result: HelixObject = ["revision": "r", "columns": (0..<10).map { "field\($0)" },
+                                   "rows": Array(repeating: row, count: 5), "total": 5]
+        let quote = HelixDataSelection.context(path: tab.path, message: selection, data: result)?.quote ?? ""
+        let sample = quote.split(separator: "\n").last?.drop(while: { $0 != "[" }) ?? ""
+        let decoded = try JSONSerialization.jsonObject(with: Data(sample.utf8)) as? [[String]]
+        try require(decoded?.first == row && quote.count <= HelixContext.quoteLimit, "broken data selection in chat")
     }
 
     static func documents(_ folder: URL) async throws {
@@ -494,6 +558,8 @@ private struct Failure: LocalizedError {
         workspace.service = service
         let tab = workspace.open(HelixDocumentAddress(path: file.path))
         await tab.settled()
+        // The fixtures below exercise the full CSV and text editors.
+        if tab.dataStudio { await tab.showDataStudio(false) }
         let window = host(HelixDocumentView(tab: tab, workspace: workspace, openLink: { _ in }))
         try await wait("\(name): the viewer page did not load") { !tab.position.isEmpty }
         guard let web = find(WKWebView.self, in: window.contentView!) else { throw Failure(errorDescription: "No web view") }
@@ -566,6 +632,22 @@ private struct Failure: LocalizedError {
         try require(fetched == "blocked", "fetch was reachable")
         let ink = try await run(web, "return getComputedStyle(document.documentElement).getPropertyValue('--ink')") as? String
         try require(ink?.hasPrefix("rgba(") == true, "theme colors")
+        // A background tab can receive a save and a theme switch in one update.
+        // Keep its editor, apply the new theme and clear both faces on switching back.
+        let ledger = HelixViewerTheme.values(dark: false, contrast: false, reduceMotion: true, size: 14, style: .ledger)
+        let themed = try await web.callAsyncJavaScript("""
+            const before = V.theme, field = document.querySelector('textarea');
+            workspace.load(V.model, { ...V.options, theme: ledger, at: undefined });
+            const font = node => getComputedStyle(node).fontFamily;
+            const ok = field === document.querySelector('textarea') &&
+                font(document.body).includes('Iowan Old Style') && font(field).includes('PT Mono') &&
+                font(field) === font(document.querySelector('.code-sheet')) &&
+                ['well', 'frame', 'syntaxRemoved'].every(key => ledger[key] &&
+                    document.documentElement.style.getPropertyValue('--' + key) === ledger[key]);
+            workspace.theme(before);
+            return ok && !font(field).includes('PT Mono') && !font(document.body).includes('Iowan Old Style');
+            """, arguments: ["ledger": ledger], contentWorld: .page)
+        try require(themed as? Bool == true, "theme fonts or code colors did not follow a switch")
         // One web view per tab: it survives its view, with the scroll in place.
         let held = web
         window.contentView = NSView()
@@ -581,6 +663,15 @@ private struct Failure: LocalizedError {
         (tab, service, window, web) = try await page(folder, "a.md",
             ["kind": "text", "markdown": true, "text": "# Title\n\nSome **bold** words.\n"])
         try require(try await run(web, "return document.querySelector('article.markdown h1')?.textContent") as? String == "Title", "markdown")
+        try require(try await run(web, """
+            workspace.comments([{ id: 'note', at: 'line=3', text: 'Comment' }]);
+            workspace.changes([{ change: 'added', at: 'line=3' }]);
+            const y = node => node.getBoundingClientRect().top;
+            const block = V.view.locate(V.parse('line=3'))[0], previous = y(block);
+            workspace.theme({ ...V.theme, size: 22 });
+            return y(block) > previous &&
+                ['.pin', '.change'].every(selector => Math.abs(y(document.querySelector(selector)) - y(block)) < 1);
+            """) as? Bool == true, "the comment and change stayed behind when Markdown reflowed")
         window.close()
         tab.stop()
 
@@ -731,12 +822,12 @@ private struct Failure: LocalizedError {
             return open && [...document.querySelectorAll('.cell')].some(n => n.textContent === 'later')
                 && document.activeElement.className === 'grid'
             """) as? Bool == true, "a load interrupted an open cell")
-        NSApp.sendAction(Selector(("copy:")), to: web, from: nil)
+        NSApp.sendAction(#selector(NSText.copy(_:)), to: web, from: nil)
         try await wait("copy") { board.string(forType: .string)?.isEmpty == false }
         board.clearContents()
         board.setString("1\t2\n3\t4", forType: .string)
         let before = service.changes.count
-        NSApp.sendAction(Selector(("paste:")), to: web, from: nil)
+        NSApp.sendAction(#selector(NSText.paste(_:)), to: web, from: nil)
         try await wait("paste") { service.changes.count > before }
         try require((service.changes.last?["values"] as? [[Any]])?.count == 2, "pasted \(String(describing: service.changes.last))")
         window.close()
@@ -902,12 +993,31 @@ private struct Failure: LocalizedError {
         workspace = HelixWorkspace()
         workspace.restore(from: store)
         var built = 0
-        for _ in 0..<2 { workspace.show(artifact: "a-1", title: "Plan") { built += 1; return { AnyView(EmptyView()) } } }
+        for _ in 0..<2 {
+            workspace.show(artifact: "a-1", title: "Plan") {
+                built += 1
+                return ({ AnyView(EmptyView()) }, { true }, {}, { false })
+            }
+        }
         workspace.flush()
         let again = HelixWorkspace()
         again.restore(from: store)
         try require(built == 1 && workspace.documents.count == 1 && workspace.selected?.name == "Plan"
                     && again.documents.isEmpty && workspace.recents.isEmpty, "artifact tab")
+
+        // Under pressure the oldest page with unsaved edits refuses eviction.
+        // The next oldest is released and can be recreated when selected.
+        var resident = Set<Int>()
+        for index in 0..<HelixWorkspace.shortLimit {
+            workspace.show(artifact: "preview-\(index)", title: "Preview") {
+                ({ AnyView(EmptyView()) }, { resident.contains(index) }, { _ = resident.insert(index) },
+                 { resident.remove(index) != nil })
+            }
+        }
+        workspace.short(true)
+        try await wait("oldest discardable artifact") { resident == Set(1..<HelixWorkspace.shortLimit) }
+        workspace.select(workspace.documents[1])
+        try require(resident.contains(0), "missing artifact after switching back")
     }
 
     /// A service that saves slowly, can fail once, and refuses an outdated base as the real one does.
@@ -1023,7 +1133,7 @@ private struct Failure: LocalizedError {
     static func saving(_ folder: URL) async throws {
         // Fast entry is all saved.
         var service = Slow()
-        var tab = try await typeCells(folder, "fast.xlsx", service, gaps: Array(repeating: 300, count: 24))
+        let tab = try await typeCells(folder, "fast.xlsx", service, gaps: Array(repeating: 300, count: 24))
         try require(tab.held == nil && service.cells.count == 12, "fast entry: \(service.cells.count) of 12, \(tab.held?.count ?? 0) held")
 
         // Words typed while a save that fails is on its way are held, not saved to the wrong lines.
@@ -1375,6 +1485,7 @@ private struct Failure: LocalizedError {
         sheet.setCurrentSelection(sheet.document!.page(at: 2)!.selection(for: NSRange(location: 0, length: 9)), animate: false)
         let picked = sheet.currentSelection?.string
         let point = sheet.currentDestination!.point
+        let pdfViewer = Held(paper.page!)
         let documents = [Held(sheet), Held(sheet.document!)]
         sheet = nil
 
@@ -1403,11 +1514,11 @@ private struct Failure: LocalizedError {
         try await wait("views stayed: \(tabs.filter { $0.page != nil }.map(\.name))") { evicted.allSatisfy { $0.page == nil } }
         try require(form.page != nil && refused.page != nil, "a tab with words of its own was evicted")
         try require(tabs.filter { $0.page != nil }.count == HelixWorkspace.liveLimit, "kept \(tabs.filter { $0.page != nil }.count)")
-        try await wait("views were not released \(gone.map { $0.value != nil }) \(documents.map { $0.value != nil })") {
+        try await wait("the tab kept its PDF viewer") { pdfViewer.value == nil }
+        try await wait("web views were not released or reused") {
             // A dropped web view is gone, or has been emptied for the next tab.
             let dropped = Set(evicted.map(\.name))
-            return documents.allSatisfy { $0.value == nil }
-                && gone.allSatisfy { !dropped.contains(($0.value as? WKWebView)?.accessibilityLabel() ?? "") }
+            return gone.allSatisfy { !dropped.contains(($0.value as? WKWebView)?.accessibilityLabel() ?? "") }
         }
         let waiting = workspace.pages.spares.map(\.web)
         try require((1...HelixViewerPages.limit).contains(waiting.count) && waiting.allSatisfy { $0.window == nil },
@@ -1437,6 +1548,10 @@ private struct Failure: LocalizedError {
         _ = try await page(book)
         try await wait("sheet came back at \(book.position)") { book.position == "Data · B7" }
 
+        // PDFKit can keep the detached view and document for over eight seconds.
+        try await wait("PDF view or document was not released", attempts: 600) {
+            documents.allSatisfy { $0.value == nil }
+        }
         workspace.select(paper)
         try await wait("PDF came back") { find(PDFView.self, in: window.contentView!)?.document != nil }
         sheet = find(PDFView.self, in: window.contentView!)!
@@ -1641,9 +1756,12 @@ private struct Failure: LocalizedError {
             let value = try await run(view, "return [!a.paused, a.currentTime, c.currentTime]") as? [Any] ?? []
             return (value[0] as? Bool ?? false, value[1] as? Double ?? 0, value[2] as? Double ?? 0)
         }
-        // The offscreen test window is not eligible for autoplay.
-        try await run(view, "await a.play(); await c.resume()")
-        try await wait("did not play") { (try? await state())?.playing == true }
+        // WebKit can block autoplay in an offscreen window.
+        try await run(view, "a.play(); c.resume()")
+        try await wait("did not play") {
+            guard let now = try? await state() else { return false }
+            return now.playing && now.time > 0 && now.clock > 0
+        }
         let other = try await panel.open("other.html", "<p>x</p>")
         _ = try await panel.page(other)
         try await Task.sleep(for: .milliseconds(500))
@@ -2021,8 +2139,7 @@ private struct Failure: LocalizedError {
             V.view.span();
             V.view.selected();
             const input = document.querySelector('.formula input'), before = input.value;
-            // An offscreen document can change activeElement without sending
-            // focus events. Exercise the handlers without activating the app.
+            // In an inactive window focus() can change activeElement without firing focus.
             input.dispatchEvent(new FocusEvent('focus'));
             input.value = 'new';
             input.dispatchEvent(new FocusEvent('blur'));
@@ -2030,7 +2147,8 @@ private struct Failure: LocalizedError {
             """) as? String
         await tab.commit()
         try await wait("formula bar") { !service.changes.isEmpty }
-        try require(bar == "merged" && service.changes.first?["at"] as? String == "cells=Data!A1",
+        try require(bar == "merged" && service.changes.first?["at"] as? String == "cells=Data!A1"
+                    && service.changes.first?["value"] as? String == "new",
                     "merged cell showed \(bar ?? "") and wrote \(service.changes)")
         window.close()
         tab.stop()
@@ -2130,11 +2248,16 @@ private struct Failure: LocalizedError {
         let area: [String: Any] = ["type": "selection", "at": "rect=0,0,0.5,0.5", "text": "", "rect": ["x": 0, "y": 0, "w": 9, "h": 9]]
         let viewer = tab.page as! HelixPageViewer
         viewer.receive(area)
-        try require(tab.selection?.image.flatMap { NSBitmapImageRep(data: $0) }?.pixelsWide == 20, "first cut")
+        guard let first = tab.selection.flatMap(tab.picture(for:)) else { throw Failure(errorDescription: "no picture") }
+        let bytes = try await first()
+        try require(NSBitmapImageRep(data: bytes)?.pixelsWide == 20, "first cut")
         try write(80)
         await tab.read()
         viewer.receive(area)
-        try require(tab.selection?.image.flatMap { NSBitmapImageRep(data: $0) }?.pixelsWide == 40, "cut from the old picture")
+        try require((try? await first()) == nil, "old selection used a replacement file")
+        guard let next = tab.selection.flatMap(tab.picture(for:)) else { throw Failure(errorDescription: "no replacement") }
+        let replacement = try await next()
+        try require(NSBitmapImageRep(data: replacement)?.pixelsWide == 40, "cut from the old picture")
         try await wait("the old picture is still shown") { await width() == 80 }
     }
 
@@ -2324,6 +2447,7 @@ private struct Failure: LocalizedError {
                     workspace.service = service
                     let tab = workspace.open(HelixDocumentAddress(path: file.path))
                     await tab.settled()
+                    if scene == "cut" { await tab.showDataStudio(false) }
                     let window = host(HelixDocumentView(tab: tab, workspace: workspace, openLink: { _ in })
                         .background(Color.helixSidebar).environment(\.colorScheme, dark ? .dark : .light),
                         width: width, height: 560)

@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 @MainActor
 struct AppearancePanel: View {
@@ -19,7 +20,23 @@ struct AppearancePanel: View {
         let style = appearance.style
         VStack(alignment: .leading, spacing: 10) {
             Text("Theme").font(.headline).accessibilityAddTraits(.isHeader)
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 130), spacing: 14)], spacing: 14) {
+            if appearance.theme == .system || appearance.selection.paired || style.modes != .both {
+                Toggle("Match System with Separate Themes", isOn: Binding(
+                    get: { appearance.selection.paired },
+                    set: { appearance.selection.matchSystem($0) }))
+                    .toggleStyle(.switch)
+                if appearance.selection.paired {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 22) { pair }
+                        VStack(alignment: .leading, spacing: 8) { pair }
+                    }
+                    Text("Choosing a theme below turns off matching. Your pair is saved.")
+                        .font(.callout).foregroundStyle(Color.helixMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            CustomThemeFiles(appearance: appearance)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 128), spacing: 12)], spacing: 14) {
                 ForEach(HelixStyle.all) { choice in
                     StyleChoice(style: choice, selected: style.id == choice.id) {
                         appearance.style = choice
@@ -32,7 +49,7 @@ struct AppearancePanel: View {
             Text("Mode").font(.headline).accessibilityAddTraits(.isHeader)
             HStack(spacing: 14) {
                 ForEach(HelixTheme.allCases, id: \.self) { theme in
-                    let selected = switch style.modes {
+                    let selected = switch appearance.availableModes {
                     case .both: appearance.theme == theme
                     case .light: theme == .light
                     case .dark: theme == .dark
@@ -40,11 +57,11 @@ struct AppearancePanel: View {
                     ThemeChoice(theme: theme, selected: selected) {
                         appearance.theme = theme
                     }
+                    .disabled(appearance.availableModes != .both && theme != .system)
+                    .opacity(appearance.availableModes == .both || theme == .system ? 1 : 0.5)
                 }
             }
-            .disabled(style.modes != .both)
-            .opacity(style.modes == .both ? 1 : 0.5)
-            if style.modes != .both {
+            if appearance.availableModes != .both {
                 Text("\(style.name) is \(style.modeNote). Your mode choice applies to other themes.")
                     .font(.callout).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -104,6 +121,116 @@ struct AppearancePanel: View {
             .foregroundStyle(Color.helixConversation)
             .padding(20)
             .overlay(HelixShape(12).strokeBorder(Color.helixLine))
+        }
+    }
+
+    @ViewBuilder private var pair: some View {
+        Picker("Light", selection: $appearance.selection.light) {
+            ForEach(HelixStyle.all.filter { $0.modes != .dark }) { Text($0.name).tag($0.id) }
+        }
+        .accessibilityLabel("Light theme")
+        Picker("Dark", selection: $appearance.selection.dark) {
+            ForEach(HelixStyle.all.filter { $0.modes != .light }) { Text($0.name).tag($0.id) }
+        }
+        .accessibilityLabel("Dark theme")
+    }
+}
+
+/// All file operations are explicit. Importing or duplicating never changes
+/// the active theme or switches off a saved day/night pair.
+@MainActor private struct CustomThemeFiles: View {
+    @ObservedObject var appearance: HelixAppearance
+    @State private var message = ""
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) { actions }
+                VStack(alignment: .leading, spacing: 8) { actions }
+            }
+            if !message.isEmpty {
+                Text(message).font(.callout).foregroundStyle(Color.helixOutput)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let first = appearance.themeNotes.first {
+                DisclosureGroup(isExpanded: $expanded) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(appearance.themeNotes) { note in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Button(note.url.lastPathComponent) {
+                                    NSWorkspace.shared.activateFileViewerSelecting([note.url])
+                                }
+                                .buttonStyle(.link).help("Show in Finder")
+                                Text(note.message).fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    .font(.callout).foregroundStyle(Color.helixOutput)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } label: {
+                    Label(appearance.themeNotes.count == 1 ? "Check \(first.url.lastPathComponent)" :
+                          "Check \(appearance.themeNotes.count) theme files", systemImage: "exclamationmark.triangle")
+                        .font(.callout).foregroundStyle(Color.helixAmber).lineLimit(1).truncationMode(.middle)
+                }
+            }
+        }
+        .onAppear { appearance.reloadThemes() }
+    }
+
+    @ViewBuilder private var actions: some View {
+        Button("Duplicate as Custom Theme…") {
+            perform {
+                let file = try appearance.duplicateTheme()
+                NSWorkspace.shared.activateFileViewerSelecting([file])
+                return "Choose the copy below to see your edits as you save."
+            }
+        }
+        Button("Open Themes Folder") {
+            perform {
+                guard NSWorkspace.shared.open(try appearance.themesDirectory()) else {
+                    throw HelixThemeFile.Problem("Finder couldn’t open the themes folder.")
+                }
+                return ""
+            }
+        }
+        Menu {
+            Button("Import Theme…", action: importFile)
+            Button("Export Theme…", action: exportFile)
+        } label: {
+            Label("Import or export a theme", systemImage: "ellipsis")
+                .labelStyle(.iconOnly)
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden)
+        .fixedSize().help("Import or export a theme")
+    }
+
+    private func perform(_ operation: () throws -> String) {
+        do { message = try operation() }
+        catch { message = error.localizedDescription }
+    }
+
+    private func importFile() {
+        let panel = NSOpenPanel()
+        panel.title = "Import Theme"
+        panel.allowedContentTypes = [.json]
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let file = panel.url else { return }
+        perform {
+            try appearance.importTheme(from: file)
+            return "Theme imported. Choose it below to use it."
+        }
+    }
+
+    private func exportFile() {
+        let panel = NSSavePanel()
+        panel.title = "Export Theme"
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = appearance.style.id + ".json"
+        guard panel.runModal() == .OK, let file = panel.url else { return }
+        perform {
+            try appearance.exportedTheme().write(to: file, options: .atomic)
+            return "Saved \(file.lastPathComponent)."
         }
     }
 }
@@ -214,20 +341,21 @@ private struct StyleChoice: View {
     @State private var hovering = false
 
     var body: some View {
+        let card = HelixShape(10, .continuous, theme: style)
         Button(action: select) {
             VStack(spacing: 7) {
                 miniature
                     .environment(\.colorScheme, style.modes == .both ? scheme : style.modes == .dark ? .dark : .light)
                     .frame(height: 92)
-                    .clipShape(HelixShape(10))
+                    .clipShape(card)
                     .overlay {
-                        HelixShape(10)
+                        card
                             .strokeBorder(selected ? Color.helixMint : Color.primary.opacity(hovering ? 0.3 : 0.14),
                                           lineWidth: selected ? 2 : 1)
                     }
                     .accessibilityHidden(true)
                 VStack(spacing: 1) {
-                    Text(style.name).fontWeight(selected ? .medium : .regular)
+                    Text(style.name).fontWeight(selected ? .medium : .regular).lineLimit(1)
                     Text(style.modes == .both ? "Light and dark" : style.modeNote.prefix(1).uppercased() + style.modeNote.dropFirst())
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -236,6 +364,7 @@ private struct StyleChoice: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
+        .help(style.name)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
@@ -244,10 +373,13 @@ private struct StyleChoice: View {
         let pane = HelixShape(8, .continuous, theme: style)
         let row = HelixShape(5, .continuous, theme: style)
         let field = HelixShape(10, .continuous, theme: style)
-        let title = style.capitals ? "HELIX" : "Helix"
+        let lift = style.lift
         return HStack(spacing: 4) {
             VStack(alignment: .leading, spacing: 5) {
-                Text(title).font(face(style.headFace, 9)).foregroundStyle(colors.ink)
+                Text("Helix").foregroundStyle(colors.ink)
+                    .modifier(HelixTitle(size: 9, style: style, scale: 0.5))
+                    .font(.system(size: 9, weight: .semibold))
+                    .lineLimit(1).minimumScaleFactor(0.8)
                 row.fill(colors.rowSelection).frame(height: 10)
                 Capsule().fill(colors.muted).frame(width: 22, height: 3)
                 Capsule().fill(colors.muted).frame(width: 17, height: 3)
@@ -259,14 +391,14 @@ private struct StyleChoice: View {
                 }
             }
             .padding(6).frame(width: 46)
-            .background(colors.sidebar, in: pane)
+            .background { HelixBackdrop(color: colors.sidebar, style: style).clipShape(pane) }
             .overlay(pane.strokeBorder(colors.frame, lineWidth: style.frame))
             VStack(alignment: .leading, spacing: 5) {
                 Text("Aa Яя").font(face(style.textFace, 8)).foregroundStyle(colors.ink)
                     .padding(.horizontal, 6).padding(.vertical, 2)
                     .background(colors.bubble, in: row)
                     .frame(maxWidth: .infinity, alignment: .trailing)
-                Text("The work is done").font(face(style.textFace, 9)).foregroundStyle(colors.ink).lineLimit(1)
+                Text("Build passed").font(face(style.textFace, 9)).foregroundStyle(colors.ink).lineLimit(1)
                 Capsule().fill(colors.output).frame(width: 40, height: 3)
                 Spacer(minLength: 0)
                 HStack {
@@ -274,13 +406,18 @@ private struct StyleChoice: View {
                     HelixShape(6, .continuous, theme: style).fill(colors.send).frame(width: 14, height: 12)
                 }
                 .padding(3)
-                .background(colors.surface, in: field)
-                .overlay(field.strokeBorder(colors.composerLine, lineWidth: max(1, style.frame)))
+                .background {
+                    field.fill(colors.surface)
+                        .shadow(color: lift?.color ?? .clear, radius: 0,
+                                x: (lift?.x ?? 0) * 0.5, y: (lift?.y ?? 0) * 0.5)
+                }
+                .overlay(field.strokeBorder(colors.composerLine, lineWidth: max(0.5, style.frame * 0.5)))
+                .overlay { HelixFrameMark(style: style, scale: 0.5) }
             }
             .padding(6)
         }
         .padding(4)
-        .background(colors.canvas)
+        .background(HelixBackdrop(color: colors.canvas, decor: true, style: style))
     }
 
     private func face(_ name: String?, _ size: CGFloat) -> Font {

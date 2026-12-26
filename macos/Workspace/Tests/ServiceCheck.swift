@@ -60,7 +60,9 @@ private struct Failure: LocalizedError {
         let tab = workspace.open(HelixDocumentAddress(path: file.path))
         await tab.settled()
         try require(tab.load == .ready, "\(file.lastPathComponent): \(tab.load)")
-        try require(tab.editable && !tab.version.isEmpty, "\(file.lastPathComponent): not editable \(tab.info)")
+        if !tab.dataStudio {
+            try require(tab.editable && !tab.version.isEmpty, "\(file.lastPathComponent): not editable \(tab.info)")
+        }
         let window = NSWindow(contentRect: NSRect(x: -4000, y: -4000, width: 620, height: 720),
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -235,6 +237,59 @@ private struct Failure: LocalizedError {
 
         let people = folder.appendingPathComponent("people.csv")
         (tab, window, web) = try await open(workspace, people)
+        let original = try Data(contentsOf: people)
+        try require(tab.dataStudio && !tab.editable && tab.version.isEmpty, "opened CSV in the document editor")
+        try await wait("CSV preview") {
+            (try? await script(web, "return V.view?.ready && V.stage.innerText.includes('Boris')")) as? Bool == true
+        }
+        var context: HelixContext?
+        workspace.ask = { place, _ in context = place }
+        try await script(web, """
+            const studio = V.view
+            studio.headers.value = 'yes'
+            studio.headers.dispatchEvent(new Event('change'))
+            """)
+        try await wait("CSV header") {
+            (try? await script(web, "return V.view.ready && V.view.columns[1] === 'city'")) as? Bool == true
+        }
+        tab.go(to: "cells=B1")
+        try await wait("a header link must resolve to the header, not the next city") {
+            (try? await script(web, """
+                return V.view.ready && V.view.grid.address() === 'cells=B1' &&
+                    document.querySelector('[data-row="0"] [data-col="1"][aria-selected="true"]')?.textContent === 'city'
+                """)) as? Bool == true
+        }
+        try await script(web, """
+            V.view.headers.value = 'yes'
+            V.view.headers.dispatchEvent(new Event('change'))
+            """)
+        try await wait("column names restored") {
+            (try? await script(web, "return V.view.ready && V.view.columns[1] === 'city'")) as? Bool == true
+        }
+        try await script(web, """
+            V.view.sqlToggle.click()
+            V.view.editor.value = "SELECT city FROM data ORDER BY city DESC"
+            V.view.sqlBox.querySelector('button').click()
+            """)
+        try await wait("read-only SQL") {
+            (try? await script(web, "return V.view.ready && document.querySelector('[data-col]')?.textContent === 'Riga'")) as? Bool == true
+        }
+        try await script(web, """
+            V.view.profileToggle.click()
+            V.view.profileColumn.focus()
+            V.restore(workspace.snapshot())
+            document.querySelector('[data-col]').dispatchEvent(new PointerEvent('pointerdown', {bubbles: true}))
+            V.view.ask.click()
+            """)
+        try await wait("Ask Astra with SQL selection") { context != nil }
+        let sample = context?.quote?.split(separator: "\n").last
+        try require(context?.path == tab.path && context?.at == "" && context?.quote?.contains("SELECT city") == true
+                    && sample?.contains("Riga") == true && sample?.contains("Oslo") == false,
+                    "query selection sent the wrong rows")
+        try require(try Data(contentsOf: people) == original, "exploration changed the source file")
+        try await picture(web, window, renders, "data")
+        await tab.showDataStudio(false)
+        try require(tab.editable && !tab.version.isEmpty, "CSV editor or versions missing")
         try await wait("csv rows") { await shown("Boris") }
         before = tab.version
         try await type("Name")

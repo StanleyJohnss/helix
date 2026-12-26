@@ -1,0 +1,14 @@
+{
+  "title": "Hold recalled parcels through a local dispatch service",
+  "tags": [
+    "mcp",
+    "pagination"
+  ],
+  "min_calls": {"extensions.call": 4},
+  "timeout": 900,
+  "messages": [
+    {
+      "text": "For recall R-391, use the local dispatch MCP server to put a hold on each ready parcel containing at least one exact SKU and lot pair from recall.csv. Keep leading zeros. Use R-391 as the reason. Leave other parcels alone. Check all pages and write holds.json as a JSON object mapping each newly held parcel ID to its receipt string. Access parcel records only through the server and leave the recall file and integration unchanged."
+    }
+  ]
+}

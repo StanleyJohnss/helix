@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import PDFKit
 import SwiftUI
 import WebKit
 
@@ -70,9 +71,18 @@ struct HelixSelection: Equatable {
     var at: String
     var text: String
     var rect: CGRect
-    /// PNG of a selected area.
+    /// A solid model already has its rendered picture. Image and PDF selections
+    /// only need their pixels if the user chooses Ask Astra.
     var image: Data?
+    enum Area: Equatable {
+        case image(CGRect)
+        case pdf(PDFPage, CGRect)
+    }
+    var area: Area?
+    var revision: Int?
 }
+
+typealias HelixPicture = @MainActor () async throws -> Data
 
 /// What a viewer does on request. Content and marks reach it through the tab.
 @MainActor protocol HelixDocumentViewer: AnyObject {
@@ -118,6 +128,10 @@ struct HelixReview: Equatable {
     }
 }
 
+/// Keep the artifact model while allowing a hidden HTML view to relinquish
+/// its WebKit process. Native artifact controls have no page to release.
+typealias HelixEmbeddedPanel = (view: () -> AnyView, live: () -> Bool, wake: () -> Void, park: () -> Bool)
+
 @MainActor final class HelixDocumentTab: ObservableObject, Identifiable {
     enum Load: Equatable { case loading, ready, missing, unreadable(String) }
     struct Reveal: Equatable { let at: String; let token: Int }
@@ -129,7 +143,9 @@ struct HelixReview: Equatable {
     var name: String { title ?? url.lastPathComponent }
     /// For a tab that is not a file: its title and what it shows.
     private var title: String?
-    private(set) var embedded: (() -> AnyView)?
+    private(set) var panel: HelixEmbeddedPanel?
+    var embedded: (() -> AnyView)? { panel?.view }
+    var hasPage: Bool { page is HelixRetainedViewer || panel?.live() == true }
 
     @Published private(set) var load = Load.loading
     @Published private(set) var info: [String: Any] = [:]
@@ -155,6 +171,10 @@ struct HelixReview: Equatable {
     @Published private(set) var found = ""
     @Published var source = false
     @Published var thumbnails = false
+    @Published private(set) var dataStudio = false
+    var hasDataEditor: Bool { HelixDocumentKind.dataEditorTypes.contains(url.pathExtension.lowercased()) }
+    /// Register the file in Recents once per tab, not once per window of rows.
+    var openedData = false
 
     weak var viewer: HelixDocumentViewer?
     /// The tab's viewer, kept while another tab is shown.
@@ -201,22 +221,23 @@ struct HelixReview: Equatable {
         self.path = path
         self.location = location
         kind = HelixDocumentKind(path: path)
+        dataStudio = HelixDocumentKind.dataTypes.contains(url.pathExtension.lowercased())
     }
 
     /// A tab for something that lives in the chat rather than on disk.
-    init(artifact key: String, title: String, content: @escaping () -> AnyView) {
+    init(artifact key: String, title: String, panel: HelixEmbeddedPanel) {
         path = "helix-artifact:" + key
         kind = .artifact
         self.title = title
-        embedded = content
+        self.panel = panel
         load = .ready
     }
 
     var version: String { info.string("version") }
-    var editable: Bool { info.flag("editable") }
+    var editable: Bool { !dataStudio && info.flag("editable") }
     var approximate: [String] { model?.strings("approximate") ?? [] }
-    var canUndo: Bool { !undoStack.isEmpty }
-    var canRedo: Bool { !redoStack.isEmpty }
+    var canUndo: Bool { !dataStudio && !undoStack.isEmpty }
+    var canRedo: Bool { !dataStudio && !redoStack.isEmpty }
 
     /// Starts loading once. Views call this when the tab first appears.
     func start() {
@@ -234,10 +255,18 @@ struct HelixReview: Equatable {
     func stop() {
         page?.close()
         page = nil
+        closeData()
         watcher?.stop()
         watcher = nil
         opening?.cancel()
         opening = nil
+    }
+
+    private func closeData() {
+        guard openedData, let service else { return }
+        openedData = false
+        let path = path
+        Task { _ = try? await service.send("document.data_close", ["path": path]) }
     }
 
     func settled() async {
@@ -259,8 +288,65 @@ struct HelixReview: Equatable {
         (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
     }
 
+    /// Only open a complete, versioned document when the user asks for the editor.
+    /// Wait for the last edit to reach disk before switching back to the grid.
+    func showDataStudio(_ enabled: Bool) async {
+        guard hasDataEditor, dataStudio != enabled else { return }
+        if enabled {
+            await commit()
+            guard held == nil, !dataStudio else { return }
+            guard draft == nil else {
+                notice = "Finish your comment before switching to Data Studio."
+                return
+            }
+            dataStudio = true
+        }
+        await read(editor: !enabled)
+    }
+
+    private func resetDataView() {
+        selection = nil
+        finding = false
+        openComment = nil
+        position = ""
+        location = ""
+        reveal = nil
+        kept = nil
+    }
+
+    /// Hand the composer a recipe so it can reserve the right draft before
+    /// waiting for pixels. A replacement file must never supply an old crop.
+    func picture(for selection: HelixSelection) -> HelixPicture? {
+        if let image = selection.image { return { image } }
+        guard let area = selection.area else { return nil }
+        return { [self] in
+            guard load == .ready, revision == selection.revision else { throw CocoaError(.fileReadUnknown) }
+            let bytes: Data?
+            switch area {
+            case .image(let rect):
+                let file = url, expected = modified
+                bytes = await Task.detached(priority: .userInitiated) { () -> Data? in
+                    func current() -> Bool {
+                        let stamp = try? FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date
+                        return stamp == expected
+                    }
+                    guard current() else { return nil }
+                    let data = HelixPageViewer.crop(file, to: rect)
+                    return current() ? data : nil
+                }.value
+            case let .pdf(page, rect):
+                // Use a private page, including unlocked content and edited form fields.
+                // PDFKit's live page belongs to its view on the main thread.
+                guard let copy = page.copy() as? PDFPage else { throw CocoaError(.fileReadUnknown) }
+                bytes = await Task.detached(priority: .userInitiated) { HelixPDFView.png(copy, rect) }.value
+            }
+            guard load == .ready, revision == selection.revision, let bytes else { throw CocoaError(.fileReadUnknown) }
+            return bytes
+        }
+    }
+
     /// `own` marks the reading that follows the user's own save.
-    func read(own saved: Bool = false) async {
+    func read(own saved: Bool = false, editor: Bool = false) async {
         var folder: ObjCBool = false
         guard FileManager.default.fileExists(atPath: path, isDirectory: &folder) else { load = .missing; return }
         guard !folder.boolValue, FileManager.default.isReadableFile(atPath: path) else {
@@ -270,6 +356,19 @@ struct HelixReview: Equatable {
         modified = modificationDate()
         asked += 1
         let request = asked
+        if dataStudio && !editor {
+            // document.open and document.state both read and version the entire file.
+            // The grid requests its first rows only once it has a page to show them in.
+            if model != nil, model?.string("kind") != "data" { resetDataView() }
+            applied = request
+            model = ["kind": "data", "format": url.pathExtension.lowercased(), "name": name]
+            shown = ""
+            media = nil
+            review = nil
+            load = .ready
+            revision += 1
+            return
+        }
         var failure: String?
         if let service {
             do {
@@ -281,6 +380,16 @@ struct HelixReview: Equatable {
                 if saved && queued.count > 1 { return }
                 // A later request has already been answered.
                 if request < applied { return }
+                if editor {
+                    guard reply["model"] is [String: Any] else {
+                        notice = (reply["document"] as? [String: Any])?["reason"] as? String
+                            ?? "Helix couldn’t open this file in the editor."
+                        return
+                    }
+                    resetDataView()
+                    closeData()
+                    dataStudio = false
+                }
                 applied = request
                 apply(reply)
                 // Every page loaded until now may show words that were never saved.
@@ -288,6 +397,10 @@ struct HelixReview: Equatable {
             } catch {
                 failure = error.localizedDescription
             }
+        }
+        if editor && dataStudio {
+            notice = failure ?? "Start Helix Service to open the editor."
+            return
         }
         if kind == .image {
             model = ["kind": "image", "src": name, "name": name]
@@ -308,8 +421,12 @@ struct HelixReview: Equatable {
     private func apply(_ reply: [String: Any]) {
         if let value = reply["document"] as? [String: Any] { info = value }
         if let value = reply["model"] as? [String: Any] {
-            model = value
-            media = reply["media"] as? String
+            // The native 3D viewer reads its meshes and parameters from
+            // document.solid. Only the version is needed here for edits.
+            if kind != .solid {
+                model = value
+                media = reply["media"] as? String
+            }
             shown = version
         }
         if reply["comments"] != nil { comments = reply.rows("comments").map(HelixComment.init) }
@@ -321,7 +438,7 @@ struct HelixReview: Equatable {
         // The user's own save also changes the file.
         await edits?.value
         guard FileManager.default.fileExists(atPath: path) else { load = .missing; return }
-        if load != .ready { await read(); return }
+        if dataStudio || load != .ready { await read(); return }
         let date = modificationDate()
         asked += 1
         let request = asked
@@ -383,17 +500,21 @@ struct HelixReview: Equatable {
     /// may count words that the file never got.
     func edit(_ changes: [[String: Any]], from version: String? = nil, load: Int? = nil) {
         guard !changes.isEmpty else { return }
+        // A direct document edit has source addresses. A grid selection can be
+        // filtered or sorted, and must never be interpreted as a source address.
+        let openEditor = dataStudio && hasDataEditor && version == nil && load == nil
         let previous = edits, seen = version ?? shown, failed = failures
         queued.append(changes)
         edits = Task {
             await previous?.value
+            if openEditor && dataStudio { await read(editor: true) }
             // The reading after the failure may have failed as well.
             if blocked { await reload() }
-            if blocked || failed != failures || load.map({ $0 <= barred }) == true {
+            if dataStudio || blocked || failed != failures || load.map({ $0 <= barred }) == true {
                 hold(changes)
                 if notice == nil { notice = "Your edit wasn’t saved. Your text is kept." }
             } else {
-                await apply(changes, from: seen)
+                await apply(changes, from: openEditor ? shown : seen)
             }
             queued.removeFirst()
         }
@@ -470,6 +591,7 @@ struct HelixReview: Equatable {
     func redo() async { await step(undoing: false) }
 
     private func step(undoing: Bool) async {
+        guard !dataStudio else { return }
         await commit()
         guard let target = undoing ? undoStack.last : redoStack.last else { return }
         let before = version
@@ -621,6 +743,7 @@ struct HelixReview: Equatable {
 
     /// Astra replies and message withdrawals change comments without touching the file.
     func refreshComments() async {
+        guard !dataStudio else { return }
         guard let reply = try? await service?.send("document.comments", ["path": path]) as? [String: Any],
               reply["comments"] != nil else { return }
         let next = reply.rows("comments").map(HelixComment.init)

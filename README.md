@@ -51,6 +51,9 @@ Idle memory comes from [an installed Helix 0.2.0](docs/load.md#idle-memory-of-an
 | When you have… | Try this |
 | --- | --- |
 | A change in your repository | Run [`git diff \| helix "review this change"`](desktop/README.md#the-helix-command), or use [`/review`](macos/UI/README.md#review-changes) for a second opinion from an agent that hasn’t read the chat. Send a failing PR check back to Astra from the [Git panel](docs/git.md). |
+| Two tasks in the same Git project | Give each chat its own [branch and worktree](docs/git.md#give-a-chat-its-own-branch). Review individual lines before staging them. |
+| A large dataset | Open CSV, Parquet or SQLite in [Data Studio](docs/design/workspace/DESIGN.md#data-studio) to filter rows or run a read-only SQL query. |
+| A task away from your keyboard | [Dictate a message](macos/UI/README.md#dictating-a-message) on your Mac or pair your phone with [Mobile Remote](macos/Settings/README.md#mobile-remote). Remote access starts off. |
 | A folder of incoming reports | [Watch the folder](macos/Planner/README.md#start-on-new-mail-or-a-folder-change) for changes, or start when a Gmail search finds new mail. Write results to a separate folder so the task won’t trigger itself. |
 | A question in another app | Set a [Quick Entry shortcut](macos/UI/README.md#window-and-data-controls) or pass files from [Apple Shortcuts](desktop/README.md#shortcuts-actions). Find an exact message later with ⇧⌘K and export the conversation as Markdown or JSON. |
 | A workflow you repeat | Give subagents [named roles](macos/UI/README.md#agent-types), run your own [hooks](docs/hooks.md) and [sign in to MCP servers](crates/extensions/README.md#sign-in-to-a-remote-server). Press ⇧⌘U to see usage by task and agent. |
@@ -69,9 +72,9 @@ Ask a “what if” question and Astra can reply with a [chart, simulation or sm
 
 ### Choose a look
 
-Six [themes](docs/design/themes/README.md) change type, shapes, textures and colors together. You can also arrange the sidebar sections and panel tabs.
+Choose from twelve [themes](docs/design/themes/README.md) in **View → Theme** or press ⇧⌘K and type a theme name. In **Settings → Appearance**, pair a light theme with a dark one and Helix switches when your Mac does. You can also arrange the sidebar sections and panel tabs.
 
-[![The same chat in the Instrument, Blueprint, Cyberpunk, Gouache, Ledger and Zine themes.](docs/images/themes.png)](docs/images/themes.png)
+[![The same Orbit chat in all twelve Helix themes, from Instrument to Bauhaus.](docs/images/themes.png)](docs/images/themes.png)
 
 The screenshots show sample data.
 
@@ -87,7 +90,7 @@ Each stage has a 14-tooth pinion and a 36-tooth wheel. The output turns **360° 
 
 ## Build from source
 
-Helix currently ships as a source release rather than a prebuilt app archive. The app targets **macOS 14.4 or later** and has been tested on Apple silicon. You’ll need **Xcode 26+** with its command line tools, **Rust 1.98+** with Cargo and access to crates.io for the first build.
+Helix 0.3.0 ships as source code. The app targets **macOS 14.4 or later** and has been tested on Apple silicon. You’ll need **Xcode 26+** with its command line tools, **Rust 1.98+** with Cargo and access to crates.io for the first build.
 
 ```sh
 git clone https://github.com/StanleyJohnss/helix.git

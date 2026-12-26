@@ -41,14 +41,43 @@ import simd
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     var aspect: Float { bounds.height > 1 ? Float(bounds.width / bounds.height) : 1.4 }
 
+    var windowVisible = true {
+        didSet { if oldValue != windowVisible { visibilityChanged() } }
+    }
+
+    var canAnimate: Bool {
+        windowVisible && window?.isVisible == true && !isHiddenOrHasHiddenAncestor && delegate != nil
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         preferredFramesPerSecond = window?.screen?.maximumFramesPerSecond ?? 60
-        redraw()
+        visibilityChanged()
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        visibilityChanged()
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        visibilityChanged()
+    }
+
+    private func visibilityChanged() {
+        if canAnimate {
+            model.resumeIfVisible()
+            redraw()
+        } else if let flight {
+            model.renderer?.camera = flight.to
+            land()
+        }
     }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        cube.needsDisplay = true
         redraw()
     }
 
@@ -60,13 +89,15 @@ import simd
 
     /// Asks for one frame.
     func redraw() {
+        guard delegate != nil else { return }
         if device == nil, let renderer = model.renderer {
             device = renderer.gpu.device
         }
-        if isPaused { needsDisplay = true }
+        if isPaused, canAnimate { needsDisplay = true }
     }
 
     func release() {
+        if model.view === self { model.view = nil }
         delegate = nil
         isPaused = true
         flight = nil
@@ -96,7 +127,7 @@ import simd
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) { redraw() }
 
     func draw(in view: MTKView) {
-        guard let renderer = model.renderer, model.ready, bounds.width > 1, drawableSize.width > 1 else { return }
+        guard canAnimate, let renderer = model.renderer, model.ready, bounds.width > 1, drawableSize.width > 1 else { return }
         let start = CACurrentMediaTime()
         if !model.fitted {
             // The first real size; until now the shape of the view was a guess.
@@ -121,7 +152,7 @@ import simd
 
     func fly(to camera: HelixSolidCamera) {
         guard let renderer = model.renderer else { return }
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || window?.occlusionState.contains(.visible) != true {
+        if !canAnimate || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || window?.occlusionState.contains(.visible) != true {
             land()
             renderer.camera = camera
             return redraw()
@@ -318,7 +349,7 @@ final class HelixViewCube: NSView {
     required init?(coder: NSCoder) { fatalError() }
 
     func show(_ next: HelixSolidCamera, ink: Color) {
-        if next.azimuth != camera.azimuth || next.elevation != camera.elevation { needsDisplay = true }
+        if next.azimuth != camera.azimuth || next.elevation != camera.elevation || self.ink != ink { needsDisplay = true }
         camera = next
         self.ink = ink
     }
@@ -412,16 +443,19 @@ private final class HelixCubeSide: NSAccessibilityElement {
 
 struct HelixSolidCanvas: NSViewRepresentable {
     let model: HelixSolidModel
+    @Environment(\.helixWindowVisible) private var windowVisible
 
     func makeNSView(context: Context) -> HelixSolidView {
         let view = HelixSolidView(model)
+        view.windowVisible = windowVisible
         model.view = view
         return view
     }
 
     func updateNSView(_ view: HelixSolidView, context: Context) {
         model.view = view
-        view.redraw()
+        view.windowVisible = windowVisible
+        model.resumeIfVisible()
     }
 
     static func dismantleNSView(_ view: HelixSolidView, coordinator: ()) { view.release() }

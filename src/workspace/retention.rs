@@ -41,7 +41,7 @@ pub fn collect(app: &App, at: i64) -> Result<()> {
         [RECEIPTS],
     )?;
     // Saved evidence leaves an empty ticket that otherwise waits for a restart.
-    helix_memory::collect(&app.db.lock(), &app.root)?;
+    crate::store::collect_archive(app)?;
     app.db.lock().execute(
         "INSERT INTO workspace_maintenance(singleton,day) VALUES(1,?)
          ON CONFLICT(singleton) DO UPDATE SET day=max(day,excluded.day)",

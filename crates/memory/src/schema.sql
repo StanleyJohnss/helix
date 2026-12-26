@@ -26,6 +26,11 @@ CREATE TABLE IF NOT EXISTS memory_blocks (
 CREATE INDEX IF NOT EXISTS memory_chronology ON memory_blocks(project, thread, seq);
 CREATE INDEX IF NOT EXISTS memory_public ON memory_blocks(project, seq) WHERE shared=1;
 
+-- Pending searchable copies are reproducible from committed replay items.
+CREATE TABLE IF NOT EXISTS memory_pending_sync (
+    id TEXT PRIMARY KEY NOT NULL REFERENCES memory_blocks(id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS memory_revisions (
     project TEXT NOT NULL,
     thread TEXT NOT NULL,
@@ -36,6 +41,7 @@ CREATE TABLE IF NOT EXISTS memory_revisions (
     parent INTEGER NOT NULL,
     restored_from INTEGER,
     state TEXT NOT NULL,
+    note_anchors TEXT,
     PRIMARY KEY(project, thread, revision)
 );
 

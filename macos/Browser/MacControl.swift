@@ -9,18 +9,17 @@ struct HelixMacFocus<Element: Equatable>: Equatable {
     let focused: Element?
 }
 
-/// A handle is valid for one action while the app, window, focus and element
-/// remain unchanged. No keystroke or mouse event is sent to a global queue.
+/// Each action consumes its own ID. The window and expected focus belong
+/// to the whole read, while the prior value belongs to this specific field.
 struct HelixMacSelection<Element: Equatable> {
-    let focus: HelixMacFocus<Element>
     let element: Element
     let signature: [String]
     var inspectedPoint: CGPoint?
 
-    func permits(_ action: String, in current: HelixMacFocus<Element>, window: Element?,
-                 signature: [String]) -> Bool {
+    func permits(_ action: String, from focus: HelixMacFocus<Element>, in current: HelixMacFocus<Element>,
+                 window: Element?, signature: [String], canFocus: Bool = false) -> Bool {
         focus == current && current.window == window && signature == self.signature &&
-            (action != "type" || current.focused == element)
+            (action != "type" || canFocus || current.focused == element)
     }
 }
 
@@ -70,7 +69,13 @@ final class HelixMacControl {
         }
     }
 
-    private var selections: [String: HelixMacSelection<AXUIElement>] = [:]
+    // All IDs from one read share the same expected focus. Only a verified
+    // form edit can move it to a different field in the same window.
+    private struct Selections {
+        var focus: Target
+        var handles: [String: HelixMacSelection<AXUIElement>]
+    }
+    private var selections: Selections?
     private var observed: Target?
     private var captured: ScreenWindow?
     private var pointer: HelixMacPointerPanel?
@@ -82,7 +87,7 @@ final class HelixMacControl {
 
     func reset() {
         pointer?.dismiss()
-        selections.removeAll()
+        selections = nil
         observed = nil
         captured = nil
         comparison = nil
@@ -100,9 +105,10 @@ final class HelixMacControl {
     private static let frameKeys = [kAXPositionAttribute, kAXSizeAttribute] as CFArray
     private static let placementKeys = [kAXPositionAttribute, kAXSizeAttribute, kAXWindowAttribute] as CFArray
     private static let fieldKeys = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute,
-                                    kAXDescriptionAttribute, kAXIdentifierAttribute, kAXEnabledAttribute]
-    private static let controlKeys = fieldKeys as CFArray
-    private static let scanKeys = (fieldKeys + [kAXPositionAttribute, kAXSizeAttribute, kAXVisibleChildrenAttribute]) as CFArray
+                                    kAXDescriptionAttribute, kAXIdentifierAttribute, kAXPlaceholderValueAttribute,
+                                    kAXEnabledAttribute, kAXPositionAttribute, kAXSizeAttribute]
+    private static let controlKeys = (fieldKeys + [kAXWindowAttribute, kAXFocusedAttribute]) as CFArray
+    private static let scanKeys = (fieldKeys + [kAXVisibleChildrenAttribute]) as CFArray
 
     private func attributes(_ element: AXUIElement, _ keys: CFArray, allowSingleReads: Bool = false) -> [AnyObject]? {
         var raw: CFArray?
@@ -203,6 +209,9 @@ final class HelixMacControl {
         let value: String
         let fields: [AnyObject]
         let children: [AXUIElement]?
+        let frame: CGRect?
+        let window: AXUIElement?
+        let focused: Bool
 
         var interactive: Bool { ![kAXWindowRole, kAXStaticTextRole, kAXGroupRole].contains(role) }
 
@@ -220,7 +229,7 @@ final class HelixMacControl {
         }
 
         var signature: [String] {
-            fields.prefix(5).map { String(($0 as? String ?? "").prefix(256)) } + [value, String(enabled)]
+            fields.prefix(6).map { String(($0 as? String ?? "").prefix(256)) } + [value, String(enabled)]
         }
     }
 
@@ -228,13 +237,16 @@ final class HelixMacControl {
         guard let fields = attributes(element, scanning ? Self.scanKeys : Self.controlKeys, allowSingleReads: true),
               let role = fields[0] as? String else { return nil }
         let title = fields[2] as? String ?? ""
-        let label = title.isEmpty ? (fields[3] as? String ?? "") : title
+        let description = fields[3] as? String ?? ""
+        let label = title.isEmpty ? description : title
+        let placeholder = fields[5] as? String ?? ""
         let protected = fields[1] as? String == kAXSecureTextFieldSubrole
-        let enabled = fields[5] as? Bool ?? true
-        let readable = [kAXStaticTextRole, kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole, kAXCheckBoxRole].contains(role)
+        let enabled = fields[6] as? Bool ?? true
+        let choice = role == kAXCheckBoxRole || role == kAXRadioButtonRole
+        let readable = choice || [kAXStaticTextRole, kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole].contains(role)
         // Never request AXValue before checking the subrole. Ask for the full
         // child list only when the app provides no visible subset.
-        var children = scanning && !protected ? fields[8] as? [AXUIElement] : nil
+        var children = scanning && !protected ? fields[9] as? [AXUIElement] : nil
         let needsChildren = scanning && !protected && children == nil
         let rawValue: AnyObject?
         if needsChildren, readable, let extra = attributes(element, Self.valueChildrenKeys) {
@@ -244,11 +256,13 @@ final class HelixMacControl {
             rawValue = (protected || !readable) ? nil : attribute(element, kAXValueAttribute)
             if needsChildren { children = attribute(element, kAXChildrenAttribute) as? [AXUIElement] }
         }
-        // AppKit checkboxes use numbers. Include their state in stale-handle checks.
-        let number = role == kAXCheckBoxRole ? rawValue as? NSNumber : nil
+        // AppKit checkboxes and radio buttons use numbers. Include their state in stale-handle checks.
+        let number = choice ? rawValue as? NSNumber : nil
         let value = rawValue as? String ?? number?.stringValue ?? ""
-        return Field(role: role, title: String(label.prefix(256)), protected: protected, enabled: enabled,
-                     value: value, fields: fields, children: children)
+        return Field(role: role, title: String((label.isEmpty ? placeholder : label).prefix(256)),
+                     protected: protected, enabled: enabled, value: value, fields: fields, children: children,
+                     frame: frame(fields[7], fields[8]), window: scanning ? nil : linked(fields[9]),
+                     focused: !scanning && fields[10] as? Bool == true)
     }
 
     private func scan(_ focus: Target, active: () -> Bool) async throws -> [String: Any] {
@@ -282,13 +296,13 @@ final class HelixMacControl {
                 var row = entry.row(focused: focus.focused == element)
                 if !entry.protected && entry.enabled && entry.interactive {
                     let id = UUID().uuidString
-                    if let bounds, let box = frame(entry.fields[6], entry.fields[7]),
+                    if let bounds, let box = entry.frame,
                        bounds.contains(CGPoint(x: box.midX, y: box.midY)) {
                         row["x"] = box.midX - bounds.minX
                         row["y"] = box.midY - bounds.minY
                     }
                     row["id"] = id
-                    saved[id] = HelixMacSelection(focus: focus, element: element, signature: entry.signature)
+                    saved[id] = HelixMacSelection(element: element, signature: entry.signature)
                 }
                 elements.append(row)
             }
@@ -297,7 +311,7 @@ final class HelixMacControl {
         // A control that did not answer is missing, with everything inside it.
         truncated = truncated || unanswered
         guard active(), try target(focus.bundle) == focus else { throw focusError }
-        selections = saved
+        selections = Selections(focus: focus, handles: saved)
         captured = nil
         observed = focus
         var result: [String: Any] = ["ok": true, "bundle": focus.bundle, "elements": elements, "truncated": truncated]
@@ -425,13 +439,13 @@ final class HelixMacControl {
                 row["id"] = id
                 row["x"] = location.x - bounds.minX
                 row["y"] = location.y - bounds.minY
-                saved[id] = HelixMacSelection(focus: focus, element: element, signature: entry.signature, inspectedPoint: location)
+                saved[id] = HelixMacSelection(element: element, signature: entry.signature, inspectedPoint: location)
             }
         }
         guard active(), try hit(location, in: focus) == element, try frame(of: focus.window) == bounds,
               try target(focus.bundle) == focus else { throw focusError }
         observed = focus
-        selections = saved
+        selections = Selections(focus: focus, handles: saved)
         return ["ok": true, "bundle": focus.bundle, "window_width": bounds.width,
                 "window_height": bounds.height, "elements": [row]]
     }
@@ -489,6 +503,21 @@ final class HelixMacControl {
         return ["ok": true, "posted": true]
     }
 
+    private func checkedField(_ selected: HelixMacSelection<AXUIElement>, for action: String,
+                              from expected: Target, in focus: Target, canFocus: Bool = false,
+                              active: () -> Bool) throws -> Field {
+        guard focus == expected else { throw focusError }
+        if let point = selected.inspectedPoint {
+            guard try hit(point, in: focus) == selected.element,
+                  try !protectedPath(selected.element, in: focus) else { throw focusError }
+        }
+        guard let entry = field(selected.element), !entry.protected, entry.enabled,
+              selected.permits(action, from: expected, in: focus, window: entry.window,
+                               signature: entry.signature, canFocus: canFocus),
+              active(), try target(focus.bundle) == focus else { throw focusError }
+        return entry
+    }
+
     func run(_ action: String, request: [String: Any], active: () -> Bool) async throws -> [String: Any] {
         // A refused or unconfirmed click must not look like the previous one.
         // Keep the panel in place if the next click can replace the marker.
@@ -509,23 +538,19 @@ final class HelixMacControl {
             return try await snapshot(bundle, request: request, sampling: action == "sample", active: active)
         }
         // A failed foreground check must also consume the previous one-use IDs.
-        let selected = (request["element"] as? String).flatMap { selections[$0] }
-        selections.removeAll()
-        let focus = try target(bundle)
+        var previousRead = selections
+        selections = nil
+        var focus = try target(bundle)
         if action == "read" { return try await scan(focus, active: active) }
         if action == "inspect" { return try inspect(request, in: focus, active: active) }
+        let fill = action == "type" && request["focus_field"] as? Bool == true
         if request.screenOption("element") == nil {
+            guard !fill else { throw HelixBrowserError("Filling a field requires its element ID.") }
             return try await directInput(action, request: request, focus: focus, active: active)
         }
-        guard let selected, selected.focus == focus else { throw focusError }
-        if let point = selected.inspectedPoint {
-            guard try hit(point, in: focus) == selected.element,
-                  try !protectedPath(selected.element, in: focus) else { throw focusError }
-        }
-        guard let entry = field(selected.element), !entry.protected, entry.enabled else { throw focusError }
-        let position = placement(of: selected.element)
-        guard selected.permits(action, in: focus, window: position.window, signature: entry.signature),
-              active(), try target(bundle) == focus else { throw focusError }
+        guard let id = request["element"] as? String, let expected = previousRead?.focus,
+              let selected = previousRead?.handles.removeValue(forKey: id) else { throw focusError }
+        var entry = try checkedField(selected, for: action, from: expected, in: focus, canFocus: fill, active: active)
         let element = selected.element
         let status: AXError
         switch action {
@@ -545,19 +570,32 @@ final class HelixMacControl {
                 indicateClick(center, in: focus, window: window)
                 return ["ok": true, "posted": true]
             }
-            let center = position.frame.flatMap { $0.isEmpty ? nil : CGPoint(x: $0.midX, y: $0.midY) }
+            let center = entry.frame.flatMap { $0.isEmpty ? nil : CGPoint(x: $0.midX, y: $0.midY) }
             if status == .success, let point = selected.inspectedPoint ?? center {
                 indicateClick(point, in: focus)
             }
         case "type":
             guard [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole].contains(entry.role),
-                  let text = request["text"] as? String,
-                  attribute(element, kAXFocusedAttribute) as? Bool == true,
-                  try target(bundle) == focus else { throw focusError }
+                  let text = request["text"] as? String else { throw focusError }
+            if fill && focus.focused != element {
+                let moved = AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+                guard moved == .success else {
+                    return ["ok": false, "outcome_unknown": moved == .cannotComplete,
+                            "error": "The app didn’t confirm focus. No text was sent. Check the form before continuing."]
+                }
+                // Leaving a field can validate the form, change another value,
+                // replace controls or present a new window. Never type through
+                // the cursor or move focus a second time to recover.
+                let next = Target(bundle: bundle, pid: focus.pid, window: focus.window, focused: element)
+                guard active() else { throw CancellationError() }
+                focus = try target(bundle)
+                entry = try checkedField(selected, for: action, from: next, in: focus, active: active)
+            }
+            guard focus.focused == element, entry.focused else { throw focusError }
             status = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, text as CFString)
         case "scroll":
             guard let amount = request["dy"] as? NSNumber, amount.doubleValue.isFinite,
-                  let area = position.frame else { throw focusError }
+                  let area = entry.frame else { throw focusError }
             // Several items are parts of the content. Their heights do not
             // give the height of all of it.
             let contents = attribute(element, kAXContentsAttribute) as? [AXUIElement] ?? []
@@ -583,16 +621,22 @@ final class HelixMacControl {
                     "error": "The app did not confirm the change. Check the window before another action."]
         }
         if action == "type" {
-            guard (try? target(bundle)) == focus, let result = field(element), !result.protected else {
+            guard active(), (try? target(bundle)) == focus, let result = field(element), !result.protected,
+                  result.window == focus.window, result.focused else {
                 return ["ok": false, "outcome_unknown": true, "error": "The field changed during input. Check its value."]
             }
-            return ["ok": true, "matches": result.value == request["text"] as? String]
+            let matches = result.value == request["text"] as? String
+            if matches {
+                previousRead?.focus = focus
+                selections = previousRead
+                observed = focus
+            }
+            return ["ok": true, "matches": matches]
         }
         return ["ok": true]
     }
 
-    /// Get the window and bounds together, including for the two hit checks
-    /// in inspect. AXPress still works for controls without reported bounds.
+    /// Get the window and bounds together for both hit checks in inspect.
     private func placement(of element: AXUIElement) -> (window: AXUIElement?, frame: CGRect?) {
         guard let fields = attributes(element, Self.placementKeys, allowSingleReads: true) else { return (nil, nil) }
         return (linked(fields[2]), frame(fields[0], fields[1]))
@@ -617,7 +661,7 @@ final class HelixMacControl {
         // A failed capture must expire the IDs. On success keep the one-use
         // handles from the same AX read only while its focus still matches.
         let previous = selections
-        selections = [:]
+        selections = nil
         guard active() else { throw CancellationError() }
         guard let target = frontWindow(bundle) else {
             if Self.foregroundPID(bundle) == nil { throw inactiveApp }
@@ -644,9 +688,9 @@ final class HelixMacControl {
         let shotResult = try await HelixSnapshotComparison.capture(image, rect: rect, source: target,
             token: exact ? request["compare"] as? String : nil, previous: comparison, format: format,
             sample: sample, active: active)
-        let keepHandles = previous.values.first.map { selection in
+        let keepHandles = previous.map { selection in
             let focus = selection.focus
-            return focus.bundle == bundle && focus.pid == target.pid && active()
+            return !selection.handles.isEmpty && focus.bundle == bundle && focus.pid == target.pid && active()
                 && (try? self.target(bundle)) == focus && (try? frame(of: focus.window)) == target.frame
         } ?? false
         guard current() else { throw focusError }

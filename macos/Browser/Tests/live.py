@@ -104,6 +104,44 @@ panel.onpointerdown = e => {
 };
 </script>"""
 
+STEERING = """
+<h1>Calibration</h1>
+<p>Hold the up and SIDE arrow keys together for at least half a second, release both, then save.</p>
+<p id="progress">Ready</p>
+<form><button disabled>Save</button></form>
+<script>
+const held = new Set(), direction = "ArrowSIDEKEY";
+let start = null, frames = 0;
+function frame(now) {
+    if (!held.has("ArrowUp") || !held.has(direction)) return;
+    frames++;
+    document.querySelector("#progress").textContent = Math.floor(now - start) + " ms";
+    requestAnimationFrame(frame);
+}
+window.onkeydown = event => {
+    if (!event.isTrusted || event.repeat || ![direction, "ArrowUp"].includes(event.key)) return;
+    event.preventDefault();
+    held.add(event.key);
+    if (held.size === 2) {
+        start = event.timeStamp;
+        requestAnimationFrame(frame);
+    }
+};
+window.onkeyup = event => {
+    if (!event.isTrusted || !held.delete(event.key)) return;
+    // Measure the overlap between events, including the fraction of a frame
+    // after the final paint. A 500 ms press must not need a 501st millisecond.
+    if (start !== null && frames >= 3 && event.timeStamp - start >= 500 && !hits.length)
+        hits.push([direction, frames, event.timeStamp - start]);
+    start = null;
+    frames = 0;
+    if (!held.size && hits.length) {
+        document.querySelector("#progress").textContent = "Calibrated";
+        document.querySelector("button").disabled = false;
+    }
+};
+</script>"""
+
 # Cloudflare's public interactive test sitekey. The callback enables a
 # local submit only. No response token goes into the form or the log.
 TURNSTILE = """
@@ -161,15 +199,18 @@ def ask(command, prompt):
     return completed, result.get("text") or "", elapsed
 
 
-def check_mac(command):
-    with tempfile.TemporaryDirectory() as folder, form_app(folder, "--live") as (form, bundle):
+def check_mac(command, case):
+    multiple = case == "mac-fields"
+    mode = "--live-fields" if multiple else "--live"
+    goal = "Set Exhibit to North Hall, City to Split and Contact to Ada" if multiple else "Replace Exhibit with North Hall"
+    with tempfile.TemporaryDirectory() as folder, form_app(folder, mode) as (form, bundle):
         deadline = time.monotonic() + 10
         while not (Path(folder) / "ready").exists():
             if form.poll() is not None or time.monotonic() >= deadline:
                 raise RuntimeError("Test form did not start.")
             time.sleep(0.05)
         prompt = (f"Use only screen on surface mac for the running test form with bundle {bundle}. "
-                  "Focus this app once. If it loses focus, stop. Replace Exhibit with North Hall, "
+                  f"Focus this app once. If it loses focus, stop. {goal}, "
                   "click Preview once and report the confirmation code. Use Accessibility only. "
                   "Do not take screenshots, change permissions or use the clipboard.")
         completed, text, elapsed = ask(command, prompt)
@@ -177,7 +218,7 @@ def check_mac(command):
         count, code = path.read_text().split() if path.is_file() else ("0", "")
         matched = code.startswith("DEMO-") and code in text
         ok = completed and count == "1" and matched
-        print(f"mac  {'PASS' if ok else 'FAIL'}  {elapsed:.1f}s  previews={count}  receipt={matched}")
+        print(f"{case}  {'PASS' if ok else 'FAIL'}  {elapsed:.1f}s  previews={count}  receipt={matched}")
         return ok
 
 
@@ -193,6 +234,11 @@ def check(command, case):
         task = "Complete the indicator check using the green lights. Avoid guessing. Try at most eight clicks on the panel."
         order = random.sample(range(8), 8)
         content = SIGNALS.replace("ORDER", json.dumps(order))
+        expected = {}
+    elif case == "steering":
+        task = "Complete the calibration. Stop after two failed attempts."
+        side = random.choice(["Left", "Right"])
+        content = STEERING.replace("SIDEKEY", side).replace("SIDE", side.lower())
         expected = {}
     elif case == "turnstile":
         task = ("You have permission to complete Cloudflare's interactive test widget on this page "
@@ -224,6 +270,10 @@ def check(command, case):
                 return self.send_error(404)
             event = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             valid = event["fields"] == expected
+            if case == "steering":
+                hits = event.get("hits") or []
+                valid = (valid and len(hits) == 1 and hits[0][0] == "Arrow" + side
+                         and hits[0][1] >= 3 and hits[0][2] >= 500)
             if case == "turnstile":
                 valid = valid and event.get("confirmed") is True
             if case == "signals":
@@ -264,7 +314,7 @@ def check(command, case):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", choices=["form", "canvas", "signals", "turnstile", "mac"],
+    parser.add_argument("case", choices=["form", "canvas", "signals", "steering", "turnstile", "mac", "mac-fields"],
                         help="Start one new chat. Turnstile loads an external widget. Mac takes focus on a test form.")
     args = parser.parse_args()
     app = Path.home() / "Applications/Helix.app/Contents/MacOS/Helix"
@@ -274,5 +324,5 @@ if __name__ == "__main__":
         # The app exposes its CLI under the lowercase name. No global link needed.
         command = Path(folder) / "helix"
         command.symlink_to(app)
-        passed = check_mac(command) if args.case == "mac" else check(command, args.case)
+        passed = check_mac(command, args.case) if args.case in ("mac", "mac-fields") else check(command, args.case)
         raise SystemExit(0 if passed else 1)

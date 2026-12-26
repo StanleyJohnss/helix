@@ -100,7 +100,11 @@ pub(super) fn workspace(cwd: &Path, private_root: Option<&Path>) -> Result<PathB
                 matches!(
                     parts.as_slice(),
                     ["projects", _, "workspace"] | ["children", _]
-                ) || matches!(parts.as_slice(), ["chats" | "schedules" | "forks.noindex", id, "workspace"] if directory_id(id)),
+                ) || matches!(parts.as_slice(), ["chats" | "schedules" | "forks.noindex", id, "workspace"] if directory_id(id))
+                    // An isolated Helix home can live inside the service root.
+                    // A project may select a subfolder of its linked checkout.
+                    || matches!(parts.as_slice(), [".helix", "worktrees", project, id, ..]
+                        if directory_id(project) && directory_id(id)),
                 "Choose a working folder outside Helix service storage"
             );
         }

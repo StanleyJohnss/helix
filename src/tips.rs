@@ -21,6 +21,20 @@ pub struct Tips {
     request: Mutex<Option<(String, CancellationToken)>>,
 }
 
+// Even a read can remove a stale tip. Keep the complete file operation,
+// including waiting for the previous rename, off the runtime workers.
+async fn on_disk<T: Send + 'static>(
+    app: &App,
+    work: impl FnOnce(&Service) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let app = app.clone();
+    tokio::task::spawn_blocking(move || {
+        let _activity = app.updates.activity()?;
+        work(&app)
+    })
+    .await?
+}
+
 fn load(app: &Service) -> Value {
     // A missing or damaged file reads as off.
     std::fs::read(app.root.join(FILE))
@@ -62,9 +76,19 @@ fn forget(state: &mut Value) {
     }
 }
 
-fn view(app: &Service, day: &str) -> Result<Value> {
+fn view(app: &Service, day: &str, setting: Option<bool>) -> Result<Value> {
     let _file = app.tips.file.lock();
     let mut state = load(app);
+    if let Some(enabled) = setting {
+        if !enabled {
+            forget(&mut state);
+            if let Some((_, request)) = app.tips.request.lock().take() {
+                request.cancel();
+            }
+        }
+        state["enabled"] = json!(enabled);
+        save(app, &state)?;
+    }
     let enabled = state["enabled"] == true;
     let current = enabled && state["day"] == day;
     let mut tip = Value::Null;
@@ -88,39 +112,37 @@ fn view(app: &Service, day: &str) -> Result<Value> {
 }
 
 /// Deleting a chat deletes a tip that was written from it.
-pub fn prune(app: &Service) -> Result<()> {
-    let _file = app.tips.file.lock();
-    let mut state = load(app);
-    if state["chats"].is_array() && sources(&app.db.lock(), &state["chats"])?.is_none() {
-        forget(&mut state);
-        save(app, &state)?;
-    }
-    Ok(())
+pub async fn prune(app: &App) -> Result<()> {
+    on_disk(app, |app| {
+        let _file = app.tips.file.lock();
+        let mut state = load(app);
+        let missing =
+            state["chats"].is_array() && sources(&app.db.lock(), &state["chats"])?.is_none();
+        if missing {
+            forget(&mut state);
+            save(app, &state)?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 pub async fn command(app: &App, op: &str, a: &Value) -> Result<Value> {
     let day = today();
-    match op {
-        "get" => {}
-        "set" => {
-            let enabled = a["enabled"]
+    let setting = match op {
+        "get" => None,
+        "set" => Some(
+            a["enabled"]
                 .as_bool()
-                .context("Expected enabled as a boolean.")?;
-            let _file = app.tips.file.lock();
-            let mut state = load(app);
-            if !enabled {
-                forget(&mut state);
-                if let Some((_, request)) = app.tips.request.lock().take() {
-                    request.cancel();
-                }
-            }
-            state["enabled"] = json!(enabled);
-            save(app, &state)?;
+                .context("Expected enabled as a boolean.")?,
+        ),
+        "today" => {
+            run(app, &day).await?;
+            None
         }
-        "today" => run(app, &day).await?,
         _ => bail!("Unknown tip command"),
-    }
-    view(app, &day)
+    };
+    on_disk(app, move |app| view(app, &day, setting)).await
 }
 
 /// Errs on the side of leaving a chat out.
@@ -280,7 +302,11 @@ struct Job {
 fn reserve(app: &Service, day: &str) -> Result<Option<Job>> {
     let _file = app.tips.file.lock();
     let mut state = load(app);
-    if state["enabled"] != true || spent(&state, day) {
+    if app.shutdown.is_cancelled()
+        || app.updates.draining()
+        || state["enabled"] != true
+        || spent(&state, day)
+    {
         return Ok(None);
     }
     let Ok((account, model)) = commands::validate_accounts(app, &json!({"effort":"low"})) else {
@@ -305,6 +331,7 @@ fn reserve(app: &Service, day: &str) -> Result<Option<Job>> {
 }
 
 async fn generate(app: &App, job: &Job, attempts: helix_provider::Attempts) -> Result<Value> {
+    ensure!(!job.cancel.is_cancelled(), "Tip no longer needed");
     let request = body(&job.model, &job.chats);
     #[cfg(any(test, feature = "fixture"))]
     if app.fixture {
@@ -349,7 +376,8 @@ async fn run(app: &App, day: &str) -> Result<()> {
         return Ok(());
     };
     drop(permits.split(1));
-    let Some(job) = reserve(app, day)? else {
+    let day = day.to_owned();
+    let Some(job) = on_disk(app, move |app| reserve(app, &day)).await? else {
         return Ok(());
     };
     let attempts = helix_provider::Attempts::default();
@@ -364,7 +392,8 @@ async fn run(app: &App, day: &str) -> Result<()> {
     } else {
         attempts.snapshot()
     };
-    settle(app, &job, result.ok().and_then(Result::ok).as_ref(), &usage)
+    let response = result.ok().and_then(Result::ok);
+    on_disk(app, move |app| settle(app, &job, response.as_ref(), &usage)).await
 }
 
 fn settle(app: &Service, job: &Job, response: Option<&Value>, usage: &Value) -> Result<()> {

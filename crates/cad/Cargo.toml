@@ -1,10 +1,11 @@
 [package]
 name = "helix-cad"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 license.workspace = true
 
 [dependencies]
+helix-cad-schema = { path = "../cad-schema" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -13,8 +14,8 @@ meshbrep = "0.4.0"
 png = "0.18"
 ttf-parser = "0.25"
 base64.workspace = true
-quick-xml = "0.38"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+quick-xml.workspace = true
+zip.workspace = true
 libm = "0.2"
 rapier3d-f64 = "0.36"
 rayon = "1"

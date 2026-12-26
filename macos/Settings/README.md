@@ -4,9 +4,13 @@ A new, empty profile opens **Set up Helix** once. Connect ChatGPT there or choos
 
 Your selected model and its subagents have tools by default in chats and scheduled tasks, including existing ones. A project sets the working directory. Commands run with your macOS account’s file and network access. The model can use conversation context to form web searches. Restarting, updating Helix or switching projects keeps the same tool access.
 
-Settings open in the main window, in place of the chat. Click the gear at the bottom of the sidebar, choose **Settings** in the account menu beside it, or press ⌘,. **Back** or Esc returns to the chat. Unsaved instructions and a sign-in in progress stay until you quit the interface.
+Settings open in the main window, in place of the chat. Press ⌘, or click your name at the bottom of the sidebar and choose **Settings**. **Back** or Esc returns to the chat. Unsaved instructions and a sign-in in progress stay until you quit the interface.
 
-**Settings → Appearance** changes the look of all Helix windows. **Theme** picks one of Instrument (default), Gouache, Cyberpunk, Blueprint, Zine or Ledger. **Mode** follows macOS by default; choose **Light** or **Dark** to override it on this Mac. Cyberpunk is dark only and Zine is light only, so **Mode** is unavailable with them and your choice returns with the next theme. **Dock icon** selects a white or black background for Coil while Helix runs. Helix remembers the choice on this Mac independently of theme and mode. The original white icon appears in Finder and in the Dock after you quit Helix. The chat preview reflects the same font and size as the View menu. New profiles use Inter at 14 points.
+Choose a [theme](../../docs/design/themes/README.md) in **Settings → Appearance** or **View → Theme**, or press ⇧⌘K and type its name, such as `Washi`. Helix starts in Instrument and follows macOS. Choose **Light** or **Dark** to override the system mode. Zine is always light. Cyberpunk, Night Shift and Phosphor are always dark. Your mode choice returns when you pick a theme that supports both.
+
+To use different themes during the day and at night, select **System** and turn on **Match System with Separate Themes**. Pick the light and dark themes independently. Helix switches when your Mac does. Choosing **Light** or **Dark** keeps that side of the pair until you return to **System**. Choosing a theme directly turns matching off and keeps the pair for next time.
+
+**Dock icon** selects a white or black background for Coil while Helix runs. Helix remembers the choice on this Mac independently of theme and mode. The original white icon appears in Finder and in the Dock after you quit Helix. The chat preview reflects the same font and size as the View menu. New profiles use Inter at 14 points.
 
 **Settings → Instructions → Global instructions** shows the active file for all chats, scheduled tasks and subagents on this Mac, across projects and ChatGPT accounts. Helix uses `~/.helix/agents.md` unless a nonempty `~/.helix/AGENTS.override.md` takes precedence. Edit the file directly or enter a preference such as “Ask me before deleting files or emails” and choose **Save** or press ⌘S. The change applies to subsequent requests. **Revert** discards unsaved changes. If the file changes elsewhere, copy any edits you want to keep before choosing **Discard Draft and Reload**.
 
@@ -28,6 +32,30 @@ Open the model menu in a chat to choose a model available to your account. GPT-6
 
 **Stop Service…** in Background opens a confirmation before interrupting work. Settings still opens after the service stops. You can change appearance and review Mac permissions. Choose **Start Service** to edit instructions or manage accounts, startup and scheduled wake.
 
+## Mobile Remote
+
+On your Mac, open **Settings → Background → Mobile Remote**. Remote access is off by default. A paired device can read your chats and working-copy diffs, answer questions, approve actions, send messages and start or cancel tasks. The service must be running and the Mac must be awake.
+
+1. Choose **Tailscale** to connect over your tailnet, **Local Network** for trusted private Wi-Fi, or **Localhost only** to use a browser on this Mac. If you have several addresses, choose the one your device can reach. The default port is 7742.
+2. Turn on **Allow remote access**. For Local Network, compare the certificate’s SHA-256 fingerprint with the one in Settings before trusting it. If your phone can’t show the fingerprint, use Tailscale. Keep the service on a private network.
+3. Scan the QR code or choose **Copy One-Time Link** and open it on your device. Keep the link private. It works once and expires after five minutes. Enter a device name and tap **Pair Device**. To pair another device, choose **Pair Device** on the Mac.
+4. In Safari, use **Share → Add to Home Screen** for quick access. If the Home Screen app asks you to pair separately, paste a fresh link there.
+
+Use **Needs You** to find decisions. **Skip** leaves a question unanswered. Hide the card to write a separate message. **Wake & Send** resumes a waiting task on an awake Mac. **Changes** shows working-copy diffs for the chat’s project.
+
+Sessions last up to 30 days. **Revoke All Devices** invalidates every session and any unused code. Turning off remote access also closes the listener. Changing the network, address or port disconnects paired devices.
+
+## Voice input
+
+In **Settings → Background → Voice input**, choose **Apple Speech** or **Local Whisper**. Helix asks for the microphone when you start dictation. Apple Speech also asks for Speech Recognition. If access was denied, use the link beside the microphone to open **System Settings → Privacy & Security**.
+
+- **Apple Speech** runs on this Mac. **Auto** follows the current Russian or English keyboard, falling back to your preferred languages. Choose **RU** or **EN** to keep one language across keyboard changes. Names of open tabs, attached files and project folders and files help it recognize code. If the on-device language is missing, enable **System Settings → Keyboard → Dictation** for that language and wait for the download. Helix stops if local speech is unavailable.
+- **Local Whisper** needs a trusted [whisper.cpp](https://github.com/ggml-org/whisper.cpp) `whisper-cli` executable and a compatible model on your Mac, for example in `~/.helix/models/`. Choose a multilingual model for Russian and English. **Auto** lets Whisper detect the language. Helix passes a mono 16 kHz WAV to the program on standard input, leaves its default hardware acceleration enabled and reads the transcript from standard output. Metal and Core ML support depend on your local build and model. Helix includes no weights and downloads none.
+
+Under **Quick entry**, choose **Dictate from any app** to start dictation in the panel with a shortcut. Press the shortcut again to finish. It starts off and is separate from the shortcut for opening the panel without the microphone.
+
+Dictation writes text into the [message draft](../UI/README.md#dictating-a-message). Only the text you choose to send becomes part of your message. Attaching an audio file with **+** sends that file as an attachment.
+
 ## Usage limits
 
 The **Context** bar beside the model shows the last input reported for this chat as a share of the model’s context window. Click it for input tokens, the cached count and the cached share. The readings update as each model request reports its usage, even while the panel is open. Cached tokens are included in input. When the catalog omits Astra’s window, Helix labels its published size as a reference. If the reading or capacity is unknown, the bar stays empty.
@@ -43,7 +71,7 @@ The interface keeps the sign-in in a separate WebKit store for each Helix accoun
 Open **Usage** to the left of **Context**. You can check the selected account even before you send the first message. Click either button to switch panels. Click the same button again, click outside the panel or press Esc to close it.
 
 - **ChatGPT limits** shows the periods ChatGPT reports, including five-hour and weekly limits when available. The button shows the lowest remaining percentage. Hover for all periods or open the panel for reset times and countdowns.
-- The service checks the selected ChatGPT account at startup and about once a minute while signed in, even with the window closed. It reads the model catalog without sending a prompt or resuming paused requests. When readings are missing, opening Usage also requests a check. Checks within ten seconds share the last successful result.
+- The service checks the selected ChatGPT account at startup. It checks about once a minute while the main window is visible, while work is active or pending, and during the minute before a scheduled task or chat timer. It reads the model catalog without sending a prompt or resuming paused requests. When readings are missing, opening Usage also requests a check. Checks within ten seconds share the last successful result.
 - If the selected plan has no current readings, Helix can show the percentages labeled **Web** from your connected Usage page. Helix reads English and Russian labels, including the difference between used and remaining. It checks the page about every five minutes while you’re active in a chat, and when you open Usage if the reading is over a minute old. Website readings never pause or resume requests.
 - **This chat** includes all recorded requests for the conversation, including subagents, research and the chat title. The cache hit rate is cached input divided by total input. **Est. token cost** compares those tokens at [Standard API rates](https://developers.openai.com/api/docs/pricing) in USD. It excludes speed, tool and cache-write premiums. Your ChatGPT plan or credits still apply. A dash means there is no reliable measurement or price.
 - Each percentage disappears after 15 minutes or at its reset, whichever comes first.

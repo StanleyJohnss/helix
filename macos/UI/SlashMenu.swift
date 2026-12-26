@@ -30,7 +30,7 @@ enum HelixPromptStep: Equatable {
     weak var draft: HelixDraft? { didSet { if draft !== oldValue { editor = nil } } }
     /// The list is out of sight while a step asks for values.
     var blocked: () -> Bool = { false }
-    private weak var editor: NSTextView?
+    private(set) weak var editor: NSTextView?
     var source: () -> [HelixSlashEntry] = { [] }
     var choose: (HelixSlashEntry, HelixSlashQuery) -> Void = { _, _ in }
 
@@ -327,5 +327,14 @@ extension HelixDraft {
         } else {
             text = (text as NSString).replacingCharacters(in: NSRange(location: target, length: 0), with: insert)
         }
+    }
+}
+
+extension HelixSlashController {
+    /// The old editor may still be mounted while another chat takes its place.
+    func voiceEditor(for draft: HelixDraft) -> NSTextView? {
+        guard let editor, let coordinator = editor.delegate as? HelixMessageEditor.Coordinator,
+              coordinator.parent.draft === draft, editor.isEditable else { return nil }
+        return editor
     }
 }

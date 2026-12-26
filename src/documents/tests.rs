@@ -514,19 +514,24 @@ async fn pdfs_are_read_in_pages_searched_and_cached_by_content() -> Result<()> {
     assert_eq!(opened["document"]["editable"], false);
 
     // A helper that hangs is killed when the call is cancelled.
-    helper(&app, tmp.path(), "exec sleep 30\n");
+    let ready = tokio::net::UnixListener::bind(tmp.path().join("helper.sh.ready"))?;
+    helper(&app, tmp.path(), r#"exec /usr/bin/nc -dU "$0.ready""#);
     file(&r.cwd, "slow.pdf", "%PDF-1.7\nx\n");
     let cancel = CancellationToken::new();
-    let stop = cancel.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        stop.cancel();
-    });
-    let started = std::time::Instant::now();
+    let stop = async {
+        let (gate, _) = ready.accept().await?;
+        cancel.cancel();
+        Ok::<_, std::io::Error>(gate)
+    };
     let args = json!({"op":"read","path":"slow.pdf"});
-    let result = tools::execute(&app, &r, &uuid(), "document", args, &cancel).await;
+    let id = uuid();
+    let reading = tools::execute(&app, &r, &id, "document", args, &cancel);
+    let (result, held) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(reading, stop)
+    })
+    .await?;
+    drop(held?);
     assert!(result.unwrap_err().to_string().contains("Cancelled"));
-    assert!(started.elapsed() < Duration::from_secs(5));
     helper(
         &app,
         tmp.path(),
@@ -1374,7 +1379,8 @@ async fn turn(app: &App, thread: &str, first: bool, document: Value) -> Result<R
             {
                 return Ok::<_, anyhow::Error>(run);
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            // The dispatcher signals after removing the run from active.
+            app.schedule.notified().await;
         }
     })
     .await
@@ -1741,11 +1747,17 @@ fn recover_in_another_process() -> Result<()> {
     };
     let dir = PathBuf::from(dir);
     let documents = Documents::default();
-    let marks = dir.clone();
+    let stage = std::env::var("HELIX_TEST_RECOVER_AT")?;
     *documents.hook.lock() = Some(Arc::new(move |point| {
         if point == "recover:kept" {
-            fs::write(marks.join(format!("recovering-{}", std::process::id())), "").unwrap();
-            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(stage, point, "The second process rebuilt the history again");
+        }
+        if point == stage {
+            use std::io::Read;
+            let mut gate = std::os::unix::net::UnixStream::connect("recover.sock").unwrap();
+            gate.set_read_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            gate.read_exact(&mut [0]).unwrap();
         }
     }));
     let doc = store::Doc::load(&documents, dir)?;
@@ -1755,33 +1767,40 @@ fn recover_in_another_process() -> Result<()> {
 
 #[tokio::test]
 async fn two_processes_opening_a_damaged_history_recover_it_once() -> Result<()> {
-    let (_tmp, app, _) = setup().await?;
+    use tokio::io::AsyncWriteExt;
+    let (tmp, app, _) = setup().await?;
     let files = tempfile::tempdir()?;
     let (_, dir) = two_versions(&app, files.path()).await?;
     fs::write(dir.join("state.json"), "{")?;
-    let marks = || {
-        fs::read_dir(&dir)
-            .unwrap()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with("recovering-"))
-            .count()
-    };
-    let start = || {
-        std::process::Command::new(std::env::current_exe()?)
+    let ready = tokio::net::UnixListener::bind(tmp.path().join("recover.sock"))?;
+    let start = |stage: &str| {
+        tokio::process::Command::new(std::env::current_exe()?)
             .args(["documents::tests::recover_in_another_process", "--exact"])
+            .current_dir(tmp.path())
             .env("HELIX_TEST_RECOVER", &dir)
+            .env("HELIX_TEST_RECOVER_AT", stage)
+            .kill_on_drop(true)
             .spawn()
     };
-    let mut first = start()?;
-    let begun = std::time::Instant::now();
-    while marks() == 0 {
-        assert!(begun.elapsed() < Duration::from_secs(30), "never started");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    // The first holds the recovery open while the second arrives.
-    let mut second = start()?;
-    assert!(first.wait()?.success() && second.wait()?.success());
-    assert_eq!(marks(), 1);
+    // Both processes must have read the damaged history before either can finish.
+    let (first, second) = tokio::time::timeout(Duration::from_secs(30), async {
+        let mut first = start("recover:kept")?;
+        let (mut kept, _) = ready.accept().await?;
+        let mut second = start("recover:locking")?;
+        let (mut locking, _) = ready.accept().await?;
+        assert!(matches!(
+            fs::OpenOptions::new()
+                .write(true)
+                .open(dir.join("recover.lock"))?
+                .try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        locking.write_all(&[1]).await?;
+        kept.write_all(&[1]).await?;
+        tokio::try_join!(first.wait(), second.wait())
+    })
+    .await??;
+    assert!(first.success() && second.success());
     assert!(!dir.join("state.json.corrupt.2").exists());
     Ok(())
 }
@@ -1792,25 +1811,25 @@ const HANGS: &str = r#"if [ -e "$0.pids" ]; then
   echo '{"page":1,"pages":1,"text":"second answer","ocr":true,"width":1,"height":1}'
 else
   sleep 30 &
-  echo "$$ $!" > "$0.new"
-  mv "$0.new" "$0.pids"
+  echo "$$ $!" > "$0.pids"
+  /usr/bin/nc -dU "$0.ready"
   wait
 fi
 "#;
 
 /// The helper and its child, once both run.
-async fn started(folder: &Path) -> Vec<i32> {
-    let pids = folder.join("helper.sh.pids");
-    for _ in 0..500 {
-        if let Ok(text) = fs::read_to_string(&pids) {
-            return text
-                .split_whitespace()
-                .map(|p| p.parse().unwrap())
-                .collect();
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!("The helper never started");
+async fn started(folder: &Path, ready: &tokio::net::UnixListener) -> Vec<i32> {
+    drop(
+        tokio::time::timeout(Duration::from_secs(5), ready.accept())
+            .await
+            .expect("The helper never started")
+            .unwrap(),
+    );
+    fs::read_to_string(folder.join("helper.sh.pids"))
+        .unwrap()
+        .split_whitespace()
+        .map(|p| p.parse().unwrap())
+        .collect()
 }
 
 /// No process and no zombie is left under these ids.
@@ -1833,6 +1852,7 @@ async fn gone(pids: &[i32]) {
 async fn cancelling_recognition_ends_the_helper_and_its_children() -> Result<()> {
     let (tmp, app, r) = setup().await?;
     helper(&app, tmp.path(), HANGS);
+    let ready = tokio::net::UnixListener::bind(tmp.path().join("helper.sh.ready"))?;
     file(&r.cwd, "scan.pdf", "%PDF-1.7\nx\n");
     let pids = tmp.path().join("helper.sh.pids");
     let args = json!({"op":"read","path":"scan.pdf"});
@@ -1842,7 +1862,7 @@ async fn cancelling_recognition_ends_the_helper_and_its_children() -> Result<()>
     let call = uuid();
     let reading = tools::execute(&app, &r, &call, "document", args.clone(), &cancel);
     let stop = async {
-        let found = started(tmp.path()).await;
+        let found = started(tmp.path(), &ready).await;
         cancel.cancel();
         found
     };
@@ -1860,7 +1880,7 @@ async fn cancelling_recognition_ends_the_helper_and_its_children() -> Result<()>
         result = tools::execute(&app, &r, &call, "document", args, &never) => {
             panic!("The hung helper answered: {result:?}")
         }
-        found = started(tmp.path()) => found,
+        found = started(tmp.path(), &ready) => found,
     };
     gone(&found).await;
 
@@ -1869,7 +1889,7 @@ async fn cancelling_recognition_ends_the_helper_and_its_children() -> Result<()>
     let path = r.cwd.join("scan.pdf");
     let search = json!({"path":path,"query":"x"});
     let stop = async {
-        let found = started(tmp.path()).await;
+        let found = started(tmp.path(), &ready).await;
         app.shutdown.cancel();
         found
     };
@@ -1899,10 +1919,11 @@ echo '{"page":1,"pages":1,"text":"done","ocr":true,"width":1,"height":1}'
         Duration::from_secs(10),
         ask(&app, &r, json!({"op":"read","path":"scan.pdf"})),
     );
-    let found = async { started(tmp.path()).await };
-    let (read, found) = tokio::join!(read, found);
-    let ok = read.map(|r| r.map(|r| s(&r["text"]).contains("done")));
-    gone(&found).await;
+    let ok = read
+        .await
+        .map(|r| r.map(|r| s(&r["text"]).contains("done")));
+    let child = fs::read_to_string(tmp.path().join("helper.sh.pids"))?;
+    gone(&[child.trim().parse()?]).await;
     assert!(matches!(ok, Ok(Ok(true))), "{ok:?}");
     Ok(())
 }

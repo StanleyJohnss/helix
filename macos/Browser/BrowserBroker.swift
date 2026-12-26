@@ -29,7 +29,11 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         return source.flatMap { try? String(contentsOf: $0, encoding: .utf8) }
     }()
 
-    @Published private(set) var isPresented = false
+    @Published private(set) var isPresented = false {
+        didSet {
+            updatePages()
+        }
+    }
     private var generation = UUID()
     // The main window observes this broker. Repeated actions on the same
     // surface leave the control indicator unchanged unless a page is opening.
@@ -46,7 +50,31 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
     @Published private(set) var paused = false
     @Published private(set) var clearing = false
     @Published private(set) var tabs: [HelixWebTab] = []
-    @Published private(set) var current: HelixWebTab?
+    @Published private(set) var current: HelixWebTab? {
+        didSet {
+            if oldValue !== current { oldValue?.display(false) }
+            updatePages()
+        }
+    }
+
+    private func updatePages() {
+        let visible = isPresented && NSApp?.isHidden != true
+        if workspace.panelVisible != visible { workspace.panelVisible = visible }
+        current?.display(visible && workspace.selected == nil)
+        // SwiftUI detaches the former view after the selection changes.
+        Task { [weak self] in self?.trimPages() }
+    }
+
+    private func trimPages() {
+        let resident = tabs.filter { $0.owner == nil && $0.resident }
+        var excess = resident.count - workspace.limit
+        guard excess > 0 else { return }
+        for tab in resident.sorted(by: { $0.lastUse < $1.lastUse }) where tab !== current {
+            if tab.park() { excess -= 1 }
+            if excess == 0 { break }
+        }
+    }
+
     // The user's web pages and documents never compete with the task for
     // selection, first responder or the size of the viewport.
     @Published private(set) var agentTabs: [HelixWebTab] = []
@@ -95,11 +123,18 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
 
     private override init() {
         super.init()
+        for event in [NSApplication.didHideNotification, NSApplication.didUnhideNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(visibilityChanged(_:)), name: event, object: nil)
+        }
+        workspace.panelVisible = false
+        workspace.pagesChanged = { [weak self] in self?.updatePages() }
         let events = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.screensDidSleepNotification] {
             events.addObserver(self, selector: #selector(sessionLost), name: name, object: nil)
         }
     }
+
+    @objc private func visibilityChanged(_ note: Notification) { updatePages() }
 
     @objc private func sessionLost() {
         suspendInput()
@@ -129,6 +164,17 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
     func mainWindowClosed() {
         if activeSurface != "browser" { suspendInput() }
         hideBrowser()
+    }
+
+    private let media = HelixWebMedia()
+    var agentMediaPaused: Bool {
+        get { media.paused }
+        set {
+            // WebKit counts suspension requests. Match every pause with one resume.
+            guard media.paused != newValue else { return }
+            media.paused = newValue
+            for tab in agentTabs { media.apply(to: tab.web) }
+        }
     }
 
     private func taskWindow() -> HelixAgentWindow {
@@ -176,9 +222,9 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
     }
 
     /// An artifact beside the chat. `content` is built only for a new tab.
-    func openArtifact(key: String, title: String, content: () -> () -> AnyView) {
+    func openArtifact(key: String, title: String, content: () -> HelixEmbeddedPanel) {
         guard !clearing else { return }
-        workspace.show(artifact: key, title: title, content: content)
+        workspace.show(artifact: key, title: title, panel: content)
         showBrowser()
     }
 
@@ -272,6 +318,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
     func add(_ url: URL?, owner: String?, popup: WKWebViewConfiguration? = nil, select: Bool = true,
              inViewer: Bool = false) -> HelixWebTab {
         let tab = HelixWebTab(store: store, owner: owner, script: script, popup: popup)
+        tab.loaded = { [weak self] in self?.trimPages() }
         tab.isSelected = { [weak self, weak tab] in
             guard let self, let tab else { return false }
             return self.agentTab === tab || (self.isPresented && self.current === tab && self.workspace.selected == nil)
@@ -291,6 +338,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             }
         }
         if owner != nil || inViewer {
+            if agentMediaPaused { media.apply(to: tab.web) }
             agentTabs.append(tab)
             selectAgentTab(tab)
         } else {
@@ -299,7 +347,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             if select || current == nil {
                 current = tab
                 if select { workspace.select(nil) }
-            }
+            } else { tab.display(false) }
         }
         if let url { tab.load(url) }
         return tab
@@ -521,7 +569,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             return result["ok"] as? Bool == false ? macFailure(result) : result
         } catch {
             let unknown = !(error is HelixBrowserError) &&
-                ["click", "drag", "type", "select", "key", "scroll", "upload", "activate", "focus", "js"].contains(action)
+                ["click", "move", "drag", "type", "select", "key", "scroll", "upload", "activate", "focus", "js"].contains(action)
             let message = (error as? HelixBrowserError)?.message ?? "The app or page did not confirm this action."
             return macFailure(["ok": false, "error": message, "outcome_unknown": unknown])
         }
@@ -548,6 +596,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             if finished || (!tab.loading && (tab.origin != nil || tab.failure != nil || tab.downloaded)) { break }
         }
         var result: [String: Any] = ["tab": tab.id, "origin": tab.origin ?? origin ?? "", "loading": tab.loading, "ok": true]
+        if agentMediaPaused { result["media_paused"] = true }
         if tab.downloaded { result["download"] = true }
         if let failure = tab.failure {
             result["ok"] = false
@@ -594,7 +643,8 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         }
         if action == "close" { close(tab); return ["ok": true] }
         if action == "status" {
-            return ["ok": true, "loading": tab.loading, "selected": agentTab === tab,
+            return ["ok": true, "media_paused": agentMediaPaused,
+                    "loading": tab.loading, "selected": agentTab === tab,
                     "visible": visible(tab) && tab.web.window?.isOnActiveSpace == true,
                     "file_status": tab.transfer, "origin": tab.origin ?? ""]
         }
@@ -604,7 +654,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             guard !tab.shown.isEmpty else { throw HelixBrowserError("Navigate to a page first.") }
             return await load(nil, in: tab, active: active)
         }
-        guard ["read", "type", "select", "key", "js", "click", "drag", "snapshot", "sample", "scroll", "upload"].contains(action)
+        guard ["read", "type", "select", "key", "js", "click", "move", "drag", "snapshot", "sample", "scroll", "upload"].contains(action)
             else { throw HelixBrowserError("Unsupported browser action. See screen help for browser actions.") }
         if action == "upload" && (!visible(tab) || tab.web.window?.isOnActiveSpace != true) {
             return ["ok": false, "requires_user": true, "error": "Use Watch Browser in Helix to choose a file."]

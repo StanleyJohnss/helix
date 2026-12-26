@@ -129,9 +129,16 @@ pub fn authorized(socket: &UnixStream, fixture: bool) -> bool {
     if cfg!(feature = "eval") || cfg!(feature = "fixture") && fixture {
         return true;
     }
-    let Ok(exe) = std::env::current_exe().and_then(|p| p.with_file_name("Helix").canonicalize())
-    else {
-        return false;
+    // Only the expected path is stable. Verify each peer's audit token.
+    static SERVICE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let service = match SERVICE.get() {
+        Some(exe) => exe,
+        None => {
+            let Ok(path) = std::env::current_exe().and_then(|p| p.canonicalize()) else {
+                return false;
+            };
+            SERVICE.get_or_init(|| path)
+        }
     };
     let mut token = [0u32; 8];
     let mut len = std::mem::size_of_val(&token) as u32;
@@ -145,7 +152,10 @@ pub fn authorized(socket: &UnixStream, fixture: bool) -> bool {
             return false;
         }
     }
-    path.split(|b| *b == 0).next() == Some(exe.as_os_str().as_bytes())
+    let peer = path.split(|b| *b == 0).next();
+    ["Helix", "helix-cli"]
+        .iter()
+        .any(|name| peer == Some(service.with_file_name(name).as_os_str().as_bytes()))
 }
 
 async fn closed(socket: &UnixStream) {
@@ -195,8 +205,8 @@ pub async fn serve(app: App, mut socket: UnixStream) -> Result<()> {
         app.updates.healthy(&app, pid as u32).map(|_| json!({}))
     } else if cmd != "snapshot" && !app.updates.wait_for_window(&app.shutdown).await {
         bail!("Helix stopped during startup");
-    } else if matches!(cmd, "broker.next" | "snapshot.wait") {
-        // A browser poll also carries cancellations for ongoing actions.
+    } else if matches!(cmd, "broker.next" | "snapshot.wait" | "document.data") {
+        // Stop waiting or scanning data when the viewer disconnects.
         tokio::select! {
             biased;
             result = commands::dispatch(&app, cmd, args, id) => result,
@@ -224,6 +234,13 @@ pub async fn serve(app: App, mut socket: UnixStream) -> Result<()> {
         Err(e) => json!({"ok":false,"error":clip(&e.to_string(),2048)}),
     };
     let mut wire = serde_json::to_vec(&response)?;
+    // The Swift transport rejects replies over 64 MiB. Let the viewer retry
+    // a smaller page instead of dropping the socket on an exceptionally wide row.
+    if cmd == "document.data" && wire.len() > 64 * 1024 * 1024 {
+        wire = serde_json::to_vec(&json!({
+            "ok":false, "error":"This data page is too large. Request fewer rows."
+        }))?;
+    }
     wire.push(b'\n');
     let written = tokio::time::timeout(Duration::from_secs(10), socket.write_all(&wire)).await;
     if cmd == "broker.next" && !matches!(written, Ok(Ok(()))) {

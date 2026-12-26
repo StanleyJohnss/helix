@@ -30,11 +30,26 @@ final class Transport {
 
     private let service = Bundle.main.bundleURL
         .appendingPathComponent("Contents/MacOS/helix-service")
+    private let paths = LocalPaths()
     private let lease: Result<Int32, LinkError>
     private var stopped = false
     private var generation = 0
     private var launched: ContinuousClock.Instant?
     private var broker: Task<Void, Never>?
+    private var visible = false
+
+    // Hiding the window must not interrupt broker delivery or launch a service.
+    func windowVisible(_ value: Bool) {
+        guard value != visible else { return }
+        visible = value
+        guard broker != nil, !stopped else { return }
+        let hint = visibilityHint
+        Task { _ = try? await exchange("broker.visibility", hint) }
+    }
+
+    private var visibilityHint: [String: Any] {
+        ["visible": visible, "uptime_ns": DispatchTime.now().uptimeNanoseconds]
+    }
     private var pending: [String: (owner: String, task: Task<Void, Never>)] = [:]
     private var owners = Set<String>()
 
@@ -125,6 +140,17 @@ final class Transport {
         return session == generation && !stopped && reply?["running"] as? Bool == true
     }
 
+    /// Visiting Background must never start a stopped service, even when it
+    /// disappears between the connection probe and the settings read.
+    func remoteStatus() async throws -> Any {
+        guard !stopped else { throw LinkError.stopped }
+        if case let .failure(error) = lease { throw error }
+        let session = generation
+        let value = try await exchange("remote.get", [:])
+        guard session == generation, !stopped else { throw LinkError.stopped }
+        return value
+    }
+
     /// The service went away, for example for a restart. It refused nothing.
     static func lostContact(_ error: Error) -> Bool {
         switch error {
@@ -153,7 +179,7 @@ final class Transport {
         if stopping { suspend() }
         let session = generation
         let id = UUID().uuidString.lowercased()
-        let retryUntil = ContinuousClock.now.advanced(by: .seconds(6))
+        let retryUntil = ContinuousClock.now.advanced(by: .seconds(15))
         var delay = 40
         while true {
             try Task.checkCancellation()
@@ -169,7 +195,7 @@ final class Transport {
                 try Task.checkCancellation()
                 guard !stopped, session == generation else { throw LinkError.stopped }
                 guard ContinuousClock.now < retryUntil else { throw LinkError.absent }
-                if launched.map({ $0.duration(to: .now) > .seconds(6) }) ?? true {
+                if launched.map({ $0.duration(to: .now) > .seconds(15) }) ?? true {
                     try launch()
                 }
                 try await Task.sleep(for: .milliseconds(delay))
@@ -187,10 +213,10 @@ final class Transport {
         #endif
         guard !stopped, case .success = lease else { return nil }
         final class Reply: @unchecked Sendable { var value: Any? }
-        let wire = LocalWire(root: Self.root, executable: service), reply = Reply()
+        let wire = LocalWire(root: Self.root, executable: service, paths: paths), reply = Reply()
         let done = DispatchSemaphore(value: 0)
         DispatchQueue.global(qos: .userInteractive).async {
-            reply.value = try? wire.request(cmd, args, id: UUID().uuidString.lowercased())
+            reply.value = try? wire.finish(wire.request(cmd, args, id: UUID().uuidString.lowercased()))
             done.signal()
         }
         guard done.wait(timeout: .now() + limit) == .success else {
@@ -229,11 +255,21 @@ final class Transport {
     }
 
     private func exchange(_ cmd: String, _ args: [String: Any], id: String = UUID().uuidString.lowercased()) async throws -> Any {
-        let wire = LocalWire(root: Self.root, executable: service)
+        let wire = LocalWire(root: Self.root, executable: service, paths: paths)
+        let waiting = cmd == "broker.next" || cmd == "snapshot.wait"
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    continuation.resume(with: Result { try wire.request(cmd, args, id: id) })
+                DispatchQueue.global(qos: waiting ? .utility : .userInitiated).async {
+                    do {
+                        let socket = try wire.request(cmd, args, id: id)
+                        if waiting {
+                            wire.whenReadable(socket, continuation)
+                        } else {
+                            continuation.resume(with: Result { try wire.finish(socket) })
+                        }
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
                 }
             }
         } onCancel: {
@@ -248,7 +284,9 @@ final class Transport {
                 guard let self else { return }
                 do {
                     // The service waits for work or the next heartbeat. Re-arm immediately.
-                    let value = try await self.exchange("broker.next", ["hold_ms": 15_000])
+                    var args = self.visibilityHint
+                    args["hold_ms"] = 3_600_000
+                    let value = try await self.exchange("broker.next", args)
                     try Task.checkCancellation()
                     if let message = value as? [String: Any], !message.isEmpty {
                         self.receive(message)
@@ -339,16 +377,39 @@ private enum LinkError: LocalizedError {
     }
 }
 
+/// Only the local installation and data directories are stable across requests.
+/// Always check the live peer credentials and executable on each socket.
+private final class LocalPaths: @unchecked Sendable {
+    private let lock = NSLock()
+    private var known: [URL: String] = [:]
+
+    // URL.resolvingSymlinksInPath() may return /tmp for /private/tmp. Use the same
+    // kernel spelling as proc_pidpath and the service's canonical path hash.
+    func canonicalPath(_ url: URL) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let path = known[url] { return path }
+        var bytes = [CChar](repeating: 0, count: Int(PATH_MAX))
+        guard realpath(url.path, &bytes) != nil else { return nil }
+        let path = String(cString: bytes)
+        known[url] = path
+        return path
+    }
+}
+
 /// Blocking socket I/O stays off the main actor. Only the worker closes the descriptor.
 /// Cancellation interrupts an in-flight read without risking shutdown of a reused descriptor.
 private final class LocalWire: @unchecked Sendable {
     let root: URL
     let executable: URL
+    let paths: LocalPaths
     private let lock = NSLock()
     private var current: Int32 = -1
+    private var waiting: DispatchSourceRead?
     private var cancelled = false
 
-    init(root: URL, executable: URL) {
+    init(root: URL, executable: URL, paths: LocalPaths) {
+        self.paths = paths
         self.root = root
         self.executable = executable
     }
@@ -356,6 +417,7 @@ private final class LocalWire: @unchecked Sendable {
     func cancel() {
         lock.withLock {
             cancelled = true
+            waiting?.cancel()
             if current >= 0 { _ = shutdown(current, SHUT_RDWR) }
         }
     }
@@ -399,14 +461,42 @@ private final class LocalWire: @unchecked Sendable {
         }
     }
 
-    func request(_ cmd: String, _ args: [String: Any], id: String) throws -> Any {
+    private func release(_ fd: Int32) {
+        lock.withLock {
+            current = -1
+            waiting = nil
+        }
+        close(fd)
+    }
+
+    /// Keep a long poll off worker threads until the first byte or EOF.
+    /// The cancel handler runs once, after dispatch no longer watches the
+    /// descriptor. Cancellation, timeout and incoming data can race.
+    func whenReadable(_ fd: Int32, _ continuation: CheckedContinuation<Any, Error>) {
+        let queue = DispatchQueue.global(qos: .utility)
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        let timeout = DispatchSource.makeTimerSource(queue: queue)
+        timeout.schedule(deadline: .now() + 3_630)
+        timeout.setEventHandler { [weak self] in self?.cancel() }
+        source.setEventHandler { source.cancel() }
+        source.setCancelHandler { [self] in
+            timeout.cancel()
+            continuation.resume(with: Result { try finish(fd) })
+        }
+        lock.withLock {
+            waiting = source
+            timeout.activate()
+            source.activate()
+            if cancelled { source.cancel() }
+        }
+    }
+
+    func request(_ cmd: String, _ args: [String: Any], id: String) throws -> Int32 {
         let parts = try Self.frame(cmd, args, id: id)
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw LinkError.disconnected }
-        defer {
-            lock.withLock { current = -1 }
-            close(fd)
-        }
+        var sent = false
+        defer { if !sent { release(fd) } }
         try lock.withLock {
             if cancelled { throw CancellationError() }
             current = fd
@@ -416,11 +506,12 @@ private final class LocalWire: @unchecked Sendable {
         // time to report its decision, especially for probes that use the plan.
         let seconds: Int = switch cmd {
         case "service.status": 2
-        case "git.stage", "git.unstage", "git.commit", "git.push": 600
-        case "git.pr", "git.pr_create": 150
+        case "git.stage", "git.unstage", "git.commit", "git.push", "git.stage_hunk", "git.unstage_hunk",
+             "git.stage_lines", "git.unstage_lines", "git.discard_hunk", "git.worktree_create", "git.worktree_remove": 600
+        case "git.worktree_list", "git.worktree_status": 150
+        case "git.pr", "git.pr_create", "git.pr_list", "git.pr_view": 150
         case "provider.login", "gmail.login", "mcp.login", "provider.probe": 600
         case "provider.models", "provider.limits", "provider.select", "provider.logout", "gmail.logout", "mcp.logout": 150
-        case "broker.next": 25
         default: 45
         }
         var timeout = timeval(tv_sec: seconds, tv_usec: 0)
@@ -435,6 +526,13 @@ private final class LocalWire: @unchecked Sendable {
         try verify(fd)
         if lock.withLock({ cancelled }) { throw CancellationError() }
         for part in parts { try write(part, to: fd) }
+        sent = true
+        return fd
+    }
+
+    func finish(_ fd: Int32) throws -> Any {
+        defer { release(fd) }
+        if lock.withLock({ cancelled }) { throw LinkError.disconnected }
         let response = try readReply(fd)
         guard Self.decodable(response),
               let body = try? JSONSerialization.jsonObject(with: response) as? [String: Any],
@@ -466,15 +564,8 @@ private final class LocalWire: @unchecked Sendable {
         }
     }
 
-    // URL.resolvingSymlinksInPath() may return /tmp for /private/tmp. Use the same
-    // kernel spelling as proc_pidpath and the service's canonical path hash.
-    private func canonicalPath(_ url: URL) -> String? {
-        var bytes = [CChar](repeating: 0, count: Int(PATH_MAX))
-        return realpath(url.path, &bytes) == nil ? nil : String(cString: bytes)
-    }
-
     private func socketPath() -> String {
-        let home = canonicalPath(root) ?? root.path
+        let home = paths.canonicalPath(root) ?? root.path
         let path = home + "/control.sock"
         if path.utf8.count <= 103 { return path }
         let key = SHA256.hash(data: Data(home.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
@@ -492,7 +583,7 @@ private final class LocalWire: @unchecked Sendable {
               length == MemoryLayout<audit_token_t>.size,
               proc_pidpath_audittoken(&token, &path, UInt32(path.count)) > 0 else { throw LinkError.absent }
         guard uid == geteuid(),
-              let directory = canonicalPath(executable.deletingLastPathComponent()),
+              let directory = paths.canonicalPath(executable.deletingLastPathComponent()),
               String(cString: path) == directory + "/helix-service" else {
             throw LinkError.peer
         }

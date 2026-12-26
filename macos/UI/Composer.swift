@@ -49,6 +49,7 @@ struct HelixComposer: View {
     @State private var hoveringFiles = false
     @State private var focused = false
     @StateObject private var slash = HelixSlashController()
+    @ObservedObject private var voice = HelixVoiceInput.shared
     @StateObject private var prompts = HelixPrompts()
 
     private var showModel: Bool {
@@ -106,7 +107,7 @@ struct HelixComposer: View {
         draft.hasMessage
     }
     private var canSend: Bool {
-        !draft.sending && draft.pendingPaste == 0 && hasMessage && canAccept
+        !draft.sending && draft.pendingPaste == 0 && hasMessage && canAccept && !voice.busy(draft)
     }
     private var canAccept: Bool {
         session.current && !session.assigningProject && session.connected && (active != nil || session.canStart)
@@ -160,7 +161,7 @@ struct HelixComposer: View {
     // Never displace a message being composed, including uncommitted IME
     // input. The user can explicitly open the question whenever ready.
     private func collapsed(_ id: String) -> Binding<Bool> {
-        Binding(get: { draft.foldedRequests.contains(id) || writingMessage || draft.step != nil }, set: { fold in
+        Binding(get: { draft.foldedRequests.contains(id) || writingMessage || draft.step != nil || voice.busy(draft) }, set: { fold in
             if fold {
                 draft.foldedRequests.insert(id)
             } else {
@@ -442,6 +443,10 @@ struct HelixComposer: View {
                 if panel.runModal() == .OK { attach(panel.urls) }
             }
 
+            if !answering, draft.step == nil {
+                HelixVoiceButton(session: session, draft: draft, slash: slash).id(ObjectIdentifier(draft))
+            }
+
             Spacer(minLength: 4)
 
             usage
@@ -567,6 +572,7 @@ struct HelixComposer: View {
     }
 
     private func submit(interrupting run: HelixObject? = nil) {
+        if voice.busy(draft) { voice.finish(for: draft); return }
         guard canSend else { return }
         Task {
             do { try await session.submit(threadID, interrupting: run) }
@@ -704,13 +710,18 @@ struct HelixMessageEditor: NSViewRepresentable {
     @Binding var height: CGFloat
     @Binding var writing: Bool
     @Binding var focused: Bool
-    /// The chat was already open, for example with a question in place of the editor.
     var returning = false
     let attach: ([URL]) -> Void
     let paste: (Data) -> Void
     let send: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    static func rememberSelection(in window: NSWindow?) {
+        guard let text = window?.firstResponder as? NSTextView,
+              let editor = text.delegate as? Coordinator, text.string == editor.parent.draft.text else { return }
+        editor.parent.draft.themeSelection = text.selectedRange()
+    }
 
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = HelixDraftTextView.scrollableTextView()
@@ -721,6 +732,9 @@ struct HelixMessageEditor: NSViewRepresentable {
         scroll.autohidesScrollers = true
         scroll.borderType = .noBorder
         guard let text = scroll.documentView as? HelixDraftTextView else { return scroll }
+        text.attached = { [weak coordinator = context.coordinator] view in
+            coordinator?.updateFocus(view)
+        }
         text.focusChanged = { [weak coordinator = context.coordinator] on in coordinator?.parent.focused = on }
         text.attach = { [weak coordinator = context.coordinator] urls in coordinator?.parent.attach(urls) }
         text.pasteImage = { [weak coordinator = context.coordinator] data in coordinator?.parent.paste(data) }
@@ -738,6 +752,10 @@ struct HelixMessageEditor: NSViewRepresentable {
         text.textColor = NSColor(Color.helixConversation)
         text.insertionPointColor = NSColor(Color.helixMint)
         text.string = draft.text
+        if let selection = draft.themeSelection {
+            draft.themeSelection = nil
+            text.setSelectedRange(selection)
+        }
         text.setAccessibilityLabel("Message Helix")
         text.delegate = context.coordinator
         slash.edit(text, of: draft)
@@ -753,8 +771,10 @@ struct HelixMessageEditor: NSViewRepresentable {
         text.insertionPointColor = NSColor(Color.helixMint)
         if !text.hasMarkedText(), text.font != type.editor {
             text.font = type.editor
+            coordinator.invalidateMeasurement()
         }
         if text.string != draft.text, !text.hasMarkedText() {
+            coordinator.invalidateMeasurement()
             coordinator.updating = true
             text.string = draft.text
             text.setSelectedRange(NSRange(location: text.string.utf16.count, length: 0))
@@ -763,17 +783,8 @@ struct HelixMessageEditor: NSViewRepresentable {
             let slash = slash
             DispatchQueue.main.async { slash.update(text) }
         }
-        let needsFocus = coordinator.focus != draft.focus
-        let returned = coordinator.focus < 0 && returning && draft.focusSeen == draft.focus
-        coordinator.focus = draft.focus
-        draft.focusSeen = draft.focus
         DispatchQueue.main.async {
-            // An editor that comes back on its own leaves a search field its keyboard.
-            // The editor of the chat before is on its way out and holds nothing.
-            let holder = text.window?.firstResponder as? NSTextView
-            if needsFocus, !(returned && holder?.isEditable == true && !(holder is HelixDraftTextView)) {
-                if let window = text.window { window.makeFirstResponder(text) } else { (text as? HelixDraftTextView)?.arrivesFocused = true }
-            }
+            coordinator.updateFocus(text)
             coordinator.measure(text)
         }
     }
@@ -784,11 +795,30 @@ struct HelixMessageEditor: NSViewRepresentable {
         var updating = false
 
         init(_ parent: HelixMessageEditor) { self.parent = parent }
+        func updateFocus(_ text: NSTextView) {
+            let draft = parent.draft
+            let request = draft.focus
+            guard focus != request, parent.slash.editor === text,
+                  let window = text.window, text.isEditable else { return }
+            // A returning editor leaves search alone. A new explicit request
+            // stays pending until the mounted editor actually takes focus.
+            if draft.focusSeen == request, let responder = window.firstResponder as? NSTextView,
+               (parent.returning && responder.isEditable && !(responder is HelixDraftTextView)) || responder.isFieldEditor {
+                focus = request
+                return
+            }
+            if window.makeFirstResponder(text), window.firstResponder === text {
+                focus = request
+                draft.focusSeen = request
+            }
+        }
+
         func textDidBeginEditing(_ notification: Notification) {
             parent.writing = true
         }
         func textDidChange(_ notification: Notification) {
             guard let text = notification.object as? NSTextView else { return }
+            invalidateMeasurement()
             parent.writing = text.hasMarkedText() || !text.string.isEmpty
             parent.draft.text = text.string
             parent.slash.update(text)
@@ -799,11 +829,20 @@ struct HelixMessageEditor: NSViewRepresentable {
             guard !updating, let text = notification.object as? NSTextView, text.string == parent.draft.text else { return }
             parent.slash.update(text)
         }
+        private var measured: (width: CGFloat, height: CGFloat)?
+        func invalidateMeasurement() { measured = nil }
+
         func measure(_ text: NSTextView) {
             guard let container = text.textContainer, let manager = text.layoutManager else { return }
+            let width = container.containerSize.width
+            if !text.hasMarkedText(), let measured, measured.width == width {
+                if parent.height != measured.height { parent.height = measured.height }
+                return
+            }
             manager.ensureLayout(for: container)
             let bottom = max(manager.usedRect(for: container).maxY, manager.extraLineFragmentRect.maxY)
             let next = min(160, max(40, ceil(bottom) + 1))
+            measured = text.hasMarkedText() ? nil : (width, next)
             if parent.height != next { parent.height = next }
         }
         func textView(_ text: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
@@ -830,19 +869,20 @@ extension NSTextView {
 /// AppKit delivers the user's chosen paste or drop here. Leave ordinary
 /// text, including rich text converted to plain text, to NSTextView.
 private final class HelixDraftTextView: NSTextView {
-    /// It was asked for the keyboard before it had a window.
-    var arrivesFocused = false
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        guard arrivesFocused, let window else { return }
-        arrivesFocused = false
-        DispatchQueue.main.async { [weak self] in if let self, self.window === window { window.makeFirstResponder(self) } }
-    }
-
     var attach: (([URL]) -> Void)?
     var pasteImage: ((Data) -> Void)?
     var focusChanged: ((Bool) -> Void)?
+    var attached: ((NSTextView) -> Void)?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.attached?(self)
+        }
+    }
+
     private static let images: [NSPasteboard.PasteboardType] = [.png, .tiff, .init(UTType.jpeg.identifier)]
 
     override func becomeFirstResponder() -> Bool {

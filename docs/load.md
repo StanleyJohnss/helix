@@ -23,11 +23,32 @@ Each pass prints JSON. Run without concurrent builds. The fixture workload launc
 - Frame latency covers a full windowed snapshot round trip, view update, forced display and Core Animation flush in the test window. This measures client-side presentation work, without measuring scan-out to the display. The p95 uses the nearest rank. A small sample is a smoke check.
 - After shutdown, the sampler compares PID and process start ticks together to avoid counting an unrelated process reusing a PID. A surviving observed process fails the run.
 
+## Rust benchmarks
+
+Run [`scripts/bench.sh`](../scripts/bench.sh) on a quiet Mac. The [harness](../benches/hot_paths/harness.rs) uses stable Rust and the optimized Cargo bench profile. It selects ignored test modules to reach private functions and runs them serially. No bundle, desktop session or account is needed.
+
+Each JSON line gives the operation, operations per batch (`batch`), sample count and median and nearest-rank p95 in nanoseconds per operation. These are percentiles of batch averages. The harness discards three warm-up batches and measures 31. Fixture setup is outside the timer. Dropping each result is included. Compare the same command on the same machine, filesystem and toolchain. File and Git caches can stay warm even on the first capture of a fresh repository.
+
+| Operation | One iteration |
+| --- | --- |
+| [Capture](../src/workspace/shadow/capture.rs) | Scan 1,024 small files in 16 folders into a new private Git store or rescan the unchanged project after saving a baseline. Includes Git subprocesses. |
+| [Merge](../src/workspace/merge.rs) | Merge 2,048 lines in memory with 32 replacements on each side. Separate, adjacent and conflicting changes run independently. |
+| [History](../src/history.rs) | Read the latest 500 events or eight new events and one edit from 100,000 events over 1,000 runs in SQLite. |
+| [Archive](../crates/memory/src/archive.rs) | Copy, hash, sync and register a 1 MiB log in a fresh store, or verify and recall a match near its end. |
+| [Replay](../crates/memory/src/replay.rs) | Rebuild input for 128 exchanges with 4 KiB previews, then repeat with 16 outputs hidden. |
+| [Sheets](../benches/hot_paths/sheets.rs) | Parse a weighted average formula, or evaluate the parsed expression over 1,024 rows. |
+
+The [service cases](../benches/hot_paths/service.rs) use in-memory SQLite and disposable files. They exclude service startup, IPC and UI work.
+
 ## One window over many cycles
 
-Build the fixture as above. `/usr/bin/python3 -B scripts/ui_soak.py` drives one window through eight cycles in about a minute. In each cycle it switches between a long and a short chat, streams an answer into a new chat and deletes that chat, opens two Workspace documents (Markdown, code, HTML, PDF, XLSX and DOCX in turn), opens and closes a browser tab, Activity, Changes, Memory, one Settings pane and Quick Open, and resizes the window. For a long run pass `--cycles 500 --every 25 --classes --out FILE`. It takes about an hour. `--only` limits the cycle to some of these parts and is the quickest way to find which one grows.
+Build the fixture as above. `/usr/bin/python3 -B scripts/ui_soak.py` drives one window through eight cycles. In each cycle it switches between a long and a short chat, streams an answer into a new chat and deletes that chat, opens two Workspace documents (Markdown, code, HTML, PDF, XLSX and DOCX in turn), opens a copy of the 3D gearbox, opens and closes a browser tab, Activity, Changes, Memory, one Settings pane, Quick Open and Quick Entry, switches theme and resizes the window. For a long run pass `--cycles 500 --every 25 --classes --out FILE`. Use `--only solid entry themes` to isolate the 3D tab, Quick Entry and theme switches. Pass `--themes` followed by the theme IDs to change the rotation.
 
-Each sample shows the footprint, resident memory, file descriptors and threads of the interface and the service, and the memory and number of the WebKit processes that belong to the interface. macOS assigns those processes to whatever started the script, so run no other WebKit program from the same terminal during a run. The end of the report gives the growth per cycle over the second half of the run, by least squares. `--classes` also counts live objects with the system tool `heap`, which covers web views, timers and observers, and lists the classes that only rise. A cache fills in the first cycles, so judge a class over at least 50 of them. `--hold` keeps the window open at the end for `leaks`, `vmmap` or `malloc_history`.
+The window soak waits for the first gearbox mesh on disk. Later cycles wait for the tab to open and may close it before Metal finishes drawing. To check every upload and draw, run `HELIX_SOLID_CYCLES=100 macos/Workspace/Tests/check-solid.sh "dist/.fixture.noindex/Helix Fixture.app/Contents/MacOS/helix-service"`. Each cycle opens the gearbox, reads back one completed offscreen frame, closes the tab and verifies that the view, renderer, meshes and Metal buffers are released. It prints Metal allocation bytes before and after close.
+
+To check the actual model and effort a Quick Entry draft sends, run `scripts/build.sh --fixture --release` and then `/usr/bin/python3 -B macos/UI/Tests/check-quick-choice.py` in the same checkout. Keep the same `CARGO_TARGET_DIR` for both commands. The check links the test to the fixture’s Swift objects, saves a restart checkpoint and starts a chat with the scripted service.
+
+Each sample shows the footprint, resident memory, file descriptors and threads of the interface and the service, and the memory and number of the WebKit processes that belong to the interface. macOS assigns those processes to whatever started the script, so run no other WebKit program from the same terminal during a run. The end of the report gives the growth per cycle over the second half of the run, by least squares. `--classes` also counts live objects with the system tool `heap`, which covers web views, timers and observers, and lists the classes that only rise. A cache fills in the first cycles, so judge a class over at least 50 of them. `--graphics` uses macOS `footprint` to report dirty and compressed bytes in the interface’s graphics categories, including IOSurface and IOAccelerator when available. These figures cover offscreen allocations. They cannot tell you GPU utilization or frame rate. The script checks for surviving WebKit helpers and child processes seen at cycle boundaries after the fixture shuts down. `--hold` keeps the window open at the end for `leaks`, `vmmap` or `malloc_history`.
 
 AppKit, SwiftUI and WebKit keep some small objects each time a text view or text field appears, the window changes size or a page closes. In a run of 500 cycles on 25 December 2026 (macOS 26.6) they added about 30 KiB a cycle, while the footprint, descriptors and threads stayed level. A SwiftUI program without Helix code leaves the largest group, `NSKeyValueDependency` and its blocks, behind in the same way. The window stays off screen, so memory that belongs to frames on a display is not measured.
 
@@ -56,7 +77,22 @@ The extra SQLite indexes cost disk space and first-open work. A connection keeps
 
 ## Repeated work and service kills
 
-`python3 -B scripts/soak.py --series pool|new|deleted --cycles N` repeats fixture tasks in one service. The tasks use commands, background jobs, a persistent MCP server, Code Mode, workspace forks, follow-ups, cancellation and Rewind with files. It prints footprint, descriptors, threads and child processes, then the growth per cycle of every table and folder over the second half. `deleted` removes each chat, so growth left there needs an explanation. `--faults` kills the service with SIGKILL at random moments while three tasks run, restarts it and checks that every accepted task ends, that no command ran twice and that the database is intact. `--binaries DIR` uses copied service binaries.
+Build the [fixture](../scripts/build.sh) with `--fixture --release` or pass `--binaries DIR` with matching copies of `helix-service` and `helix-worker`. These checks use temporary homes and a scripted provider. Neither opens a window.
+
+```sh
+python3 -B scripts/soak.py --series deleted --cycles 20 --sample-every 5
+python3 -B scripts/soak.py --faults --cycles 4 --seed 7
+```
+
+[The soak](../scripts/soak.py) repeats commands, jobs, Code Mode, persistent MCP calls, forks, follow-ups, cancellation and Rewind with files. `pool` reuses ten chats, `new` adds one per cycle and `deleted` removes each chat. The default is 500 cycles of `deleted` with a sample every 50 cycles. Even a shorter run checks the last cycle.
+
+Each sample compares the service with its idle state before the first task. More than four extra descriptors, three extra threads or one extra child fails the run. These allowances cover the project MCP server and blocking workers. No active task, job, call, request, question, approval, fork or rewind pin may remain. For `deleted`, the footprint may grow by up to 16 MiB from idle and table counts may grow only by the workload’s receipts, retired scratch entries, snapshots and discarded forks. The check counts live documents in `message_fts`. SQLite can keep index segments after deleting the last document, so the disk budget covers `message_fts_data` and `message_fts_idx`. The service can use another 1 MiB plus 32 KiB per cycle on disk outside the project. The SQLite write-ahead log has a separate 8 MiB budget to allow page reuse. The report also shows per-cycle growth over the second half, or the full run if it took just one sample.
+
+The deletion check exposed one `context_fit` row per deleted chat until service restart. Deletion now clears the chat’s request size estimates and those of its agents in the same transaction. Startup still clears stale estimates from older versions.
+
+`--faults` sends SIGKILL to a worker while its service stays up, then to a service during a v7 workspace migration, a file rewind and a fork apply. A fixture-only socket stops both transfers after one of two writes. Recovery must leave both files intact, preserve the partial result and restore the original pair on explicit undo or snapshot restore. The migration must roll back before a normal restart upgrades the database.
+
+The seeded cycles then interrupt three simultaneous tasks per service kill. Four cycles cover background work, the final streamed answer, foreground work and the first request. The script varies the delay up to 1.25 seconds. Both commands mark their writes before interruption so a check never depends on replaying an uncertain operation. Every accepted task must complete, every expected marker must occur exactly once and the ledger must match the interruption. Each recovery checks project contents, saved snapshot references, Git objects and SQLite `quick_check`, `integrity_check` and `foreign_key_check`.
 
 Results on 24 December 2026, debug build, arm64 macOS, the three series at the same time, seed 7 for the kills:
 
@@ -65,9 +101,9 @@ Results on 24 December 2026, debug build, arm64 macOS, the three series at the s
 | `pool` | 600 | 11.2 → 12.4 MiB | 17 | 7 |
 | `deleted` | 600 | 10.0 → 11.1 MiB | 17 | 7 |
 
-After 200 kills all 600 accepted tasks had ended and no command had run twice.
+The earlier script checked that all 600 accepted tasks ended after 200 kills and no command ran twice. It allowed failed runs and did not check for missing commands.
 
-With every chat deleted, one receipt per client command, one scratch folder, one workspace snapshot and about 11 KiB of snapshot files stay per task. Scratch folders and snapshots follow their 30-day retention. The daily cleanup keeps the newest 10,000 receipts and removes the empty tickets left by saved evidence. Footprint still rose by about 2 KiB per cycle in the second half of the 600 cycles. A separate `deleted` run of 2,500 cycles (15 minutes) levelled off: every sample from cycle 1,375 to 2,500 was 11.8 MiB. A release build with this fix and the recovery fixes of the same day stayed between 8.4 and 9.9 MiB from cycle 1,000 to 2,500, with 17 descriptors, and lost or repeated none of 600 tasks in 200 kills. These runs do not replace a multi-day soak with the app open.
+With every chat deleted, one receipt per client command, one scratch folder, one workspace snapshot and about 11 KiB of snapshot files stay per task. Scratch folders and snapshots follow their 30-day retention. The daily cleanup keeps the newest 10,000 receipts and removes the empty tickets left by saved evidence. Footprint still rose by about 2 KiB per cycle in the second half of the 600 cycles. A separate `deleted` run of 2,500 cycles (15 minutes) levelled off: every sample from cycle 1,375 to 2,500 was 11.8 MiB. A release build with this fix and the recovery fixes of the same day stayed between 8.4 and 9.9 MiB from cycle 1,000 to 2,500, with 17 descriptors, and retained all 600 task records across 200 kills without repeating a command. These runs do not replace a multi-day soak with the app open.
 
 ## Histories of any size
 
@@ -132,6 +168,39 @@ On level 12, the installed app sent a 2000 × 1462 JPEG overview (372 kB), a 772
 
 On the final build the model completed level 13 on its first try with the browser on another Space. All 15 screen calls succeeded in a 43-second run. A cropped snapshot showed level 14, Affirmations. Including this run, seven consecutive background tasks completed with 78 successful screen calls.
 
+### Follow-up runs on the installed app
+
+The signed app on the same Mac used GPT-6.3 Astra at high effort through the ChatGPT plan. Each trial used a fresh chat. The browser pages were hidden. Local tasks used disposable data and a server or AppKit form that recorded the actual result. Counts include screen calls from Code Mode. Concurrent builds and model latency varied, so individual wall times do not establish a repeatable speedup.
+
+| Task | Earlier build | Updated build | Independent check |
+| --- | --- | --- | --- |
+| Hold two arrow keys together on a hidden page | No submission in 48 s | 35 s, 5 screen calls | One submission after at least 500 ms of overlap across animation frames and both key releases |
+| Read a shuttle board using only foreground Code Mode | Two captures, no visible image for the model, no submission | 42 s, 5 screen calls | The server matched the stop and number on the only submission. The model returned the receipt. |
+| Reserve a tour and select an assigned lot on a canvas | 177 s, 12 screen calls | 95 s, 13 screen calls | Each run had one correct submission, badges selected and no subscription. Time in model requests fell from 156 to 90 s. |
+| Fill three native text fields and press Preview | 78 s, 12 screen calls, two errors | 19 s, 3 screen calls, no errors | Each run produced one correct preview code. The second used focus with a read, one fill and one click with a read. |
+
+A repeat of the same shuttle task explicitly requested point resolution. Three images and five model requests used 49,170 input tokens, compared with 72,283 at native resolution. The click landed about nine points from the center instead of one. Both selected the correct stop. Native resolution remains the default.
+
+A separate two-tab dispatch task withdrew the first eligible departure at review. Astra selected the next departure within the price and capacity limits, checked its gate on a visual chart in the second tab and returned to the order. The server delayed its reply by 2.6 seconds. It received one correct submission with labels on and SMS off. The run took 221 seconds, including 195 in model requests, with 20 screen calls.
+
+A silent playback check used a silent audio file and a Web Audio graph with zero gain in both the page and an embedded frame. Before the update, both graphs progressed. With **Pause Media in Astra’s Browser** enabled, both clocks stayed at zero and neither player started. The page reported the result to a local server. This check did not change the Mac’s sound settings.
+
+After restarting with playback still paused, Astra right-clicked one tile and Shift-clicked another. The page registered both requested gestures and the server issued one receipt after checking the silent clocks in the page and its frame. The first run needed separate status and snapshot requests after a combined call failed. The repeat explicitly asked for a combined call. Both status calls returned screenshots and all seven screen calls succeeded.
+
+In a label-printing task, the page needed 12 animation frames after one click. The same prompt took 41.9 s with 20 screen calls before active waiting and 41.4 s with five calls after. The page measured 22.29 and 14.76 s respectively for the animation. When the prompt mentioned a 600 ms wait with the click, the task took 19.7 s with three calls and the animation took 0.19 s. The extra prompt guidance makes this a separate comparison. The server received one start and issued one correct receipt each time.
+
+A tooltip task rejected any button press on the tiles. The earlier build refused three attempts to hover. With `move`, the page registered a pointer move over the requested tile with no buttons down. The model read the code, entered it in a separate form and submitted it once. A different task required reading a row on a canvas, transferring three values to a Mac form and entering its preview number back in the browser. The app recorded one preview and the server accepted one submission. The model returned both numbers in 48.5 s with eight screen calls.
+
+A five-ticket exercise asked Astra to read five full-size images, write a note and explicitly keep just the most recent group with a [memory edit](../crates/memory/README.md). The next model input decreased from 26,091 to 12,316 tokens, including 3,712 cached tokens in each request. The server accepted the five numbers in order on the only submission. The difference measures adjacent requests in this exercise. It does not predict plan usage or average speed.
+
+### Continued game on the installed app
+
+The owner authorized the visible access check on neal.fun. After earlier stops at the loading screen and checkbox, one confirmation opened the game. The runs used the visible game interface and screen actions in Code Mode. They did not read page scripts or saved game data. Access on other sites was not tested.
+
+- The first follow-up reached level 15 from 14, but single key presses did not move the car. With timed input, Astra passed the first parking sequence. A later high-effort run passed both parking sequences, read rotating characters and drew a circle that scored 95.4% against a 94% threshold. The final screen showed level 18. The service logged 433 successful screen calls in 2,072 s. The 87 model requests, including transport, took 1,919 s. A tool success does not count as a successful maneuver.
+- A new medium-effort chat reached 21 from 18 in 368 s. One of 107 screen calls failed. The model requested an unsupported pointer move, then recovered by dragging to expose the hidden text.
+- On level 21, the old client rejected a secondary click and a Shift-click. After adding both gestures and describing the available inputs in the prompt, a fresh medium-effort run used secondary clicks, verified the crafted item by hovering, and reached 22 in 68 s with 22 successful screen calls. The two runs had different targets and retry budgets.
+
 ### Foreground Mac form
 
 The [Mac check](../macos/Browser/README.md#live-astra-checks) asks the model to replace a field in a disposable AppKit form, press Preview once and return a random code. Initially, the model tried to read the window during focus and used `set_value`. Both were unsupported. The rejected edit also consumed the field ID. The model recovered, completing the task in 50.1 seconds with three failed screen calls out of 12. After adding observations to Mac actions and supporting explicit field replacement, two fresh chats took 15.2 and 16.2 seconds. Both used three screen calls with no errors. Each call returned a new view of the app after focus, typing or clicking. All three runs produced exactly one valid preview and a matching code.
@@ -142,6 +211,8 @@ Another form hid itself when Preview was pressed. The model received only the co
 
 ### Isolated browser measurements
 
+- On the same 640 × 440 point crop, five warm captures at each resolution took a median 17.2 ms at native size and 7.7 ms at point size. The base64 payload shrank from 134,620 to 36,240 bytes. These times exclude model requests.
+- A hidden indicator changed color on its eighth animation frame. In four trials each, sleeping for 320 ms before one sample reached only frame one. A sample with `settle_ms` set to 320 reached frame eight every time. A loop of eight immediate samples also succeeded in 31–57 ms locally, at the cost of eight calls.
 - A local asynchronous form delayed its confirmation by 0, 5, 15, 30 or 100 ms, five trials per delay. Immediate click-and-read missed the confirmation on all 25 trials. A cancellable 180 ms pause after a confirmed click returned the correct number in all 25 initial reads. Median combined time increased from 6 to 196 ms. Plain clicks have no added delay. A slower page may still need another read.
 - A WebKit test on the same Mac checked actual pointer events on a canvas over four batches of 500 clicks and two batches of 40 drags. It showed the viewer behind other windows, hid it and hid the chat window during the run. The page recorded all 2,000 clicks and all 80 drag paths. The foreground app and system pointer were unchanged at the sample boundaries.
 - On a moving 4 × 4 indicator panel, ten scans using 16 separate 26 × 26 point images took a median 166 ms per scan. Forty calls to `sample` with those 16 positions each took a median 6 ms. Reading the colors and clicking the target took 11 ms median and 36 ms worst. The page recorded all 40 hits. This measured Code Mode with a scripted provider, the real service and the hidden WebKit view.
@@ -162,3 +233,27 @@ These separate probes used release builds on Apple silicon with macOS 27.0.1, st
 A QuickJS worker with simulated screen replies performed `inspect → click → inspect` in one Code Mode invocation. It stopped after one callback for a disabled control and two for a rejected or uncertain click. Ten runs per case took about 5 ms each including worker startup. The existing [Code Mode callback interface](../crates/worker/README.md#helix-tools-in-code-mode) already supports dependent steps. Each tool call still gets its own task and cancellation checks in the service.
 
 A two-second synthetic scroll at 1440 × 900 and 20 fps took 582,046 bytes as H.264 using VideoToolbox at a target of 5 Mbit/s, versus 8,286,785 bytes as 40 FFmpeg PNGs. A 150 ms warning was present in three decoded frames. Sampling at 2 fps caught it at 3 of 10 possible starting offsets, versus both offsets at 10 fps. This measures local storage and sampling only. The [client-side video tool](https://developers.openai.com/api/docs/guides/tools-video-understanding) requests selected frames. The encoded file size does not predict model input size. No background recording or video upload was enabled.
+
+## Comparing fixture runs with a baseline
+
+Use the same Mac and workload with no builds running. After building a release fixture, save one JSON file per script. For example, measure five trials of the same seeded history, rebuild the fixture on the branch under test and compare the results.
+
+```sh
+/usr/bin/python3 -B scripts/scale_load.py --pairs 5 --save-baseline target/scale.json
+# After rebuilding with scripts/build.sh --fixture --release
+/usr/bin/python3 -B scripts/scale_load.py --pairs 5 --baseline target/scale.json --check-thresholds
+```
+
+The same flags work with [long_load.py](../scripts/long_load.py) and [tool_profile.py](../scripts/tool_profile.py). Keep the same choices of `--parallel`, tool checks and scale options. The baseline identifies bundles by their position in `--bundle`, so keep the order even when paths change. Each bundle gets the median across its trials. Long histories keep a separate result for each wave.
+
+`--baseline FILE` reports the old value, new value and limit on stderr. The usual JSON lines stay on stdout. A different workload, missing metric or invalid baseline fails the run. Add `--check-thresholds` to fail on regressions. A value must rise by more than 50% and exceed the corresponding absolute increase in the table. These tolerances allow for scheduling noise and rounding near zero. Check the raw distribution when investigating a change since the comparison uses medians and excludes maxima and tail percentiles.
+
+| Measurement | Minimum increase |
+| --- | ---: |
+| Median latency or mean CPU time per operation | 5 ms |
+| Single timing or whole phase | 100 ms |
+| Memory or database size | 4 MiB |
+| Median reply size | 1,024 bytes |
+| Idle wakeups, CPU time or energy per minute | 10 wakeups, 100 ms or 100 mJ |
+
+Use at least 60 seconds for `--idle` to reduce noise from the per-minute conversion.

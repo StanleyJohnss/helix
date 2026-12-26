@@ -20,6 +20,12 @@ pub struct ToolReply {
 
 /// The service supplies the owner, revision, operation IDs and account bindings.
 pub trait CodeTools: Send {
+    /// Foreground scripts can return screen captures alongside their text.
+    /// The caller resolves the selected IDs against this job's own captures.
+    fn printed_snapshots(&mut self) -> Option<&mut Vec<String>> {
+        None
+    }
+
     /// A local bash() or patch() is about to run in this worker with this
     /// input. An error stops it. Pure JS and tool() callbacks never need a
     /// preimage of the caller's directory.
@@ -76,7 +82,15 @@ impl<'a> Bridge<'a> {
                     None => break,
                 }
             };
-            let mut response = if line.starts_with(r#"{"local":"#) {
+            let mut response = if line.starts_with(r#"{"snapshots":"#) {
+                let request: Value = serde_json::from_str(&line)?;
+                if let Some(printed) = self.tools.printed_snapshots()
+                    && let Some(ids) = request["snapshots"].as_array()
+                {
+                    printed.extend(ids.iter().filter_map(Value::as_str).map(str::to_owned));
+                }
+                b"true".to_vec()
+            } else if line.starts_with(r#"{"local":"#) {
                 let request: Value = serde_json::from_str(&line)?;
                 let text = |index: usize| request["local"][index].as_str().unwrap_or_default();
                 match self.tools.before_local(text(0), text(1), &cancel).await {
@@ -86,8 +100,12 @@ impl<'a> Bridge<'a> {
             } else {
                 match serde_json::from_str::<(String, Value)>(&line) {
                     Ok((name, args)) => {
+                        let images = name == "screen" && self.tools.printed_snapshots().is_some();
                         let reply = self.tools.call(name, args, &cancel).await;
                         match reply.result {
+                            Ok(value) if images => {
+                                serde_json::to_vec(&(true, value, reply.operation_id, true))?
+                            }
                             Ok(value) => serde_json::to_vec(&(true, value, reply.operation_id))?,
                             Err(error) => {
                                 serde_json::to_vec(&(false, error.to_string(), reply.operation_id))?

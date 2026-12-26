@@ -13,6 +13,7 @@ use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use reqwest::Response;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tokio::{sync::mpsc::Sender, time::Instant};
 use tokio_util::sync::CancellationToken;
@@ -20,6 +21,13 @@ use tokio_util::sync::CancellationToken;
 const UNSUPPORTED: &str = "subscription_sharing_unsupported_capability";
 const EXCEEDED: &str = "subscription_sharing_usage_limit_exceeded";
 const SOURCES: &str = "web_search_call.action.sources";
+const CACHE_KEY: &str = "prompt_cache_key";
+
+/// A stable key for one registration and replay history. No message or path is involved.
+pub fn prompt_cache_key(account: &str, scope: &str) -> String {
+    let pair = serde_json::to_vec(&("helix-prompt-v1", account, scope)).expect("Strings");
+    format!("{:x}", Sha256::digest(pair))
+}
 
 fn models(body: &Value) -> Result<Vec<Model>> {
     let mut seen = std::collections::HashSet::new();
@@ -207,6 +215,15 @@ fn prepare(mut body: Value, model: &Model) -> Result<Value> {
         hosted.push(json!({"type":"clock"}));
     }
     if !hosted.is_empty() {
+        // Put optional tools after the shared prefix even if a caller supplied
+        // them first. Keep the order of functions within each namespace intact.
+        hosted.sort_by_key(|tool| match tool["type"].as_str() {
+            Some("namespace") if tool["name"] == "helix" => 0,
+            Some("web_search") => 1,
+            Some("clock") => 3,
+            Some("video_read") => 4,
+            _ => 2,
+        });
         body["tools"] = Value::Array(hosted);
     }
     Ok(body)
@@ -252,6 +269,7 @@ enum OptionalFeature {
     Search,
     Sources,
     Speed,
+    CacheKey,
 }
 
 impl OptionalFeature {
@@ -292,6 +310,7 @@ impl OptionalFeature {
                     .remove("service_tier")
                     .is_some();
             }
+            Self::CacheKey => return body.as_object_mut().unwrap().remove(CACHE_KEY).is_some(),
         }
         true
     }
@@ -398,6 +417,7 @@ struct Failure {
     shape: &'static str,
     rejects_native: bool,
     rejected_media: Option<&'static str>,
+    rejected_working_note: bool,
     request_id: Option<String>,
     reason: Option<String>,
     reset: Option<i64>,
@@ -477,6 +497,7 @@ impl Failure {
             code,
             rejects_native,
             rejected_media: None,
+            rejected_working_note: false,
             param: identifier(error["param"].as_str())
                 .filter(|s| safe(s))
                 .map(String::from),
@@ -563,6 +584,46 @@ impl Failure {
         None
     }
 
+    // Admit recovery only for a specific new note, never a user quoting
+    // one, an older fragment, or an error naming the input in general.
+    fn note_refusal(&self, body: &Value) -> bool {
+        if !self.before_work
+            || self.rejected_media.is_some()
+            || !matches!(self.status, 400 | 422)
+            || !matches!(
+                self.code.as_str(),
+                "invalid_request_error" | "invalid_value"
+            )
+        {
+            return false;
+        }
+        let Some(index) = self.indexed_field("input") else {
+            return false;
+        };
+        let field = self.param.as_deref().unwrap_or_default();
+        let item = field.strip_suffix(".content").unwrap_or(field);
+        if item != format!("input[{index}]") && item != format!("input.{index}") {
+            return false;
+        }
+        let Some(items) = body["input"].as_array() else {
+            return false;
+        };
+        let note = |item: &Value| {
+            let Some((label, payload)) = item["content"].as_str().and_then(|s| s.split_once('\n'))
+            else {
+                return false;
+            };
+            item["role"] == "assistant"
+                && matches!(
+                    label,
+                    "[Helix Working memory]" | "[Helix Working memory continued]"
+                )
+                && serde_json::from_str::<Value>(payload)
+                    .is_ok_and(|data| data["note"].as_str().is_some_and(|note| !note.is_empty()))
+        };
+        items.iter().rposition(note) == Some(index)
+    }
+
     fn optional_refusal(&self, body: &Value) -> Option<OptionalFeature> {
         if self.rejected_media.is_some() || !self.can_reject_capability() {
             return None;
@@ -573,6 +634,19 @@ impl Failure {
             .as_deref()
             .unwrap_or_default()
             .to_ascii_lowercase();
+        if self.before_work
+            && body.get(CACHE_KEY).is_some()
+            && (field == CACHE_KEY
+                || field.is_empty()
+                    && detail
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .any(|word| word == CACHE_KEY)
+                    && (self.unsupported(&detail)
+                        || detail.contains("unrecognized")
+                        || detail.contains("not permitted")))
+        {
+            return Some(OptionalFeature::CacheKey);
+        }
         if !self.unsupported(&detail) {
             return None;
         }
@@ -745,6 +819,13 @@ pub fn rejected_media(error: &anyhow::Error) -> Option<&'static str> {
     error.downcast_ref::<Failure>()?.rejected_media
 }
 
+/// A pre-work invalid input error naming the last working note in the exact request.
+pub fn rejected_working_note(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<Failure>()
+        .is_some_and(|e| e.rejected_working_note)
+}
+
 /// The request was refused because it does not fit into the model's window.
 pub fn too_long(error: &anyhow::Error) -> bool {
     let Some(error) = error.downcast_ref::<Failure>() else {
@@ -852,6 +933,7 @@ async fn consume(
     limits: &PlanLimits,
     credentials: &Credentials,
     model: &str,
+    attempts: &Attempts,
 ) -> Result<Terminal> {
     limits.headers(response.headers(), Some(model));
     let id = request_id(&response);
@@ -864,7 +946,42 @@ async fn consume(
             usage,
         });
     }
-    let mut stream = response.bytes_stream().eventsource();
+    // eventsource-stream 0.2.3 slices a three-byte BOM at byte one. Strip
+    // leading markers across HTTP chunks without copying normal event data.
+    const BOM: &[u8] = b"\xef\xbb\xbf";
+    let mut prefix = Some(0);
+    // A chunk may carry only part of an event. Time the first bytes before
+    // SSE decoding, without taking the usage lock for subsequent chunks.
+    let mut first = true;
+    let mut stream = response
+        .bytes_stream()
+        .inspect(|chunk| {
+            if first && chunk.as_ref().is_ok_and(|bytes| !bytes.is_empty()) {
+                first = false;
+                attempts.first_byte();
+            }
+        })
+        .map(move |chunk| {
+            chunk.map(|bytes| {
+                let Some(mut matched) = prefix else {
+                    return bytes;
+                };
+                for (at, &byte) in bytes.iter().enumerate() {
+                    if byte != BOM[matched] {
+                        prefix = None;
+                        return if matched == 0 {
+                            bytes.slice(at..)
+                        } else {
+                            [&BOM[..matched], &bytes[at..]].concat().into()
+                        };
+                    }
+                    matched = (matched + 1) % BOM.len();
+                }
+                prefix = Some(matched);
+                bytes.slice(..0)
+            })
+        })
+        .eventsource();
     let mut completed = std::collections::BTreeMap::new();
     while let Some(frame) = stream.next().await {
         let data = frame
@@ -1036,7 +1153,8 @@ impl Provider {
                 if error.code == EXCEEDED {
                     self.0
                         .state
-                        .update(account, |a| a.pause_usage(error.reset))?;
+                        .update(account, |a| a.pause_usage(error.reset))
+                        .await?;
                 }
                 return Err(error.into());
             }
@@ -1049,54 +1167,63 @@ impl Provider {
             if refresh == Catalog::LimitsOnly {
                 return Ok(reported);
             }
-            self.0.state.update(account, |a| {
-                if a.display_name.is_none() {
-                    a.display_name = credentials.saved_display_name(a);
-                }
-                for model in &mut visible {
-                    let Some(previous) = a.models.iter().find(|m| m.slug == model.slug) else {
-                        continue;
-                    };
-                    model.capabilities = previous.capabilities.clone();
-                    model.persistent_reason = previous.persistent_reason.clone();
-                    if refresh == Catalog::IfStale {
-                        for tier in &mut model.speed_tiers {
-                            tier.refused = previous
-                                .speed_tiers
-                                .iter()
-                                .any(|t| t.id == tier.id && t.refused);
+            self.0
+                .state
+                .update(account, |a| {
+                    if a.display_name.is_none() {
+                        a.display_name = credentials.saved_display_name(a);
+                    }
+                    for model in &mut visible {
+                        let Some(previous) = a.models.iter().find(|m| m.slug == model.slug) else {
+                            continue;
+                        };
+                        model.capabilities = previous.capabilities.clone();
+                        model.persistent_reason = previous.persistent_reason.clone();
+                        if refresh == Catalog::IfStale {
+                            for tier in &mut model.speed_tiers {
+                                tier.refused = previous
+                                    .speed_tiers
+                                    .iter()
+                                    .any(|t| t.id == tier.id && t.refused);
+                            }
+                            continue;
                         }
-                        continue;
+                        // A catalog refresh allows a fresh attempt. Only an
+                        // actual response can verify support for these features.
+                        if matches!(model.capabilities.persistent, Availability::Unavailable) {
+                            model.capabilities.persistent = Availability::NotTested;
+                            model.persistent_reason = None;
+                        }
+                        if matches!(
+                            model.capabilities.prompt_cache_key,
+                            Availability::Unavailable
+                        ) {
+                            model.capabilities.prompt_cache_key = Availability::NotTested;
+                        }
+                        if matches!(model.capabilities.web_search, Availability::Unavailable) {
+                            model.capabilities.web_search = Availability::NotTested;
+                        }
+                        if matches!(model.capabilities.search_sources, Availability::Unavailable) {
+                            model.capabilities.search_sources = Availability::NotTested;
+                        }
+                        if matches!(
+                            model.capabilities.reasoning_summary,
+                            Availability::Unavailable
+                        ) {
+                            model.capabilities.reasoning_summary = Availability::NotTested;
+                        }
                     }
-                    // A catalog refresh allows a fresh attempt. Only an
-                    // actual response can verify support for these features.
-                    if matches!(model.capabilities.persistent, Availability::Unavailable) {
-                        model.capabilities.persistent = Availability::NotTested;
-                        model.persistent_reason = None;
+                    a.models = visible;
+                    if refresh == Catalog::CheckAgain {
+                        a.resume_usage();
                     }
-                    if matches!(model.capabilities.web_search, Availability::Unavailable) {
-                        model.capabilities.web_search = Availability::NotTested;
+                    if a.model().is_none() {
+                        a.notice = Some(NO_ASTRA.into());
+                    } else if !a.usage_limited {
+                        a.notice = None;
                     }
-                    if matches!(model.capabilities.search_sources, Availability::Unavailable) {
-                        model.capabilities.search_sources = Availability::NotTested;
-                    }
-                    if matches!(
-                        model.capabilities.reasoning_summary,
-                        Availability::Unavailable
-                    ) {
-                        model.capabilities.reasoning_summary = Availability::NotTested;
-                    }
-                }
-                a.models = visible;
-                if refresh == Catalog::CheckAgain {
-                    a.resume_usage();
-                }
-                if a.model().is_none() {
-                    a.notice = Some(NO_ASTRA.into());
-                } else if !a.usage_limited {
-                    a.notice = None;
-                }
-            })?;
+                })
+                .await?;
             *last = Some(Instant::now());
             return Ok(reported);
         }
@@ -1136,6 +1263,12 @@ impl Provider {
         let slug = model.slug.as_str();
         let mut body = prepare(request, model)?;
         if matches!(
+            model.capabilities.prompt_cache_key,
+            Availability::Unavailable
+        ) {
+            OptionalFeature::CacheKey.omit(&mut body);
+        }
+        if matches!(
             model.capabilities.reasoning_summary,
             Availability::Unavailable
         ) {
@@ -1171,7 +1304,9 @@ impl Provider {
                 .post(format!("{}/responses", http.resource))
                 .bearer_auth(&credentials.access_token)
                 .json(&body)
-                .header("Accept", "text/event-stream");
+                .header("Accept", "text/event-stream")
+                // Avoid waiting for an intermediary to flush compressed deltas.
+                .header("Accept-Encoding", "identity");
             // A refresh or backoff can cross the native cutoff.
             ensure!(
                 prior.is_none_or(|end| end > Utc::now()),
@@ -1179,7 +1314,13 @@ impl Provider {
             );
             self.0
                 .state
-                .start_attempt(account, slug, &body["reasoning"])?;
+                .start_attempt(account, slug, &body["reasoning"])
+                .await?;
+            self.current(account)?.check_inference()?;
+            ensure!(
+                prior.is_none_or(|end| end > Utc::now()),
+                "The native Persistent deadline has expired. Start a new run."
+            );
             attempts.begin();
             let response = request
                 .send()
@@ -1197,83 +1338,100 @@ impl Provider {
                 &account.session.limits,
                 &credentials,
                 slug,
+                attempts,
             )
             .await?;
             let response = &terminal.event["response"];
             attempts.settle(&terminal.usage);
             if let Some(error) = &mut terminal.failure {
                 error.rejected_media = error.media_refusal(&body);
+                error.rejected_working_note = error.note_refusal(&body);
             }
             let mode_error = check_mode(&body, &terminal, prior);
             let rejected = terminal
                 .failure
                 .as_ref()
                 .and_then(|error| error.optional_refusal(&body));
-            self.0.state.update(account, |a| {
-                a.usage.settle(&terminal.usage);
-                if !a.connected {
-                    return;
-                }
-                if let Some(error) = &terminal.failure
-                    && error.code == EXCEEDED
-                {
-                    a.pause_usage(error.reset);
-                    return;
-                }
-                let Some(model) = a.models.iter_mut().find(|m| m.slug == slug) else {
-                    return;
-                };
-                if let Some(error) = mode_error {
-                    if let ModeError::Unavailable(reason) = error {
-                        model.capabilities.persistent = Availability::Unavailable;
-                        model.persistent_reason = Some(reason.into());
+            self.0
+                .state
+                .update(account, |a| {
+                    a.usage.settle(&terminal.usage);
+                    if !a.connected {
+                        return;
                     }
-                } else if terminal.failure.is_some() {
-                    match rejected {
-                        Some(OptionalFeature::Search) => {
-                            model.capabilities.web_search = Availability::Unavailable
+                    if let Some(error) = &terminal.failure
+                        && error.code == EXCEEDED
+                    {
+                        a.pause_usage(error.reset);
+                        return;
+                    }
+                    let Some(model) = a.models.iter_mut().find(|m| m.slug == slug) else {
+                        return;
+                    };
+                    if let Some(error) = mode_error {
+                        if let ModeError::Unavailable(reason) = error {
+                            model.capabilities.persistent = Availability::Unavailable;
+                            model.persistent_reason = Some(reason.into());
                         }
-                        Some(OptionalFeature::Summary) => {
-                            model.capabilities.reasoning_summary = Availability::Unavailable
-                        }
-                        Some(OptionalFeature::Sources) => {
-                            model.capabilities.search_sources = Availability::Unavailable
-                        }
-                        Some(OptionalFeature::Speed) => {
-                            for tier in &mut model.speed_tiers {
-                                tier.refused |= body["service_tier"] == tier.id.as_str();
+                    } else if terminal.failure.is_some() {
+                        match rejected {
+                            Some(OptionalFeature::Search) => {
+                                model.capabilities.web_search = Availability::Unavailable
                             }
+                            Some(OptionalFeature::Summary) => {
+                                model.capabilities.reasoning_summary = Availability::Unavailable
+                            }
+                            Some(OptionalFeature::Sources) => {
+                                model.capabilities.search_sources = Availability::Unavailable
+                            }
+                            Some(OptionalFeature::CacheKey) => {
+                                model.capabilities.prompt_cache_key = Availability::Unavailable
+                            }
+                            Some(OptionalFeature::Speed) => {
+                                for tier in &mut model.speed_tiers {
+                                    tier.refused |= body["service_tier"] == tier.id.as_str();
+                                }
+                            }
+                            None => {}
                         }
-                        None => {}
-                    }
-                } else {
-                    if persistent {
-                        model.capabilities.persistent = Availability::Verified;
-                        model.persistent_reason = None;
-                    }
-                    if has_text(response) {
-                        model.capabilities.chat = Availability::Verified;
-                    }
-                    if has_tool(&body, "web_search") && cited_search(response) {
-                        model.capabilities.web_search = Availability::Verified;
-                    }
-                    if output(response).iter().any(|item| {
-                        item["type"] == "web_search_call" && item["action"]["sources"].is_array()
-                    }) {
-                        model.capabilities.search_sources = Availability::Verified;
-                    }
-                    if output(response).iter().any(|item| {
-                        item["type"] == "reasoning"
-                            && item["summary"].as_array().is_some_and(|a| {
-                                a.iter().any(|part| {
-                                    part["type"] == "summary_text" && part["text"].is_string()
+                    } else {
+                        if persistent {
+                            model.capabilities.persistent = Availability::Verified;
+                            model.persistent_reason = None;
+                        }
+                        if body.get(CACHE_KEY).is_some()
+                            && !matches!(
+                                model.capabilities.prompt_cache_key,
+                                Availability::Unavailable
+                            )
+                        {
+                            model.capabilities.prompt_cache_key = Availability::Verified;
+                        }
+                        if has_text(response) {
+                            model.capabilities.chat = Availability::Verified;
+                        }
+                        if has_tool(&body, "web_search") && cited_search(response) {
+                            model.capabilities.web_search = Availability::Verified;
+                        }
+                        if output(response).iter().any(|item| {
+                            item["type"] == "web_search_call"
+                                && item["action"]["sources"].is_array()
+                        }) {
+                            model.capabilities.search_sources = Availability::Verified;
+                        }
+                        if output(response).iter().any(|item| {
+                            item["type"] == "reasoning"
+                                && item["summary"].as_array().is_some_and(|a| {
+                                    a.iter().any(|part| {
+                                        part["type"] == "summary_text" && part["text"].is_string()
+                                    })
                                 })
-                            })
-                    }) {
-                        model.capabilities.reasoning_summary = Availability::Verified;
+                        }) {
+                            model.capabilities.reasoning_summary = Availability::Verified;
+                        }
                     }
-                }
-            })?;
+                })
+                .await?;
             if let Some(ModeError::Unavailable(reason) | ModeError::InvalidReply(reason)) =
                 mode_error
             {
@@ -1299,8 +1457,12 @@ impl Provider {
                 }
                 return Err(error.into());
             }
-            send(events, terminal.event.clone()).await?;
+            // The caller receives the completed output here, once. The event
+            // channel carries the incremental items and terminal failures.
             return Ok(terminal.event["response"].take());
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

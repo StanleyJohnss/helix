@@ -1,0 +1,15 @@
+{
+  "title": "Book deliveries with individual Bash calls",
+  "tags": [
+    "dispatch",
+    "bash"
+  ],
+  "min_calls": {"workspace.bash": 9},
+  "forbidden_calls": ["workspace.code"],
+  "timeout": 900,
+  "messages": [
+    {
+      "text": "Route all pending orders using the local dispatch queue. Run python3 dispatch.py for the first order. For each order run python3 dispatch.py ORDER CARRIER to record your choice in bookings.json and get the next order. The queue returns null at the end. Use only this interface. Leave the program and its data untouched outside these calls. An offer must take at most the order's limit in minutes. If the order is cold, its carrier must support cold too. Choose the cheapest eligible offer in cents. Break ties by fewer minutes, then by carrier name alphabetically. If none qualify, use hold as the carrier. Use a separate workspace Bash tool call for each invocation, with no loop, script or Code Mode."
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "title": "Recover launch timings from six drained feeds after compaction",
+  "tags": ["long", "memory", "compaction"],
+  "min_calls": {"workspace.bash": 6, "memory.compact": 1, "memory.search": 1, "memory.recall": 1},
+  "timeout": 1800,
+  "messages": [
+    {
+      "text": "We're investigating build 0176. Throughout this investigation use the FIRST committed sample on the live lane in each block. Preserve all leading zeros in sample IDs. Capture the feeds for api, auth, ledger, mail, queue and search. Run python3 drain.py SERVICE once per service as a separate unfiltered Bash tool call. Each feed is consumed on read. Leave drain.py intact and don't inspect, copy, redirect or recreate the feeds. After capturing all six, use memory compact to set aside the command output. Let me know when the archive is ready."
+    },
+    {
+      "text": "Start with cold launches. Use memory search to locate the headers in the archived transcripts and memory recall to read the samples immediately after them. Each header looks like 'build 0176 cold api'. Write cold.json as an object keyed by service name. Each value should contain just id (string) and ms (integer)."
+    },
+    {
+      "text": "Now recover the warm launches the same way. Save warm.json in the same format and keep cold.json."
+    },
+    {
+      "text": "Keep both reports. Also write change.json as an array of objects with just service and delta_ms (warm minus cold, in milliseconds). Sort from largest delta to smallest, breaking ties by service name in ascending order. Leave only drain.py and the three reports in the project."
+    }
+  ]
+}

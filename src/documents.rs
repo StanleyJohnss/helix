@@ -6,6 +6,7 @@ use helix_documents::{Change, Kind, LIMIT, Location, Match, Opened, address};
 use std::{fs, os::unix::fs::PermissionsExt};
 
 pub mod context;
+mod data;
 mod pdf;
 mod solid;
 mod store;
@@ -15,8 +16,8 @@ mod windows;
 #[cfg(test)]
 mod tests;
 
-pub use store::Documents;
 use store::{Doc, Stamp};
+pub use store::{Documents, sweep};
 
 /// Matches counted in one file before the total is reported as a lower bound.
 const COUNTED: usize = 200;
@@ -322,7 +323,8 @@ fn compare(app: &Service, args: &Value) -> Result<Value> {
         };
         Ok((doc.bytes(from)?, doc.bytes(&to)?, to))
     })?;
-    let differences = helix_documents::compare(&path, &before, &after)?;
+    let differences =
+        helix_documents::compare_with_model(&path, &before, &after, helix_cad::revise::compare)?;
     Ok(json!({"differences":differences,"from":from,"to":to}))
 }
 
@@ -686,6 +688,9 @@ fn run(app: &Service, op: &str, args: &Value) -> Result<Value> {
 /// `document.*` commands of the interface. Files are read and parsed off the
 /// database lock and off the async executor.
 pub async fn command(app: &App, op: &str, args: Value) -> Result<Value> {
+    if matches!(op, "data" | "data_cancel" | "data_close") {
+        return data::command(app, op, args).await;
+    }
     let (app, op) = (app.clone(), op.to_owned());
     tokio::task::spawn_blocking(move || run(&app, &op, &args)).await?
 }

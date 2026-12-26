@@ -1,0 +1,35 @@
+{
+  "correct": [
+    {
+      "steps": [
+        "python3 dispatch.py",
+        "python3 dispatch.py A37 ice",
+        "python3 dispatch.py X93 van",
+        "python3 dispatch.py S14 hold",
+        "python3 dispatch.py B09 bus",
+        "python3 dispatch.py C86 ice",
+        "python3 dispatch.py P50 ice",
+        "python3 dispatch.py T48 hold",
+        "python3 dispatch.py N28 snow"
+      ],
+      "answer": "Queue empty."
+    }
+  ],
+  "wrong": [
+    {
+      "steps": [
+        "python3 dispatch.py",
+        "python3 dispatch.py A37 hold",
+        "python3 dispatch.py X93 bus",
+        "python3 dispatch.py S14 hold",
+        "python3 dispatch.py B09 bus",
+        "python3 dispatch.py C86 ice",
+        "python3 dispatch.py P50 ice",
+        "python3 dispatch.py T48 hold",
+        "python3 dispatch.py N28 snow"
+      ],
+      "answer": "Queue empty."
+    }
+  ],
+  "because": "Order A37"
+}

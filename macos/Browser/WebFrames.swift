@@ -1,10 +1,37 @@
-import Foundation
+import WebKit
 
 /// Hidden WebKit pages can defer the first paint of a canvas and freeze CSS
 /// effects. Observe them on demand without a timer in idle tabs.
 enum HelixWebFrames {
     private static let event = "helix-frame-" + UUID().uuidString
     static let advance = "if (document.hidden) window.dispatchEvent(new Event('\(event)'));"
+
+    static func duration(_ request: [String: Any], field: String = "duration_ms") throws -> Duration {
+        guard let raw = request.screenOption(field) else { return .zero }
+        // The service stops waiting for a control reply after 120 seconds.
+        guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+              number.doubleValue >= 0, number.doubleValue < 120_000 else {
+            throw HelixBrowserError("Use \(field) from 0 to under 120000.")
+        }
+        return .milliseconds(number.doubleValue)
+    }
+
+    // WebKit suspends animation frames in a hidden window. During timed input
+    // or a requested delay, let the page run at display cadence. Never replay missed
+    // frames in a burst or run a timer on an idle tab.
+    @MainActor static func advance(_ web: WKWebView, for duration: Duration, current: () -> Bool) async throws {
+        let clock = ContinuousClock()
+        let end = clock.now + duration
+        var next = clock.now
+        repeat {
+            guard current() else { throw CancellationError() }
+            _ = try await web.evaluateJavaScript(advance, in: nil, contentWorld: .defaultClient)
+            next += .seconds(1.0 / 60)
+            if next < clock.now { next = clock.now + .seconds(1.0 / 60) }
+            try await clock.sleep(until: min(next, end))
+        } while clock.now < end
+        guard current() else { throw CancellationError() }
+    }
 
     // Install before page code takes a reference to requestAnimationFrame.
     // Keep the native handles, including cancellation within the same frame.

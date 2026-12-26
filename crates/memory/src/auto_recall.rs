@@ -57,8 +57,10 @@ fn exact(text: &str, term: &str) -> Option<usize> {
 
 fn command_result(item: &Value) -> Option<Value> {
     if item["type"] == "function_call_output" {
+        // Code Mode may return pictures after its ordinary command metadata.
         let raw = item["output"]
             .as_str()
+            .or_else(|| item["output"][0]["text"].as_str())
             .filter(|text| text.contains("\"preview\""))?;
         return serde_json::from_str(raw).ok();
     }

@@ -117,13 +117,13 @@ async fn mail_found_while_the_plan_is_used_up_survives_a_restart_and_runs_once()
 
     let app = Service::open(root.clone(), true).await?;
     check(&app, at + 120).await;
-    calendar::tick_at(&app, at + 121)?;
-    calendar::tick_at(&app, at + 122)?;
+    calendar::tick_at(&app, at + 121).await?;
+    calendar::tick_at(&app, at + 122).await?;
     assert_eq!(scheduled(&app)?.len(), 1);
     drop(app);
     let app = Service::open(root, true).await?;
     check(&app, at + 180).await;
-    calendar::tick_at(&app, at + 181)?;
+    calendar::tick_at(&app, at + 181).await?;
     assert_eq!(scheduled(&app)?.len(), 1);
     Ok(())
 }
@@ -149,7 +149,7 @@ async fn a_switched_or_signed_out_mailbox_is_never_read_and_keeps_its_place() ->
             count: 1,
             ..Found::default()
         };
-        store(&app, &before, &found, at + 61)?;
+        store(&app, &before, &found, at + 61).await?;
         let view = get(&app, &task).await?;
         assert_eq!(view["blocked"], RECONNECT);
         assert_eq!(view["trigger"]["waiting"], 0);
@@ -225,6 +225,16 @@ async fn a_folder_reports_saves_renames_and_changes_made_while_the_service_was_o
     assert!(inspect(&app, at).await?);
     fs::write(inbox.join(".git/index"), "x")?;
     fs::write(inbox.join(".DS_Store"), "x")?;
+    // A replacement with the same contents and timestamp is quiet, but
+    // the rename below must still use its new file identity.
+    let old = inbox.join("old.txt");
+    let replacement = inbox.join("old.tmp");
+    fs::write(&replacement, "old")?;
+    fs::File::options()
+        .write(true)
+        .open(&replacement)?
+        .set_modified(old.metadata()?.modified()?)?;
+    fs::rename(replacement, old)?;
     inspect(&app, at + 1).await?;
     assert!(scheduled(&app)?.is_empty());
 
@@ -306,9 +316,9 @@ async fn changes_to_one_file_during_a_run_are_one_entry_in_the_follow_up() -> Re
     }
     assert_eq!(scheduled(&app)?.len(), 1);
     assert_eq!(take(&app)?, json!([{"path":"a","change":"added"}]));
-    calendar::tick_at(&app, at + 10)?;
+    calendar::tick_at(&app, at + 10).await?;
     assert_eq!(take(&app)?, json!([{"path":"b","change":"added"}]));
-    calendar::tick_at(&app, at + 11)?;
+    calendar::tick_at(&app, at + 11).await?;
     assert_eq!(scheduled(&app)?.len(), 2);
     Ok(())
 }
@@ -466,8 +476,17 @@ async fn macos_reports_a_change_below_the_folder() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(30), events.recv())
         .await?
         .context("No event")?;
+    // A read may still be queued on another thread when the owner
+    // cancels the schedule. It must not keep the stream alive.
+    let watch = Folder {
+        stream: Arc::new(Mutex::new(Some(stream))),
+        plan: folder::Plan::new(tokio::time::Instant::now()),
+    };
+    let (sender, _unused) = tokio::sync::mpsc::unbounded_channel();
+    let pending = watch.reader(folder.to_string_lossy().into_owned(), uuid(), sender);
+    drop(watch);
+    assert!(matches!(pending(&folder, tmp.path()), Err(folder::MISSING)));
     // Dropping the stream frees the callback, which closes the channel.
-    drop(stream);
     tokio::time::timeout(Duration::from_secs(30), async {
         while events.recv().await.is_some() {}
     })

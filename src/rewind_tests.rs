@@ -252,6 +252,9 @@ async fn an_undo_noted_late_leaves_turns_and_files_that_moved_on() -> Result<()>
         .join(format!("{}.json", s(&done["id"])));
     let before = std::fs::read(&file)?;
     chat.command("rewind.undo", undo.clone()).await?;
+    // Unpublished data in the same folder must not resurrect a finished Undo.
+    std::fs::write(file.with_extension("tmp"), &before)?;
+    assert!(crate::rewind::latest(&chat.app, &chat.thread).is_null());
     // The service stopped before the record was saved. Later another rewind
     // took the second turn away and the file changed.
     std::fs::write(&file, before)?;
@@ -295,7 +298,7 @@ async fn snapshots_are_pinned_only_while_a_rewind_can_be_undone() -> Result<()> 
         .await?;
     assert_eq!((pins(1)?, pins(2)?), (1, 1));
     std::fs::remove_file(damaged)?;
-    crate::rewind::prune(&chat.app)?;
+    crate::rewind::prune(&chat.app).await?;
     assert_eq!((pins(1)?, pins(2)?), (1, 0));
     Ok(())
 }

@@ -57,8 +57,8 @@ fn making_room_only_adds_to_what_is_hidden_and_can_be_undone() -> Result<()> {
     m.user("later", "New")?;
     m.command(json!({"op":"restore","revision":1}))?;
     let restored = m.input()?;
-    assert_eq!(restored[..10], before[..10]);
-    assert_eq!(restored[10]["content"], "New");
+    assert_eq!(restored[..11], before);
+    assert_eq!(restored[11]["content"], "New");
 
     // The newest step may use the limit when it is over the target.
     assert_eq!(m.revision()?, 3);

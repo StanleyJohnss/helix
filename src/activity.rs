@@ -61,7 +61,7 @@ pub fn subagents(db: &Connection, thread: Option<&str>) -> Result<Vec<Value>> {
                  WHERE t.run=r.id ORDER BY t.id DESC LIMIT 1),
              'title',coalesce(substr(e.text,1,192),'Subagent'),
              'summary',coalesce(substr(r.error,1,1025),(
-                 SELECT substr(text,1,1025) FROM events WHERE run=r.id AND kind='assistant'
+                 SELECT substr(text,1,1025) FROM live_events WHERE run=r.id AND kind='assistant'
                  ORDER BY id DESC LIMIT 1)),
              'event',json_object('id',e.id,'run',r.id,'at',r.started,'kind','activity',
                  'text',substr(e.text,1,2049),'data',json_object('tool','agent','parent',r.parent,'type',json_extract(e.data,'$.type'),'title',json_extract(e.data,'$.title'))))
@@ -105,7 +105,7 @@ pub fn transcript(db: &Connection, args: &Value) -> Result<Value> {
 
     let mut statement = db.prepare_cached(
         "SELECT json_object('id',id,'run',run,'at',at,'kind',kind,'text',text,'data',json(data))
-         FROM events WHERE run=?1 AND id<?2 AND kind IN (
+         FROM live_events WHERE run=?1 AND id<?2 AND kind IN (
              'activity','user','commentary','assistant','tool','result','job','ask',
              'answer','status','artifact','error','summary'
          ) ORDER BY id DESC LIMIT ?3",
@@ -196,6 +196,7 @@ mod tests {
         let db = Connection::open_in_memory()?;
         db.execute_batch(include_str!("schema.sql"))?;
         db.execute_batch(include_str!("migration_002.sql"))?;
+        db.execute_batch("CREATE TEMP VIEW live_events AS SELECT * FROM events")?;
         db.execute_batch(
             "INSERT INTO projects VALUES('p','Example','/test',0);
              INSERT INTO threads VALUES('a','p','One',0),('b','p','Two',0);
