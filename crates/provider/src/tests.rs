@@ -1303,7 +1303,7 @@ async fn native_media_reaches_the_plan_and_only_definite_refusals_are_reported()
             {"type":"input_audio","audio_url":"data:audio/wav;base64,AA=="},
             {"type":"input_video_reference","execution":"client","video_id":"source"}
         ]}],
-        "tools":[{"type":"function","name":"jobs"},{"type":"video_read","execution":"client"}]
+        "tools":[{"type":"video_read","execution":"client"},{"type":"web_search"},{"type":"function","name":"jobs"}]
     });
     let call = json!({"type":"video_metadata_call","execution":"client","call_id":"meta","video_id":"source"});
     server.complete(json!([call]), Value::Null);
@@ -1311,14 +1311,16 @@ async fn native_media_reaches_the_plan_and_only_definite_refusals_are_reported()
     assert_eq!(reply["output"][0], call);
     let request = server.calls.lock().unwrap()[1].json();
     assert_eq!(request["input"], body["input"]);
-    assert_eq!(request["tools"][0], body["tools"][1]);
-    assert_eq!(request["tools"][1]["type"], "namespace");
+    assert_eq!(request["tools"][0]["type"], "namespace");
+    assert_eq!(request["tools"][0]["name"], "helix");
+    assert_eq!(request["tools"][1], body["tools"][1]);
+    assert_eq!(request["tools"][2], body["tools"][0]);
 
     let invalid = json!({"error":{"code":"invalid_value","param":"input[0].content[1].type",
         "message":"Invalid input: data:audio/wav;base64,AA=="}});
     let refusals = [
         (
-            json!({"error":{"code":"unsupported_tool","param":"tools[0].type"}}),
+            json!({"error":{"code":"unsupported_tool","param":"tools[2].type"}}),
             Some("video"),
         ),
         (invalid.clone(), Some("audio")),
@@ -1327,7 +1329,7 @@ async fn native_media_reaches_the_plan_and_only_definite_refusals_are_reported()
             Some("both"),
         ),
         (
-            json!({"error":{"code":"unsupported_tool","param":"tools[1].type"}}),
+            json!({"error":{"code":"unsupported_tool","param":"tools[0].type"}}),
             None,
         ),
         (
@@ -1621,12 +1623,21 @@ async fn a_sparse_completion_retains_finished_items_in_output_order() -> Result<
         json!({"type":"response.output_item.done","output_index":0,"item":search}),
         json!({"type":"response.completed","response":{"status":"completed","output":[]}}),
     ]);
-    let response = run(
-        &provider,
-        &account,
-        json!({"input":[],"tools":[{"type":"web_search"}]}),
-    )
-    .await?;
+    let (tx, mut rx) = mpsc::channel(4);
+    let response = provider
+        .respond(
+            &account.id,
+            json!({"input":[],"tools":[{"type":"web_search"}]}),
+            tx,
+            CancellationToken::new(),
+        )
+        .await?;
+    assert_eq!(rx.recv().await.unwrap()["item"], message);
+    assert_eq!(rx.recv().await.unwrap()["item"], search);
+    assert!(
+        rx.recv().await.is_none(),
+        "Completion must be delivered only once"
+    );
     assert_eq!(response["output"], json!([search, message]));
     assert_eq!(provider.status()["capabilities"]["web_search"], "Verified");
     Ok(())
@@ -1641,7 +1652,7 @@ async fn unsupported_optional_fields_retry_only_before_work_without_changing_the
         400,
         json!({"error":{"code":"unsupported_parameter","param":"reasoning.summary"}}),
     );
-    server.push(403,json!({"error":{"code":"subscription_sharing_unsupported_capability","param":"tools[0].type","message":"Web search is not enabled."}}));
+    server.push(403,json!({"error":{"code":"subscription_sharing_unsupported_capability","param":"tools[1].type","message":"Web search is not enabled."}}));
     let output = json!([{"type":"message","content":[{"text":"Done"}]}]);
     server.complete(output.clone(), Value::Null);
     server.complete(output, Value::Null);
@@ -1653,7 +1664,7 @@ async fn unsupported_optional_fields_retry_only_before_work_without_changing_the
     let calls = server.calls.lock().unwrap();
     assert_eq!(calls.len(), 5);
     assert_eq!(calls[1].json()["reasoning"]["summary"], "auto");
-    assert_eq!(calls[2].json()["tools"][0]["type"], "web_search");
+    assert_eq!(calls[2].json()["tools"][1]["type"], "web_search");
     for call in &calls[3..] {
         let request = call.json();
         assert_eq!(request["tools"][0]["type"], "namespace");
@@ -1743,7 +1754,7 @@ async fn rejecting_the_search_source_list_does_not_disable_web_search() -> Resul
     )
     .await?;
     let request = server.calls.lock().unwrap().last().unwrap().json();
-    assert_eq!(request["tools"][0]["type"], "web_search");
+    assert_eq!(request["tools"][1]["type"], "web_search");
     assert_eq!(request["include"], json!(["reasoning.encrypted_content"]));
     assert_eq!(provider.status()["capabilities"]["web_search"], "Verified");
     Ok(())
@@ -1773,5 +1784,126 @@ async fn a_request_that_is_too_long_is_told_from_other_refusals() -> Result<()> 
     let found = run(&provider, &account, body).await.unwrap_err();
     assert!(crate::too_long(&found), "{found}");
     assert!(crate::interruption(&found).is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_cache_key_retries_the_same_turn_and_stays_off_for_that_model() -> Result<()> {
+    let (root, server, provider, account) = fixture().await?;
+    server.models();
+    server.push(
+        400,
+        json!({"error":{"code":"unsupported_parameter","param":"prompt_cache_key"}}),
+    );
+    server.complete(
+        json!([{"type":"message","content":[{"text":"Done"}]}]),
+        Value::Null,
+    );
+    let body = json!({"input":[{"role":"user","content":"Keep the entire request."}],
+        "tools":[{"type":"function","name":"jobs"},{"type":"web_search"}],
+        "reasoning":{"effort":"high","summary":"auto"},
+        "prompt_cache_key":prompt_cache_key(&account.id, "chat")});
+    let reply = run(&provider, &account, body.clone()).await?;
+    assert_eq!(reply["output"][0]["content"][0]["text"], "Done");
+    assert_eq!(provider.status()["usage"]["requests"], 2);
+    assert_eq!(
+        provider.status()["capabilities"]["prompt_cache_key"],
+        "Unavailable"
+    );
+    let vault = provider.0.vault.clone();
+    drop(provider);
+    let provider = Provider::open(root.path(), server.http(), vault)?;
+    server.models();
+    server.complete(json!([]), Value::Null);
+    run(&provider, &account, body.clone()).await?;
+    let other = json!({"model":"other","input":[], "prompt_cache_key":body["prompt_cache_key"]});
+    server.complete(json!([]), Value::Null);
+    run(&provider, &account, other).await?;
+    server.models();
+    provider.command("models", json!({})).await?;
+    server.complete(json!([]), Value::Null);
+    run(&provider, &account, body.clone()).await?;
+    let calls = server.calls.lock().unwrap();
+    let posts: Vec<_> = calls
+        .iter()
+        .filter(|c| c.path.ends_with("/responses"))
+        .map(Request::json)
+        .collect();
+    assert_eq!(posts.len(), 5);
+    let mut without = posts[0].clone();
+    assert_eq!(
+        without.as_object_mut().unwrap().remove("prompt_cache_key"),
+        Some(body["prompt_cache_key"].clone())
+    );
+    assert_eq!(posts[1], without);
+    assert_eq!(posts[2], without);
+    assert_eq!(posts[3]["prompt_cache_key"], body["prompt_cache_key"]);
+    assert_eq!(posts[4], posts[0]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn accepted_cache_keys_follow_the_registration_and_history_across_restart() -> Result<()> {
+    let (root, server, provider, account) = fixture().await?;
+    let chat = "chat-one";
+    let key = prompt_cache_key(&account.id, chat);
+    assert_eq!(key.len(), 64);
+    assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_ne!(key, prompt_cache_key("another-registration", chat));
+    assert_ne!(key, prompt_cache_key(&account.id, "chat-two"));
+    let child = prompt_cache_key(&account.id, "child-one");
+    assert_ne!(key, child);
+    assert_ne!(child, prompt_cache_key(&account.id, "child-two"));
+
+    let request = |text: &str| {
+        json!({
+            "input":[{"role":"user","content":text}],
+            "prompt_cache_key":prompt_cache_key(&account.id, chat)
+        })
+    };
+    server.models();
+    for text in ["First turn", "Follow-up"] {
+        server.complete(json!([]), Value::Null);
+        run(&provider, &account, request(text)).await?;
+    }
+    assert_eq!(
+        provider.status()["capabilities"]["prompt_cache_key"],
+        "Verified"
+    );
+    let vault = provider.0.vault.clone();
+    drop(provider);
+    let provider = Provider::open(root.path(), server.http(), vault)?;
+    server.models();
+    server.complete(json!([]), Value::Null);
+    run(&provider, &account, request("After restart")).await?;
+    let calls = server.calls.lock().unwrap();
+    let keys: Vec<_> = calls
+        .iter()
+        .filter(|c| c.path.ends_with("/responses"))
+        .map(|c| c.json()["prompt_cache_key"].clone())
+        .collect();
+    assert_eq!(keys, vec![json!(key); 3]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cache_key_error_after_work_never_replays_the_request() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    let body = json!({"input":[], "prompt_cache_key":prompt_cache_key(&account.id, "chat")});
+    server.models();
+    let error = json!({"code":"unsupported_parameter","param":"prompt_cache_key"});
+    server.push(400, json!({"error":error,"usage":{"input_tokens":10}}));
+    server.events(&[
+        json!({"type":"response.output_text.delta","delta":"Partial"}),
+        json!({"type":"response.failed","response":{"error":error}}),
+    ]);
+    for _ in 0..2 {
+        assert!(run(&provider, &account, body.clone()).await.is_err());
+    }
+    assert_eq!(server.calls.lock().unwrap().len(), 3);
+    assert_eq!(
+        provider.status()["capabilities"]["prompt_cache_key"],
+        "Not tested"
+    );
     Ok(())
 }

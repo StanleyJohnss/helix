@@ -36,11 +36,6 @@ impl std::fmt::Display for Overflow {
 }
 impl std::error::Error for Overflow {}
 
-/// A subagent's history is separate from the chat it belongs to.
-fn scope(r: &Run) -> &str {
-    if r.parent.is_some() { &r.id } else { &r.thread }
-}
-
 /// A rough number of tokens, at four bytes each. The exact number comes from
 /// the last answer, and this only measures what changed since.
 fn tokens(value: &Value) -> u64 {
@@ -78,7 +73,7 @@ impl Scale {
             .query_row(
                 "SELECT size,input FROM context_fit
                  WHERE scope=? AND model IS ? AND size>0 AND input>0",
-                params![scope(r), r.model],
+                params![r.history_scope(), r.model],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
@@ -173,7 +168,7 @@ pub fn answered(
     let Some(input) = input.filter(|_| !searched) else {
         db.execute(
             "UPDATE context_fit SET compacted=NULL WHERE scope=?",
-            [scope(r)],
+            [r.history_scope()],
         )?;
         return Ok(());
     };
@@ -181,7 +176,7 @@ pub fn answered(
         "INSERT INTO context_fit(scope,model,size,input) VALUES(?,?,?,?)
          ON CONFLICT(scope) DO UPDATE SET
            model=excluded.model,size=excluded.size,input=excluded.input,compacted=NULL",
-        params![scope(r), r.model, size, input],
+        params![r.history_scope(), r.model, size, input],
     )?;
     Ok(())
 }
@@ -223,7 +218,7 @@ pub fn make_room(
     let marker = |memory: i64| format!("{}:{}:{memory}", r.id, r.revision);
     let again: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM context_fit WHERE scope=? AND compacted=?)",
-        [scope(r), &marker(full.base)],
+        [r.history_scope(), &marker(full.base)],
         |row| row.get(0),
     )?;
     ensure!(
@@ -259,7 +254,7 @@ pub fn make_room(
     db.execute(
         "INSERT INTO context_fit(scope,compacted) VALUES(?,?)
          ON CONFLICT(scope) DO UPDATE SET compacted=excluded.compacted",
-        [scope(r), &marker(revision)],
+        [r.history_scope(), &marker(revision)],
     )?;
     event(
         db,

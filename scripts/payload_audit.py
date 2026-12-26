@@ -95,10 +95,10 @@ def split(body):
 
 
 def rendered(body):
-    """The body in prompt order: tools, instructions, then each input item.
+    """Keep the historical tools, instructions, input proxy for comparison.
 
-    The wire sorts JSON keys, so input comes first there. A prompt cache works
-    on the prompt, whose documented order is tools, instructions and input."""
+    This is neither wire order nor a measurement of eligible cached bytes.
+    Newer models can render top-level instructions after input."""
     rows = [(f"tools[{i}]", compact(t)) for i, t in enumerate(body.get("tools", []))]
     rows.append(("instructions", compact(body.get("instructions", ""))))
     return rows + [(f"input[{i}]", compact(item)) for i, item in enumerate(body["input"])]
@@ -636,6 +636,27 @@ def ledger(chats):
     return problems
 
 
+def cache_checks(name, groups):
+    """One key per history. Check the actual tool array before the first video."""
+    keys = set()
+    for label, group in groups.items():
+        found = {entry["body"].get("prompt_cache_key") for entry in group}
+        if len(found) != 1 or None in found or keys.intersection(found):
+            raise RuntimeError(f"{name}: missing, changing or shared cache key in {label}")
+        keys.update(found)
+    if name == "video":
+        previous, video = groups["chat"][1:3]
+        before, after = previous["body"]["tools"], video["body"]["tools"]
+        if after != before + [{"type": "video_read", "execution": "client"}]:
+            raise RuntimeError("The first video must only append video_read to the existing tools")
+        # Compare the serialized items, excluding the array's closing bracket.
+        prefix = compact(before)[:-1]
+        wire = b'"tools":' + prefix
+        if wire + b"]" not in previous["raw"] or wire + b"," not in video["raw"]:
+            raise RuntimeError("The first video changed the previous tool bytes")
+        return len(prefix)
+
+
 def audit(name, details, save):
     lines = []
     with isolated() as chats:
@@ -652,11 +673,14 @@ def audit(name, details, save):
         others = [e["run"] for e in everything if e["kind"] == "model" and e["run"] not in runs]
         for index, run in enumerate(dict.fromkeys(others)):
             groups[f"child {index + 1}"] = [e for e in everything if e["run"] == run and e["kind"] == "model"]
+        tool_prefix = cache_checks(name, groups)
         first = [group[0] for key, group in groups.items() if key != "chat"]
         if len(first) > 1:
             groups["siblings"] = first
         report = dict(scenario=name, requests={f"{k}/{s}": n for k, s, n in requests},
                       sent_bytes=sum(len(e["raw"]) for e in everything), ledger=problems or "ok")
+        if tool_prefix is not None:
+            report["unchanged_tools_json_bytes"] = tool_prefix
         last = main[-1]["body"]
         report["last_request"] = split(last)
         size, found = repeated(last)
