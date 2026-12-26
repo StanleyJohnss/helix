@@ -28,6 +28,19 @@ Open the model menu in a chat to choose a model available to your account. GPT-6
 
 **Stop Service…** in Background opens a confirmation before interrupting work. Settings still opens after the service stops. You can change appearance and review Mac permissions. Choose **Start Service** to edit instructions or manage accounts, startup and scheduled wake.
 
+## Mobile Remote
+
+On your Mac, open **Settings → Background → Mobile Remote**. Remote access is off by default. A paired device can read your chats and working-copy diffs, answer questions, approve actions, send messages and start or cancel tasks. The service must be running and the Mac must be awake.
+
+1. Choose **Tailscale** to connect over your tailnet, **Local Network** for trusted private Wi-Fi, or **Localhost only** to use a browser on this Mac. If you have several addresses, choose the one your device can reach. The default port is 7742.
+2. Turn on **Allow remote access**. For Local Network, compare the certificate’s SHA-256 fingerprint with the one in Settings before trusting it. If your phone can’t show the fingerprint, use Tailscale. Keep the service on a private network.
+3. Scan the QR code or choose **Copy One-Time Link** and open it on your device. Keep the link private. It works once and expires after five minutes. Enter a device name and tap **Pair Device**. To pair another device, choose **Pair Device** on the Mac.
+4. In Safari, use **Share → Add to Home Screen** for quick access. If the Home Screen app asks you to pair separately, paste a fresh link there.
+
+Use **Needs You** to find decisions. **Skip** leaves a question unanswered. Hide the card to write a separate message. **Wake & Send** resumes a waiting task on an awake Mac. **Changes** shows working-copy diffs for the chat’s project.
+
+Sessions last up to 30 days. **Revoke All Devices** invalidates every session and any unused code. Turning off remote access also closes the listener. Changing the network, address or port disconnects paired devices.
+
 ## Usage limits
 
 The **Context** bar beside the model shows the last input reported for this chat as a share of the model’s context window. Click it for input tokens, the cached count and the cached share. The readings update as each model request reports its usage, even while the panel is open. Cached tokens are included in input. When the catalog omits Astra’s window, Helix labels its published size as a reference. If the reading or capacity is unknown, the bar stays empty.
