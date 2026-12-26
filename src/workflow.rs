@@ -47,9 +47,26 @@ fn load(app: &Service) -> Value {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return json!({}),
         Err(_) => None,
     };
-    found
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({"enabled":false}))
+    let Some(mut state) = found.filter(Value::is_object) else {
+        return json!({"enabled":false});
+    };
+    // Valid JSON can still be damaged. Keep intact accounts and never index a
+    // non-object as a batch when the owner next clicks Later.
+    let mut damaged = state.get("enabled").is_some_and(|v| !v.is_boolean());
+    if let Some(accounts) = state.get_mut("accounts") {
+        if let Some(accounts) = accounts.as_object_mut() {
+            let count = accounts.len();
+            accounts.retain(|_, batch| batch.is_object());
+            damaged |= accounts.len() != count;
+        } else {
+            damaged = true;
+            *accounts = json!({});
+        }
+    }
+    if damaged {
+        state["enabled"] = json!(false);
+    }
+    state
 }
 
 fn save(app: &Service, state: &Value) -> Result<()> {
@@ -73,6 +90,14 @@ fn account(app: &Service) -> String {
     s(&app.profiles.lock()["provider"]["account"]).to_owned()
 }
 
+fn check_account(args: &Value, account: &str) -> Result<()> {
+    ensure!(
+        args.get("account").is_none_or(|seen| seen == account),
+        "Your ChatGPT account changed. Try again."
+    );
+    Ok(())
+}
+
 fn ids(value: &Value) -> impl Iterator<Item = &str> {
     value
         .as_array()
@@ -89,16 +114,16 @@ enum Review {
     Missing,
 }
 
-fn review(db: &Connection, thread: &str) -> Result<Review> {
+fn review(db: &Connection, thread: &str, account: &str) -> Result<Review> {
     let found: Option<(bool, bool, i64)> = db
         .query_row(
             // Reaching a question means the analysis reached the owner.
             "SELECT coalesce(max(r.status='completed'),0)
                     OR EXISTS(SELECT 1 FROM questions q JOIN runs a ON a.id=q.run
-                              WHERE a.thread=?1 AND q.approval IS NULL),
+                              WHERE a.thread=?1 AND a.account=?2 AND q.approval IS NULL),
                     coalesce(max(r.status IN ('ready','running','waiting','paused')),0), count(*)
-             FROM runs r WHERE r.thread=?1 AND r.parent IS NULL",
-            [thread],
+             FROM runs r WHERE r.thread=?1 AND r.account=?2 AND r.parent IS NULL",
+            [thread, account],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
@@ -111,7 +136,7 @@ fn review(db: &Connection, thread: &str) -> Result<Review> {
 }
 
 /// Settles one account's review chat. Returns it while it is still running.
-fn advance(db: &Connection, batch: &mut Value, now: i64) -> Result<Option<String>> {
+fn advance(db: &Connection, account: &str, batch: &mut Value, now: i64) -> Result<Option<String>> {
     // A clock that was ahead must not hide new work until it catches up.
     for (key, latest) in [
         ("last_workflow_review_at", now),
@@ -126,7 +151,7 @@ fn advance(db: &Connection, batch: &mut Value, now: i64) -> Result<Option<String
     };
     let at = batch["pending"]["at"].as_i64().unwrap_or(now).min(now);
     let stopped = batch["pending"]["stopped"] == true;
-    match review(db, &thread)? {
+    match review(db, &thread, account)? {
         Review::Done => {
             batch["last_workflow_review_at"] = json!(at);
             batch["snoozed_until"] = Value::Null;
@@ -141,7 +166,7 @@ fn advance(db: &Connection, batch: &mut Value, now: i64) -> Result<Option<String
         }
         Review::Stopped => {}
         // The message may still be on its way, or it was never sent.
-        Review::Missing if now - at > 86_400 => batch["pending"] = Value::Null,
+        Review::Missing if now.saturating_sub(at) > 86_400 => batch["pending"] = Value::Null,
         Review::Missing => {}
     }
     Ok(None)
@@ -149,15 +174,14 @@ fn advance(db: &Connection, batch: &mut Value, now: i64) -> Result<Option<String
 
 /// Brings the saved state up to date with the review chats and the clock.
 /// Returns the chat of the signed-in account's running review.
-fn refresh(app: &Service, state: &mut Value, now: i64) -> Result<Option<String>> {
+fn refresh(app: &Service, state: &mut Value, now: i64, current: &str) -> Result<Option<String>> {
     let before = state.clone();
-    let current = account(app);
     let mut running = None;
     let db = app.db.lock();
     if let Some(accounts) = state.get_mut("accounts").and_then(Value::as_object_mut) {
         for (id, batch) in accounts {
-            let found = advance(&db, batch, now)?;
-            if *id == current {
+            let found = advance(&db, id, batch, now)?;
+            if id == current {
                 running = found;
             }
         }
@@ -194,7 +218,7 @@ pub fn settle(app: &Service) {
     let _state = STATE.lock();
     let mut state = load(app);
     if state["reviews"].is_array()
-        && let Err(error) = refresh(app, &mut state, now())
+        && let Err(error) = refresh(app, &mut state, now(), &account(app))
     {
         eprintln!("Unable to update workflow suggestions: {error:#}");
     }
@@ -211,11 +235,13 @@ pub fn set(app: &App, a: &Value) -> Result<Value> {
     Ok(json!({"enabled":enabled}))
 }
 
-pub async fn later(app: &App) -> Result<Value> {
+pub async fn later(app: &App, args: &Value) -> Result<Value> {
     {
         let _state = STATE.lock();
         let mut state = load(app);
-        state["accounts"][account(app)]["snoozed_until"] = json!(now() + SNOOZE);
+        let account = account(app);
+        check_account(args, &account)?;
+        state["accounts"][account]["snoozed_until"] = json!(now() + SNOOZE);
         save(app, &state)?;
     }
     status(app).await
@@ -248,8 +274,8 @@ impl Skip {
 }
 
 fn window(app: &Service, state: &mut Value, now: i64) -> Result<Window> {
-    let reviewing = refresh(app, state, now)?;
     let account = account(app);
+    let reviewing = refresh(app, state, now, &account)?;
     let batch = &state["accounts"][&account];
     let limit = now - DAYS * 86_400;
     let last = batch["last_workflow_review_at"].as_i64();
@@ -290,6 +316,9 @@ fn reader(path: &Path) -> Result<Connection> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     db.busy_timeout(Duration::from_secs(4))?;
+    // Foreign chat IDs, command history and chat titles must describe one
+    // snapshot. This read transaction ends when the connection closes.
+    db.execute_batch("BEGIN")?;
     Ok(db)
 }
 
@@ -470,6 +499,7 @@ pub async fn status(app: &App) -> Result<Value> {
         let chats = finished(&db, window.since, &window.skip, &origins)?;
         let found = history(&db, window.since, &window.skip, None)?;
         let mut reply = counts(chats, &found, &window);
+        reply["account"] = json!(window.account);
         reply["enabled"] = json!(window.enabled);
         reply["due"] = json!(
             window.enabled
@@ -494,6 +524,7 @@ pub async fn summary(app: &App, a: &Value) -> Result<Value> {
         let _state = STATE.lock();
         let mut state = load(app);
         let mut window = window(app, &mut state, now)?;
+        check_account(a, &window.account)?;
         if let Some(thread) = &thread
             && window.reviewing.is_none()
         {
@@ -516,10 +547,10 @@ pub async fn summary(app: &App, a: &Value) -> Result<Value> {
     let origins = rewind::origins(app);
     let path = app.root.join("history.sqlite3");
     tokio::task::spawn_blocking(move || {
+        let mut shapes = shape::Shapes::new(shape::installed());
         let db = reader(&path)?;
         window.skip_other_accounts(&db)?;
         let chats = finished(&db, window.since, &window.skip, &origins)?;
-        let mut shapes = shape::Shapes::new(shape::installed());
         let found = history(&db, window.since, &window.skip, Some(&mut shapes))?;
         let mut reply = counts(chats, &found, &window);
         reply["summary"] = json!(describe(&db, &path, chats, &found, &window)?);
