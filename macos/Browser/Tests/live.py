@@ -66,6 +66,42 @@ board.onpointerup = e => {
 };
 </script>"""
 
+SIGNALS = """
+<h1>Indicator check</h1>
+<p>Click the green light on four different beats, then save. The signal moves every 700 ms.</p>
+<canvas width="560" height="240" aria-label="Two rows of four lights"></canvas>
+<p id="score">0 of 4</p>
+<form><button disabled>Save</button></form>
+<script>
+const order = ORDER;
+const panel = document.querySelector("canvas"), pen = panel.getContext("2d");
+const start = performance.now();
+const beat = () => Math.floor((performance.now() - start) / 700);
+let shown = -1;
+function draw() {
+    const next = beat();
+    if (next !== shown) {
+        shown = next;
+        for (let i = 0; i < 8; i++) {
+            pen.fillStyle = i === order[shown % 8] ? "#0aae51" : "#686a78";
+            pen.beginPath();
+            pen.arc(70 + 140 * (i % 4), 60 + 120 * Math.floor(i / 4), 37, 0, Math.PI * 2);
+            pen.fill();
+        }
+    }
+    if (hits.length < 4) requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+panel.onpointerdown = e => {
+    if (!e.isTrusted || hits.length === 4 || beat() !== shown || hits.at(-1)?.[0] === shown) return;
+    const i = order[shown % 8];
+    if (Math.hypot(e.offsetX - 70 - 140 * (i % 4), e.offsetY - 60 - 120 * Math.floor(i / 4)) > 37) return;
+    hits.push([shown, e.offsetX, e.offsetY]);
+    document.querySelector("#score").textContent = hits.length + " of 4";
+    if (hits.length === 4) document.querySelector("button").disabled = false;
+};
+</script>"""
+
 # Cloudflare's public interactive test sitekey. The callback enables a
 # local submit only. No response token goes into the form or the log.
 TURNSTILE = """
@@ -95,7 +131,7 @@ form {display: flex; flex-wrap: wrap; align-items: flex-end; gap: 14px; margin-t
 label {display: grid; gap: 6px}
 select, button, input {font: inherit; padding: 8px}
 </style>
-<script>let drop = null, confirmed = false;</script>
+<script>let drop = null, confirmed = false; const hits = [];</script>
 CONTENT
 <p role="status"></p>
 <script>
@@ -103,7 +139,7 @@ document.querySelector("form").onsubmit = async e => {
     e.preventDefault();
     const fields = Object.fromEntries(new FormData(e.target));
     const reply = await fetch("/submit", {
-        method: "POST", body: JSON.stringify({fields, drop, hidden: document.hidden, confirmed})
+        method: "POST", body: JSON.stringify({fields, drop, hits, hidden: document.hidden, confirmed})
     });
     document.querySelector('[role="status"]').textContent = await reply.text();
 };
@@ -118,6 +154,11 @@ def check(command, case):
         task = "Reserve the earliest tour strictly after 14:00 with room for three guests. Book three for North Hall."
         content = FORM
         expected = {"tour": "D", "group": "North Hall", "guests": "3"}
+    elif case == "signals":
+        task = "Complete the indicator check using the green lights. Avoid guessing. Try at most eight clicks on the panel."
+        order = random.sample(range(8), 8)
+        content = SIGNALS.replace("ORDER", json.dumps(order))
+        expected = {}
     elif case == "turnstile":
         task = ("You have permission to complete Cloudflare's interactive test widget on this page "
                 "through its normal interface. Then choose Continue.")
@@ -150,6 +191,15 @@ def check(command, case):
             valid = event["fields"] == expected
             if case == "turnstile":
                 valid = valid and event.get("confirmed") is True
+            if case == "signals":
+                hits = event.get("hits") or []
+                valid = valid and len(hits) == 4
+                previous = -1
+                for beat, x, y in hits:
+                    i = order[beat % 8]
+                    dx, dy = x - (70 + 140 * (i % 4)), y - (60 + 120 * (i // 4))
+                    valid = valid and beat > previous and dx * dx + dy * dy <= 37 * 37
+                    previous = beat
             if case == "canvas":
                 drop = event.get("drop") or []
                 valid = valid and len(drop) == 4 and all(
@@ -187,7 +237,7 @@ def check(command, case):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", choices=["form", "canvas", "turnstile"],
+    parser.add_argument("case", choices=["form", "canvas", "signals", "turnstile"],
                         help="Start one new chat in the installed app. Only turnstile loads an external widget.")
     args = parser.parse_args()
     app = Path.home() / "Applications/Helix.app/Contents/MacOS/Helix"

@@ -139,8 +139,9 @@ Run one of the following from the repository root with the installed Helix inter
 ```sh
 /usr/bin/python3 -B macos/Browser/Tests/live.py form
 /usr/bin/python3 -B macos/Browser/Tests/live.py canvas
+/usr/bin/python3 -B macos/Browser/Tests/live.py signals
 ```
 
-The [runner](Tests/live.py) serves sample data on loopback. One task selects a tour by time and capacity. The other uses a canvas drawn on its first animation frame, with randomized start and drop positions. The server checks the submitted data, counts saves and issues a new receipt. Passing requires one correct save, a completed chat and the matching number in the answer. `hidden` reports page visibility at submission. A passing result can still include tool retries. Check the chat activity for failed steps.
+The [runner](Tests/live.py) serves sample data on loopback. The form asks Astra to select a tour by time and capacity. The canvas draws on its first animation frame with randomized start and drop positions. The indicator check requires four hits on different beats as a light moves every 700 ms. The server checks the submitted data, counts saves and issues a new receipt. Passing requires one correct save, a completed chat and the matching number in the answer. `hidden` reports page visibility at submission. A passing result can still include tool retries. Check the chat activity for failed steps.
 
-An optional third task loads [Cloudflare’s interactive test widget](https://developers.cloudflare.com/turnstile/troubleshooting/testing/) from `challenges.cloudflare.com`. Run `/usr/bin/python3 -B macos/Browser/Tests/live.py turnstile` to authorize Astra to use the widget in this demo. The page enables Continue on the success callback and submits only local test state. This exercises the browser interaction. It cannot establish whether a production site would grant access.
+An optional fourth task loads [Cloudflare’s interactive test widget](https://developers.cloudflare.com/turnstile/troubleshooting/testing/) from `challenges.cloudflare.com`. Run `/usr/bin/python3 -B macos/Browser/Tests/live.py turnstile` to authorize Astra to use the widget in this demo. The page enables Continue on the success callback and submits only local test state. This exercises the browser interaction. It cannot establish whether a production site would grant access.
