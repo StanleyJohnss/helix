@@ -606,7 +606,18 @@ import WebKit
                         draft.attach([root.appendingPathComponent("sample.txt")])
                     }
                     if step.flag("focus") { draft.focus += 1 }
-                    if !step.flag("draft") { try await session.submit(id) }
+                    if !step.flag("draft") {
+                        // A refresh can return early when another poll is in flight.
+                        // Wait for this selection, then submit exactly once.
+                        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+                        while !session.current && session.threadID == id && ContinuousClock.now < deadline {
+                            try await Task.sleep(for: .milliseconds(50))
+                            await session.refresh()
+                        }
+                        guard session.threadID == id, try await session.submit(id) else {
+                            throw Failure("The selected chat did not accept the fixture message.")
+                        }
+                    }
                 case "pressQuestion":
                     try await press(step.string("control"), in: window)
                 case "answerFirst":
