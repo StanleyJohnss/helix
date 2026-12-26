@@ -705,6 +705,13 @@ pub fn safe_url(raw: &str) -> bool {
     })
 }
 
+pub(super) fn fragment(part: &Value) -> &str {
+    part["text"]
+        .as_str()
+        .or(part["refusal"].as_str())
+        .unwrap_or_default()
+}
+
 pub fn record(db: &Connection, r: &Run, turn: &str, response: &Value, public: bool) -> Result<()> {
     let mut has_deadline = false;
     for (i, item) in response["output"]
@@ -734,10 +741,7 @@ pub fn record(db: &Connection, r: &Run, turn: &str, response: &Value, public: bo
                 let mut citations = vec![];
                 let mut start = 0;
                 for part in item["content"].as_array().into_iter().flatten() {
-                    let fragment = part["text"]
-                        .as_str()
-                        .or(part["refusal"].as_str())
-                        .unwrap_or_default();
+                    let fragment = fragment(part);
                     text.push_str(fragment);
                     for a in part["annotations"].as_array().into_iter().flatten() {
                         if a["type"] == "url_citation" && safe_url(s(&a["url"])) {
