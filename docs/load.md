@@ -56,7 +56,20 @@ The extra SQLite indexes cost disk space and first-open work. A connection keeps
 
 ## Repeated work and service kills
 
-`python3 -B scripts/soak.py --series pool|new|deleted --cycles N` repeats fixture tasks in one service. The tasks use commands, background jobs, a persistent MCP server, Code Mode, workspace forks, follow-ups, cancellation and Rewind with files. It prints footprint, descriptors, threads and child processes, then the growth per cycle of every table and folder over the second half. `deleted` removes each chat, so growth left there needs an explanation. `--faults` kills the service with SIGKILL at random moments while three tasks run, restarts it and checks that every accepted task ends, that no command ran twice and that the database is intact. `--binaries DIR` uses copied service binaries.
+Build the [fixture](../scripts/build.sh) with `--fixture --release` or pass `--binaries DIR` with matching copies of `helix-service` and `helix-worker`. These checks use temporary homes and a scripted provider. Neither opens a window.
+
+```sh
+python3 -B scripts/soak.py --series deleted --cycles 20 --sample-every 5
+python3 -B scripts/soak.py --faults --cycles 4 --seed 7
+```
+
+[The soak](../scripts/soak.py) repeats commands, jobs, Code Mode, persistent MCP calls, forks, follow-ups, cancellation and Rewind with files. `pool` reuses ten chats, `new` adds one per cycle and `deleted` removes each chat. The default is 500 cycles of `deleted` with a sample every 50 cycles. Even a shorter run checks the last cycle.
+
+Each sample compares the service with its idle state before the first task. More than four extra descriptors, three extra threads or one extra child fails the run. These allowances cover the project MCP server and blocking workers. No active task, job, call, request, question, approval, fork or rewind pin may remain. For `deleted`, table counts may grow only by the workload’s receipts, retired scratch entries, snapshots and discarded forks. The service can use another 1 MiB plus 32 KiB per cycle on disk outside the project. The SQLite write-ahead log has a separate 8 MiB budget to allow page reuse. The report also shows per-cycle growth over the second half.
+
+`--faults` sends SIGKILL to a worker while its service stays up, then to a service during a v7 workspace migration, a file rewind and a fork apply. A fixture-only socket stops both transfers after one of two writes. Recovery must leave both files intact, preserve the partial result and restore the original pair on explicit undo or snapshot restore. The migration must roll back before a normal restart upgrades the database.
+
+The seeded cycles then interrupt three simultaneous tasks per service kill. Four cycles cover background work, the final streamed answer, foreground work and the first request. The script varies the delay up to 1.25 seconds. Both commands mark their writes before interruption so a check never depends on replaying an uncertain operation. Every accepted task must complete, every expected marker must occur exactly once and the ledger must match the interruption. Each recovery checks project contents, saved snapshot references, Git objects and SQLite `quick_check`, `integrity_check` and `foreign_key_check`.
 
 Results on 24 December 2026, debug build, arm64 macOS, the three series at the same time, seed 7 for the kills:
 
@@ -65,9 +78,9 @@ Results on 24 December 2026, debug build, arm64 macOS, the three series at the s
 | `pool` | 600 | 11.2 → 12.4 MiB | 17 | 7 |
 | `deleted` | 600 | 10.0 → 11.1 MiB | 17 | 7 |
 
-After 200 kills all 600 accepted tasks had ended and no command had run twice.
+The earlier script checked that all 600 accepted tasks ended after 200 kills and no command ran twice. It allowed failed runs and did not check for missing commands.
 
-With every chat deleted, one receipt per client command, one scratch folder, one workspace snapshot and about 11 KiB of snapshot files stay per task. Scratch folders and snapshots follow their 30-day retention. The daily cleanup keeps the newest 10,000 receipts and removes the empty tickets left by saved evidence. Footprint still rose by about 2 KiB per cycle in the second half of the 600 cycles. A separate `deleted` run of 2,500 cycles (15 minutes) levelled off: every sample from cycle 1,375 to 2,500 was 11.8 MiB. A release build with this fix and the recovery fixes of the same day stayed between 8.4 and 9.9 MiB from cycle 1,000 to 2,500, with 17 descriptors, and lost or repeated none of 600 tasks in 200 kills. These runs do not replace a multi-day soak with the app open.
+With every chat deleted, one receipt per client command, one scratch folder, one workspace snapshot and about 11 KiB of snapshot files stay per task. Scratch folders and snapshots follow their 30-day retention. The daily cleanup keeps the newest 10,000 receipts and removes the empty tickets left by saved evidence. Footprint still rose by about 2 KiB per cycle in the second half of the 600 cycles. A separate `deleted` run of 2,500 cycles (15 minutes) levelled off: every sample from cycle 1,375 to 2,500 was 11.8 MiB. A release build with this fix and the recovery fixes of the same day stayed between 8.4 and 9.9 MiB from cycle 1,000 to 2,500, with 17 descriptors, and retained all 600 task records across 200 kills without repeating a command. These runs do not replace a multi-day soak with the app open.
 
 ## Histories of any size
 
