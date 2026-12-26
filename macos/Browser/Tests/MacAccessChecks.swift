@@ -149,7 +149,15 @@ struct MacAccessChecks {
         print("Verified locally — keyboard layouts, scroll distance and covered controls")
     }
 
-    static func main() async throws {
+    static func main() async {
+        do { try await run() }
+        catch {
+            print("Mac access check failed — \(error)")
+            exit(1)
+        }
+    }
+
+    private static func run() async throws {
         try await screenOnly()
         try input()
         let settings = Probe()
