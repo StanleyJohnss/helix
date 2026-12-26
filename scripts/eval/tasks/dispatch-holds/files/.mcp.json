@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "dispatch": {
+      "command": "/usr/bin/python3",
+      "args": ["-I", "-B", "dispatch.py"]
+    }
+  }
+}
