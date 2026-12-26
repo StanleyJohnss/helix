@@ -1484,7 +1484,7 @@ async fn a_failed_followup_read_preserves_the_confirmed_browser_click() -> Resul
         &r,
         &id,
         "screen",
-        json!({"surface":"browser","action":"click","tab":"form","element":"submit","observe":"read"}),
+        json!({"surface":"browser","action":"click","tab":"form","element":"submit","observe":"read","settle_ms":320}),
         &cancel,
     );
     let interface = async {
@@ -1495,7 +1495,7 @@ async fn a_failed_followup_read_preserves_the_confirmed_browser_click() -> Resul
         let read = app.broker.next(&app, Some(1000)).await;
         assert_eq!(
             read["request"],
-            json!({"surface":"browser","action":"read","tab":"form","owner":r.id})
+            json!({"surface":"browser","action":"read","tab":"form","owner":r.id,"settle_ms":320})
         );
         assert_eq!(
             find(

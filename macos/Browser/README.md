@@ -34,7 +34,7 @@ Use `navigate` with a tab and URL to open another site in place. Use `reload` to
 
 To see the page in the same tool response, add `"observe":"read"` or `"observe":"snapshot"` to `open`, `navigate`, `reload`, `select`, `click`, `type`, `fill`, `key`, `scroll` or `drag`. The result includes the usual read or snapshot fields. A snapshot can take `rect`, `format` and `compare`. A read replaces the previous set of element IDs. Omit `observe` while using the other IDs in a form.
 
-The service confirms the action before requesting the observation. It skips the observation on a failed action, a download or a page still loading. When you request an observation with `click` or `key`, Helix waits 180 ms for short transitions or form responses without holding up other tabs. Slower requests can still be in progress. An `observation_error` means the follow-up failed. Check the tab before retrying any input.
+The service confirms the action before requesting the observation. It skips the observation on a failed action, a download or a page still loading. By default, when you request an observation with `click` or `key`, Helix waits 180 ms for short transitions or form responses without holding up other tabs. Slower requests can still be in progress. An `observation_error` means the follow-up failed. Check the tab before retrying any input.
 
 Pass a fresh `elements[].id` as `element`. Helix also accepts `id` for element actions and rejects conflicting handles. A matching `type` replaces the field’s value and consumes its ID. Other unchanged fields and buttons from the same read remain usable once each. Helix rechecks the original element, its value and the destination before acting. After a click, scroll or navigation, use fresh IDs. Immediately after clicking an editable field, `type` with just `text` inserts at the caret if the same field still has focus.
 
@@ -62,6 +62,12 @@ To scroll a panel inside the Helix page, pass `x` and `y` over it and a distance
 For a visible canvas or iframe, `read` returns a `regions` entry with its kind, label and rectangle clipped to the viewport. Pass that `rect` to `snapshot` to inspect a small drawing or embedded widget at full detail. A region has no action ID. The adapter reads the surrounding document only.
 
 When WebKit pauses animation in a hidden task tab, `read` and `snapshot` advance one pending animation frame in the main document. Helix wraps `requestAnimationFrame` and its cancellation function on task pages. It samples CSS transitions and finite CSS animations after clicks and on observations. If a running effect and its document clock both freeze, Helix advances the effect by elapsed time at its existing playback rate. Visible pages use WebKit’s clock. A timed key or pointer hold also advances pending frames during input. Idle tabs use no extra timer. Sites that stop their own work when hidden can still pause. In Code Mode, use `sleep(ms)` between short checks and set a deadline.
+
+Use `settle_ms` on a browser `read`, `snapshot`, `sample` or an action with `observe` when a transition needs several frames. Helix advances pending frames in the selected page during the delay and returns only the final view. An explicit delay replaces the default 180 ms wait after clicks and keys. Use zero for an immediate check. Other screen actions wait for the observation to finish. A change of page or control interrupts the wait. Keep the delay below the 120-second response timeout.
+
+```json
+{"surface":"browser","tab":"…","action":"click","element":"…","observe":"read","settle_ms":400}
+```
 
 Use `key` for a native keystroke in the selected tab. For example, `{"surface":"browser","action":"key","tab":"…","key":"enter","modifiers":["shift"]}` sends ⇧Return to the focused page control. A fresh `element` ID can focus a specific control first. Unhandled page shortcuts stay out of the composer and the app’s menus.
 

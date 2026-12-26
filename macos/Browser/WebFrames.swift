@@ -6,18 +6,18 @@ enum HelixWebFrames {
     private static let event = "helix-frame-" + UUID().uuidString
     static let advance = "if (document.hidden) window.dispatchEvent(new Event('\(event)'));"
 
-    static func duration(_ request: [String: Any]) throws -> Duration {
-        guard let raw = request.screenOption("duration_ms") else { return .zero }
+    static func duration(_ request: [String: Any], field: String = "duration_ms") throws -> Duration {
+        guard let raw = request.screenOption(field) else { return .zero }
         // The service stops waiting for a control reply after 120 seconds.
         guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
               number.doubleValue >= 0, number.doubleValue < 120_000 else {
-            throw HelixBrowserError("Use a duration_ms from 0 to under 120000.")
+            throw HelixBrowserError("Use \(field) from 0 to under 120000.")
         }
         return .milliseconds(number.doubleValue)
     }
 
-    // WebKit suspends animation frames in a hidden window. While a key is
-    // held, let the page observe it at display cadence. Never replay missed
+    // WebKit suspends animation frames in a hidden window. During timed input
+    // or a requested delay, let the page run at display cadence. Never replay missed
     // frames in a burst or run a timer on an idle tab.
     @MainActor static func advance(_ web: WKWebView, for duration: Duration, current: () -> Bool) async throws {
         let clock = ContinuousClock()

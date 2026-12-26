@@ -529,6 +529,13 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         var elementLease: String { lease + page.uuidString + bindings.uuidString }
         let action = request["action"] as? String
         if action == "js" { return try await javaScript(request, site: site, current: current) }
+        if action == "read" || action == "snapshot" || action == "sample" {
+            let delay = try HelixWebFrames.duration(request, field: "settle_ms")
+            if delay > .zero {
+                let source = viewport()
+                try await HelixWebFrames.advance(web, for: delay) { current() && viewport() == source }
+            }
+        }
         let pointGesture = action == "drag" || (action == "click" && request.screenOption("element") == nil)
         let pointScroll = action == "scroll" && (request.screenOption("x") != nil || request.screenOption("y") != nil)
         if pointGesture || pointScroll, let captured, captured != viewport() {

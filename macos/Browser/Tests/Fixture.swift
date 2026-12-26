@@ -654,6 +654,22 @@ struct BrowserChecks {
               colors["image_base64"] == nil else {
             throw HelixBrowserError("Sampled colors missed their points in the hidden window")
         }
+        // A progress indicator may need several idle frames after input.
+        // Sleeping off the page cannot advance the hidden document's clock.
+        _ = try await scriptResult("""
+            const note = document.createElement("output");
+            note.id = "pending-progress";
+            document.body.append(note);
+            let remaining = 5;
+            requestAnimationFrame(function next() {
+                if (--remaining) requestAnimationFrame(next);
+                else note.textContent = "Layout ready";
+            });
+            """)
+        let settled = await run("read", ["tab": target["tab"]!, "settle_ms": 320])
+        try require((settled["text"] as? String)?.contains("Layout ready") == true && !viewer.isVisible,
+                    "One delayed observation left the hidden layout unfinished")
+        _ = try await scriptResult("document.getElementById('pending-progress').remove()")
         // After a visual prompt, the pre-click IDs are stale. The field in
         // the new view must still be empty when Astra comes back to fill it.
         let visual = await run("snapshot", ["tab": target["tab"]!, "empty_fields": true])

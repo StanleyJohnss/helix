@@ -1196,11 +1196,22 @@ fn screen_help(topic: &Value) -> Result<Value> {
 /// Build a separate read so the service can confirm the action first. Never
 /// pass the input payload, element or coordinates on to the observation.
 fn screen_observation(args: &Value) -> Result<Option<Value>> {
+    let action = s(&args["action"]);
+    let surface = s(&args["surface"]);
+    let settle = args.get("settle_ms").filter(|v| !v.is_null());
+    if let Some(ms) = settle {
+        // Check before dispatching a click or a form edit, even though the
+        // delay only applies to the separate observation.
+        ensure!(
+            surface == "browser"
+                && (!args["observe"].is_null() || matches!(action, "read" | "snapshot" | "sample"))
+                && ms.as_f64().is_some_and(|v| (0.0..120_000.0).contains(&v)),
+            "Use settle_ms from 0 to under 120000 with a Helix browser read, snapshot, sample or observe."
+        );
+    }
     let Some(observe) = args.get("observe").filter(|v| !v.is_null()) else {
         return Ok(None);
     };
-    let action = s(&args["action"]);
-    let surface = s(&args["surface"]);
     let supported = matches!(
         (surface, action),
         ("browser" | "mac", "click" | "type" | "key" | "scroll")
@@ -1215,6 +1226,9 @@ fn screen_observation(args: &Value) -> Result<Option<Value>> {
         "Use observe:'read' or 'snapshot' with Helix browser navigation, Mac focus or input on either surface."
     );
     let mut request = json!({"surface":surface,"action":observe});
+    if let Some(ms) = settle {
+        request["settle_ms"] = ms.clone();
+    }
     if surface == "mac" {
         request["bundle"] = args["bundle"].clone();
     } else if action != "open" {
@@ -1416,7 +1430,8 @@ async fn screen(
         if request["surface"] == "browser" && request["tab"].is_null() {
             request["tab"] = data["tab"].clone();
         }
-        if may_submit {
+        if may_submit && request["settle_ms"].is_null() {
+            // An explicit delay runs in WebKit so hidden pages keep animating.
             // Give asynchronous form responses and short transitions a chance
             // to land. The input is already recorded and the broker is free.
             tokio::select! {
