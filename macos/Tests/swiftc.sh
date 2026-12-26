@@ -27,5 +27,5 @@ case "$1" in
         ;;
 esac
 
-exec xcrun swiftc -j 4 -enable-batch-mode \
+exec xcrun swiftc -j 4 \
     -target "$(uname -m)-apple-macosx14.4" -warnings-as-errors -parse-as-library "$@"
