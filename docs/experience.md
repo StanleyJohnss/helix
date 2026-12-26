@@ -6,7 +6,7 @@ Color identifies who is working. In the default theme, Astra uses sky blue. Agen
 
 | Shape | State |
 |---|---|
-| Two rotating strands, or a moving dashed line for a command | Running |
+| Rotating arc, with short neutral dashes for a command | Running |
 | Flat strand with an open ring | Waiting or paused |
 | Checkmark | Done in the activity panel |
 | Broken strand | Failed or interrupted. Only commands turn red. |

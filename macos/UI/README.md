@@ -8,7 +8,7 @@ In the default [Instrument](../../docs/design/instrument/CONCEPT.md) theme, Astr
 
 | Shape | State |
 |---|---|
-| Two turning strands (a moving dashed line for a command) | Running |
+| Rotating arc, with short neutral dashes for a command | Running |
 | Flat strand with an open ring | Waiting or paused |
 | Check | Done in the activity panel |
 | Broken strand | Failed or interrupted, red only for commands |
@@ -16,7 +16,7 @@ In the default [Instrument](../../docs/design/instrument/CONCEPT.md) theme, Astr
 | Three dots | Queued |
 | Amber dot | Needs an answer |
 
-Reduce Motion stops the turning. The sidebar and side panel run edge to edge and are set off from the canvas by a line. The logo is Coil, a spring in four colors in the app icon and empty chat, and in one color in the menu bar.
+The toolbar keeps the arc still. Reduce Motion stops rotation everywhere. The sidebar and side panel run edge to edge and are set off from the canvas by a line. The logo is Coil, a spring in four colors in the app icon and empty chat, and in one color in the menu bar.
 
 The empty chat shows a daily card: a pad bound by the coil, with a fact, a number, a tip or a phrase to copy, each on its own paper. Every launch and every new chat opens a random page, and none repeats until you have seen them all. The arrow turns to the next one, **×** hides the pad and **View → Daily Card** brings it back. News from other chats stays above it, and a small window drops the card first. The cards ship with the app in `DailyCards.swift`, each fact and tip with the source it was checked against. They use no network or model requests. If you turn on **Settings → ChatGPT → Daily tip from your chats**, Astra adds one page a day about your recent work, and **Why this tip?** lists the chats behind it. A source opens in your browser when you click it. See the [design](../../docs/design/daily-card/DESIGN.md) for what the tip sends and for the proposed news.
 
