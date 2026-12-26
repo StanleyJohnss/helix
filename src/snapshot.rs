@@ -118,14 +118,16 @@ pub async fn read(app: &App, args: Value) -> Result<Value> {
         drop(publication);
         let cursor = app.cursor.load(Ordering::Acquire);
         if !writer.is_autocommit() {
-            return build(
+            let result = build(
                 &app,
                 &args,
                 &writer,
                 cursor,
                 &mut Lists::default(),
                 &settings,
-            );
+            )?;
+            drop(writer);
+            return with_files(&app, result);
         }
         let tx = reader.transaction()?;
         tx.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))?;
@@ -193,7 +195,7 @@ pub async fn read(app: &App, args: Value) -> Result<Value> {
         let result = build(&app, &args, &tx, cursor, lists, &settings)?;
         tx.commit()?;
         *edits = (cursor, removed);
-        Ok(result)
+        with_files(&app, result)
     })
     .await?
 }
@@ -214,7 +216,7 @@ fn build(
     let lists_after = a["lists_after"]
         .as_i64()
         .filter(|after| (app.instance..=cursor).contains(after));
-    let mut projects = rows(
+    let projects = rows(
         db,
         "SELECT json_object('id',id,'seq',rowid,'name',name,'path',path,'created',created,
                 'folders',json((SELECT json_group_array(path ORDER BY rowid) FROM project_folders WHERE project=projects.id)))
@@ -222,9 +224,6 @@ fn build(
          ORDER BY created,rowid",
         [lists_after],
     )?;
-    for project in &mut projects {
-        copies::describe(app, project);
-    }
     let threads = match lists_after {
         Some(previous) => chats::changed(db, previous)?,
         None => chats::list(db, None)?,
@@ -344,12 +343,6 @@ fn build(
         Ok(Value::Array(approvals::pending(db)?))
     })?;
     let bytes: i64 = db.query_row("SELECT bytes FROM archive_size", [], |r| r.get(0))?;
-    let bytes = bytes
-        + ["history.sqlite3", "history.sqlite3-wal"]
-            .iter()
-            .filter_map(|file| app.root.join(file).metadata().ok())
-            .map(|m| m.len() as i64)
-            .sum::<i64>();
     let profiles = app.profiles.lock();
     let mut reply = json!({"cursor":cursor,"update":app.updates.state(),"events_after":after,
         "runs_after":runs_after,"lists_after":lists_after,"page_events":history::MAX_EVENTS,"has_earlier":after.is_none().then_some(page.earlier),
@@ -362,7 +355,6 @@ fn build(
         reply["threads_removed"] = Value::Array(history::removed(db, "thread", previous)?);
     }
     reply["projects"] = Value::Array(projects);
-    reply["rewind"] = thread.map_or(Value::Null, |id| rewind::latest(app, id));
     reply["threads"] = Value::Array(threads);
     reply["runs"] = Value::Array(runs);
     reply["events"] = Value::Array(page.events);
@@ -375,5 +367,31 @@ fn build(
     reply["approvals"] = approvals;
     reply["artifacts"] = Value::Array(page.artifacts);
     reply["schedules"] = schedules;
+    Ok(reply)
+}
+
+// Even the replacement window, which reads uncommitted startup state,
+// must release the writer before checking trust markers and rewind files.
+fn with_files(app: &Service, mut reply: Value) -> Result<Value> {
+    if reply["unchanged"] == true {
+        return Ok(reply);
+    }
+    for project in reply["projects"]
+        .as_array_mut()
+        .context("Missing projects")?
+    {
+        copies::describe(app, project);
+    }
+    let bytes = reply["bytes"].as_i64().context("Missing archive size")?;
+    let bytes = bytes
+        + ["history.sqlite3", "history.sqlite3-wal"]
+            .iter()
+            .filter_map(|file| app.root.join(file).metadata().ok())
+            .map(|m| m.len() as i64)
+            .sum::<i64>();
+    reply["bytes"] = json!(bytes);
+    reply["rewind"] = reply["thread"]
+        .as_str()
+        .map_or(Value::Null, |id| rewind::latest(app, id));
     Ok(reply)
 }

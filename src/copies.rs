@@ -50,8 +50,8 @@ pub fn trusted(app: &Service, id: &str) -> bool {
 }
 
 /// Folders inside Helix storage are already private to Helix.
-fn uses_copy(app: &Service, id: &str, path: &Path) -> bool {
-    !path.starts_with(&app.root) && !trusted(app, id)
+fn uses_copy(app: &Service, path: &Path, trusted: bool) -> bool {
+    !path.starts_with(&app.root) && !trusted
 }
 
 pub fn active(db: &Connection, id: &str) -> Result<bool> {
@@ -120,8 +120,9 @@ pub fn base(app: &Service, cwd: &Path) -> Option<PathBuf> {
 pub fn describe(app: &Service, project: &mut Value) {
     let id = s(&project["id"]).to_owned();
     let path = PathBuf::from(s(&project["path"]));
-    project["trusted"] = json!(trusted(app, &id));
-    project["copy"] = json!(uses_copy(app, &id, &path));
+    let trusted = trusted(app, &id);
+    project["trusted"] = json!(trusted);
+    project["copy"] = json!(uses_copy(app, &path, trusted));
 }
 
 fn original(db: &Connection, id: &str) -> Result<PathBuf> {
@@ -236,7 +237,8 @@ pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
                            "diff":c.diff,"note":c.note,"digest":c.digest})
                 })
                 .collect();
-            json!({"project":id,"copy":uses_copy(app, &id, &path),"trusted":trusted(app, &id),
+            let trusted = trusted(app, &id);
+            json!({"project":id,"copy":uses_copy(app, &path, trusted),"trusted":trusted,
                    "original":path,"files":files,"truncated":truncated})
         }
         "project.apply" => {
