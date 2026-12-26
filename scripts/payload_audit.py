@@ -106,9 +106,14 @@ def rendered(body):
     return rows + [(f"input[{i}]", compact(item)) for i, item in enumerate(body["input"])]
 
 
-def settings(body):
+def settings(body, group):
     """Everything outside the prompt: model, effort, tier and so on."""
-    return {k: v for k, v in body.items() if k not in ("tools", "instructions", "input")}
+    ignored = {"tools", "instructions", "input"}
+    # Siblings have distinct histories. Within a history, changing its
+    # cache key is still a settings change.
+    if group == "siblings":
+        ignored.add("prompt_cache_key")
+    return {k: v for k, v in body.items() if k not in ignored}
 
 
 def first_difference(a, b):
@@ -629,22 +634,6 @@ SCENARIOS = {f.__name__: f for f in (
 
 # ---- Report ----------------------------------------------------------------
 
-def ledger(chats):
-    """Check stored totals against the per-request ledger."""
-    problems = []
-    for run, inputs, cached, output, missing in chats.query("SELECT id,input,cached,output,missing FROM runs"):
-        rows = chats.query("SELECT input,cached,output FROM requests WHERE run=?", run)
-        for name, total, index in (("input", inputs, 0), ("cached", cached, 1), ("output", output, 2)):
-            if total != sum(r[index] or 0 for r in rows):
-                problems.append(f"{run}: {name} total {total} differs from its requests")
-        if any(r[0] is not None and (r[1] or 0) > r[0] for r in rows):
-            problems.append(f"{run}: cached exceeds input")
-        unknown = sum(None in r for r in rows)
-        if missing != unknown:
-            problems.append(f"{run}: {missing} missing, but {unknown} requests lack a field")
-    return problems
-
-
 # Bound the complete tools array (including its namespace), instructions and
 # the first short request. The last budget also covers envelope growth.
 BUDGETS = {"instructions": 3800, "tools": 6200}
@@ -696,7 +685,10 @@ def expected_change(name, index, old, new):
     if not items:
         return False
     if name == "video" and index == 1:
-        old = dict(old, tools=[{"type": "video_read", "execution": "client"}, *old["tools"]])
+        video = {"type": "video_read", "execution": "client"}
+        tools = old["tools"]
+        # Providers using scoped cache keys append the tool to the shared prefix.
+        old = dict(old, tools=[*tools, video] if "prompt_cache_key" in old else [video, *tools])
     elif name == "instructions" and index == 1 and component(items[0]) == "AGENTS.md and folders":
         first = compact(items[0]).replace(b"Run the tests after each change.", b"Run the linter after each change.")
         old = dict(old, input=[json.loads(first), *items[1:]])
@@ -721,7 +713,7 @@ def violations(name, key, group, pairs):
         at = pairs[index]["at"]
         if at and not (key == "chat" and expected_change(name, index, old, new)):
             yield f"{key} {index}->{index + 1}: broken prefix at {at}"
-        if settings(old) != settings(new):
+        if settings(old, key) != settings(new, key):
             yield f"{key} {index}->{index + 1}: settings changed"
     if key == "siblings":
         return  # These same bodies belong to the individual child groups.
@@ -737,6 +729,22 @@ def violations(name, key, group, pairs):
         for (source, path), count in found.items():
             if key != "chat" or count > repeat_limit(name, body, source, path):
                 yield f"{key} {index}: {count} repeated bytes from {source} at {path}"
+
+
+def ledger(chats):
+    """Check stored totals against the per-request ledger."""
+    problems = []
+    for run, inputs, cached, output, missing in chats.query("SELECT id,input,cached,output,missing FROM runs"):
+        rows = chats.query("SELECT input,cached,output FROM requests WHERE run=?", run)
+        for name, total, index in (("input", inputs, 0), ("cached", cached, 1), ("output", output, 2)):
+            if total != sum(r[index] or 0 for r in rows):
+                problems.append(f"{run}: {name} total {total} differs from its requests")
+        if any(r[0] is not None and (r[1] or 0) > r[0] for r in rows):
+            problems.append(f"{run}: cached exceeds input")
+        unknown = sum(None in r for r in rows)
+        if missing != unknown:
+            problems.append(f"{run}: {missing} missing, but {unknown} requests lack a field")
+    return problems
 
 
 def audit(name, details, save):
@@ -774,7 +782,7 @@ def audit(name, details, save):
             kept = [p["common"] / p["previous"] for p in pairs]
             report["prefix"][key] = dict(pairs=len(pairs), kept_min=round(min(kept), 4),
                                          broken=sum(p["at"] is not None for p in pairs),
-                                         settings_changed=sum(settings(a["body"]) != settings(b["body"])
+                                         settings_changed=sum(settings(a["body"], key) != settings(b["body"], key)
                                                               for a, b in zip(group, group[1:])))
             if details:
                 for index, pair in enumerate(pairs):
