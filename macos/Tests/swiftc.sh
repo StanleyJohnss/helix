@@ -27,7 +27,5 @@ case "$1" in
         ;;
 esac
 
-# Compile each temporary module in one pass instead of parsing the same
-# browser and workspace sources once per file. Only callers with -O optimize.
-exec xcrun swiftc -j 2 -whole-module-optimization -num-threads 2 \
+exec xcrun swiftc -j 4 -enable-batch-mode \
     -target "$(uname -m)-apple-macosx14.4" -warnings-as-errors -parse-as-library "$@"
