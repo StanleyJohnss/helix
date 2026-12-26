@@ -117,6 +117,8 @@ pub fn removed(db: &Connection, kind: &str, previous: i64) -> Result<Vec<Value>>
 pub struct Page {
     pub events: Vec<Value>,
     pub artifacts: Vec<Value>,
+    /// Messages of a partly loaded turn that are older than `events`.
+    pub kept: Vec<Value>,
     pub earlier: bool,
 }
 
@@ -130,6 +132,7 @@ pub fn before(db: &Connection, args: &Value) -> Result<Value> {
     let mut result = json!({"thread":thread,"has_earlier":page.earlier});
     result["events"] = Value::Array(page.events);
     result["artifacts"] = Value::Array(page.artifacts);
+    result["kept"] = Value::Array(page.kept);
     Ok(result)
 }
 
@@ -157,7 +160,7 @@ pub fn snapshot(
         return Ok(Page {
             events,
             artifacts,
-            earlier: false,
+            ..Page::default()
         });
     }
     if let Some(boundary) = *after {
@@ -289,7 +292,43 @@ fn page(
     }
     result.events.reverse();
     result.artifacts.reverse();
+    if result.earlier && after == 0 {
+        keep(db, thread, &mut result)?;
+    }
     Ok(result)
+}
+
+/// A turn's steps can fill several pages. What the chat always shows of a turn,
+/// its messages, errors, questions and views, comes with any part of it: for the
+/// turn the page begins in and for the latest one.
+fn keep(db: &Connection, thread: &str, result: &mut Page) -> Result<()> {
+    let Some(first) = result.events.first() else {
+        return Ok(());
+    };
+    let mut query = db.prepare_cached(
+        "SELECT json_object('id',e.id,'run',e.run,'at',e.at,'kind',e.kind,'text',e.text,'data',json(e.data)),
+          CASE WHEN a.id IS NOT NULL THEN json_object(
+              'artifact_id',a.id,'run',a.run,'revision',a.revision,'manifest',json(a.manifest),'state',json(a.state)) END
+        FROM runs r CROSS JOIN events e ON e.run=r.id
+        LEFT JOIN artifacts a ON e.kind='artifact' AND a.id=json_extract(e.data,'$.artifact_id') AND a.run=e.run
+        WHERE r.thread=?1 AND e.id<?2 AND r.root_run IN (
+              (SELECT root_run FROM runs WHERE id=?3),
+              (SELECT id FROM runs WHERE thread=?1 AND parent IS NULL ORDER BY rowid DESC LIMIT 1))
+          AND (e.kind IN ('ask','artifact','error') OR r.parent IS NULL AND e.kind IN ('user','answer','assistant'))
+        ORDER BY e.id",
+    )?;
+    let mut rows = query.query(params![thread, first["id"].as_i64(), s(&first["run"])])?;
+    let mut artifacts = vec![];
+    while let Some(row) = rows.next()? {
+        result
+            .kept
+            .push(serde_json::from_str(row.get_ref(0)?.as_str()?)?);
+        if let Some(artifact) = row.get_ref(1)?.as_str_or_null()? {
+            artifacts.push(serde_json::from_str(artifact)?);
+        }
+    }
+    result.artifacts.splice(0..0, artifacts);
+    Ok(())
 }
 
 #[cfg(test)]
