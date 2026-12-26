@@ -41,7 +41,7 @@ fn accepted() -> Value {
     json!({"type":"response.steer.accepted","steer":{"previous_response_id":"a","id":"s"}})
 }
 fn created(id: &str) -> Value {
-    json!({"type":"response.created","stream_id":"main","response":{"id":id}})
+    json!({"type":"response.created","response":{"id":id}})
 }
 
 async fn emit(peer: &mut Peer, event: Value) -> Result<()> {
@@ -50,7 +50,12 @@ async fn emit(peer: &mut Peer, event: Value) -> Result<()> {
 }
 async fn read(peer: &mut Peer) -> Result<Value> {
     let data = peer.next().await.context("Closed WebSocket")??;
-    Ok(serde_json::from_str(data.to_text()?)?)
+    let command: Value = serde_json::from_str(data.to_text()?)?;
+    ensure!(
+        command.get("stream_id").is_none(),
+        "Unsupported parameter: stream_id"
+    );
+    Ok(command)
 }
 
 impl Fixture {
@@ -94,7 +99,6 @@ impl Fixture {
         let mut peer = self.peer().await?;
         let create = read(&mut peer).await?;
         assert_eq!(create["type"], "response.create");
-        assert_eq!(create["stream_id"], "main");
         assert_eq!(create["store"], false);
         assert!(create.get("stream").is_none());
         assert_eq!(create["input"], json!([initial()]));

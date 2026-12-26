@@ -159,7 +159,6 @@ impl Connection {
 enum Command<'a> {
     #[serde(rename = "response.create")]
     Create {
-        stream_id: &'static str,
         previous_response_id: Option<&'a str>,
         input: Vec<&'a Value>,
         #[serde(flatten)]
@@ -411,8 +410,9 @@ impl Turn<'_> {
                         pending: None,
                     }
                 };
+                // Each run owns its socket. Named streams are optional and some
+                // ChatGPT plan routes reject stream_id.
                 let frame = Command::Create {
-                    stream_id: "main",
                     previous_response_id: delta.as_ref().map(|_| connection.previous.as_str()),
                     input: delta
                         .unwrap_or_else(|| body["input"].as_array().unwrap().iter().collect()),
