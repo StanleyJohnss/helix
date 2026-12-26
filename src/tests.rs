@@ -613,7 +613,8 @@ async fn context_usage_excludes_research_and_preserves_unknown_cache() -> Result
         )?;
         Ok(())
     })?;
-    let stats = inference::context_state(&app.db.lock(), &run, &app.root)?;
+    let config = config::load(&app.root);
+    let stats = inference::context_state(&app.db.lock(), &run, &app.root, &config)?;
     let last = &stats["last_request"];
     assert_eq!(last["input_tokens"], 80);
     assert_eq!(last["cached_tokens"], 60);
@@ -628,7 +629,7 @@ async fn context_usage_excludes_research_and_preserves_unknown_cache() -> Result
     app.db
         .lock()
         .execute("UPDATE requests SET cached=NULL WHERE kind='model'", [])?;
-    let unknown = inference::context_state(&app.db.lock(), &run, &app.root)?;
+    let unknown = inference::context_state(&app.db.lock(), &run, &app.root, &config)?;
     assert!(unknown["last_request"]["cache_share"].is_null());
     Ok(())
 }
@@ -1862,12 +1863,32 @@ async fn copied_subfolder_inherits_git_rules_and_prefers_the_local_override() ->
 }
 
 #[tokio::test]
+async fn an_instruction_save_cannot_share_a_receipt_with_another_command() -> Result<()> {
+    let (_tmp, app, _) = setup().await?;
+    let key = uuid();
+    let old = guidance::settings(&app.home)?;
+    let (save, create) = tokio::join!(
+        commands::dispatch(&app, "instructions.set", json!({"text":"New text"}), &key),
+        commands::dispatch(&app, "thread.create", json!({"title":"Same id"}), &key)
+    );
+    assert_ne!(save.is_ok(), create.is_ok());
+    let current = guidance::settings(&app.home)?;
+    if let Ok(saved) = save {
+        assert_eq!(current, saved);
+        assert_eq!(current["text"], "New text");
+    } else {
+        assert_eq!(current, old);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn settings_preserve_an_external_instruction_edit() -> Result<()> {
     let (tmp, app, _) = setup().await?;
     let mut edit = commands::handle(&app, "instructions.get", &json!({}), &uuid()).await?;
     edit["previous"] = edit["text"].take();
     edit["text"] = json!("Draft");
-    let pending = guidance::prepare(&app.home, &edit).await?;
+    let pending = guidance::prepare(&app.home, &edit)?;
     let path = tmp.path().join(".helix/agents.md");
     std::fs::write(&path, "External edit")?;
     assert!(pending.publish(&app.home).is_err());
@@ -3150,6 +3171,7 @@ async fn context_planning_preserves_the_prefix_until_a_selected_batch_is_applied
             .unwrap()
             .contains("150000")
     );
+    let config = config::load(&app.root);
     let db = app.db.lock();
     db.execute(
         "INSERT INTO requests(id,run,revision,kind,started_ms,status,input,cached)
@@ -3167,7 +3189,7 @@ async fn context_planning_preserves_the_prefix_until_a_selected_batch_is_applied
          VALUES(?,?,1,'model',200000,'completed',310000,150000)",
         params![uuid(), run.id],
     )?;
-    let near = inference::context_plan(&db, &run, &app.root, &json!({"op":"plan"}))?;
+    let near = inference::context_plan(&db, &run, &app.root, &json!({"op":"plan"}), &config)?;
     assert_eq!(near["estimated_requests_to_reserve"], 0);
     assert_eq!(near["last_request"]["near_limit"], true);
     assert_eq!(near["revision"], 1);

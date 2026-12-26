@@ -46,16 +46,17 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
     }
     if matches!(
         cmd,
-        "instructions.get" | "prompt.list" | "prompt.save" | "prompt.delete"
+        "instructions.get" | "instructions.set" | "prompt.list" | "prompt.save" | "prompt.delete"
     ) {
         let app = app.clone();
         let cmd = cmd.to_owned();
+        let id = id.to_owned();
         return tokio::task::spawn_blocking(move || {
             let _activity = app.updates.activity()?;
-            if cmd == "instructions.get" {
-                guidance::settings(&app.home)
-            } else {
-                prompts::command(&app, &cmd, &args)
+            match cmd.as_str() {
+                "instructions.get" => guidance::settings(&app.home),
+                "instructions.set" => app.instruction_writer.save(&app, &id, &args),
+                _ => prompts::command(&app, &cmd, &args),
             }
         })
         .await?;
@@ -125,13 +126,6 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
     }
     // Disk access stays outside the transaction. Its error waits until a retried
     // command had the chance to return its receipt.
-    let instructions = if cmd == "instructions.set"
-        && find(&app.db.lock(), "SELECT id FROM receipts WHERE id=?", [id])?.is_none()
-    {
-        Some(guidance::prepare(&app.home, a).await)
-    } else {
-        None
-    };
     let mut task = Value::Null;
     let resolved = if matches!(cmd, "schedule.create" | "schedule.update") {
         task = a.clone();
@@ -160,9 +154,6 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
     let committed = app.transaction(|db| {
         let key = digest(format!("{cmd}:{a}"));
         if let Some(v) = find(db, "SELECT response FROM receipts WHERE id=? AND command=?", params![id, key])? {
-            if cmd == "instructions.set" {
-                return guidance::settings(&app.home);
-            }
             if cmd == "claude.set" {
                 return Ok(json!({"enabled":guidance::claude(db)?}));
             }
@@ -175,12 +166,11 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
             }
             return Ok(receipt);
         }
-        ensure!(find(db, "SELECT id FROM receipts WHERE id=?", [id])?.is_none(), "Command was already used for another action.");
+        ensure!(!app.instruction_writer.reserved(id) && find(db, "SELECT id FROM receipts WHERE id=?", [id])?.is_none(), "Command was already used for another action.");
         if let Some(error) = failed {
             return Err(error);
         }
         let result = match cmd {
-            "instructions.set" => instructions.context("Missing instruction edit")??.publish(&app.home)?,
             "claude.set" => {
                 let enabled = a["enabled"].as_bool().context("Expected enabled as a boolean.")?;
                 db.execute("UPDATE instruction_settings SET claude=? WHERE singleton=1", [enabled])?;
@@ -278,7 +268,6 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
         if !matches!(cmd, "schedule.list" | "schedule.get" | "schedule.history" | "artifact_state") {
             // Keep idempotency receipts free of prompts, account metadata and removed data.
             let receipt = match cmd {
-                "instructions.set" => json!({}),
                 "schedule.create" | "schedule.update" | "schedule.pause" | "schedule.resume" |
                 "schedule.cancel" | "project.create" | "thread.create" | "thread.assign" | "thread.pin" |
                 "followup.retract" => json!({"id":result["id"]}),

@@ -14,7 +14,7 @@ pub fn last_request(
     run: &str,
     model: Option<&str>,
     window: Option<u64>,
-    root: &Path,
+    settings: &Result<config::Config>,
 ) -> Result<Value> {
     let (input, cached, output) = db
         .query_row(
@@ -25,8 +25,7 @@ pub fn last_request(
         )
         .optional()?
         .unwrap_or_default();
-    let settings = config::load(root);
-    let (window, source) = window_size(model, window, &settings);
+    let (window, source) = window_size(model, window, settings);
     let reserve = reserve(window);
     let mut report = helix_memory::request_budget(Some(window), input, cached, output, reserve);
     if let Err(error) = settings {
@@ -89,8 +88,14 @@ fn recent_inputs(db: &Connection, r: &Run, count: usize) -> Result<Vec<u64>> {
     Ok(samples)
 }
 
-pub fn context_plan(db: &Connection, r: &Run, root: &Path, args: &Value) -> Result<Value> {
-    let last = last_request(db, &r.id, r.model.as_deref(), r.context_window, root)?;
+pub fn context_plan(
+    db: &Connection,
+    r: &Run,
+    root: &Path,
+    args: &Value,
+    settings: &Result<config::Config>,
+) -> Result<Value> {
+    let last = last_request(db, &r.id, r.model.as_deref(), r.context_window, settings)?;
     let mut increases: Vec<u64> = recent_inputs(db, r, 17)?
         .windows(2)
         .filter_map(|pair| pair[0].checked_sub(pair[1]).filter(|n| *n > 0))
@@ -137,9 +142,15 @@ fn reminders(
     Ok(())
 }
 
-pub fn context_state(db: &Connection, r: &Run, root: &Path) -> Result<Value> {
+pub fn context_state(
+    db: &Connection,
+    r: &Run,
+    root: &Path,
+    settings: &Result<config::Config>,
+) -> Result<Value> {
     let mut stats = r.context(db, root)?.stats()?;
-    stats["last_request"] = last_request(db, &r.id, r.model.as_deref(), r.context_window, root)?;
+    stats["last_request"] =
+        last_request(db, &r.id, r.model.as_deref(), r.context_window, settings)?;
     let run = one(db,
         "SELECT json_object('elapsed_seconds',max(0,coalesce(ended,?1)-started),
             'usage',json_object('input_tokens',input,'cached_tokens',cached,'output_tokens',output,

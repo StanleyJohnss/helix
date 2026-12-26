@@ -114,6 +114,7 @@ struct Service {
     /// Signalled after each cursor step.
     moved: Notify,
     record_sync: Notify,
+    instruction_writer: guidance::Writer,
     instance: i64,
     updates: updates::Updates,
     shutdown: CancellationToken,
@@ -217,6 +218,7 @@ impl Service {
             cursor: AtomicI64::new(instance),
             moved: Notify::new(),
             record_sync: Notify::new(),
+            instruction_writer: Default::default(),
             instance,
             updates,
             shutdown,

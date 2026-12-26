@@ -373,14 +373,18 @@ pub async fn execute_with_preview(
         {
             sources::tool(app, r, &a, cancel).await
         }
+        "memory" if matches!(s(&a["op"]), "stats" | "plan") => {
+            let (_publication, settings) = config::snapshot(&app.root);
+            let db = app.db.lock();
+            r.check(&db)?;
+            if a["op"] == "stats" {
+                inference::context_state(&db, r, &app.root, &settings)
+            } else {
+                inference::context_plan(&db, r, &app.root, &a, &settings)
+            }
+        }
         "memory" => app.transaction(|db| {
             r.check(db)?;
-            if a["op"] == "stats" {
-                return inference::context_state(db, r, &app.root);
-            }
-            if a["op"] == "plan" {
-                return inference::context_plan(db, r, &app.root, &a);
-            }
             let replaces = match s(&a["op"]) {
                 "edit" | "compact" => !a["note"].is_null(),
                 "undo" | "restore" => true,
@@ -589,8 +593,7 @@ async fn spawn_child(
     let kind = agents::chosen(app, parent, args).await?;
     // Check before cloning, then check again in the transaction that
     // reserves the budget. Concurrent Code Mode calls can fill the last slot.
-    fn available(db: &Connection, root: &Path, parent: &Run) -> Result<i64> {
-        let limit = config::load(root)?.max_subagents;
+    fn available(db: &Connection, limit: usize, parent: &Run) -> Result<i64> {
         ensure!(
             limit > 0,
             "Subagents are disabled. Continue the task yourself."
@@ -614,15 +617,16 @@ async fn spawn_child(
         );
         Ok(remaining)
     }
-    available(&app.db.lock(), &app.root, parent)?;
+    let limit = config::load(&app.root)?.max_subagents;
+    available(&app.db.lock(), limit, parent)?;
     let publish = {
         let (app, parent, id, cancel) =
             (app.clone(), parent.clone(), id.to_owned(), cancel.clone());
         let (task, files) = (task.to_owned(), files.to_vec());
-        move |db: &Connection, mut receipt: Value| {
+        move |db: &Connection, mut receipt: Value, limit: usize| {
             ensure!(!cancel.is_cancelled(), "Cancelled");
             parent.check(db)?;
-            let remaining = available(db, &app.root, &parent)?;
+            let remaining = available(db, limit, &parent)?;
             let id = id.as_str();
             // A linked folder selected for one Code Mode invocation is not
             // the child's primary workspace or its snapshot baseline.
@@ -671,7 +675,9 @@ async fn spawn_child(
     };
     let result = if config.is_null() || config == "shared" {
         workspace::baseline(app, parent, cancel).await?;
-        app.transaction(|db| publish(db, json!({"workspace":"shared"})))?
+        let (_publication, settings) = config::snapshot(&app.root);
+        let limit = settings?.max_subagents;
+        app.transaction(|db| publish(db, json!({"workspace":"shared"}), limit))?
     } else if config == "fork" || config["mode"] == "fork" {
         let mut fork = workspace::agent_fork(app, parent, id, config, cancel, publish).await?;
         fork["workspace"] = json!("fork");

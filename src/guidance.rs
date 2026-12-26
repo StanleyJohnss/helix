@@ -117,28 +117,65 @@ pub struct Edit {
 
 const CHANGED: &str = "Instructions changed on disk. Reload the file before saving.";
 
-pub async fn prepare(home: &Path, args: &Value) -> Result<Edit> {
-    let home = home.to_owned();
-    let args = args.clone();
-    tokio::task::spawn_blocking(move || {
-        let next = args["text"]
-            .as_str()
-            .context("Expected instruction text.")?;
-        let original = Original::read(&home)?;
-        let file = format!("~/.helix/{}", original.name);
-        ensure!(
-            args.get("previous").is_none_or(|v| v == &original.text)
-                && args.get("file").is_none_or(|v| v == &file),
-            CHANGED
-        );
-        let parent = original
-            .target
-            .parent()
-            .context("Invalid instruction path")?;
-        let file = stage(parent, next)?;
-        Ok(Edit { original, file })
-    })
-    .await?
+/// Serialize only instruction saves. The short reservation is installed while
+/// holding the database writer, so no other command can claim this id between
+/// checking the receipt and publishing the replacement on disk.
+#[derive(Default)]
+pub struct Writer {
+    writes: Mutex<()>,
+    pending: Mutex<Option<String>>,
+}
+
+impl Writer {
+    pub fn reserved(&self, id: &str) -> bool {
+        self.pending.lock().as_deref() == Some(id)
+    }
+
+    // Runs on the blocking pool with the update activity held until commit.
+    pub fn save(&self, app: &Service, id: &str, args: &Value) -> Result<Value> {
+        let _write = self.writes.lock();
+        let key = digest(format!("instructions.set:{args}"));
+        {
+            let db = app.db.lock();
+            if let Some(saved) = find(&db, "SELECT command FROM receipts WHERE id=?", [id])? {
+                ensure!(saved == key, "Command was already used for another action.");
+                drop(db);
+                return settings(&app.home);
+            }
+            *self.pending.lock() = Some(id.to_owned());
+        }
+        let result = (|| {
+            let current = prepare(&app.home, args)?.publish(&app.home)?;
+            app.transaction(|db| {
+                // Never persist owner instructions in receipts.
+                db.execute("INSERT INTO receipts VALUES(?,?,'{}')", params![id, key])?;
+                Ok(())
+            })?;
+            app.dispatch.notify_one();
+            Ok(current)
+        })();
+        self.pending.lock().take();
+        result
+    }
+}
+
+pub fn prepare(home: &Path, args: &Value) -> Result<Edit> {
+    let next = args["text"]
+        .as_str()
+        .context("Expected instruction text.")?;
+    let original = Original::read(home)?;
+    let file = format!("~/.helix/{}", original.name);
+    ensure!(
+        args.get("previous").is_none_or(|v| v == &original.text)
+            && args.get("file").is_none_or(|v| v == &file),
+        CHANGED
+    );
+    let parent = original
+        .target
+        .parent()
+        .context("Invalid instruction path")?;
+    let file = stage(parent, next)?;
+    Ok(Edit { original, file })
 }
 
 impl Edit {
