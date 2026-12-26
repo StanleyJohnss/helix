@@ -4,15 +4,21 @@ import SwiftUI
 /// Git in a project folder: files, commit, push and the pull request. The
 /// service runs the owner's `git` and `gh`; this view only asks it to.
 @MainActor final class HelixGitModel: ObservableObject {
-    /// One per folder, so unsent text and a running commit survive closing the panel.
-    private static var models: [String: HelixGitModel] = [:]
+    /// A commit started in one checkout must never follow a switch to another.
+    /// Keep unsent text and in-flight actions when the panel closes.
+    private static var models: [HelixDiffScope: HelixGitModel] = [:]
     #if HELIX_UI_TESTING
     static weak var shown: HelixGitModel?
     #endif
 
     static func of(_ session: HelixSession, project: String, folder: String) -> HelixGitModel {
-        let key = project + "\n" + folder
-        let model = models[key] ?? HelixGitModel(session: session, project: project, folder: folder)
+        let key = HelixDiffScope(session, project: project, folder: folder)
+        if models[key] == nil {
+            models = models.filter { _, model in
+                model.busy != nil || !model.message.isEmpty || !model.requests.isEmpty
+            }
+        }
+        let model = models[key] ?? HelixGitModel(session: session, scope: key)
         models[key] = model
         #if HELIX_UI_TESTING
         shown = model
@@ -38,16 +44,17 @@ import SwiftUI
     @Published var notice: String?
     @Published var message = ""
 
-    let project: String
-    let folder: String
+    private let scope: HelixDiffScope
+    var project: String { scope.project }
+    var folder: String { scope.folder }
+    var worktree: HelixWorktree? { scope.worktree }
     private let session: HelixSession
     private var turn = 0
     private var hubTurn = 0
 
-    private init(session: HelixSession, project: String, folder: String) {
+    private init(session: HelixSession, scope: HelixDiffScope) {
         self.session = session
-        self.project = project
-        self.folder = folder
+        self.scope = scope
     }
 
     /// Kept by branch, so a checkout never mixes two pull requests.
@@ -56,7 +63,7 @@ import SwiftUI
         set { requests[branch] = newValue }
     }
 
-    var root: String { state?.string("root") ?? folder }
+    var root: String { state?.string("root") ?? worktree?.path ?? folder }
     var branch: String { state?.string("branch") ?? "" }
     var staged: [HelixObject] { state?.rows("staged") ?? [] }
     var unstaged: [HelixObject] { state?.rows("unstaged") ?? [] }
@@ -67,8 +74,8 @@ import SwiftUI
     }
 
     func ask(_ op: String, _ args: HelixObject = [:]) async throws -> HelixObject {
-        let target: HelixObject = ["project": project, "folder": folder]
-        return try await session.transport.send("git." + op, target.merging(args) { _, new in new }) as? HelixObject ?? [:]
+        let target = args.merging(scope.request) { _, binding in binding }
+        return try await session.transport.send("git." + op, target) as? HelixObject ?? [:]
     }
 
     /// Reads the folder. An answer that a newer read or action has overtaken is dropped.
@@ -94,6 +101,9 @@ import SwiftUI
             readingHub = false
         }
         state = next
+        if let worktree {
+            NotificationCenter.default.post(name: .helixWorktreeChanged, object: worktree.id)
+        }
     }
 
     #if HELIX_UI_TESTING
@@ -180,7 +190,7 @@ import SwiftUI
     func compose() {
         var next = request
         if next.title.isEmpty { next.title = state?.string("subject") ?? "" }
-        if next.base.isEmpty { next.base = hub?.object("repo").string("default") ?? "" }
+        if next.base.isEmpty { next.base = worktree?.prBase ?? hub?.object("repo").string("default") ?? "" }
         next.open = true
         request = next
     }
@@ -203,6 +213,7 @@ import SwiftUI
     /// Changes may have been opened from another project's sidebar menu.
     /// Keep the quote in the reviewed project, in an unsent draft.
     private func addToDraft(_ place: HelixContext) async {
+        guard session.connected, scope == HelixDiffScope(session, project: project, folder: folder) else { return }
         if session.threadID == nil || session.project?.recordID != project {
             session.newChat(in: project)
         }
@@ -300,7 +311,7 @@ import SwiftUI
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 14) {
                                 if page == .files {
-                                    if session.projects.first(where: { $0.recordID == model.project })?.flag("copy") == true {
+                                    if model.worktree == nil, session.projects.first(where: { $0.recordID == model.project })?.flag("copy") == true {
                                         note("This is the original folder. Apply changes from the working copy in Review first.")
                                     }
                                     files("Staged", model.staged, count: state.number("staged_count"), staged: true)

@@ -42,6 +42,7 @@ enum HelixInspector {
 
 enum HelixDialog: Identifiable {
     case usage
+    case worktrees(HelixObject, draft: String?)
     case newProject, linkProject(String), projectFolders(HelixObject), update, deleteProject(HelixObject), deleteThread(HelixObject)
     var id: String {
         switch self {
@@ -49,6 +50,7 @@ enum HelixDialog: Identifiable {
         case .newProject: return "new"
         case .linkProject(let id): return "link-" + id
         case .projectFolders(let record): return "folders-" + record.recordID
+        case .worktrees(let project, let draft): return "worktrees-" + (draft ?? project.recordID)
         case .update: return "update"
         case .deleteProject(let record), .deleteThread(let record): return record.recordID
         }
@@ -401,7 +403,13 @@ extension Transport: HelixDocumentService {}
     var standalone: Bool { thread?.flag("standalone") == true }
     var assigningProject: Bool { threadID.map { working.contains("assign-" + $0) } ?? false }
     var canAssignProject: Bool {
-        current && connected && !assigningProject && active == nil && thread?.flag("can_assign") == true
+        current && connected && !assigningProject && active == nil && thread?.flag("can_assign") == true && worktree == nil
+    }
+    var worktree: HelixWorktree? {
+        guard let thread, let row = thread["worktree"] as? HelixObject,
+              let tree = HelixWorktree(row), tree.thread == thread.recordID, tree.project == thread.string("project")
+        else { return nil }
+        return tree
     }
     var current: Bool { composingNewChat || threadID != nil && snapshot.string("thread") == threadID }
     var hasEarlier: Bool { current && !composingNewChat && snapshot.flag("has_earlier") }
@@ -1120,6 +1128,36 @@ extension Transport: HelixDocumentService {}
          "standalone": project == nil, "can_assign": true, "status": "idle"]
     }
 
+    /// A draft can own a checkout before the service has a conversation for it.
+    /// Never let a delayed create or remove response retarget the current chat.
+    func setWorktree(_ tree: HelixWorktree?, for id: String, project: String, replacing previous: String?) {
+        if var draft = pendingChats[id], draft.string("project") == project,
+           (draft["worktree"] as? HelixObject)?.recordID == previous {
+            draft["worktree"] = tree?.record
+            pendingChats[id] = draft
+        }
+        // Saved chats get the binding from the service's next list response.
+        listCursor = nil
+        reload()
+    }
+
+    /// A checkout survives even if the app quit before the first message.
+    func showWorktree(_ tree: HelixWorktree, draft: Bool) {
+        guard let id = tree.thread, projects.contains(where: { $0.recordID == tree.project }) else { return }
+        if let saved = threads.first(where: { $0.recordID == id }) {
+            guard saved.object("worktree").recordID == tree.id else { reload(); return }
+        } else {
+            guard draft, UUID(uuidString: id)?.uuidString.lowercased() == id else { reload(); return }
+            var record = pendingChats[id] ?? Self.localChat(id: id, project: tree.project)
+            guard record.string("project") == tree.project,
+                  record["worktree"] == nil || record.object("worktree").recordID == tree.id else { return }
+            record["worktree"] = tree.record
+            pendingChats[id] = record
+        }
+        dialog = nil
+        show(.chat(id))
+    }
+
     private func clearTranscript() {
         var empty = snapshot
         for key in ["events", "runs", "artifacts", "subagents", "background_commands", "followups"] {
@@ -1132,10 +1170,10 @@ extension Transport: HelixDocumentService {}
 
     func newChat(in project: String? = nil, section: String? = nil) {
         guard connected else { openWindow(); return }
-        // Reopen the unsent draft for this destination. No service-side
-        // conversation or filesystem workspace exists until the first send.
-        // A draft can have both, and then either + must find it again.
-        let drafts = pendingChats.map { id, chat in
+        // Reopen the unsent draft for this destination. A Git worktree is
+        // an explicit choice, never the implied target of a new project chat.
+        // A named section still reopens its own draft.
+        let drafts = pendingChats.filter { section != nil || $0.value["worktree"] == nil }.map { id, chat in
             (id: id, project: chat["project"] as? String, section: HelixSections.shared.section(of: id))
         }
         let match = section != nil ? drafts.first { $0.section == section }
@@ -1321,6 +1359,7 @@ extension Transport: HelixDocumentService {}
             dropSpeed(draft, for: selectedModel)
             if draft.mode == "local", !draft.speed.isEmpty { args["speed"] = draft.speed }
             let initial = composingNewChat
+            if !thread.string("project").isEmpty { args["worktree"] = worktree?.id as Any? ?? NSNull() }
             if initial || thread.flag("empty") { args["auto_title"] = true }
             if !provider.string("account").isEmpty { args["account"] = provider.string("account") }
             if let connectedMailbox { args["gmail"] = connectedMailbox }
@@ -1694,7 +1733,8 @@ extension HelixSession {
                 row: draft.pinned || passage?.thread == id ? nil : draft.visibleRow, expanded: draft.expanded, question: draft.questionID,
                 effort: draft.effort, unsent: pendingChats[id] != nil, project: pendingChats[id]?["project"] as? String,
                 model: draft.selectionLoaded ? draft.model : nil, speed: draft.speed,
-                context: draft.context.isEmpty ? nil : draft.context
+                context: draft.context.isEmpty ? nil : draft.context,
+                worktree: pendingChats[id]?["worktree"] as? [String: String]
             )
         }
         if !quick.isEmpty {
@@ -1726,6 +1766,9 @@ extension HelixSession {
                 UUID(uuidString: id)?.uuidString.lowercased() == id {
                 let project = projects.first { $0.recordID == item.project }?.recordID
                 pendingChats[id] = Self.localChat(id: id, project: project)
+                if let saved = item.worktree, let tree = HelixWorktree(saved), tree.project == project, tree.thread == id {
+                    pendingChats[id]?["worktree"] = tree.record
+                }
                 valid.insert(id)
             }
             for (id, item) in state.drafts where valid.contains(id) {

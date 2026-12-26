@@ -99,7 +99,9 @@ Click **Choose project** above a new message or use the project control in the c
 
 To change the list later, choose **Project Folders…** in the sidebar project’s shortcut menu or the chat header’s project menu. The primary folder stays fixed. You can add folders for future tasks, including scheduled runs. Finish or stop active tasks before removing folders. Removing a folder leaves the files and working copy on disk. Reattach the same path to recover pending changes. Project folders cannot overlap.
 
-Use **×** in a new draft or **Unlink Project** in the header of an existing chat. Its history, draft and explicit attachments stay with it. Available tools stay enabled when you move the chat. Files stay where they were created. Finish or stop active work before changing projects. Scheduled chats stay in their project.
+For a Git project, choose **New Worktree** above a new chat’s message field to give it a [separate checkout and branch](../../docs/git.md#give-a-chat-its-own-branch). Open the branch badge to manage the checkout. Archive and Delete keep its files and branch.
+
+Use **×** in a new draft or **Unlink Project** in the header of an existing chat. Its history, draft and explicit attachments stay with it. Available tools stay enabled when you move the chat. Files stay where they were created. Finish or stop active work before changing projects. Scheduled chats and chats with a worktree stay in their project.
 
 The first standalone task creates a local folder at `~/Library/Application Support/org.helix.desktop/chats/<chat ID>/workspace`. Choose **Show Chat Files** in the chat’s shortcut menu to reveal it. **Export Chat…** in the same menu saves the messages, answers and replies as Markdown or JSON, with attached files in a folder beside it if you want them. The chat’s folder survives unlinking and history deletion. Use `$HELIX_SCRATCH` for temporary command files and the shorter `$TMPDIR` for sockets. Each run gets its own directory in `~/.helix/scratch/`. Helix deletes that directory 30 days after the run ends. The service checks on startup and hourly while running.
 
@@ -121,7 +123,7 @@ In an unscheduled chat, hover over the message that started a turn and choose **
 
 **Also restore project files** can affect edits you or others made since that message. Check the file list first. A rewind leaves sent mail, web actions, background processes, Git history and changes outside the project in place.
 
-Choose **Git** at the top of **Changes** to commit, push and open a pull request from the project’s own folder. See [Git panel](../../docs/git.md).
+Choose **Git** at the top of **Changes** to commit, push and open a pull request from the chat’s worktree or the project’s own folder. See [Git panel](../../docs/git.md).
 
 ## Window and data controls
 

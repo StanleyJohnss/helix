@@ -393,7 +393,8 @@ private final class LocalWire: @unchecked Sendable {
         let seconds: Int = switch cmd {
         case "service.status": 2
         case "git.stage", "git.unstage", "git.commit", "git.push", "git.stage_hunk", "git.unstage_hunk",
-             "git.stage_lines", "git.unstage_lines", "git.discard_hunk": 600
+             "git.stage_lines", "git.unstage_lines", "git.discard_hunk", "git.worktree_create", "git.worktree_remove": 600
+        case "git.worktree_list", "git.worktree_status": 150
         case "git.pr", "git.pr_create", "git.pr_list", "git.pr_view": 150
         case "provider.login", "gmail.login", "mcp.login", "provider.probe": 600
         case "provider.models", "provider.limits", "provider.select", "provider.logout", "gmail.logout", "mcp.logout": 150
