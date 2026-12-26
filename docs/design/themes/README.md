@@ -52,6 +52,35 @@ The code is in `macos/UI`. `Theme.swift` defines values, `Surfaces.swift` draws 
 
 `check-theme.sh` checks all built-in themes, including Instrument, in each supported mode with and without Increase Contrast. The 4.5:1 minimum covers 11 foreground colors on the canvas, sidebar, composer and code well, five syntax colors on the well, message bubbles, selected rows and their icons, and the send button. In Workspace, selected Markdown uses the theme’s main text color so links stay legible against the selection.
 
+## Custom themes
+
+In **Settings → Appearance**, choose **Duplicate as Custom Theme…** to reveal an editable JSON copy of the active theme in Finder. Select the copy in the gallery, then save edits in your text editor to see them in Helix. **Open Themes Folder** shows all the files in `~/.helix/themes/`. The **…** menu imports and exports theme files. Adding a file leaves your current choice and any saved pairing alone.
+
+Each `.json` file describes one theme. You can start with just a few fields. For example, save the following as `tide.json`.
+
+```json
+{
+  "id": "tide",
+  "name": "Tide",
+  "textFace": "Avenir Next",
+  "monoFace": "Menlo",
+  "texture": "dots",
+  "mark": "doubleRule",
+  "radius": 0.6,
+  "light": { "canvas": "#F6FBFC", "mint": "#005C6A" },
+  "dark": { "canvas": "#0D1C24", "mint": "#67DFD4", "syntax": { "string": "#ADE79E" } }
+}
+```
+
+Use a unique `id` so your theme remains selected after a rename. If omitted, the ID comes from the filename. Built-in IDs are reserved. A theme with just a `dark` or `light` palette uses that mode only. Set `modes` to `both` to support both modes even if you only customize one. Custom themes appear in **View → Theme**, Quick Open and the corresponding light or dark choices for system matching.
+
+- Each palette takes `#RRGGBB` values. Missing colors come from Instrument. The `syntax` object accepts `string`, `literal`, `keyword`, `name` and `removed`. A complete copy includes the surface, text, agent, selection and button colors. It also includes `twist` for the effort gradient and, where needed, `alpha`, `contrast` and `extra` for translucent layers, Increase Contrast and additional control colors.
+- `textFace`, `headFace` and `monoFace` take font family names. Set `capitals`, `headScale` and `underline` for headings. Set `corner` to `round`, `cut` or `painted`. A `radius` of zero gives square corners. `frame` and `strand` are in points, `strandDash` is an array of dash and gap lengths, and `turn` is in seconds.
+- For `texture`, choose `none`, `grain`, `scanlines`, `grid`, `halftone`, `dots`, `fiber` or `fineGrain`. For `decor`, choose `none`, `swatches`, `glow` or `vignette`. For `mark`, choose `none`, `stripe`, `ticks`, `brackets`, `doubleRule` or `bar`.
+- `lift` takes a shadow such as `{"color":"#161C27","alpha":0.3,"x":3,"y":4}`. `echo` takes up to two such offsets for headings. Each can also set `darkColor` and `darkAlpha`.
+
+Expand a warning in Appearance to see which file needs attention. Unknown fields are ignored. If a font is missing or lacks Russian letters, Helix uses the default face. You can still choose a theme that falls below 4.5:1 contrast. While you fix invalid JSON, an open app keeps the last working version. Removing a selected file switches that choice to Instrument and keeps the other half of a system pair.
+
 ## Sources and licenses
 
 Nothing below is copied into the repository. The mockup's textures are generated in the file.

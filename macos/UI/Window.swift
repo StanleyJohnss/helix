@@ -223,7 +223,7 @@ struct HelixWindow: View {
         .helixStandardSurface()
         .modifier(HelixInks())
         // A new theme redraws everything, AppKit text and layers included.
-        .id(HelixStyle.current.id)
+        .id(HelixStyle.current.renderID)
         .onAppear { browser.observeAppearance(session.appearance) }
         .onPreferenceChange(HelixUnsavedForm.self) { session.appearance.unsavedForm = $0 }
         .onChange(of: quickOpen.presented) { _, open in

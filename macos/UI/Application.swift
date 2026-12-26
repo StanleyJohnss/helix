@@ -86,7 +86,10 @@ enum HelixRestartError: LocalizedError {
         session.notifyApproval = { [weak self] approval in self?.notifyApproval(approval) }
         session.notifyEnded = { [weak self] thread in self?.notifyEnded(thread) }
 
-        #if !HELIX_UI_TESTING
+        #if HELIX_UI_TESTING
+        session.appearance.openThemes(in: Transport.root.appending(path: ".helix/themes"))
+        #else
+        session.appearance.openThemes(in: FileManager.default.homeDirectoryForCurrentUser.appending(path: ".helix/themes"))
         let defaults = UserDefaults.standard
         let points = defaults.integer(forKey: "ChatTextSize")
         if HelixTypography.sizes.contains(points) { session.typography.size = CGFloat(points) }

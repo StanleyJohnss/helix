@@ -269,7 +269,7 @@ struct HelixQuickEntryView: View {
         .environment(\.helixType, type)
         .helixStandardSurface()
         .modifier(HelixInks())
-        .id(HelixStyle.current.id)
+        .id(HelixStyle.current.renderID)
         .onChange(of: draft.text) { state.error = nil }
         .onChange(of: draft.model) { state.error = nil }
         .onChange(of: draft.effort) { state.error = nil }
