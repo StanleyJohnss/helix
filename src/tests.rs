@@ -1424,13 +1424,15 @@ async fn a_mac_edit_reads_its_own_app_without_replaying_the_input() -> Result<()
         &r,
         &id,
         "screen",
-        json!({"surface":"mac","action":"type","bundle":"org.helix.fixture.form",
-               "element":"field","text":"Exhibit","observe":"read"}),
+        json!({"surface":"mac","action":"set_value","bundle":"org.helix.fixture.form",
+               "element":"field","value":"Exhibit","observe":"read"}),
         &cancel,
     );
     let interface = async {
         let edit = app.broker.next(&app, Some(1000)).await;
         assert_eq!(edit["request"]["action"], "type");
+        assert_eq!(edit["request"]["element"], "field");
+        assert_eq!(edit["request"]["text"], "Exhibit");
         app.broker
             .reply(json!({"id":edit["id"],"result":{"ok":true,"matches":true}}))?;
         let view = app.broker.next(&app, Some(1000)).await;
@@ -1491,6 +1493,24 @@ async fn a_failed_followup_read_preserves_the_confirmed_browser_click() -> Resul
         result,
         json!({"ok":true,"clicked":true,"observation_error":"Page changed"})
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn replacing_a_mac_value_never_types_at_the_cursor() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    let error = tools::execute(
+        &app,
+        &r,
+        &uuid(),
+        "screen",
+        json!({"surface":"mac","action":"set_value","bundle":"org.helix.fixture.form","value":"Exhibit"}),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("element ID"));
+    assert!(find(&app.db.lock(), "SELECT status FROM effects", [])?.is_none());
     Ok(())
 }
 

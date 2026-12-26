@@ -73,7 +73,7 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         tool("extensions", "Skills and MCP. Start with op:'catalog'.", json!({"op":text})),
         tool(
             "screen",
-            "Helix {surface:'browser',action:'open',url,observe:'read'} returns a background tab and controls. Pass surface and tab next. On Helix browser or Mac add observe:'read' or 'snapshot' to input, navigation or app focus to get the next controls or image. Check the result before retrying after observation_error. Use elements[].id as element for click or type. For multiple fields use action:'fill',fields:[{element,text},...],observe:'read' then submit separately. Use option values for dropdowns. Each unchanged ID works once. Click clears old IDs. A checkbox’s label can toggle it. Full snapshot observations may include fresh empty fields. For visual targets use snapshot (optional regions[].rect from read), click x,y or drag path in points. Batch steps in workspace op:'code' with synchronous screen(args), which throws on failure. On Helix or Mac, action:'sample',points:[{x,y},...] returns rgb:[[r,g,b],...] from one frame. Use sleep(ms) between unchanged polls. For large Helix or Mac photos, snapshot with format:'jpeg' saves bytes. Default PNG keeps fine detail. Also navigate, reload, key, js with script. Shared Chrome: {surface:'personal',action:'status'} returns tab. Mac: {surface:'mac',action:'status'} returns foreground bundle. Try focus with bundle and observe:'read' for a running app.",
+            "Helix {surface:'browser',action:'open',url,observe:'read'} returns a background tab and controls. Pass surface and tab next. On Helix browser or Mac add observe:'read' or 'snapshot' to input, navigation or app focus to get the next controls or image. Check the result before retrying after observation_error. Use elements[].id as element for click or type. For multiple fields use action:'fill',fields:[{element,text},...],observe:'read' then submit separately. Use option values for dropdowns. Each unchanged ID works once. Click clears old IDs. A checkbox’s label can toggle it. Full snapshot observations may include fresh empty fields. For visual targets use snapshot (optional regions[].rect from read), click x,y or drag path in points. Batch steps in workspace op:'code' with synchronous screen(args), which throws on failure. On Helix or Mac, action:'sample',points:[{x,y},...] returns rgb:[[r,g,b],...] from one frame. Use sleep(ms) between unchanged polls. For large Helix or Mac photos, snapshot with format:'jpeg' saves bytes. Default PNG keeps fine detail. Also navigate, reload, key, js with script. Shared Chrome: {surface:'personal',action:'status'} returns tab. Mac: {surface:'mac',action:'status'} returns foreground bundle. Use focus with bundle and observe:'read' for a running app. To replace a focused field use type with element and text.",
             json!({"surface":text,"action":text,"tab":text,"bundle":text,"element":text,"observe":{"enum":["read","snapshot"]},"format":{"enum":["png","jpeg"]}}),
         ),
         tool("gmail", "Connected mailbox. Use help for actions and write requirements.", json!({"action":text})),
@@ -151,7 +151,7 @@ fn screen_title(surface: &str, action: &str) -> &'static str {
     match (surface, action) {
         ("browser" | "mac", "sample") => "Read screen colors",
         ("mac", "click") => "Click in a Mac app",
-        ("mac", "type") => "Type in a Mac app",
+        ("mac", "type" | "set_value") => "Type in a Mac app",
         ("mac", "key") => "Press a key in a Mac app",
         ("mac", "scroll") => "Scroll a Mac app",
         ("mac", "read" | "inspect") => "Read a Mac app",
@@ -246,7 +246,7 @@ pub async fn execute_with_preview(
             (s(&a["surface"]), s(&a["action"])),
             ("browser" | "personal" | "mac", "click" | "type")
                 | ("browser", "key" | "upload" | "select")
-                | ("mac", "scroll")
+                | ("mac", "scroll" | "set_value")
         )
         && let Some(fields) = a.as_object_mut()
         && let Some(target) = fields.remove("id").filter(|v| !v.is_null())
@@ -259,6 +259,20 @@ pub async fn execute_with_preview(
             "Conflicting element and id. Use one ID from the latest read."
         );
         fields.insert("element".into(), target);
+    }
+    // A Mac field replacement must never fall back to typing at the cursor.
+    // Canonicalize before authorization and the persistent input journal.
+    if name == "screen" && a["surface"] == "mac" && a["action"] == "set_value" {
+        ensure!(
+            !s(&a["element"]).trim().is_empty() && a["value"].is_string(),
+            "Use set_value with a focused field's element ID and a string value."
+        );
+        ensure!(
+            a["text"].is_null() || a["text"] == a["value"],
+            "Conflicting text and value. Supply one value."
+        );
+        a["action"] = json!("type");
+        a["text"] = a["value"].take();
     }
     // Bind Cargo's approval digest and the worker to the very same folder.
     // Hold the lease until the command finishes or its job takes ownership.
