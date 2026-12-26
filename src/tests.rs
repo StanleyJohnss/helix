@@ -1367,6 +1367,51 @@ async fn screen_intent_starts_at_dispatch_and_an_explicit_refusal_is_retryable()
 }
 
 #[tokio::test]
+async fn a_failed_followup_read_preserves_the_confirmed_browser_click() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    app.broker.arrived(&app, &uuid())?;
+    let id = uuid();
+    let cancel = CancellationToken::new();
+    let input = tools::execute(
+        &app,
+        &r,
+        &id,
+        "screen",
+        json!({"surface":"browser","action":"click","tab":"form","element":"submit","observe":"read"}),
+        &cancel,
+    );
+    let interface = async {
+        let click = app.broker.next(&app, Some(1000)).await;
+        assert_eq!(click["request"]["action"], "click");
+        app.broker
+            .reply(json!({"id":click["id"],"result":{"ok":true,"clicked":true}}))?;
+        let read = app.broker.next(&app, Some(1000)).await;
+        assert_eq!(
+            read["request"],
+            json!({"surface":"browser","action":"read","tab":"form","owner":r.id})
+        );
+        assert_eq!(
+            find(
+                &app.db.lock(),
+                "SELECT status FROM effects WHERE id=?",
+                [&id]
+            )?
+            .as_deref(),
+            Some("confirmed")
+        );
+        app.broker
+            .reply(json!({"id":read["id"],"result":{"ok":false,"error":"Page changed"}}))?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, ()) = tokio::try_join!(input, interface)?;
+    assert_eq!(
+        result,
+        json!({"ok":true,"clicked":true,"observation_error":"Page changed"})
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn conflicting_screen_handles_never_reach_input() -> Result<()> {
     let (_tmp, app, r) = setup().await?;
     let error = tools::execute(

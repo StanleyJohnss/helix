@@ -73,8 +73,8 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         tool("extensions", "Skills and MCP. Start with op:'catalog'.", json!({"op":text})),
         tool(
             "screen",
-            "Helix {surface:'browser',action:'open',url} returns a background tab. Pass surface and tab to read. For forms, batch a read and edits in workspace op:'code' with synchronous screen(args), which throws on failure. Pass elements[].id as element to click or type. Use type with text for each field, including a dropdown’s option value. Each unchanged ID works once. Verify before retrying. Also navigate, reload, key, js with script. For visual targets use snapshot, click x,y or drag path in points. Shared Chrome: {surface:'personal',action:'status'} returns tab. Mac: {surface:'mac',action:'status'} returns foreground bundle. Use focus for a running app.",
-            json!({"surface":text,"action":text,"tab":text,"bundle":text,"element":text}),
+            "Helix {surface:'browser',action:'open',url,observe:'read'} returns a background tab and controls. Pass surface and tab for later actions. Add observe:'read' or 'snapshot' to navigation, click or type to see the result in the same call. An observation_error does not undo the action. Verify before retrying. Use elements[].id as element for click or type. A checkbox’s visible label can toggle it. Set text to a field or dropdown option value. Each unchanged ID works once. Batch edits in workspace op:'code' with synchronous screen(args), which throws on failure. Also navigate, reload, key, js with script. Visual targets: snapshot, click x,y or drag path in points. Shared Chrome: {surface:'personal',action:'status'} returns tab. Mac: {surface:'mac',action:'status'} returns foreground bundle. Use focus for a running app.",
+            json!({"surface":text,"action":text,"tab":text,"bundle":text,"element":text,"observe":{"enum":["read","snapshot"]}}),
         ),
         tool("gmail", "Connected mailbox. Use help for actions and write requirements.", json!({"action":text})),
         tool("schedule", if r.standalone() {
@@ -1163,6 +1163,44 @@ async fn mail(
     result
 }
 
+/// Build a separate read so the service can confirm the action first. Never
+/// pass the input payload, element or coordinates on to the observation.
+fn browser_observation(args: &Value) -> Result<Option<Value>> {
+    let Some(observe) = args.get("observe").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let action = s(&args["action"]);
+    ensure!(
+        args["surface"] == "browser"
+            && matches!(s(observe), "read" | "snapshot")
+            && matches!(
+                action,
+                "open"
+                    | "navigate"
+                    | "reload"
+                    | "select"
+                    | "click"
+                    | "type"
+                    | "key"
+                    | "scroll"
+                    | "drag"
+            ),
+        "Use observe:'read' or 'snapshot' with a Helix browser navigation or input."
+    );
+    let mut request = json!({"surface":"browser","action":observe});
+    if action != "open" {
+        request["tab"] = args["tab"].clone();
+    }
+    if observe == "snapshot" {
+        for key in ["rect", "compare"] {
+            if !args[key].is_null() {
+                request[key] = args[key].clone();
+            }
+        }
+    }
+    Ok(Some(request))
+}
+
 async fn screen(
     app: &App,
     r: &Run,
@@ -1177,6 +1215,7 @@ async fn screen(
         "Unknown control surface"
     );
     let action = required(&a, "action")?;
+    let observation = browser_observation(&a)?;
     if !app.broker.available()
         && app.transaction(|db| {
             r.check_effect(db)?;
@@ -1239,7 +1278,39 @@ async fn screen(
     } else {
         result?
     };
-    sources::screen(app, r, id, &mut data).await?;
+    if let Some(mut request) = observation {
+        if data["ok"] != true || data["loading"] == true || data["download"] == true {
+            return Ok(data);
+        }
+        if request["tab"].is_null() {
+            request["tab"] = data["tab"].clone();
+        }
+        // Use the same owner and exact tab. The second dispatch rechecks the
+        // live task, cancellation and selection, including a manual takeover.
+        let view: Result<()> = async {
+            let mut view = app.broker.execute(r, request, None, cancel, app).await?;
+            ensure!(
+                view["ok"] == true,
+                "{}",
+                view["error"].as_str().unwrap_or("Check this tab again.")
+            );
+            sources::screen(app, r, id, &mut view).await?;
+            if let Value::Object(fields) = view {
+                for (key, value) in fields {
+                    if key != "ok" {
+                        data[key] = value;
+                    }
+                }
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = view {
+            data["observation_error"] = json!(error.to_string());
+        }
+    } else {
+        sources::screen(app, r, id, &mut data).await?;
+    }
     Ok(data)
 }
 
