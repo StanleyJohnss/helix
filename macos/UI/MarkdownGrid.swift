@@ -101,7 +101,8 @@ import SwiftUI
 }
 
 /// A table without a SwiftUI tree. It looks and reads as `MarkdownTableView`
-/// does. Each row draws itself, so a new row leaves the others as they are.
+/// does. Each row draws itself, so a new row leaves the others as they are, and a
+/// long table has views for the rows near the window only.
 @MainActor final class MarkdownGridView: NSView {
     private static let padding: CGFloat = 9
 
@@ -110,7 +111,10 @@ import SwiftUI
     private var gap: CGFloat = 0, lead: CGFloat = 0
     private var measured: (width: CGFloat, version: Int)?
     private var rowsHeight: CGFloat = 0, sideways = false
-    private var rows: [Row] = []
+    private var rows: [Band] = []
+    private var spare: [Row] = []
+    /// The part of this view that is near the window. Nothing for all of it.
+    private var near: ClosedRange<CGFloat>?
     private let page = MarkdownGridPage()
     private var scroll: MarkdownSideways?
     private var hint: NSTextField?
@@ -121,7 +125,7 @@ import SwiftUI
         text.extras = { [weak self] in self?.items() ?? [] }
         return text
     }()
-    private weak var edited: Row?
+    private weak var edited: Band?
     private var column = 0
     var open: OpenURLAction?
 
@@ -139,7 +143,7 @@ import SwiftUI
 
     func reuse() {
         leave()
-        measured = nil
+        (measured, near) = (nil, nil)
         scroll?.contentView.scroll(to: .zero)
     }
 
@@ -152,13 +156,10 @@ import SwiftUI
         while rows.count > content.rows.count {
             let row = rows.removeLast()
             if row === edited { leave() }
-            row.removeFromSuperview()
+            put(row, away: true)
         }
         for (index, cells) in content.rows.enumerated() {
-            if index == rows.count {
-                rows.append(Row())
-                page.addSubview(rows[index])
-            }
+            if index == rows.count { rows.append(Band()) }
             rows[index].show(cells, line: index == content.rows.count - 1 ? .none : index == 0 ? .head : .plain,
                              heading: index == 0 ? nil : content.rows[0])
         }
@@ -220,8 +221,55 @@ import SwiftUI
         }
         scroll?.isHidden = !sideways
         hint?.isHidden = !sideways
-        for row in rows { place(row, NSRect(x: 0, y: row.top, width: across, height: row.height)) }
-        if let edited, let frame = edited.frame(of: column) { place(text, edited.convert(frame, to: page)) }
+        fill()
+        if let edited, let frame = edited.frame(of: column) { place(text, frame.offsetBy(dx: 0, dy: edited.top)) }
+    }
+
+    /// Tells which part of this view is near the window.
+    func reveal(_ near: ClosedRange<CGFloat>?) {
+        let near = rows.count > 60 ? near : nil
+        guard near != self.near else { return }
+        self.near = near
+        if measured != nil, !needsLayout { fill() }
+    }
+
+    #if HELIX_UI_TESTING
+    /// How many rows have a view, and whether each of those between two heights has one in its place.
+    func mounted(from top: CGFloat, to bottom: CGFloat) -> (count: Int, complete: Bool) {
+        (rows.filter { $0.view != nil }.count, rows.allSatisfy { row in
+            gap + row.top + row.height <= top || gap + row.top >= bottom || row.view?.frame.minY == row.top && row.view?.superview === page
+        })
+    }
+    #endif
+
+    /// Gives the rows near the window a view.
+    private func fill() {
+        let width = page.frame.width
+        for row in rows {
+            let far = near.map { !$0.overlaps((gap + row.top)...(gap + row.top + row.height)) } ?? false
+            guard !far || row === edited else {
+                if row.view != nil { put(row, away: true) }
+                continue
+            }
+            if row.view == nil { put(row, away: false) }
+            let frame = NSRect(x: 0, y: row.top, width: width, height: row.height)
+            if let view = row.view, view.frame != frame { view.frame = frame }
+        }
+    }
+
+    private func put(_ row: Band, away: Bool) {
+        if away {
+            guard let view = row.view else { return }
+            view.removeFromSuperview()
+            (view.band, row.view) = (nil, nil)
+            if spare.count < 60 { spare.append(view) }
+        } else {
+            let view = spare.popLast() ?? Row()
+            (view.band, row.view) = (row, view)
+            view.needsDisplay = true
+            // The text view stays above the rows.
+            if text.superview === page { page.addSubview(view, positioned: .below, relativeTo: text) } else { page.addSubview(view) }
+        }
     }
 
     private static var hintText: NSAttributedString {
@@ -245,7 +293,7 @@ import SwiftUI
     /// Puts the text view over the cell at a point of the page. It stays where the
     /// reader has selected something, until the next press.
     @discardableResult fileprivate func point(at point: NSPoint, pressing: Bool = false) -> Bool {
-        guard let row = rows.first(where: { $0.frame.contains(point) }), let column = row.column(at: row.convert(point, from: page).x) else { return false }
+        guard page.bounds.contains(point), let row = rows.first(where: { point.y < $0.top + $0.height }), let column = row.column(at: point.x) else { return false }
         if row === edited, column == self.column { return true }
         if !pressing, text.window != nil, text.window?.firstResponder === text, text.selectedRange().length > 0 { return false }
         leave()
@@ -255,7 +303,7 @@ import SwiftUI
         text.open = open
         text.show(row.cells[column].text)
         text.setSelectedRange(NSRange(location: 0, length: 0))
-        text.frame = row.convert(frame, to: page)
+        text.frame = frame.offsetBy(dx: 0, dy: row.top)
         page.addSubview(text)
         return true
     }
@@ -282,17 +330,52 @@ import SwiftUI
     @objc private func copyTable() { if let grid { HelixFormat.copy(grid.table.text(separator: "\t")) } }
     @objc private func copyCSV() { if let grid { HelixFormat.copy(grid.table.text(separator: ",")) } }
 
-    final class Row: NSView {
+    /// The cells of a row and where they stand.
+    @MainActor private final class Band {
         enum Line { case none, head, plain }
 
         private(set) var cells: [MarkdownGrid.Cell] = []
-        private var line = Line.none
+        private(set) var line = Line.none
         private var widths: [CGFloat] = [], spacing: CGFloat = 0, padding: CGFloat = 0
-        private var heading: [MarkdownGrid.Cell]?
+        private(set) var heading: [MarkdownGrid.Cell]?
         private(set) var height: CGFloat = 0
         var top: CGFloat = 0
         /// The cell that the text view draws.
-        var edited: Int? { didSet { if edited != oldValue { needsDisplay = true } } }
+        var edited: Int? { didSet { if edited != oldValue { view?.needsDisplay = true } } }
+        weak var view: Row?
+
+        func show(_ cells: [MarkdownGrid.Cell], line: Line, heading: [MarkdownGrid.Cell]?) {
+            self.heading = heading
+            guard line != self.line || !cells.elementsEqual(self.cells, by: ===) else { return }
+            (self.cells, self.line) = (cells, line)
+            view?.needsDisplay = true
+        }
+
+        func fit(_ widths: [CGFloat], spacing: CGFloat, padding: CGFloat) -> CGFloat {
+            if widths != self.widths { view?.needsDisplay = true }
+            (self.widths, self.spacing, self.padding) = (widths, spacing, padding)
+            height = (zip(cells, widths).map { $0.height(width: $1) }.max() ?? 0) + padding * 2
+            return height
+        }
+
+        func frame(of column: Int) -> NSRect? {
+            guard cells.indices.contains(column), widths.indices.contains(column) else { return nil }
+            let x = widths[..<column].reduce(0) { $0 + $1 + spacing }
+            return NSRect(x: x, y: padding, width: widths[column], height: cells[column].height(width: widths[column]))
+        }
+
+        func column(at x: CGFloat) -> Int? {
+            var left: CGFloat = 0
+            for (index, width) in widths.enumerated() {
+                if x < left + width + spacing / 2 { return index }
+                left += width + spacing
+            }
+            return widths.indices.last
+        }
+    }
+
+    private final class Row: NSView {
+        weak var band: Band?
 
         override init(frame: NSRect) {
             super.init(frame: frame)
@@ -318,35 +401,6 @@ import SwiftUI
         /// The page looks for the cell.
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-        func show(_ cells: [MarkdownGrid.Cell], line: Line, heading: [MarkdownGrid.Cell]?) {
-            self.heading = heading
-            guard line != self.line || !cells.elementsEqual(self.cells, by: ===) else { return }
-            (self.cells, self.line) = (cells, line)
-            needsDisplay = true
-        }
-
-        func fit(_ widths: [CGFloat], spacing: CGFloat, padding: CGFloat) -> CGFloat {
-            if widths != self.widths { needsDisplay = true }
-            (self.widths, self.spacing, self.padding) = (widths, spacing, padding)
-            height = (zip(cells, widths).map { $0.height(width: $1) }.max() ?? 0) + padding * 2
-            return height
-        }
-
-        func frame(of column: Int) -> NSRect? {
-            guard cells.indices.contains(column), widths.indices.contains(column) else { return nil }
-            let x = widths[..<column].reduce(0) { $0 + $1 + spacing }
-            return NSRect(x: x, y: padding, width: widths[column], height: cells[column].height(width: widths[column]))
-        }
-
-        func column(at x: CGFloat) -> Int? {
-            var left: CGFloat = 0
-            for (index, width) in widths.enumerated() {
-                if x < left + width + spacing / 2 { return index }
-                left += width + spacing
-            }
-            return widths.indices.last
-        }
-
         override func setFrameSize(_ size: NSSize) {
             if size != frame.size { needsDisplay = true }
             super.setFrameSize(size)
@@ -358,10 +412,11 @@ import SwiftUI
         }
 
         override func draw(_ dirtyRect: NSRect) {
-            guard let context = NSGraphicsContext.current?.cgContext else { return }
-            for index in cells.indices where index != edited {
-                guard let frame = frame(of: index) else { continue }
-                cells[index].draw(at: frame.origin, width: frame.width, in: context)
+            guard let context = NSGraphicsContext.current?.cgContext, let band else { return }
+            let line = band.line
+            for index in band.cells.indices where index != band.edited {
+                guard let frame = band.frame(of: index) else { continue }
+                band.cells[index].draw(at: frame.origin, width: frame.width, in: context)
             }
             guard line != .none else { return }
             let thick: CGFloat = line == .head ? 1 : 0.5
@@ -371,10 +426,11 @@ import SwiftUI
 
         /// One element for each cell, named with its column.
         override func accessibilityChildren() -> [Any]? {
-            cells.indices.compactMap { index -> NSAccessibilityElement? in
-                guard let frame = frame(of: index) else { return nil }
-                let value = String(cells[index].content.characters)
-                let label = heading.flatMap { $0.indices.contains(index) && !$0[index].content.characters.isEmpty
+            guard let band else { return nil }
+            return band.cells.indices.compactMap { index -> NSAccessibilityElement? in
+                guard let frame = band.frame(of: index) else { return nil }
+                let value = String(band.cells[index].content.characters)
+                let label = band.heading.flatMap { $0.indices.contains(index) && !$0[index].content.characters.isEmpty
                     ? "\(String($0[index].content.characters)), \(value)" : nil } ?? value
                 let element = NSAccessibilityElement()
                 element.setAccessibilityRole(.staticText)

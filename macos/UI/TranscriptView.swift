@@ -403,6 +403,9 @@ struct TranscriptPart {
             let frame = NSRect(x: columnX + inset, y: top, width: columnWidth - inset, height: height)
             cell.fit(width: frame.width)
             if cell.view.frame != frame { cell.view.frame = frame }
+            if let table = cell as? TranscriptTableCell {
+                table.table.reveal(mountsAll ? nil : (y - clipSize.height - top)...(y + clipSize.height * 2 - top))
+            }
             if cell.view.superview == nil { document.addSubview(cell.view) }
             if let host = cell as? TranscriptHostCell, host.sight.visible != shown.contains(index) { host.sight.visible = shown.contains(index) }
         }
@@ -868,7 +871,7 @@ extension TranscriptView {
 
     /// What a check can compare before and after a change.
     var report: HelixObject {
-        var shown: [[Any]] = [], wrong: [[Any]] = [], text = ""
+        var shown: [[Any]] = [], wrong: [[Any]] = [], text = "", tableRows = 0
         for part in parts {
             if case .text(let segment) = part.content { text += (segment.text?.string ?? "") + "\n" }
             if case .code(let code, _, _) = part.content { text += code.text.string + "\n" }
@@ -877,11 +880,16 @@ extension TranscriptView {
             guard let cell = self.cell(id), cell.view.frame.intersects(contentView.bounds) else { continue }
             let height = cell.height(width: cell.view.frame.width)
             if abs(height - cell.view.frame.height) > 0.6 { wrong.append([id, cell.view.frame.height, height]) }
+            if let table = cell as? TranscriptTableCell {
+                let top = contentView.bounds.minY - cell.view.frame.minY, rows = table.table.mounted(from: top, to: top + contentView.bounds.height)
+                if !rows.complete { wrong.append([id, "rows"]) }
+                tableRows = rows.count
+            }
             shown.append([id, cell.view.frame.minY - contentView.bounds.minY, cell.view.frame.height])
         }
         let picked = (window?.firstResponder as? NSTextView).map { ($0.string as NSString).substring(with: $0.selectedRange()) } ?? ""
         return ["wrong": wrong, "text": text, "selected": picked, "hovering": hovers?() ?? [], "place": place.map { [$0.part, $0.offset] } ?? [], "following": following, "gap": gap, "parts": parts.count,
-                "mounted": mounted, "shown": shown, "rows": parts.map(\.entry.row)]
+                "mounted": mounted, "table_rows": tableRows, "shown": shown, "rows": parts.map(\.entry.row)]
     }
 }
 #endif

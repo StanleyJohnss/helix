@@ -254,6 +254,18 @@ def blocks(home):
     assert picked == ["Alpha"] * 4 + ["Charlie"], picked
 
 
+def rows(home):
+    """A long table has views for the rows near the window only, wherever the reader is."""
+    thread = keyboard.chat(home, "Rows")
+    table = "| Step | Words |\n|---|---|\n" + "".join(f"| Alpha{n} | Some words |\n" for n in range(300))
+    call(home, "send", thread=thread, text=smoothness.scripted([table + "\nThe end."]))
+    wait_for(lambda: call(home, "snapshot", thread=thread)["runs"][-1]["status"] == "completed", "No reply", 90)
+    climb = [step for distance in range(300, 9001, 870) for step in (away(distance), VIEW)]
+    end, *views = interface(home, show(thread), WIDE, VIEW, *climb, away(3000), dict(WIDE, width=700, sidebar=False), VIEW, WIDE, away(0), VIEW)
+    for view in (end, *views):
+        assert not view["wrong"] and 10 < view["table_rows"] < 90, (view["wrong"], view["table_rows"])
+
+
 def hover(home):
     """The actions of the row under the pointer go when another chat opens."""
     thread, other = smoothness.chat(home, "Pointer", 2), smoothness.chat(home, "Other", 1)
@@ -371,7 +383,7 @@ def run(home, *commands):
 
 
 CHECKS = {item.__name__: item for item in (
-    returning, top, growing, streaming, restarting, resizing, sources, steps, disclosures, leaving, sending, scrollkeys, pinned, blocks, hover, slash, popovers,
+    returning, top, growing, streaming, restarting, resizing, sources, steps, disclosures, leaving, sending, scrollkeys, pinned, blocks, rows, hover, slash, popovers,
     views, paging, voiceover, composer)}
 
 if __name__ == "__main__":
