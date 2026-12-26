@@ -82,7 +82,7 @@ import SwiftUI
     private var gap: CGFloat = 0, lead: CGFloat = 0
     private(set) var wraps = false
     private var fits = true
-    private var textHeight: CGFloat = 0
+    private var textHeight: CGFloat = 0, bar: CGFloat = 0
     /// The width and text the height was measured for.
     private var measured: (width: CGFloat, version: Int, wraps: Bool)?
     /// The reader changed how it is shown.
@@ -129,6 +129,8 @@ import SwiftUI
     func reuse() {
         NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(rest), object: nil)
         rest()
+        // The pointer does not leave a view that is taken away.
+        for button in [wrap, copy] { button.hover = false }
         (wraps, measured) = (false, nil)
         text.setSelectedRange(NSRange(location: 0, length: 0))
         scroll.contentView.scroll(to: .zero)
@@ -158,14 +160,15 @@ import SwiftUI
     }
 
     func height(width: CGFloat) -> CGFloat {
-        if let measured, measured == (width, shown, wraps) { return gap + Self.head + Self.above + textHeight + Self.below }
+        if let measured, measured == (width, shown, wraps) { return gap + Self.head + Self.above + textHeight + Self.below + bar }
         let room = width - lead - Self.side * 2
         let natural = text.naturalWidth
         fits = natural <= room
         textHeight = text.height(width: wraps && !fits ? room : natural)
+        bar = wraps || fits ? 0 : MarkdownSideways.bar
         measured = (width, shown, wraps)
         needsLayout = true
-        return gap + Self.head + Self.above + textHeight + Self.below
+        return gap + Self.head + Self.above + textHeight + Self.below + bar
     }
 
     override func layout() {
@@ -184,11 +187,11 @@ import SwiftUI
         // A label sets its text 2 pt inside its frame.
         place(label, NSRect(x: lead + Self.side - 2, y: gap + (Self.head - size.height) / 2,
                             width: max(0, min(ceil(size.width), width - (fits ? 58 : 86))), height: size.height))
-        place(scroll, NSRect(x: lead, y: gap + Self.head, width: width, height: Self.above + textHeight + Self.below))
+        place(scroll, NSRect(x: lead, y: gap + Self.head, width: width, height: Self.above + textHeight + Self.below + bar))
         let sideways = !wraps && !fits
         if scroll.hasHorizontalScroller != sideways { scroll.hasHorizontalScroller = sideways }
         let room = width - Self.side * 2, across = sideways ? text.naturalWidth : room
-        place(page, NSRect(x: 0, y: 0, width: across + Self.side * 2, height: scroll.frame.height))
+        place(page, NSRect(x: 0, y: 0, width: across + Self.side * 2, height: scroll.frame.height - bar))
         place(text, NSRect(x: Self.side, y: Self.above, width: across, height: textHeight))
     }
 
@@ -239,7 +242,7 @@ import SwiftUI
     private final class GlyphButton: NSButton {
         var pressed: (() -> Void)?
         private var symbol = ""
-        private var hover = false { didSet { if hover != oldValue { needsDisplay = true } } }
+        var hover = false { didSet { if hover != oldValue { needsDisplay = true } } }
 
         override init(frame: NSRect) {
             super.init(frame: frame)
@@ -315,6 +318,11 @@ import SwiftUI
 /// Scrolls sideways and hands every other wheel to the chat.
 final class MarkdownSideways: NSScrollView {
     private var passes = false
+
+    /// The room of a bar that is always visible. A block adds it under its last line.
+    static var bar: CGFloat {
+        NSScroller.preferredScrollerStyle == .legacy ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy) : 0
+    }
 
     override init(frame: NSRect) {
         super.init(frame: frame)

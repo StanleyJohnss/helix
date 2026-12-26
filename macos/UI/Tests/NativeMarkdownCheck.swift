@@ -38,6 +38,7 @@ import SwiftUI
         guard HelixTypography.available else { fail("Inter is not registered.") }
         if let at = arguments.firstIndex(of: "--pictures") { return pictures(URL(fileURLWithPath: arguments[at + 1])) }
         if arguments.contains("--bench") { return bench() }
+        if arguments.contains("--bars") { return verifyBars() }
         verifyContents()
         verifyGeometry(verbose: arguments.contains("--verbose"))
         verifyBaselines()
@@ -177,6 +178,17 @@ import SwiftUI
                 guard abs(view.height(width: width) - wanted) <= 1 else { fail("\(language): \(view.height(width: width)) at \(width), SwiftUI \(wanted)") }
             }
         }
+        // Colors end at a limit, also inside a comment that goes on after it.
+        let line = "a line of a long comment\n"
+        for (language, opening, ending) in [("rust", "/* ", "*/\nlet x = 1;"), ("html", "<!-- ", "-->\n<br/>")] {
+            let source = "let a = \"b\";\n" + opening + String(repeating: line, count: 700) + ending
+            let grown = MarkdownCode("", language: language, type: type, highlighted: true)
+            for end in (Array(stride(from: 14_000, to: source.count, by: 397)) + [16_383, 16_384, 16_385, source.count]).sorted() {
+                let text = String(source.prefix(end))
+                grown.take(text)
+                guard grown.text.isEqual(to: MarkdownNative.code(text, language: language, type: type)) else { fail("\(language): not the colors of the SwiftUI block at \(end) characters") }
+            }
+        }
         // The name of the language arrives in pieces too.
         let named = MarkdownCodeView(frame: NSRect(x: 0, y: 0, width: 420, height: 80))
         for name in ["r", "rust"] {
@@ -186,6 +198,26 @@ import SwiftUI
         }
         guard named.label.frame.width >= named.label.cell!.cellSize.width else { fail("The name of the language is cut off.") }
         print("code blocks: growing gives what making at once does")
+    }
+
+    /// Scroll bars that are always visible take room of their own, as in SwiftUI.
+    static func verifyBars() {
+        UserDefaults.standard.setVolatileDomain(["AppleShowScrollBars": "Always"], forName: UserDefaults.argumentDomain)
+        guard NSScroller.preferredScrollerStyle == .legacy else { fail("The scroll bars are not always visible.") }
+        verifyTables()
+        let type = typography(14), long = "let long = [" + (0..<90).map(String.init).joined(separator: ", ") + "];\nshort"
+        for (source, sideways) in [(long, true), ("short", false)] {
+            let view = MarkdownCodeView(frame: NSRect(x: 0, y: 0, width: 420, height: 0))
+            view.show(MarkdownCode(source, language: "rust", type: type, highlighted: true), gap: 0, lead: 0)
+            let made = view.height(width: 420), wanted = laidHeight("```rust\n\(source)\n```", type, 420)
+            guard abs(made - wanted) <= 1.5 else { fail("code: \(made) with a scroll bar, SwiftUI \(wanted)") }
+            view.setFrameSize(NSSize(width: 420, height: made))
+            view.layoutSubtreeIfNeeded()
+            let clip = views(view, MarkdownSideways.self)[0].contentView, text = view.text.convert(view.text.bounds, to: clip)
+            guard clip.documentRect.height <= clip.bounds.height, clip.bounds.contains(NSPoint(x: 20, y: text.maxY)),
+                  sideways == (clip.documentRect.width > clip.bounds.width) else { fail("A scroll bar covers code: \(text) in \(clip.bounds)") }
+        }
+        print("scroll bars: always visible ones cover nothing")
     }
 
     static func fail(_ message: String) -> Never {

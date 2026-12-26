@@ -98,7 +98,7 @@ private struct TranscriptHost: NSViewRepresentable {
     }
 
     private struct Look: Hashable {
-        let type: HelixTypography, style: String, voiceOver: Bool, native: Bool, highlighted: Bool
+        let type: HelixTypography, style: String, voiceOver: Bool, native: Bool, highlighted: Bool, bars: Bool
     }
 
     /// Everything the rows are made from.
@@ -125,7 +125,7 @@ private struct TranscriptHost: NSViewRepresentable {
     private var memory: Memory?
     private static var memories: [(thread: String, memory: Memory)] = []
     private static var made = 0
-    private var stream: AnyCancellable?
+    private var stream: AnyCancellable?, bars: AnyCancellable?
     private var located: String?
     private var seeking: Task<Void, Never>?
     #if HELIX_UI_TESTING
@@ -138,7 +138,13 @@ private struct TranscriptHost: NSViewRepresentable {
         stream = HelixStream.shared.changed.sink { [weak self] records in
             if let self, !self.stream(records) { self.refresh() }
         }
+        // Another kind of scroll bars gives wide blocks another height.
+        bars = NotificationCenter.default.publisher(for: NSScroller.preferredScrollerStyleDidChangeNotification).sink { [weak self] _ in
+            self?.session?.objectWillChange.send()
+        }
         #if HELIX_UI_TESTING
+        view.streamed = { [weak self] in self?.streamed ?? 0 }
+        view.compare = { [weak self] in self?.compare() }
         view.hovers = {
             Self.memories.flatMap { $0.memory.rows.filter { $0.value.pieces?.hover.inside == true }.map(\.key) }
         }
@@ -158,7 +164,7 @@ private struct TranscriptHost: NSViewRepresentable {
 
     func close() {
         seeking?.cancel()
-        stream = nil
+        (stream, bars) = (nil, nil)
         #if HELIX_UI_TESTING
         if let click { NotificationCenter.default.removeObserver(click) }
         #endif
@@ -174,7 +180,8 @@ private struct TranscriptHost: NSViewRepresentable {
         native = environment.helixNativeText
         highlighted = environment.colorSchemeContrast != .increased
         var hasher = Hasher()
-        hasher.combine(Look(type: type, style: HelixStyle.current.id, voiceOver: voiceOver, native: native, highlighted: highlighted))
+        hasher.combine(Look(type: type, style: HelixStyle.current.id, voiceOver: voiceOver, native: native, highlighted: highlighted,
+                            bars: NSScroller.preferredScrollerStyle == .legacy))
         let look = hasher.finalize()
         let opened = thread != self.thread || draft !== self.draft
         if opened || look != self.look {
@@ -279,6 +286,9 @@ private struct TranscriptHost: NSViewRepresentable {
             changed.append(index)
         }
         self.source = next
+        #if HELIX_UI_TESTING
+        streamed += 1
+        #endif
         for row in changed.map({ rows[$0] }) {
             let old = memory.rows[row.id], made = make(row, old)
             memory.rows[row.id] = made
@@ -287,6 +297,30 @@ private struct TranscriptHost: NSViewRepresentable {
         }
         return true
     }
+
+    #if HELIX_UI_TESTING
+    /// How many snapshots took the way above.
+    private var streamed = 0
+
+    /// The first difference between what is shown and what making it anew gives.
+    private func compare() -> (rows: String, parts: String)? {
+        guard let session, let draft, let memory else { return nil }
+        func row(_ row: HelixRow) -> String { "\(row.id) \(row.kind) \(row.owner) \(row.nested) \(row.record as NSDictionary)" }
+        func difference(_ a: [String], _ b: [String]) -> String {
+            guard a != b else { return "" }
+            let index = zip(a, b).enumerated().first { $1.0 != $1.1 }?.offset ?? min(a.count, b.count)
+            return "\(index): \(a.indices.contains(index) ? a[index] : "none") INSTEAD OF \(b.indices.contains(index) ? b[index] : "none")"
+        }
+        let fresh = HelixRow.make(session, expanded: draft.expanded)
+        let wanted = fresh.flatMap { row -> [String] in
+            let shown = memory.rows[row.id], made = make(row, nil)
+            if shown?.read == nil { made.read?() }
+            return made.parts.map(TranscriptView.description)
+        }
+        let listed = view.parts.filter { !$0.entry.passing }
+        return (difference(rows.map(row), fresh.map(row)), difference(listed.map(TranscriptView.description), wanted))
+    }
+    #endif
 
     private func placed() {
         guard let draft, session?.threadID == thread, memory != nil else { return }

@@ -550,6 +550,8 @@ extension Transport: HelixDocumentService {}
         updateHealthy = false
         stopped = false
         offline = nil
+        // The first snapshot may bring nothing but events.
+        refreshMenu()
         transport.start()
         poller?.cancel()
         idleWait?.cancel()
@@ -682,7 +684,7 @@ extension Transport: HelixDocumentService {}
             throw CocoaError(.coderReadCorrupt)
         }
         let merging = HelixPerf.mark()
-        carried = []
+        (carried, revised) = ([], nil)
         // The window below leaves out changes to events it does not hold.
         revisePassage(next)
         if let since = (next["lists_after"] as? NSNumber)?.int64Value {
@@ -1746,6 +1748,18 @@ extension Transport: HelixDocumentService {}
         }
     }
 }
+
+#if HELIX_UI_TESTING
+extension HelixSession {
+    /// As after Stop Helix Service, which asks first.
+    func pretendStopped() {
+        poller?.cancel()
+        generation += 1
+        stopped = true
+        refreshMenu()
+    }
+}
+#endif
 
 extension HelixSession {
     func checkUpdates(retry: Bool = false) {

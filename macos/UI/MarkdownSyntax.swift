@@ -107,6 +107,8 @@ enum MarkdownSyntax {
         let name = language.prefix { !$0.isWhitespace && $0 != "," }.lowercased()
         let end = min(source.utf16.count, 16_384)
         guard limit > 0, start < end, let grammar = grammars[name] else { return [] }
+        // A comment that goes on after the end closes there.
+        let source = end < source.utf16.count ? (source as NSString).substring(to: end) : source
         var marks: [Mark] = []
         // Further down a rule may still look at what stands before.
         grammar.regex.enumerateMatches(in: source, options: start == 0 ? [] : [.withTransparentBounds, .withoutAnchoringBounds],

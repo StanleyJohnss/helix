@@ -468,12 +468,30 @@ import WebKit
                           let event = NSEvent.mouseEvent(with: .mouseMoved, location: point, modifierFlags: [],
                             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
                             context: nil, eventNumber: 1, clickCount: 0, pressure: 0) else { throw Failure("No row to point at.") }
+                    if let page = window.contentView?.hitTest(point) as? MarkdownGridPage { page.mouseMoved(with: event) }
                     list.documentView?.mouseMoved(with: event)
                     if let other = step["thread"] as? String {
                         session.show(.chat(other))
                         window.contentView?.layoutSubtreeIfNeeded()
                     }
                     outcome = ["list": list.report]
+                case "compare":
+                    // While a reply grows, the list is what making it anew gives. The text is
+                    // read aside, so a moment without it is no difference.
+                    guard let list = transcript(window) else { throw Failure("No list.") }
+                    let end = ContinuousClock.now.advanced(by: .seconds(max(1, step.number("seconds"))))
+                    var rows: [String] = [], looks = 0, behind = 0, longest = 0, last = ""
+                    let before = list.streamed?() ?? 0
+                    session.start()
+                    while ContinuousClock.now < end {
+                        guard let found = list.compare?() else { throw Failure("Nothing to compare.") }
+                        if !found.rows.isEmpty { rows.append(found.rows) }
+                        behind = found.parts.isEmpty ? 0 : behind + 1
+                        if behind > longest { (longest, last) = (behind, found.parts) }
+                        looks += 1
+                        try await Task.sleep(for: .milliseconds(20))
+                    }
+                    outcome = ["compared": ["rows": rows, "looks": looks, "longest": longest, "last": last, "streamed": (list.streamed?() ?? 0) - before]]
                 case "leave":
                     // An answer grows, and another chat opens before the new text is read.
                     guard let last = session.events.last(where: { $0.string("kind") == "assistant" }) else { throw Failure("No answer.") }
@@ -907,7 +925,9 @@ import WebKit
     /// Where the keyboard is, and what it has changed.
     private static func focus(_ session: HelixSession, _ window: NSWindow) -> HelixObject {
         let target = front(window), draft = session.threadID.map(session.draft)
-        return ["popovers": window.childWindows?.filter(\.isVisible).count ?? 0, "window": target === window ? "main" : target === window.attachedSheet ? "sheet" : "popover",
+        // The usage meter's panel is in the window itself.
+        let meters = window.contentView.map { views($0).contains { String(reflecting: type(of: $0)).contains("MeterDismissal") } } == true ? 1 : 0
+        return ["popovers": window.childWindows?.filter(\.isVisible).count ?? 0, "meters": meters, "window": target === window ? "main" : target === window.attachedSheet ? "sheet" : "popover",
                 "responder": target.firstResponder.map { String(describing: type(of: $0)) } ?? "",
                 "text": (target.firstResponder as? NSTextView)?.string ?? "",
                 "page": String(describing: session.page), "sidebar": session.sidebar, "failure": session.failure ?? "",

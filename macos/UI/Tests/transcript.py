@@ -100,6 +100,26 @@ def growing(home):
     assert end["following"] and done["gap"] > first["gap"], (first["gap"], done["gap"])
 
 
+def streaming(home):
+    """A reply that grows changes its own row only. The list is then what making all of it anew gives."""
+    thread = smoothness.chat(home, "Streaming", 2)
+    seen = keyboard.interface(home, show(thread), WIDE, {"cmd": "compose", "text": smoothness.scripted([smoothness.reply(6)])},
+                              {"cmd": "compare", "seconds": 6}, {"cmd": "wait", "status": "completed", "timeout": 60}, {"cmd": "compare", "seconds": 1})
+    during, after = [row["compared"] for row in seen if "compared" in row]
+    assert during["streamed"] > 8 and during["looks"] > 60, (during["streamed"], during["looks"])
+    for part in (during, after):
+        assert not part["rows"], part["rows"][0]
+        assert part["longest"] < 5, (part["longest"], part["looks"], part["last"])
+    assert after["longest"] == 0, after["last"]
+
+
+def restarting(home):
+    """The status menu offers to stop the service as soon as it is started again."""
+    menu = next(row for row in keyboard.interface(home, WIDE, {"cmd": "statusItem"}) if "stopped" in row)
+    offers = [[title for title in menu[state] if "Helix Service" in title] for state in ("titles", "stopped", "started")]
+    assert offers == [["Stop Helix Service…"], ["Start Helix Service"], ["Stop Helix Service…"]], offers
+
+
 def resizing(home):
     """The line at the top of the window stays there at another width, and the end stays the end."""
     thread = keyboard.chat(home, "Resizing")
@@ -221,14 +241,17 @@ def blocks(home):
     table = "| Name | Result |\n|---|---|\n| Alpha | Bravo |\n| Charlie | Delta |\n\n"
     call(home, "send", thread=thread, text=smoothness.scripted([smoothness.reply(6) + "\n\n" + code + table + "The last line."]))
     wait_for(lambda: call(home, "snapshot", thread=thread)["runs"][-1]["status"] == "completed", "No reply", 60)
-    plain, wrapped, _, back, chosen, far, again = interface(
+    cell = dict(row="event-", kind="table", x=20)
+    plain, wrapped, _, back, chosen, pointed, far, again, moved = interface(
         home, show(thread), WIDE, VIEW, press("event-", kind="code", x=-48, y=30), VIEW, away(10 ** 6), VIEW, away(0), VIEW,
-        press("event-", kind="table", x=20, y=62, times=2), VIEW, away(10 ** 6), VIEW, away(0), VIEW)
+        press(y=62, times=2, **cell), VIEW, dict(cmd="pointAt", y=100, **cell), away(10 ** 6), VIEW, away(0), VIEW,
+        press(y=100, times=2, **cell), VIEW)
     old, new = ({part: height for part, _, height in view["shown"]} for view in (plain, wrapped))
     grown = [part for part in new if part in old and new[part] > old[part] + 15]
     assert len(grown) == 1 and not wrapped["wrong"], (plain["shown"], wrapped["shown"], wrapped["wrong"])
     assert dict((part, height) for part, _, height in back["shown"])[grown[0]] == new[grown[0]], "The block lost its wrapping"
-    assert chosen["selected"] == far["selected"] == again["selected"] == "Alpha", (chosen["selected"], far["selected"], again["selected"])
+    picked = [view["selected"] for view in (chosen, pointed, far, again, moved)]
+    assert picked == ["Alpha"] * 4 + ["Charlie"], picked
 
 
 def hover(home):
@@ -256,6 +279,9 @@ def popovers(home):
     first, other = keyboard.chat(home, "First"), keyboard.chat(home, "Second")
     opened, there, back = [state["popovers"] for state in keyboard.interface(
         home, show(first), WIDE, {"cmd": "click", "x": 980, "y": 785}, show(other), WIDE, LOOK, show(first), WIDE, LOOK) if "popovers" in state]
+    assert (opened, there, back) == (1, 0, 0), (opened, there, back)
+    opened, there, back = [state["meters"] for state in keyboard.interface(
+        home, show(first), WIDE, {"cmd": "click", "x": 892, "y": 785}, show(other), WIDE, LOOK, show(first), WIDE, LOOK) if "meters" in state]
     assert (opened, there, back) == (1, 0, 0), (opened, there, back)
 
 
@@ -345,7 +371,7 @@ def run(home, *commands):
 
 
 CHECKS = {item.__name__: item for item in (
-    returning, top, growing, resizing, sources, steps, disclosures, leaving, sending, scrollkeys, pinned, blocks, hover, slash, popovers,
+    returning, top, growing, streaming, restarting, resizing, sources, steps, disclosures, leaving, sending, scrollkeys, pinned, blocks, hover, slash, popovers,
     views, paging, voiceover, composer)}
 
 if __name__ == "__main__":

@@ -183,7 +183,7 @@ import SwiftUI
             (rowsHeight, measured) = (top, (width, shown))
             needsLayout = true
         }
-        return gap + rowsHeight + (sideways ? 4 + Self.hintHeight : 0)
+        return gap + rowsHeight + (sideways ? MarkdownSideways.bar + 4 + Self.hintHeight : 0)
     }
 
     private static let hintFont = NSFont.preferredFont(forTextStyle: .caption1)
@@ -208,9 +208,9 @@ import SwiftUI
             }
             if scroll.documentView !== page { scroll.documentView = page }
             if !scroll.hasHorizontalScroller { scroll.hasHorizontalScroller = true }
-            place(scroll, room)
+            place(scroll, NSRect(x: room.minX, y: room.minY, width: room.width, height: room.height + MarkdownSideways.bar))
             place(page, NSRect(x: 0, y: 0, width: across, height: rowsHeight))
-            if let hint { place(hint, NSRect(x: lead - 2, y: room.maxY + 4, width: hint.intrinsicContentSize.width, height: Self.hintHeight)) }
+            if let hint { place(hint, NSRect(x: lead - 2, y: scroll.frame.maxY + 4, width: hint.intrinsicContentSize.width, height: Self.hintHeight)) }
         } else {
             if page.superview !== self {
                 scroll?.documentView = nil
@@ -242,11 +242,12 @@ import SwiftUI
 
     // MARK: The cell under the pointer
 
-    /// Puts the text view over the cell at a point of the page. It stays where the reader selects.
-    @discardableResult fileprivate func point(at point: NSPoint) -> Bool {
+    /// Puts the text view over the cell at a point of the page. It stays where the
+    /// reader has selected something, until the next press.
+    @discardableResult fileprivate func point(at point: NSPoint, pressing: Bool = false) -> Bool {
         guard let row = rows.first(where: { $0.frame.contains(point) }), let column = row.column(at: row.convert(point, from: page).x) else { return false }
         if row === edited, column == self.column { return true }
-        if text.window != nil, text.window?.firstResponder === text, text.selectedRange().length > 0, NSEvent.pressedMouseButtons != 0 { return false }
+        if !pressing, text.window != nil, text.window?.firstResponder === text, text.selectedRange().length > 0 { return false }
         leave()
         guard let frame = row.frame(of: column) else { return false }
         (edited, self.column) = (row, column)
@@ -403,7 +404,7 @@ final class MarkdownGridPage: NSView {
 
     /// The first click after the pointer jumped here.
     override func mouseDown(with event: NSEvent) {
-        guard let owner, owner.point(at: convert(event.locationInWindow, from: nil)) else { return super.mouseDown(with: event) }
+        guard let owner, owner.point(at: convert(event.locationInWindow, from: nil), pressing: true) else { return super.mouseDown(with: event) }
         window?.makeFirstResponder(owner.text)
         owner.text.mouseDown(with: event)
     }

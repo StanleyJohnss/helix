@@ -296,6 +296,8 @@ struct TranscriptPart {
     #if HELIX_UI_TESTING
     /// The rows that show themselves under the pointer.
     var hovers: (() -> [String])?
+    var streamed: (() -> Int)?
+    var compare: (() -> (rows: String, parts: String)?)?
     #endif
     /// After every change of place or size.
     var placed: (() -> Void)?
@@ -849,6 +851,19 @@ extension TranscriptView {
         guard let view = cells.last(where: { $0.frame.minY >= contentView.bounds.minY && $0.frame.maxY <= contentView.bounds.maxY }) else { return nil }
         let x = CGFloat(step.number("x")), y = CGFloat(step.number("y"))
         return document.convert(NSPoint(x: x > 0 ? view.frame.minX + x : x < 0 ? view.frame.maxX + x : view.frame.midX, y: y > 0 ? view.frame.minY + y : view.frame.midY), to: nil)
+    }
+
+    /// What this part shows, apart from the numbers that only tell versions apart.
+    static func description(_ part: TranscriptPart) -> String {
+        let text = switch part.content {
+        case .text(let segment): "text " + (segment.text.map(\.description) ?? "")
+        case .code(let code, let gap, let lead): "code \(gap) \(lead) " + code.text.description
+        case .table(let grid, let gap, let lead): "table \(gap) \(lead) " + "\(grid.table.columns) " + grid.table.rows.map { row in "\(row.sorted { $0.key < $1.key })" }.joined()
+        case .hosted: "hosted"
+        case .folded: "folded"
+        }
+        return "\(part.entry.id) \(part.entry.row) \(part.entry.gap) \(part.inset) \(part.kept) \(part.at) "
+            + text.replacingOccurrences(of: "0x[0-9a-f]+", with: "", options: .regularExpression)
     }
 
     /// What a check can compare before and after a change.
