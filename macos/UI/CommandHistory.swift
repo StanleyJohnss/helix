@@ -14,7 +14,8 @@ struct HelixOperation: Identifiable {
     init?(_ event: HelixObject, runStatus: String) {
         let data = event.object("data")
         let search = event.string("kind") == "activity" && data.string("tool") == "web_search"
-        guard search || event.string("kind") == "tool" else { return nil }
+        let summary = event.string("kind") == "summary"
+        guard search || summary || event.string("kind") == "tool" else { return nil }
         let tool = data.string("tool")
         usesToolRow = !search && tool != "workspace"
         self.event = event
@@ -22,6 +23,11 @@ struct HelixOperation: Identifiable {
         // Keep saved scroll positions and disclosures addressable across updates.
         let prefix = usesToolRow ? "event-" + event.string("run") + "-" : "operation-"
         id = prefix + String(event.number("id"))
+        if summary {
+            activity = "summary"
+            status = data.flag("streaming") ? "running" : data.flag("interrupted") ? "failed" : "success"
+            return
+        }
         if usesToolRow {
             activity = tool == "help" ? "help" : "tool"
         } else {
@@ -61,7 +67,7 @@ struct HelixOperation: Identifiable {
 
     var showsCommand: Bool {
         !isWeb && title == "Shell" && !data.string("command").isEmpty
-            && (status != "running" || data.string("title").isEmpty)
+            && data.string("title").isEmpty
     }
 
     private var output: String {
@@ -77,17 +83,17 @@ struct HelixOperation: Identifiable {
         guard !isWeb, activity == "command", status == "success", let line = lines.last else { return "" }
         return line.prefix(160).trimmingCharacters(in: .whitespaces)
     }
-    var failure: String { isWeb ? "" : lines.suffix(4).map { $0.prefix(300) }.joined(separator: "\n") }
 
     var time: String {
         // A queued command's first receipt measures launch, not completion.
         if status == "running" { return "" }
-        if status == "failed", data.number("exit_code") != 0 { return "exit " + String(data.number("exit_code")) }
+        if status == "failed" { return data.number("exit_code") != 0 ? "exit " + String(data.number("exit_code")) : "failed" }
         if status == "cancelled" { return "stopped" }
         return HelixStep.duration(data.number("duration_ms"))
     }
 
     var kind: HelixStepKind {
+        if activity == "summary" { return .reasoning }
         if usesToolRow { return HelixStepKind.of(event) }
         return HelixStepKind.of(tool: data.string("tool", "workspace"), op: data.string("op"), activity: activity)
     }
@@ -129,7 +135,15 @@ struct HelixOperation: Identifiable {
             return (running ? "Searching " : "Searched ") + scope + (query.isEmpty ? "" : " for " + query)
         }
         if showsCommand {
-            return data.string("command").prefix(300).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            // Drop a simple working-directory prefix only in the one-line preview.
+            let line = data.string("command").prefix(300).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            guard line.hasPrefix("cd ") else { return line }
+            let preview = line.replacingOccurrences(of: #"^cd (?:"[^"]+"|'[^']+'|[^ "';&|]+) *(?:;|&&) *"#,
+                                                    with: "", options: .regularExpression)
+            return preview.isEmpty ? line : preview
+        }
+        if title == "Shell", !data.string("title").isEmpty {
+            return data.string("title")
         }
         if status == "running" { return data.string("title", event.string("text")) }
         switch title {
@@ -163,6 +177,10 @@ struct HelixOperationGroup {
         for operation in operations {
             if counts[operation.activity] == nil { order.append(operation.activity) }
             counts[operation.activity, default: 0] += 1
+        }
+        if counts["summary"] != nil {
+            title = "\(operations.count) steps" + (running ? " · \(liveCount) running" : "")
+            return
         }
         if running {
             // A group can contain both finished and active work.
@@ -235,15 +253,7 @@ struct HelixLogButton: View {
                         .foregroundStyle(Color.helixMuted).padding(.leading, 8)
                 }
                 Spacer(minLength: 8)
-                Group {
-                    if failed || time == "stopped" || hover || focused || open {
-                        if !time.isEmpty { Text(time).monospacedDigit().fixedSize() }
-                        else if active && started > 0 { HelixElapsed(started: started) }
-                        else if failed { Text("failed").fixedSize() }
-                    }
-                }
-                .font(type.regular(12))
-                .foregroundStyle(failed ? Color.helixBad : .helixMuted)
+                outcome
             }
             .frame(height: max(20, type.monoSize + 6))
             .foregroundStyle(hover || focused ? Color.helixConversation : active ? .helixOutput : .helixMuted)
@@ -255,13 +265,30 @@ struct HelixLogButton: View {
         .onHover { hover = $0 }
         .onDisappear { hover = false }
         .accessibilityLabel(command ? "Command " + title : title)
-        .accessibilityValue((open ? "Expanded" : "Collapsed") + (active ? ", running" : "") + (failed ? ", failed" : ""))
+        .accessibilityValue((open ? "Expanded" : "Collapsed") + (active ? ", running" : "") + (failed ? ", " + failure : ""))
         .accessibilityHint(open ? "Collapse details" : "Expand details")
+    }
+
+    private var failure: String { time.isEmpty ? "failed" : time }
+
+    @ViewBuilder private var outcome: some View {
+        if failed {
+            Text(failure).font(type.regular(12)).monospacedDigit().fixedSize()
+                .foregroundStyle(Color.helixBad)
+                .padding(.horizontal, 6).padding(.vertical, 2)
+                .background(Color.helixBad.opacity(0.09), in: HelixShape(5))
+        } else if time == "stopped" || hover || focused || open {
+            Group {
+                if !time.isEmpty { Text(time).monospacedDigit().fixedSize() }
+                else if active && started > 0 { HelixElapsed(started: started) }
+            }
+            .font(type.regular(12))
+            .foregroundStyle(Color.helixMuted)
+        }
     }
 }
 
 @MainActor struct HelixCommandRow: View {
-    @Environment(\.helixType) private var type
     @ObservedObject var session: HelixSession
     @ObservedObject private var stream = HelixStream.shared
     let operation: HelixOperation
@@ -276,14 +303,6 @@ struct HelixLogButton: View {
                            succeeded: operation.status == "success",
                            command: operation.showsCommand, detail: open ? "" : operation.lastLine,
                            time: operation.time, started: operation.event.number("at"), toggle: toggle)
-            if !open, operation.status == "failed", !operation.failure.isEmpty {
-                // A failure explains itself without another click.
-                Text(verbatim: operation.failure)
-                    .font(type.code(max(10, type.monoSize - 1))).lineSpacing(2)
-                    .foregroundStyle(Color.helixOutput).lineLimit(4)
-                    .textSelection(.enabled)
-                    .padding(.leading, 26)
-            }
             if open {
                 if operation.isWeb {
                     HelixSourceGrid(operation: operation)

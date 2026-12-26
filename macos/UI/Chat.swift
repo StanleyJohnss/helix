@@ -52,7 +52,7 @@ struct HelixRow: Identifiable {
             newState = open ?? !group.open
             draft.expanded[owner] = true
             draft.expanded[id] = newState
-        case .command, .step:
+        case .command, .step, .summary:
             newState = open ?? !(draft.expanded[id] == true)
             draft.expanded[owner] = true
             draft.expanded[id] = newState
@@ -240,7 +240,9 @@ struct HelixRow: Identifiable {
                     if !group.open { return }
                 }
                 for operation in bundle {
-                    let kind: Kind = operation.usesToolRow ? .step : .command(operation)
+                    let kind: Kind
+                    if operation.activity == "summary" { kind = .summary }
+                    else { kind = operation.usesToolRow ? .step : .command(operation) }
                     add(kind, operation.id, operation.event, nested: nested)
                 }
             }
@@ -267,6 +269,7 @@ struct HelixRow: Identifiable {
                     }
                     if !["ask", "artifact", "error"].contains(kind) { continue }
                 }
+                if kind == "summary" && (!isRoot || event.string("text").isEmpty) { continue }
                 if let operation = HelixOperation(event, runStatus: isRoot ? run.string("status") : session.run(id: runID)?.string("status") ?? "") {
                     disclosure = true
                     if !visible { continue }
@@ -294,8 +297,6 @@ struct HelixRow: Identifiable {
                     if let match = objects.first(where: { $0.string("artifact_id") == artifact }) {
                         add(.artifact, "artifact-" + artifact, match)
                     }
-                case "summary" where isRoot:
-                    if !event.string("text").isEmpty { add(.summary, key, event, detail: true) }
                 case "commentary" where isRoot:
                     if data.flag("public_research") && !data.rows("citations").isEmpty {
                         add(.research, key, event, detail: true)
@@ -505,12 +506,8 @@ struct HelixRow: Identifiable {
             HelixStepLine(icon: .stop, title: "Run stopped",
                           detail: cut == 0 ? "" : cut == 1 ? "1 agent stopped with it" : "\(cut) agents stopped with it")
         case .said:
-            VStack(alignment: .leading, spacing: 6) {
-                HelixStepLine(icon: .goal, title: item.string("kind") == "answer" ? "Your answer" : "Your message joined this run",
-                              ink: .helixConversation, at: HelixChat.sentAt(item))
-                HelixSaid(text: item.string("text"), files: Self.sent(item),
-                          places: HelixSession.places(item))
-            }
+            HelixUserMessage(text: item.string("text"), files: Self.sent(item),
+                             places: HelixSession.places(item), at: HelixChat.sentAt(item), joined: true)
         case .asked:
             let answered = item.string("status") == "answered"
             let answers = item.object("answers")
@@ -521,7 +518,9 @@ struct HelixRow: Identifiable {
                     Text(verbatim: part.string("title")).foregroundStyle(Color.helixOutput)
                         .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                     // The chat records its own answers as the user's step.
-                    if child, let answer = answers[part.recordID] as? String { HelixSaid(text: answer) }
+                    if child, let answer = answers[part.recordID] as? String {
+                        HelixUserMessage(text: answer, files: [], places: [], at: 0, joined: true)
+                    }
                 }
                 .font(type.regular(13)).padding(.leading, 25)
             }
@@ -553,7 +552,7 @@ struct HelixRow: Identifiable {
                 toggle()
             }
         case .summary:
-            HelixReasoningSummary(event: item)
+            HelixReasoningSummary(event: item, expanded: open, toggle: toggle)
         case .note, .answer:
             let data = item.object("data")
             HelixMarkdown(text: item.string("text"), citations: data.rows("citations"),
@@ -664,30 +663,6 @@ private struct HelixSentItems: View {
     }
 }
 
-/// The user's own words inside a run.
-private struct HelixSaid: View {
-    @Environment(\.helixType) private var type
-    let text: String
-    var files: [HelixSentFile] = []
-    var places: [HelixContext] = []
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HelixSentItems(places: places, files: files)
-            if !text.isEmpty {
-                (Text("You").font(type.regular(11)).foregroundColor(.helixMuted) + Text(verbatim: "  " + text).font(type.regular(13)))
-                    .lineSpacing(3)
-                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
-            }
-        }
-        .foregroundStyle(Color.helixConversation)
-        .padding(.horizontal, 12).padding(.vertical, 6)
-        .background(Color.helixBubble, in: HelixShape(14, .continuous))
-        .contextMenu { if !text.isEmpty { Button("Copy Message") { HelixFormat.copy(text) } } }
-        .padding(.leading, 25)
-    }
-}
-
 /// A row that opens its agent. The time gives way to a chevron on hover.
 private struct HelixAgentRow: View {
     @Environment(\.helixType) private var type
@@ -739,37 +714,42 @@ private struct HelixReturnRow: View {
     let action: () -> Void
     @State private var hover = false
 
-    private var text: AttributedString {
+    private var preview: String {
         switch result.string("status") {
-        case "cancelled": return AttributedString("“\(agent.title)” stopped. Its edits stay in the project.")
+        case "cancelled": return "Stopped. Edits stay in the project."
         case "failed":
             let reason = result.string("error")
-            return AttributedString("“\(agent.title)” failed" + (reason.isEmpty ? "." : ": " + reason))
+            return reason.isEmpty ? "Failed" : "Failed · " + reason
         default:
             let summary = result.string("summary").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !summary.isEmpty else { return AttributedString("“\(agent.title)” returned without a summary.") }
+            guard !summary.isEmpty else { return "Returned without a summary" }
             let lead = String(summary.prefix(600)).components(separatedBy: "\n\n")
                 .first { !$0.hasPrefix("#") } ?? String(summary.prefix(600))
-            return (try? AttributedString(markdown: lead, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
-                ?? AttributedString(lead)
+            let text = try? AttributedString(markdown: lead, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
+            // Keep links and full commit IDs in the report the row opens.
+            let plain = text.map { String($0.characters) } ?? lead
+            return plain.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                .replacingOccurrences(of: #"\b([a-fA-F0-9]{8})[a-fA-F0-9]{32}\b"#, with: "$1", options: .regularExpression)
         }
     }
 
     var body: some View {
         let status = result.string("status")
+        let preview = self.preview
         Button(action: action) {
-            HStack(alignment: .top, spacing: 9) {
+            HStack(spacing: 9) {
                 HelixGlyph(status == "cancelled" ? .stop : .merge)
-                    .foregroundStyle(status == "failed" ? Color.helixBad : status == "cancelled" ? .helixMuted : agent.hue.color)
-                    .frame(height: 19)
-                Text(text).foregroundStyle(status == "cancelled" ? Color.helixOutput : .helixConversation)
-                    .lineSpacing(3).lineLimit(4).multilineTextAlignment(.leading)
+                    .foregroundStyle(agent.hue.color)
+                    .frame(width: 18, height: 18)
+                Text(verbatim: agent.title).foregroundStyle(Color.helixOutput)
+                Text(verbatim: preview).foregroundStyle(Color.helixMuted)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 HelixGlyph(.chevr, size: 12).foregroundStyle(Color.helixMuted)
-                    .frame(height: 19).opacity(hover ? 1 : 0).offset(x: hover ? 0 : -4)
+                    .opacity(hover ? 1 : 0).offset(x: hover ? 0 : -4)
             }
+            .lineLimit(1)
             .font(type.regular(13))
-            .padding(.vertical, 1.5)
+            .frame(minHeight: 22)
             .helixRowHover(hover)
         }
         .buttonStyle(.plain)
@@ -777,7 +757,7 @@ private struct HelixReturnRow: View {
         .helixMotion(HelixMotion.quick, value: hover)
         .help("View agent activity")
         .accessibilityLabel("Result of " + agent.title)
-        .accessibilityValue(Text(text))
+        .accessibilityValue(Text(verbatim: preview))
     }
 }
 
@@ -872,6 +852,7 @@ private struct HelixUserMessage: View {
     let files: [HelixSentFile]
     let places: [HelixContext]
     let at: Int64
+    var joined = false
     var rewind: (() -> Void)?
     @State private var hover = false
 
@@ -887,8 +868,8 @@ private struct HelixUserMessage: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .padding(.vertical, 9).padding(.horizontal, 14)
-            .background(Color.helixBubble, in: HelixShape(18, .continuous))
+            .padding(.vertical, joined ? 7 : 9).padding(.horizontal, joined ? 12 : 14)
+            .background(Color.helixBubble, in: HelixShape(joined ? 14 : 18, .continuous))
             .contextMenu {
                 if !text.isEmpty { Button("Copy Message") { HelixFormat.copy(text) } }
                 if let rewind { Button("Rewind…", action: rewind) }
@@ -902,7 +883,7 @@ private struct HelixUserMessage: View {
         .frame(maxWidth: 548, alignment: .trailing)
         .padding(.leading, 10)
         .frame(maxWidth: .infinity, alignment: .trailing)
-        .padding(.top, 12).padding(.bottom, 4)
+        .padding(.top, joined ? 2 : 12).padding(.bottom, joined ? 0 : 4)
     }
 
     /// The actions keep their places while hidden, so nothing moves on hover.
@@ -912,6 +893,9 @@ private struct HelixUserMessage: View {
             if let rewind { HelixRewindButton(visible: hover, action: rewind) }
             if !text.isEmpty {
                 HelixCopyButton(text: text, label: "Copy message", visible: hover, size: 20)
+            }
+            if joined {
+                Text("Joined run").font(type.regular(11.5)).foregroundStyle(Color.helixMuted)
             }
             if at > 0 {
                 Text(Date(timeIntervalSince1970: Double(at)), style: .time)
@@ -929,8 +913,8 @@ private struct HelixUserMessage: View {
 /// The disclosure follows the original event as its streaming text grows.
 struct HelixReasoningSummary: View {
     let event: HelixObject
-    var onInspect: () -> Void = {}
-    @State private var expanded = false
+    let expanded: Bool
+    let toggle: () -> Void
 
     var body: some View {
         let text = event.string("text")
@@ -940,12 +924,9 @@ struct HelixReasoningSummary: View {
         let heading = HelixMarkdown.parse(line, streaming: streaming).first?.text ?? line
         VStack(alignment: .leading, spacing: 7) {
             HelixLogButton(kind: .reasoning, title: expanded || heading.isEmpty ? "Reasoning summary" : heading,
-                           open: expanded, failed: data.flag("interrupted"), active: streaming) {
-                onInspect()
-                expanded.toggle()
-            }
+                           open: expanded, failed: data.flag("interrupted"), active: streaming, toggle: toggle)
             if expanded {
-                HelixMarkdown(text: text, citations: [], commentary: true, streaming: streaming)
+                HelixMarkdown(text: text, citations: [], streaming: streaming, showsCopyButton: false)
                     .padding(.leading, 24)
             }
         }

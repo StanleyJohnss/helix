@@ -384,7 +384,7 @@ private struct TranscriptHost: NSViewRepresentable {
         guard session.showsEarlier, !row.hasPrefix("question-"), !row.hasPrefix("message-") else { return }
         // Hidden or regrouped activities inside the loaded range cannot
         // be restored by requesting older pages.
-        if row.hasPrefix("event-") || row.hasPrefix("operation-") || row.hasPrefix("group-operation-"),
+        if row.hasPrefix("event-") || row.hasPrefix("operation-") || row.hasPrefix("group-"),
            let suffix = row.split(separator: "-").last, let id = Int64(suffix),
            let first = session.shownEvents.first, id >= first.number("id") { return }
         seeking?.cancel()
@@ -473,7 +473,7 @@ private struct TranscriptHost: NSViewRepresentable {
         case .user:
             tag += "user \(HelixRewindAction.handler(session: session, row: row) != nil)"
             estimate = MarkdownBlock.height(row.record.string("text")) + 60
-        case .said: tag += "said"; estimate = MarkdownBlock.height(row.record.string("text")) + 45
+        case .said: tag += "said"; estimate = MarkdownBlock.height(row.record.string("text")) + 39
         case .step: tag += "step"
         case .asked: tag += "asked"; estimate = 60
         case .note, .answer: tag += "answer"
@@ -487,7 +487,7 @@ private struct TranscriptHost: NSViewRepresentable {
         case .header(let disclosure): tag += "header \(disclosure)"; at = 0
         case .tail(let disclosure): tag += "tail \(disclosure)"; at = 0
         case .agent(let agent): tag += "agent \(agent.hue) \(String(describing: agent.progress))"; other = agent.record
-        case .returned(let agent): tag += "returned \(agent.hue)"; other = agent.record
+        case .returned(let agent): tag += "returned \(agent.hue)"; other = agent.record; estimate = 22
         case .group(let group): tag += "group \(group.kind) \(group.failures) \(group.running) \(group.title)"
         case .command(let operation): tag += "command \(operation.status)"
         }
@@ -497,9 +497,12 @@ private struct TranscriptHost: NSViewRepresentable {
         (made.tag, made.record, made.other, made.pieces) = (tag, row.record, other, old?.pieces)
         switch row.kind {
         case .note, .answer:
-            if voiceOver || !native { break }
             let item = row.record, data = item.object("data")
             let commentary = item.string("kind") == "commentary", streaming = data.flag("streaming")
+            if voiceOver || !native {
+                estimate = MarkdownBlock.height(item.string("text")) + (commentary ? 0 : 32)
+                break
+            }
             let pieces = made.pieces ?? MarkdownPieces()
             made.pieces = pieces
             let type = type, highlighted = highlighted
@@ -517,7 +520,8 @@ private struct TranscriptHost: NSViewRepresentable {
                     case .table(let grid, let gap, let lead): .table(grid, gap: gap, lead: lead)
                     case .hosted(let view): .hosted(view)
                     }
-                    return TranscriptPart(entry: entry, inset: row.inset, at: at, content: content)
+                    return TranscriptPart(entry: entry, inset: commentary ? HelixCommentary.inset : row.inset,
+                                          commentary: commentary, at: at, content: content)
                 }
             }
             if let old, old.read == nil, source != nil {
@@ -546,7 +550,7 @@ private struct TranscriptHost: NSViewRepresentable {
             return made
         default: break
         }
-        let entry = TranscriptEntry(id: row.id, row: row.id, gap: 13, content: Self.next(), estimate: estimate)
+        let entry = TranscriptEntry(id: row.id, row: row.id, gap: row.nested ? 8 : 13, content: Self.next(), estimate: estimate)
         made.parts = [TranscriptPart(entry: entry, inset: row.inset, kept: kept, at: at, content: .hosted { [weak memory, weak session, weak draft] in
             guard let session, let draft else { return AnyView(EmptyView()) }
             return AnyView(HelixRowView(session: session, draft: draft, row: row, open: open) { memory?.owner?.toggle(row) })

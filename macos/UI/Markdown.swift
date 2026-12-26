@@ -1,6 +1,13 @@
 import AppKit
 import SwiftUI
 
+/// Shared by the SwiftUI answer and the native list of its parts.
+enum HelixCommentary {
+    static let inset: CGFloat = 12
+    static let width: CGFloat = 2
+    static var accent: Color { .helixMint.opacity(0.55) }
+}
+
 /// The same renderer is used for a live answer and a reopened agent result.
 struct HelixMarkdown: View {
     @Environment(\.helixType) private var type
@@ -18,6 +25,13 @@ struct HelixMarkdown: View {
                        commentary: commentary, streaming: streaming, showsCopyButton: showsCopyButton,
                        answeredAt: answeredAt, type: type)
             .equatable()
+            .padding(.leading, commentary ? HelixCommentary.inset : 0)
+            .overlay(alignment: .leading) {
+                if commentary {
+                    Rectangle().fill(HelixCommentary.accent).frame(width: HelixCommentary.width)
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                }
+            }
     }
 }
 
@@ -234,6 +248,7 @@ private struct MarkdownAnswer: View, Equatable {
         if canCopy || !sources.isEmpty || time > 0 {
             var hasher = Hasher()
             hasher.combine(canCopy ? text : nil)
+            hasher.combine(commentary)
             hasher.combine(time)
             for source in sources { hasher.combine(source.url); hasher.combine(source.title); hasher.combine(source.number) }
             let actions = MarkdownActions(text: canCopy ? text : nil, sources: sources, hover: hover, answeredAt: time)
@@ -373,7 +388,7 @@ private struct MarkdownSection: View, Equatable {
     }
 
     private var ink: Color {
-        commentary ? .helixOutput.opacity(0.86) : .helixConversation
+        commentary ? .helixOutput : .helixConversation
     }
 
     @ViewBuilder private var content: some View {

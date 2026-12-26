@@ -16,6 +16,7 @@ struct TranscriptPart {
     }
     let entry: TranscriptEntry
     var inset: CGFloat = 0
+    var commentary = false
     /// Holds state that a new view would not have, such as a live page.
     var kept = false
     /// When it was written, in seconds since 1970. A turn's own line has none.
@@ -269,6 +270,7 @@ struct TranscriptPart {
     private(set) var parts: [TranscriptPart] = []
     private var layout = TranscriptLayout()
     private var cells: [String: TranscriptCell] = [:]
+    private var rules: [String: CommentaryRule] = [:]
     private var spare: [TranscriptTextCell] = [], spareCode: [TranscriptCodeCell] = [], spareTables: [TranscriptTableCell] = []
     private let document = Document()
     /// A change of ours moves the clip view too.
@@ -403,6 +405,20 @@ struct TranscriptPart {
             let frame = NSRect(x: columnX + inset, y: top, width: columnWidth - inset, height: height)
             cell.fit(width: frame.width)
             if cell.view.frame != frame { cell.view.frame = frame }
+            if parts[index].commentary {
+                let rule = rules[id] ?? CommentaryRule()
+                if rule.superview == nil {
+                    rules[id] = rule
+                    document.addSubview(rule)
+                    if arriving.contains(parts[index].entry.row) { rise(rule) }
+                }
+                // A citation footer has an extra gap inside the same update.
+                let gap = index > 0 && parts[index - 1].entry.row == parts[index].entry.row ? parts[index].entry.gap : 0
+                let mark = NSRect(x: columnX, y: top - gap, width: HelixCommentary.width, height: height + gap)
+                if rule.frame != mark { rule.frame = mark }
+            } else {
+                rules.removeValue(forKey: id)?.removeFromSuperview()
+            }
             if let table = cell as? TranscriptTableCell {
                 table.table.reveal(mountsAll ? nil : (y - clipSize.height - top)...(y + clipSize.height * 2 - top))
             }
@@ -414,6 +430,16 @@ struct TranscriptPart {
             reflectScrolledClipView(contentView)
         }
         lastY = contentView.bounds.minY
+    }
+
+    /// A rule follows each mounted part, including code and tables, without
+    /// wrapping the text view or changing its layout during streaming.
+    private final class CommentaryRule: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func draw(_ dirtyRect: NSRect) {
+            NSColor(HelixCommentary.accent).setFill()
+            bounds.fill()
+        }
     }
 
     // MARK: Heights
@@ -510,6 +536,7 @@ struct TranscriptPart {
 
     private func unmount(_ id: String, _ cell: TranscriptCell) {
         cells[id] = nil
+        rules.removeValue(forKey: id)?.removeFromSuperview()
         cell.view.removeFromSuperview()
         // A change can come out of the layout of this very view.
         DispatchQueue.main.async { withExtendedLifetime(cell) {} }

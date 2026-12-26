@@ -167,7 +167,7 @@ struct MarkdownSegment {
     }
 
     static func ink(_ block: MarkdownBlock, commentary: Bool) -> NSColor {
-        let plain = commentary ? Color.helixOutput.opacity(0.86) : .helixConversation
+        let plain = commentary ? Color.helixOutput : .helixConversation
         if case .paragraph = block.kind, !commentary, !block.nesting.quoteIDs.isEmpty { return color(.helixOutput) }
         return color(plain)
     }
