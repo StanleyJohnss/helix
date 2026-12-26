@@ -1611,13 +1611,23 @@ impl RecordSync {
     /// Only at startup under the single-writer lease. A crash can leave a
     /// partially written or absent file. Never rebuild an acknowledged source.
     pub fn recover(db: &Connection, root: &Path) -> Result<()> {
+        let mut result = Ok(());
         for record in Self::batch(db)? {
-            if let Some((items, digest)) = record.load(db)? {
-                fill_record(&object_path(root, &record.0)?, &items, &digest, true)?.sync_all()?;
+            // Keep the first error for diagnostics, but repair independent copies.
+            if let Err(error) = record.recover_one(db, root)
+                && result.is_ok()
+            {
+                result = Err(error);
             }
-            record.finish(db)?;
         }
-        Ok(())
+        result
+    }
+
+    fn recover_one(&self, db: &Connection, root: &Path) -> Result<()> {
+        if let Some((items, digest)) = self.load(db)? {
+            fill_record(&object_path(root, &self.0)?, &items, &digest, true)?.sync_all()?;
+        }
+        self.finish(db)
     }
 }
 

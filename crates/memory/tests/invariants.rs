@@ -866,3 +866,24 @@ fn interrupted_message_sync_recovers_only_committed_pending_copies() -> Result<(
     assert!(!path.exists());
     Ok(())
 }
+
+#[test]
+fn broken_pending_copy_does_not_block_recovery_of_other_records() -> Result<()> {
+    let (dir, db) = setup()?;
+    db.execute_batch("BEGIN")?;
+    let memory = Memory::new(&db, dir.path(), "project", "thread", "run").defer_record_sync();
+    memory.user("first", "First")?;
+    memory.user("second", "Second")?;
+    db.execute_batch("COMMIT")?;
+    let first: String = db.query_row("SELECT id FROM memory_pending_sync", [], |r| r.get(0))?;
+    let broken = dir.path().join("evidence").join(&first);
+    fs::remove_file(&broken)?;
+    fs::create_dir(&broken)?;
+    assert!(helix_memory::RecordSync::recover(&db, dir.path()).is_err());
+    let pending: Vec<String> = db
+        .prepare("SELECT id FROM memory_pending_sync")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(pending, [first]);
+    Ok(())
+}
