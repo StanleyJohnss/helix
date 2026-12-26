@@ -29,8 +29,8 @@ private struct Failure: LocalizedError {
         if !value { throw Failure(errorDescription: "Line \(line): \(message)") }
     }
 
-    static func wait(_ message: String, line: Int = #line, _ done: () async -> Bool) async throws {
-        for _ in 0..<200 {
+    static func wait(_ message: String, attempts: Int = 200, line: Int = #line, _ done: () async -> Bool) async throws {
+        for _ in 0..<attempts {
             if await done() { return }
             try await Task.sleep(for: .milliseconds(25))
         }
@@ -993,12 +993,31 @@ private struct Failure: LocalizedError {
         workspace = HelixWorkspace()
         workspace.restore(from: store)
         var built = 0
-        for _ in 0..<2 { workspace.show(artifact: "a-1", title: "Plan") { built += 1; return { AnyView(EmptyView()) } } }
+        for _ in 0..<2 {
+            workspace.show(artifact: "a-1", title: "Plan") {
+                built += 1
+                return ({ AnyView(EmptyView()) }, { true }, {}, { false })
+            }
+        }
         workspace.flush()
         let again = HelixWorkspace()
         again.restore(from: store)
         try require(built == 1 && workspace.documents.count == 1 && workspace.selected?.name == "Plan"
                     && again.documents.isEmpty && workspace.recents.isEmpty, "artifact tab")
+
+        // Under pressure the oldest page with unsaved edits refuses eviction.
+        // The next oldest is released and can be recreated when selected.
+        var resident = Set<Int>()
+        for index in 0..<HelixWorkspace.shortLimit {
+            workspace.show(artifact: "preview-\(index)", title: "Preview") {
+                ({ AnyView(EmptyView()) }, { resident.contains(index) }, { _ = resident.insert(index) },
+                 { resident.remove(index) != nil })
+            }
+        }
+        workspace.short(true)
+        try await wait("oldest discardable artifact") { resident == Set(1..<HelixWorkspace.shortLimit) }
+        workspace.select(workspace.documents[1])
+        try require(resident.contains(0), "missing artifact after switching back")
     }
 
     /// A service that saves slowly, can fail once, and refuses an outdated base as the real one does.
@@ -1466,6 +1485,7 @@ private struct Failure: LocalizedError {
         sheet.setCurrentSelection(sheet.document!.page(at: 2)!.selection(for: NSRange(location: 0, length: 9)), animate: false)
         let picked = sheet.currentSelection?.string
         let point = sheet.currentDestination!.point
+        let pdfViewer = Held(paper.page!)
         let documents = [Held(sheet), Held(sheet.document!)]
         sheet = nil
 
@@ -1494,11 +1514,11 @@ private struct Failure: LocalizedError {
         try await wait("views stayed: \(tabs.filter { $0.page != nil }.map(\.name))") { evicted.allSatisfy { $0.page == nil } }
         try require(form.page != nil && refused.page != nil, "a tab with words of its own was evicted")
         try require(tabs.filter { $0.page != nil }.count == HelixWorkspace.liveLimit, "kept \(tabs.filter { $0.page != nil }.count)")
-        try await wait("views were not released \(gone.map { $0.value != nil }) \(documents.map { $0.value != nil })") {
+        try await wait("the tab kept its PDF viewer") { pdfViewer.value == nil }
+        try await wait("web views were not released or reused") {
             // A dropped web view is gone, or has been emptied for the next tab.
             let dropped = Set(evicted.map(\.name))
-            return documents.allSatisfy { $0.value == nil }
-                && gone.allSatisfy { !dropped.contains(($0.value as? WKWebView)?.accessibilityLabel() ?? "") }
+            return gone.allSatisfy { !dropped.contains(($0.value as? WKWebView)?.accessibilityLabel() ?? "") }
         }
         let waiting = workspace.pages.spares.map(\.web)
         try require((1...HelixViewerPages.limit).contains(waiting.count) && waiting.allSatisfy { $0.window == nil },
@@ -1528,6 +1548,10 @@ private struct Failure: LocalizedError {
         _ = try await page(book)
         try await wait("sheet came back at \(book.position)") { book.position == "Data · B7" }
 
+        // PDFKit can keep the detached view and document for over eight seconds.
+        try await wait("PDF view or document was not released", attempts: 600) {
+            documents.allSatisfy { $0.value == nil }
+        }
         workspace.select(paper)
         try await wait("PDF came back") { find(PDFView.self, in: window.contentView!)?.document != nil }
         sheet = find(PDFView.self, in: window.contentView!)!
@@ -1732,9 +1756,12 @@ private struct Failure: LocalizedError {
             let value = try await run(view, "return [!a.paused, a.currentTime, c.currentTime]") as? [Any] ?? []
             return (value[0] as? Bool ?? false, value[1] as? Double ?? 0, value[2] as? Double ?? 0)
         }
-        // The offscreen test window is not eligible for autoplay.
-        try await run(view, "await a.play(); await c.resume()")
-        try await wait("did not play") { (try? await state())?.playing == true }
+        // WebKit can block autoplay in an offscreen window.
+        try await run(view, "a.play(); c.resume()")
+        try await wait("did not play") {
+            guard let now = try? await state() else { return false }
+            return now.playing && now.time > 0 && now.clock > 0
+        }
         let other = try await panel.open("other.html", "<p>x</p>")
         _ = try await panel.page(other)
         try await Task.sleep(for: .milliseconds(500))
@@ -2112,8 +2139,7 @@ private struct Failure: LocalizedError {
             V.view.span();
             V.view.selected();
             const input = document.querySelector('.formula input'), before = input.value;
-            // An offscreen document can change activeElement without sending
-            // focus events. Exercise the handlers without activating the app.
+            // In an inactive window focus() can change activeElement without firing focus.
             input.dispatchEvent(new FocusEvent('focus'));
             input.value = 'new';
             input.dispatchEvent(new FocusEvent('blur'));
@@ -2121,7 +2147,8 @@ private struct Failure: LocalizedError {
             """) as? String
         await tab.commit()
         try await wait("formula bar") { !service.changes.isEmpty }
-        try require(bar == "merged" && service.changes.first?["at"] as? String == "cells=Data!A1",
+        try require(bar == "merged" && service.changes.first?["at"] as? String == "cells=Data!A1"
+                    && service.changes.first?["value"] as? String == "new",
                     "merged cell showed \(bar ?? "") and wrote \(service.changes)")
         window.close()
         tab.stop()
@@ -2221,11 +2248,16 @@ private struct Failure: LocalizedError {
         let area: [String: Any] = ["type": "selection", "at": "rect=0,0,0.5,0.5", "text": "", "rect": ["x": 0, "y": 0, "w": 9, "h": 9]]
         let viewer = tab.page as! HelixPageViewer
         viewer.receive(area)
-        try require(tab.selection?.image.flatMap { NSBitmapImageRep(data: $0) }?.pixelsWide == 20, "first cut")
+        guard let first = tab.selection.flatMap(tab.picture(for:)) else { throw Failure(errorDescription: "no picture") }
+        let bytes = try await first()
+        try require(NSBitmapImageRep(data: bytes)?.pixelsWide == 20, "first cut")
         try write(80)
         await tab.read()
         viewer.receive(area)
-        try require(tab.selection?.image.flatMap { NSBitmapImageRep(data: $0) }?.pixelsWide == 40, "cut from the old picture")
+        try require((try? await first()) == nil, "old selection used a replacement file")
+        guard let next = tab.selection.flatMap(tab.picture(for:)) else { throw Failure(errorDescription: "no replacement") }
+        let replacement = try await next()
+        try require(NSBitmapImageRep(data: replacement)?.pixelsWide == 40, "cut from the old picture")
         try await wait("the old picture is still shown") { await width() == 80 }
     }
 

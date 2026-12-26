@@ -3,9 +3,8 @@ import ServiceManagement
 import IOKit.pwr_mgt
 
 /// Called from explicit user actions in Settings. Merely reading status never registers anything.
-@MainActor
 enum HelixServices {
-    enum Registration: String {
+    enum Registration: String, Sendable {
         case checking = "Checking…"
         case enabled = "On"
         case off = "Off"
@@ -32,6 +31,16 @@ enum HelixServices {
         }
     }
 
+    typealias Status = (login: Registration, wake: Registration, local: Bool)
+
+    /// Looking up the signing team validates code. A local helper may also
+    /// need a launchctl query while the legacy registration database catches up.
+    static func registrations() async -> Status {
+        await Task.detached(priority: .utility) {
+            (agentRegistration, wakeRegistration, localWake)
+        }.value
+    }
+
     static var agentEnabled: Bool { agentRegistration == .enabled }
     static var wakeEnabled: Bool { wakeRegistration == .enabled }
 
@@ -40,7 +49,7 @@ enum HelixServices {
     static let agentRegistration = Registration.fixture
     static let wakeRegistration = Registration.fixture
 
-    static func openSettings() {}
+    @MainActor static func openSettings() {}
 
     static func setAgent(_ enabled: Bool) async throws {
         if enabled { throw CocoaError(.featureUnsupported) }
@@ -99,7 +108,7 @@ enum HelixServices {
         return FileManager.default.isExecutableFile(atPath: binary.path)
     }
 
-    static func openSettings() {
+    @MainActor static func openSettings() {
         SMAppService.openSystemSettingsLoginItems()
     }
 

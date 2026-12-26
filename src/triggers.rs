@@ -147,13 +147,14 @@ pub async fn run(app: App) {
 
 /// Commit a check. The calendar rejects it if the owner changed the trigger
 /// or another check finished first.
-fn store(app: &App, seen: &Watched, found: &Found, at: i64) -> Result<()> {
+async fn store(app: &App, seen: &Watched, found: &Found, at: i64) -> Result<()> {
     calendar::tick_with(app, at, |db| {
         if !matches!(seen.source, Source::Mail { .. }) || connected(app, seen.gmail.as_deref()) {
             helix_calendar::observe(db, seen, found, at)?;
         }
         Ok(())
     })
+    .await
 }
 
 fn trouble(app: &App, seen: &Watched, problem: Option<&'static str>) -> Result<()> {
@@ -236,7 +237,7 @@ async fn check_mail(app: &App, pace: &mut Pace, clock: impl Fn() -> i64) {
                             items: mail.items,
                             files: vec![],
                         };
-                        store(app, seen, &found, clock())
+                        store(app, seen, &found, clock()).await
                     } else {
                         trouble(app, seen, None)
                     }
@@ -437,7 +438,7 @@ async fn check_folder(
         found.cursor = seen.cursor.clone().unwrap_or_default();
         found.cursor["root"] = json!(root);
     }
-    store(app, seen, &found, at)?;
+    store(app, seen, &found, at).await?;
     Ok(true)
 }
 

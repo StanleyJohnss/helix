@@ -16,8 +16,8 @@ mod windows;
 #[cfg(test)]
 mod tests;
 
-pub use store::Documents;
 use store::{Doc, Stamp};
+pub use store::{Documents, sweep};
 
 /// Matches counted in one file before the total is reported as a lower bound.
 const COUNTED: usize = 200;

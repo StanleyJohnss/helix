@@ -19,8 +19,36 @@ fn limits_account(provider: &Value) -> Option<&str> {
         .then_some(selected)
 }
 
-/// One check at a time, including while the UI is closed. The provider binds
-/// each reading to its registration and never generates a model response.
+// No timer at all for an idle service. Start refreshing a minute before a
+// scheduled launch or a chat timer, even if the interface never reconnects.
+fn demand(app: &App, at: i64) -> Result<Option<u64>> {
+    if app.broker.visible() {
+        return Ok(Some(0));
+    }
+    let db = app.db.lock();
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runs WHERE status IN ('ready','running'))
+             OR EXISTS(SELECT 1 FROM jobs WHERE status IN ('queued','running'))
+             OR EXISTS(SELECT 1 FROM calendar_tasks WHERE status='active' AND pending IS NOT NULL)",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(Some(0));
+    }
+    let timer: Option<i64> = db.query_row(
+        "SELECT min(wake_at) FROM runs WHERE status='waiting'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(helix_calendar::next_due(&db)?
+        .into_iter()
+        .chain(timer)
+        .min()
+        .map(|due| due.saturating_sub(at).saturating_sub(60).max(0) as u64))
+}
+
+/// Keep the initial reading. Subsequent checks depend on a connected client
+/// or work. Calendar resets remain independent of these network reads.
 pub async fn monitor(app: App) {
     let Some(provider) = &app.provider else {
         return;
@@ -44,14 +72,21 @@ pub async fn monitor(app: App) {
         }
         let checked = now();
         loop {
-            let elapsed = checked.abs_diff(now());
-            if elapsed >= 60 {
+            // Subscribe before reading the database or connection state.
+            let moved = app.moved.notified();
+            let connected = app.broker.connected.notified();
+            let at = now();
+            let remaining = 60u64.saturating_sub(checked.abs_diff(at));
+            let due = demand(&app, at).unwrap_or(Some(0));
+            if due == Some(0) && remaining == 0 {
                 break;
             }
             tokio::select! {
                 _ = app.shutdown.cancelled() => return,
                 _ = clock.changed() => {},
-                _ = tokio::time::sleep(Duration::from_secs(60 - elapsed)) => break,
+                _ = moved, if due != Some(0) => {},
+                _ = connected, if due != Some(0) => {},
+                _ = tokio::time::sleep(Duration::from_secs(remaining.max(due.unwrap_or_default()))), if due.is_some() => {},
             }
         }
     }
@@ -143,6 +178,33 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn a_headless_timer_starts_demand_a_minute_before_work() -> Result<()> {
+        let (_tmp, app, run) = crate::tests::setup().await?;
+        let at = now();
+        assert_eq!(demand(&app, at)?, Some(0));
+        app.transaction(|db| {
+            db.execute(
+                "UPDATE runs SET status='waiting',wake_at=NULL WHERE id=?",
+                [&run.id],
+            )?;
+            Ok(())
+        })?;
+        assert_eq!(demand(&app, at)?, None);
+        app.transaction(|db| {
+            db.execute(
+                "UPDATE runs SET wake_at=? WHERE id=?",
+                params![at + 180, run.id],
+            )?;
+            Ok(())
+        })?;
+        assert_eq!(demand(&app, at)?, Some(120));
+        assert_eq!(demand(&app, at + 120)?, Some(0));
+        app.broker.arrived(&app, &uuid())?;
+        assert_eq!(demand(&app, at)?, Some(0));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_confirmed_reset_releases_one_pending_schedule_without_a_probe() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let app = Service::open(tmp.path().canonicalize()?, true).await?;
@@ -164,7 +226,7 @@ mod tests {
         refresh(&app, None, || denied);
         assert_eq!(next_reset(&app), Some(due + 5));
         tokio::time::timeout(Duration::ZERO, app.schedule.notified()).await?;
-        calendar::tick_at(&app, due)?;
+        calendar::tick_at(&app, due).await?;
         let delayed = helix_calendar::command(&app.db.lock(), "get", task.clone(), due)?;
         assert_eq!(delayed["pending"]["count"], 1);
         assert!(delayed["last"].is_null());
@@ -181,8 +243,8 @@ mod tests {
         assert!(snapshot["provider"]["notice"].is_null());
         assert_eq!(next_reset(&app), None);
         refresh(&app, Some(due + 16), || panic!("Repeated status read"));
-        calendar::tick_at(&app, due + 16)?;
-        calendar::tick_at(&app, due + 17)?;
+        calendar::tick_at(&app, due + 16).await?;
+        calendar::tick_at(&app, due + 17).await?;
         let db = app.db.lock();
         let history = helix_calendar::command(&db, "history", task, due + 17)?;
         assert_eq!(history.as_array().unwrap().len(), 1);

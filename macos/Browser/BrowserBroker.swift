@@ -29,7 +29,11 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         return source.flatMap { try? String(contentsOf: $0, encoding: .utf8) }
     }()
 
-    @Published private(set) var isPresented = false
+    @Published private(set) var isPresented = false {
+        didSet {
+            updatePages()
+        }
+    }
     private var generation = UUID()
     // The main window observes this broker. Repeated actions on the same
     // surface leave the control indicator unchanged unless a page is opening.
@@ -46,7 +50,31 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
     @Published private(set) var paused = false
     @Published private(set) var clearing = false
     @Published private(set) var tabs: [HelixWebTab] = []
-    @Published private(set) var current: HelixWebTab?
+    @Published private(set) var current: HelixWebTab? {
+        didSet {
+            if oldValue !== current { oldValue?.display(false) }
+            updatePages()
+        }
+    }
+
+    private func updatePages() {
+        let visible = isPresented && NSApp?.isHidden != true
+        if workspace.panelVisible != visible { workspace.panelVisible = visible }
+        current?.display(visible && workspace.selected == nil)
+        // SwiftUI detaches the former view after the selection changes.
+        Task { [weak self] in self?.trimPages() }
+    }
+
+    private func trimPages() {
+        let resident = tabs.filter { $0.owner == nil && $0.resident }
+        var excess = resident.count - workspace.limit
+        guard excess > 0 else { return }
+        for tab in resident.sorted(by: { $0.lastUse < $1.lastUse }) where tab !== current {
+            if tab.park() { excess -= 1 }
+            if excess == 0 { break }
+        }
+    }
+
     // The user's web pages and documents never compete with the task for
     // selection, first responder or the size of the viewport.
     @Published private(set) var agentTabs: [HelixWebTab] = []
@@ -95,11 +123,18 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
 
     private override init() {
         super.init()
+        for event in [NSApplication.didHideNotification, NSApplication.didUnhideNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(visibilityChanged(_:)), name: event, object: nil)
+        }
+        workspace.panelVisible = false
+        workspace.pagesChanged = { [weak self] in self?.updatePages() }
         let events = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.screensDidSleepNotification] {
             events.addObserver(self, selector: #selector(sessionLost), name: name, object: nil)
         }
     }
+
+    @objc private func visibilityChanged(_ note: Notification) { updatePages() }
 
     @objc private func sessionLost() {
         suspendInput()
@@ -187,9 +222,9 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
     }
 
     /// An artifact beside the chat. `content` is built only for a new tab.
-    func openArtifact(key: String, title: String, content: () -> () -> AnyView) {
+    func openArtifact(key: String, title: String, content: () -> HelixEmbeddedPanel) {
         guard !clearing else { return }
-        workspace.show(artifact: key, title: title, content: content)
+        workspace.show(artifact: key, title: title, panel: content)
         showBrowser()
     }
 
@@ -283,6 +318,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
     func add(_ url: URL?, owner: String?, popup: WKWebViewConfiguration? = nil, select: Bool = true,
              inViewer: Bool = false) -> HelixWebTab {
         let tab = HelixWebTab(store: store, owner: owner, script: script, popup: popup)
+        tab.loaded = { [weak self] in self?.trimPages() }
         tab.isSelected = { [weak self, weak tab] in
             guard let self, let tab else { return false }
             return self.agentTab === tab || (self.isPresented && self.current === tab && self.workspace.selected == nil)
@@ -311,7 +347,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             if select || current == nil {
                 current = tab
                 if select { workspace.select(nil) }
-            }
+            } else { tab.display(false) }
         }
         if let url { tab.load(url) }
         return tab

@@ -1,6 +1,8 @@
 //! Service-owned temporary files. The filesystem name is an opaque allocation
 //! token, never a model argument, chat ID, project path or retained attachment.
-use crate::{App, Connection, Duration, Mutex, Path, Result, ensure, now, params, uuid};
+use crate::{
+    App, Connection, Duration, Path, Result, diagnostics::Database, ensure, now, params, uuid,
+};
 use anyhow::Context;
 use helix_worker::{Scratch, Worker};
 use rusqlite::OptionalExtension;
@@ -27,8 +29,7 @@ pub fn init(db: &Connection) -> Result<()> {
 }
 
 pub fn worker(app: &App, run: &str, base: &Worker) -> Result<Worker> {
-    let db = app.db.lock();
-    base.with_scratch(assign(&db, &app.home, &app.root, run, now())?)
+    base.with_scratch(assign(&app.db, &app.home, &app.root, run, now())?)
 }
 
 // Keep existing allocations where running jobs expect them. The recorded
@@ -42,9 +43,7 @@ fn registered(home: &Path, legacy: &Path, token: &str, identity: &str) -> Result
         .context("Scratch folder unavailable or changed")
 }
 
-// The service serializes this assignment with all other run state changes.
-// Only the caller's exact run shares a directory across commands and restarts.
-fn assign(db: &Connection, home: &Path, legacy: &Path, run: &str, at: i64) -> Result<Scratch> {
+fn active(db: &Connection, run: &str) -> Result<()> {
     ensure!(
         db.query_row(
             "SELECT EXISTS(SELECT 1 FROM runs r JOIN runs owner ON owner.id=r.root_run
@@ -55,13 +54,24 @@ fn assign(db: &Connection, home: &Path, legacy: &Path, run: &str, at: i64) -> Re
         )?,
         "Task is no longer active"
     );
-    let registration: Option<(String, String)> = db
-        .query_row(
+    Ok(())
+}
+
+// Only scratch assignment needs serialization while opening a directory.
+// A cancellation or run deletion during creation must still win.
+fn assign(db: &Database, home: &Path, legacy: &Path, run: &str, at: i64) -> Result<Scratch> {
+    static ASSIGN: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+    let _assign = ASSIGN.lock();
+    let registration: Option<(String, String)> = {
+        let db = db.lock();
+        active(&db, run)?;
+        db.query_row(
             "SELECT token,identity FROM scratch_spaces WHERE run=?",
             [run],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
-        .optional()?;
+        .optional()?
+    };
     if let Some((token, identity)) = &registration {
         // A command may delete the whole folder as its own cleanup.
         let gone = [home, legacy].iter().all(|root| {
@@ -69,16 +79,29 @@ fn assign(db: &Connection, home: &Path, legacy: &Path, run: &str, at: i64) -> Re
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         });
         if !gone {
-            return registered(home, legacy, token, identity);
+            let existing = registered(home, legacy, token, identity)?;
+            active(&db.lock(), run)?;
+            return Ok(existing);
         }
-        db.execute("DELETE FROM scratch_spaces WHERE run=?", [run])?;
     }
     let token = uuid();
     let space = Scratch::create(home, &token).context("Cannot create scratch folder")?;
-    db.execute(
-        "INSERT INTO scratch_spaces(token,run,identity,created) VALUES(?,?,?,?)",
-        params![token, run, space.identity(), at],
-    )?;
+    let result = (|| -> Result<()> {
+        let db = db.lock();
+        active(&db, run)?;
+        db.execute(
+            "INSERT INTO scratch_spaces(token,run,identity,created) VALUES(?,?,?,?)
+             ON CONFLICT(run) DO UPDATE SET token=excluded.token,identity=excluded.identity,created=excluded.created",
+            params![token, run, space.identity(), at],
+        )?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        if space.verify().is_ok() {
+            let _ = std::fs::remove_dir(space.path());
+        }
+        return Err(error);
+    }
     Ok(space)
 }
 
@@ -102,6 +125,9 @@ pub async fn monitor(app: App) {
                             .any(|key| key.split_once(':').is_some_and(|(run, _)| run == id))
                 })?;
                 workspace?;
+                if let Err(error) = crate::maintenance::daily(&service) {
+                    service.diagnostics.error("disk.maintenance", &error);
+                }
             }
             Ok(())
         })
@@ -118,7 +144,7 @@ pub async fn monitor(app: App) {
 }
 
 fn collect(
-    db: &Mutex<Connection>,
+    db: &Database,
     home: &Path,
     legacy: &Path,
     at: i64,
@@ -244,7 +270,7 @@ mod tests {
     const CHECK: i64 = 1_797_336_000; // 2026-12-15 UTC
     const OLD: i64 = CHECK - 31 * DAY;
 
-    fn setup() -> Result<(tempfile::TempDir, PathBuf, Mutex<Connection>)> {
+    fn setup() -> Result<(tempfile::TempDir, PathBuf, Database)> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
         let db = Connection::open_in_memory()?;
@@ -252,16 +278,17 @@ mod tests {
         db.execute_batch(include_str!("schema.sql"))?;
         db.execute("INSERT INTO projects VALUES('p','test','workspace',0)", [])?;
         init(&db)?;
-        Ok((temp, root, Mutex::new(db)))
+        let diagnostics = crate::diagnostics::Diagnostics::new(&root);
+        Ok((temp, root, Database::new(db, diagnostics)))
     }
 
-    fn start(db: &Connection, root: &Path, id: &str, parent: Option<&str>) -> Result<PathBuf> {
+    fn start(db: &Database, root: &Path, id: &str, parent: Option<&str>) -> Result<PathBuf> {
         let owner = parent.unwrap_or(id);
-        db.execute(
+        db.lock().execute(
             "INSERT OR IGNORE INTO threads VALUES(?,'p','test',0)",
             [owner],
         )?;
-        db.execute("INSERT INTO runs(id,thread,parent,root_run,cwd,account,mode,grants,status,started,budget,instructions)
+        db.lock().execute("INSERT INTO runs(id,thread,parent,root_run,cwd,account,mode,grants,status,started,budget,instructions)
             VALUES(?1,?2,?3,?2,'workspace','test','local','[\"workspace\"]','running',?4,1,'test')",
             params![id,owner,parent,OLD])?;
         let space = assign(db, root, &root.join("legacy"), id, OLD)?;
@@ -275,7 +302,6 @@ mod tests {
         let (_temp, root, db) = setup()?;
         let home = root.join(".helix");
         fs::create_dir(&home)?;
-        let db = db.lock();
         let first = start(&db, &home, "run", None)?;
         fs::remove_dir_all(&first)?;
         let second = assign(&db, &home, &root, "run", CHECK)?;
@@ -302,23 +328,18 @@ mod tests {
             "old", "boundary", "running", "waiting", "paused", "queued", "busy", "leased",
             "deleted",
         ] {
-            paths.insert(id, start(&db.lock(), &home, id, None)?);
+            paths.insert(id, start(&db, &home, id, None)?);
         }
-        let child = start(&db.lock(), &home, "child", Some("waiting"))?;
+        let child = start(&db, &home, "child", Some("waiting"))?;
         assert_ne!(child, paths["waiting"]);
-        let lease = Worker::with_private_root(&root)?.with_scratch(assign(
-            &db.lock(),
-            &home,
-            &root,
-            "leased",
-            OLD,
-        )?)?;
+        let lease = Worker::with_private_root(&root)?
+            .with_scratch(assign(&db, &home, &root, "leased", OLD)?)?;
         {
-            let db = db.lock();
             assert_eq!(
                 assign(&db, &home, &root, "running", CHECK)?.path(),
                 paths["running"]
             );
+            let db = db.lock();
             db.execute(
                 "UPDATE runs SET status=CASE WHEN id IN ('running','waiting','paused') THEN id
                 ELSE 'completed' END,ended=CASE WHEN id='boundary' THEN ?1 ELSE ?2 END",
@@ -347,13 +368,13 @@ mod tests {
     #[test]
     fn legacy_runs_keep_their_own_files_until_expiry() -> Result<()> {
         let (_temp, root, db) = setup()?;
-        let old = start(&db.lock(), &root, "legacy", None)?;
+        let old = start(&db, &root, "legacy", None)?;
         let home = root.join(".helix");
         fs::create_dir(&home)?;
         let token = old.file_name().unwrap().to_str().unwrap();
         let unrelated = Scratch::create(&home, token)?;
         fs::write(unrelated.path().join("original"), "keep")?;
-        let resumed = assign(&db.lock(), &home, &root, "legacy", CHECK)?;
+        let resumed = assign(&db, &home, &root, "legacy", CHECK)?;
         assert_eq!(resumed.path(), old);
         assert_eq!(fs::read_to_string(resumed.path().join("temp"))?, "cache");
         db.lock()
@@ -374,12 +395,12 @@ mod tests {
         let work = root.join("projects/p/workspace");
         fs::create_dir_all(&work)?;
         fs::write(work.join("original"), "user")?;
-        let valid = start(&db.lock(), &root, "valid", None)?;
+        let valid = start(&db, &root, "valid", None)?;
         symlink(&work, valid.join("link"))?;
-        let linked = start(&db.lock(), &root, "linked", None)?;
+        let linked = start(&db, &root, "linked", None)?;
         fs::rename(&linked, root.join("original-linked"))?;
         symlink(&work, &linked)?;
-        let replaced = start(&db.lock(), &root, "replaced", None)?;
+        let replaced = start(&db, &root, "replaced", None)?;
         fs::rename(&replaced, root.join("original-replaced"))?;
         let unknown = root.join("scratch").join(uuid());
         for path in [&replaced, &unknown] {
@@ -387,8 +408,8 @@ mod tests {
             fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
             fs::write(path.join("unknown"), "keep")?;
         }
-        assert!(assign(&db.lock(), &root, &legacy, "linked", CHECK).is_err());
-        assert!(assign(&db.lock(), &root, &legacy, "replaced", CHECK).is_err());
+        assert!(assign(&db, &root, &legacy, "linked", CHECK).is_err());
+        assert!(assign(&db, &root, &legacy, "replaced", CHECK).is_err());
         db.lock()
             .execute("UPDATE runs SET status='cancelled',ended=?", [OLD])?;
         assert_eq!(collect(&db, &root, &legacy, CHECK, |_| false)?, 1);

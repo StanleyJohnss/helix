@@ -73,6 +73,8 @@ struct HelixUsageControl: View {
     let compact: Compaction?
     private let showMemory: (() -> Void)?
     @Binding private var selected: Meter?
+    @Environment(\.helixWindowVisible) private var visible
+    @State private var active = NSApp.isActive
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     // A late dismissal must not close the panel the user just switched to.
@@ -136,15 +138,15 @@ struct HelixUsageControl: View {
             }
         }
         .onChange(of: account) { selected = nil }
-        .task(id: account) {
-            guard let account else { return }
+        .onAppear { active = NSApp.isActive }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in active = true }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in active = false }
+        .task(id: visible && active ? account : nil) {
+            guard visible, active, let account else { return }
             while !Task.isCancelled {
                 if NSApp.isActive { UsageWebsite.shared.refresh(account, maxAge: 300) }
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
             }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            if let account { UsageWebsite.shared.refresh(account, maxAge: 300) }
         }
     }
 

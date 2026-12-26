@@ -28,18 +28,19 @@ fn rates(model: &str) -> Option<(f64, f64, f64)> {
 }
 
 pub fn measure(db: &Connection, runs: &mut [Value]) -> Result<()> {
-    // Reuse the per-run scan for the inspector. Above 272k input tokens the
-    // entire request costs 2x for input and cache reads, 1.5x for output.
+    if runs.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<_> = runs.iter().map(|r| s(&r["id"])).collect();
     let mut metrics = db.prepare_cached(
-        "SELECT coalesce(sum(attempts),0),coalesce(sum(duration_ms),0),
-        (SELECT input FROM requests WHERE run=?1 AND kind='model' AND status='completed' AND attempts=1 AND input IS NOT NULL ORDER BY rowid DESC LIMIT 1),
-        count(cached),total(input-cached) FILTER (WHERE input>272000),
-        total(cached) FILTER (WHERE input>272000),total(output) FILTER (WHERE input>272000)
-        FROM requests WHERE run=?1",
-    )?;
-    for run in runs {
-        let mut rows = metrics.query([s(&run["id"])])?;
-        let row = rows.next()?.context("Missing usage aggregate")?;
+        "SELECT coalesce(sum(q.attempts),0),coalesce(sum(q.duration_ms),0),
+        (SELECT input FROM requests WHERE run=j.value AND kind='model' AND status='completed' AND attempts=1 AND input IS NOT NULL ORDER BY rowid DESC LIMIT 1),
+        count(q.cached),total(q.input-q.cached) FILTER (WHERE q.input>272000),
+        total(q.cached) FILTER (WHERE q.input>272000),total(q.output) FILTER (WHERE q.input>272000),j.key
+        FROM json_each(?1) j LEFT JOIN requests q ON q.run=j.value GROUP BY j.key")?;
+    let mut rows = metrics.query([serde_json::to_string(&ids)?])?;
+    while let Some(row) = rows.next()? {
+        let run = &mut runs[row.get::<_, usize>(7)?];
         let prices = rates(s(&run["model"]));
         let usage = &mut run["usage"];
         usage["requests"] = json!(row.get::<_, i64>(0)?);

@@ -24,7 +24,7 @@ Bash and Code Mode create [temporary files](../src/scratch.rs) in `$HELIX_SCRATC
 
 ### Follow-ups and waits
 
-A [follow-up](../src/followups.rs) joins the current run’s queue. At submission, before it locks the database, the service copies attachments in pieces to the archive folder. Until the agent receives the message, `pending_uploads` names the copy, which history and memory search cannot read. Withdrawing the message or ending the task removes it, at the latest at the next start. History includes the originals and text previews of up to 16 KiB covering the beginning and end. Selecting a folder gives the agent its path. If a project instruction file exceeds 128 KiB or contains invalid UTF-8, the service includes the available portion and directs the agent to check the original in the working folder.
+A [follow-up](../src/followups.rs) joins the current run’s queue. At submission, before it locks the database, the service copies attachments in pieces to the archive folder. Until the agent receives the message, `pending_uploads` names the copy, which history and memory search cannot read. When a model slot opens, a worker reads queued attachments outside the database lock. The service checks the inbox again before accepting the message. Withdrawing a file while it is being read leaves it out of the request, and newly queued files are read before intake commits. Withdrawing the message or ending the task removes it, at the latest at the next start. History includes the originals and text previews of up to 16 KiB covering the beginning and end. Selecting a folder gives the agent its path. If a project instruction file exceeds 128 KiB or contains invalid UTF-8, the service includes the available portion and directs the agent to check the original in the working folder.
 
 You can return a follow-up to the draft until request assembly begins, even while all five model request slots are busy. Once a slot opens, the service checks that the run is current, assembles context and records both acceptance of the follow-up and the start of the request in one transaction. Waiting agents hold no in-memory copies of history. Input and decision IDs survive a restart. Revising the task text preserves access. The service checks that a pending action is still relevant before applying it. An explicit interruption changes the task revision and stops the associated work.
 
@@ -57,6 +57,16 @@ The [service](../src/workspace.rs) tracks source history by the canonical path o
 A fork keeps the command’s protection mode. With Protected Mode off, absolute paths and links can lead back to the original project. `jobs` shows the fork for a command or subagent. You can remove a fork with `discard` once its agents and commands have finished. The service closes its MCP sessions before deleting the folder.
 
 Once per UTC day, at the first opportunity, the service checks data from runs that ended more than 30 days ago. It skips projects with open work, including paused and waiting runs. Cleanup preserves pinned snapshots, forks with a pinned snapshot or base, and the bases of remaining forks. Reported fork sizes include shared APFS blocks, so their sum can exceed actual disk usage.
+
+### Managed files and maintenance
+
+Deleting a project removes its internal workspace, bases and working copies, including unapplied changes. Linked original folders stay in place. Deleting a chat removes its private workspace. Deleting a schedule by itself preserves its files. When you later delete the last chat referencing that schedule, Helix removes the task folder. The service checks ownership again after committing the deletion and detaches managed folders before removing their contents. Cleanup can leave files behind after a crash or an I/O error.
+
+Daily maintenance enables incremental vacuum, reclaims up to 2,048 free pages and requests a truncating WAL checkpoint. Older databases need a one-time SQLite rebuild with temporary disk space when no runs are ready or running. Missing documents retain versions, edits and comments. Their derived text and media caches expire after 30 days or when 64 more recently viewed missing files precede them. Old unowned command spools and unused temporary working-memory directories expire after 30 days.
+
+### Snapshot reads
+
+A blocking worker pins a read-only WAL snapshot while it copies the service’s temporary cursors and live text tails. The writer is then free while the worker builds the response. Only an update waiting for its first healthy window reads uncommitted history on the writer. A single cached selection reuses unchanged question, approval, follow-up, agent, command and schedule lists. Schedule views also expire when the clock advances because daily counts can change without a write.
 
 ## Downloads
 
@@ -94,7 +104,15 @@ The diagram assigns responsibilities. The implementation determines how many Rus
 
 ## Data and recovery guarantees
 
+Schema 10 adds a contentless FTS5 trigram index of completed messages. Search checks candidates against the original text with Unicode simple case folding. Short queries scan the message index. Changing or deleting a message updates the index in the same transaction. The migration checks database integrity and foreign keys before commit. Older services refuse the upgraded schema.
+
+Streaming keeps a temporary tail for readers and journals the fragments in SQLite. Checkpoints grow with the answer. Completion replaces the placeholder with the provider’s final text. Recovery folds in committed fragments and marks unfinished text as interrupted. Edit cursors expire when the service restarts.
+
+The writer uses WAL with `synchronous=NORMAL`, in-memory temporary tables and a 32,000 KiB page cache target after recovery. Startup scans use the smaller SQLite default and release unused pages before serving requests. A service crash preserves committed transactions. After power loss or an OS crash, recent transactions, including action receipts, may be lost before the next WAL sync. Check external results before retrying after such a failure.
+
 [Archive reads](../src/sources.rs) start by fetching metadata. Content verification and search run on a blocking thread outside the SQLite mutex. Before returning results, the service rechecks ownership and accessible sources. Searches can be cancelled. Each `rg` invocation has a 30-second limit. To save output, the service reserves a name, copies and verifies the file on a blocking thread, then links the finished result to the job in a transaction. The original copy remains available for recovery until commit. The service verifies and reads the full command text in one pass.
+
+The service stages attachment copies, selected excerpts, working notes, folder preparation and rewind records outside the writer. Before consuming prepared content it checks current ownership and revision. Rejected archive copies are unlinked on the blocking pool. The final atomic renames for settings and rewind records stay ordered with the cancellation check and the transaction that moves turns or pins snapshots, respectively.
 
 The proposed local storage design uses SQLite with migrations, short transactions and a single writer. Stream large outputs to files. Link a file to its event once the data is durable and flag any interruption or lack of disk space. Persist stable IDs for projects, threads, runs, calls and revisions. After a crash, restore the links and check unfinished operations separately.
 

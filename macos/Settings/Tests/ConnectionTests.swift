@@ -182,9 +182,15 @@ struct ConnectionTests {
                                     "threads": [], "projects": [], "schedules": []]
         var existing = fresh
         existing["provider"] = ["connected": false, "accounts": [["id": "previous"]]] as [String: Any]
-        precondition(!HelixFirstRun.claim(snapshot: existing, directory: root))
-        precondition(HelixFirstRun.claim(snapshot: fresh, directory: root))
-        precondition(!HelixFirstRun.claim(snapshot: fresh, directory: root))
+        func claim(_ snapshot: [String: Any]) -> Bool {
+            var result: Bool?
+            Task { result = await HelixFirstRun.claim(snapshot: snapshot, directory: root) }
+            until { result != nil }
+            return result == true
+        }
+        precondition(!claim(existing))
+        precondition(claim(fresh))
+        precondition(!claim(fresh))
 
         let transport = Transport()
         let plan = SettingsSession<PlanStatus>("provider", transport, {}, initial: provider)
@@ -343,7 +349,7 @@ struct ConnectionTests {
         var login = HelixServices.Registration.unconfirmed
         var wake = HelixServices.Registration.off
         var changes = 0
-        let controls = BackgroundControls(read: { $0 == .login ? login : wake }, apply: { feature, enabled in
+        let controls = BackgroundControls(read: { (login, wake, false) }, apply: { feature, enabled in
             changes += 1
             switch feature {
             case .login:
@@ -360,7 +366,6 @@ struct ConnectionTests {
         set(.login, true)
         precondition(controls.login == .approval && !controls.isOn(.login))
         login = .enabled
-        controls.refresh()
         set(.login, false)
         precondition(controls.isOn(.login) && controls.warning != nil)
         transport.stopped = true

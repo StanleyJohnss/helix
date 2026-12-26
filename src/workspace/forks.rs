@@ -73,7 +73,7 @@ impl Workspace<'_> {
         from: Option<&str>,
         agent: Option<&str>,
         snapshot_only: bool,
-        publish: impl FnOnce(&Connection, Value) -> Result<Value>,
+        publish: impl FnOnce(&Connection, Value, Option<usize>) -> Result<Value>,
     ) -> Result<Value> {
         let (source, target) = match from {
             Some(id)
@@ -124,6 +124,8 @@ impl Workspace<'_> {
                 self.fork_base(source, &image)?
             };
             self.current()?;
+            // The owner's limit may have changed while copying the folder.
+            let settings = agent.map(|_| config::snapshot(&self.app.root));
             self.app.transaction(|db| {
                 self.run.check(db)?;
                 ensure!(
@@ -136,7 +138,14 @@ impl Workspace<'_> {
                 );
                 // Publishing an agent and its fork is one transaction. A late
                 // admission failure leaves a pending clone for the cleanup below.
-                publish(db, json!({"fork":id,"path":path,"base_snapshot":base}))
+                let limit = settings
+                    .map(|(_publication, value)| value.map(|c| c.max_subagents))
+                    .transpose()?;
+                publish(
+                    db,
+                    json!({"fork":id,"path":path,"base_snapshot":base}),
+                    limit,
+                )
             })
         })();
         if result.is_err() {

@@ -104,8 +104,25 @@ fn scan(
     }
 }
 
+type Catalog = (BTreeMap<String, Kind>, Vec<String>);
+
+pub fn project(db: &Connection, r: &Run) -> Result<Option<String>> {
+    find(
+        db,
+        "SELECT coalesce(w.cwd,p.path) FROM projects p
+         LEFT JOIN chat_worktrees w ON w.thread=?2 AND w.project=p.id WHERE p.id=?1",
+        [&r.project, &r.thread],
+    )
+}
+
+async fn catalog(app: &App, r: &Run) -> Result<Catalog> {
+    let path = project(&app.db.lock(), r)?;
+    let (app, id) = (app.clone(), r.project.clone());
+    Ok(tokio::task::spawn_blocking(move || all(&app, &id, path.as_deref())).await?)
+}
+
 /// Types by name. A trusted project's file replaces the owner's of that name.
-fn all(app: &Service, db: &Connection, r: &Run) -> Result<(BTreeMap<String, Kind>, Vec<String>)> {
+fn all(app: &Service, id: &str, path: Option<&str>) -> Catalog {
     let (mut kinds, mut issues) = (BTreeMap::new(), vec![]);
     scan(
         &app.home.join("agents"),
@@ -113,37 +130,31 @@ fn all(app: &Service, db: &Connection, r: &Run) -> Result<(BTreeMap<String, Kind
         &mut kinds,
         &mut issues,
     );
-    if copies::trusted(app, &r.project)
-        && let Some(path) = find(
-            db,
-            "SELECT coalesce(w.cwd,p.path) FROM projects p
-             LEFT JOIN chat_worktrees w ON w.thread=?2 AND w.project=p.id WHERE p.id=?1",
-            [&r.project, &r.thread],
-        )?
+    if let Some(path) = path
+        && copies::trusted(app, id)
     {
-        let dir = Path::new(&path).join(".helix/agents");
+        let dir = Path::new(path).join(".helix/agents");
         scan(&dir, ".helix/agents", &mut kinds, &mut issues);
     }
-    Ok((kinds, issues))
+    (kinds, issues)
 }
 
 /// Adds the `type` argument to the `agent` tool, only when there are types.
-pub fn offer(app: &Service, db: &Connection, r: &Run, tools: &mut [Value]) -> Result<()> {
+pub fn offer(app: &Service, r: &Run, path: Option<&str>, tools: &mut [Value]) {
     let Some(tool) = tools.iter_mut().find(|tool| tool["name"] == "agent") else {
-        return Ok(());
+        return;
     };
-    let (kinds, _) = all(app, db, r)?;
+    let (kinds, _) = all(app, &r.project, path);
     if !kinds.is_empty() {
         let names: Vec<_> = kinds.keys().collect();
         tool["parameters"]["properties"]["type"] = json!({"type":"string","enum":names,
             "description":"Optional role set up by the owner. See help agent."});
     }
-    Ok(())
 }
 
 /// For `help agent`. Nothing is added without files.
-pub fn help(app: &Service, db: &Connection, r: &Run, help: &mut Value) -> Result<()> {
-    let (kinds, issues) = all(app, db, r)?;
+pub async fn help(app: &App, r: &Run, help: &mut Value) -> Result<()> {
+    let (kinds, issues) = catalog(app, r).await?;
     if !kinds.is_empty() {
         help["type"] = json!(
             "Optional. Adds the owner's instructions for that role to the subagent. Give the assignment in task as usual."
@@ -163,12 +174,12 @@ pub fn help(app: &Service, db: &Connection, r: &Run, help: &mut Value) -> Result
 }
 
 /// The type a new subagent asked for, with an effort its model supports.
-pub fn chosen(app: &Service, db: &Connection, r: &Run, args: &Value) -> Result<Option<Kind>> {
+pub async fn chosen(app: &App, r: &Run, args: &Value) -> Result<Option<Kind>> {
     let Some(value) = args.get("type").filter(|v| !v.is_null()) else {
         return Ok(None);
     };
     let name = value.as_str().context("Expected type as text")?;
-    let (mut kinds, issues) = all(app, db, r)?;
+    let (mut kinds, issues) = catalog(app, r).await?;
     let Some(mut kind) = kinds.remove(name) else {
         let known = kinds.into_keys().collect::<Vec<_>>().join(", ");
         bail!(

@@ -21,6 +21,7 @@ struct HelixChatSection: Codable, Equatable, Identifiable {
     @Published private(set) var all: [HelixChatSection] = []
     private let file: URL
     private var writable = true
+    private lazy var persistence = HelixPreference(all)
 
     init(root: URL) {
         file = root.appendingPathComponent("sections.json")
@@ -37,18 +38,29 @@ struct HelixChatSection: Codable, Equatable, Identifiable {
 
     func section(of chat: String) -> String? { all.first { $0.chats.contains(chat) }?.id }
 
+    /// Do not remove the chat's pin until its section is saved.
+    func afterPlacing(_ chat: String, perform: @escaping () -> Void) {
+        let expected = section(of: chat)
+        HelixPreferenceWrites.afterWrites { [self] in
+            let placed = persistence.confirmed.first { $0.chats.contains(chat) }?.id
+            if expected == placed && expected == section(of: chat) { perform() }
+        }
+    }
+
     static func clean(_ name: String) -> String? {
         let name = name.split(whereSeparator: \.isNewline).joined(separator: " ").trimmingCharacters(in: .whitespaces)
         return name.isEmpty ? nil : String(name.prefix(nameLimit))
     }
 
-    /// Every change is on disk before it is shown. False means nothing changed.
+    /// False means the edit could not be queued.
     private func change(_ edit: (inout [HelixChatSection]) -> Void) -> Bool {
         var next = all
         edit(&next)
         guard next != all else { return true }
-        guard writable, let data = try? JSONEncoder().encode(next),
-              (try? data.write(to: file, options: .atomic)) != nil else { return false }
+        guard writable else { return false }
+        persistence.save(next, to: file) { [weak self] previous in
+            self?.all = previous
+        }
         all = next
         return true
     }

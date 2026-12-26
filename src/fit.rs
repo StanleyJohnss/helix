@@ -238,25 +238,30 @@ pub fn recover_note(app: &Service, db: &Connection, r: &Run, turn: &str) -> Resu
 
 /// Returns true if the run can go on with a new request. This happens between
 /// exchanges, once until the next answer.
-pub fn make_room(
+pub fn make_room(app: &Service, r: &Run, turn: &str, error: &anyhow::Error) -> Result<bool> {
+    let Some(full) = error.downcast_ref::<Overflow>() else {
+        return Ok(false);
+    };
+    let (_publication, settings) = config::snapshot(&app.root);
+    if !enabled(&settings) {
+        return Ok(false);
+    }
+    app.transaction(|db| compact(app, db, r, turn, full, &settings))
+}
+
+fn compact(
     app: &Service,
     db: &Connection,
     r: &Run,
     turn: &str,
-    error: &anyhow::Error,
+    full: &Overflow,
+    settings: &Result<config::Config>,
 ) -> Result<bool> {
-    let Some(full) = error.downcast_ref::<Overflow>() else {
-        return Ok(false);
-    };
-    let settings = config::load(&app.root);
-    if !enabled(&settings) {
-        return Ok(false);
-    }
     if r.check(db).is_err() {
         // A new message or a stop came first. The caller looks again.
         return Ok(true);
     }
-    let scale = Scale::load(db, r, &settings)?;
+    let scale = Scale::load(db, r, settings)?;
     let used = scale.tokens(full.size);
     let (window, limit) = match full.refused {
         // The real window is smaller than what was sent, so stay clearly below.
@@ -393,9 +398,8 @@ mod tests {
             step(&app, &r, name, 40_000)?;
         }
         let size = 50_000;
-        let make = |turn: &str, base, refused| {
-            app.transaction(|db| make_room(&app, db, &r, turn, &overflow(size, base, refused)))
-        };
+        let make =
+            |turn: &str, base, refused| make_room(&app, &r, turn, &overflow(size, base, refused));
         // Far below the known window, so only the refusal tells.
         assert!(make("a", 0, Some("Too long"))?);
         let kept = json!(history(&app, &r)?).to_string();
@@ -436,7 +440,7 @@ mod tests {
 
         // Other errors and the setting leave the run to its usual handling.
         let other = anyhow::anyhow!("Other");
-        assert!(!app.transaction(|db| make_room(&app, db, &r, "d", &other))?);
+        assert!(!make_room(&app, &r, "d", &other)?);
         std::fs::write(app.root.join("config.json"), r#"{"auto_compact":false}"#)?;
         assert!(!make("e", 4, Some("Too long"))?);
         Ok(())
@@ -507,8 +511,7 @@ mod tests {
 
         // Messages and instructions are never left out.
         step(&app, &r, "one", 4000)?;
-        let error = app
-            .transaction(|db| make_room(&app, db, &r, "a", &overflow(600_000, 0, None)))
+        let error = make_room(&app, &r, "a", &overflow(600_000, 0, None))
             .unwrap_err()
             .to_string();
         assert!(

@@ -48,7 +48,7 @@ final class HelixPDFView: PDFView {
     }
 
     /// PNG of part of a page, for the message's files.
-    static func png(_ page: PDFPage, _ rect: CGRect) -> Data? {
+    nonisolated static func png(_ page: PDFPage, _ rect: CGRect) -> Data? {
         let box = page.bounds(for: .cropBox)
         let fractions = HelixPageMath.fractions(rect, box: box, rotation: page.rotation)
         let turned = page.rotation % 180 != 0
@@ -75,6 +75,7 @@ private final class HelixPDFColumns: NSView {
     }
 
     func arrange() {
+        if subviews.count == 1 { subviews[0].frame = bounds; return }
         guard subviews.count == 2 else { return }
         let side: CGFloat = subviews[0].isHidden ? 0 : 80
         subviews[0].frame = CGRect(x: 0, y: 0, width: side, height: bounds.height)
@@ -111,7 +112,7 @@ struct HelixPDFContainer: NSViewRepresentable {
 
         let tab: HelixDocumentTab
         let view = HelixPDFView()
-        let thumbnails = PDFThumbnailView()
+        private var thumbnails: PDFThumbnailView?
         let content: NSView
         private let columns = HelixPDFColumns(frame: NSRect(x: 0, y: 0, width: 400, height: 500))
         private var restoring: Saved?
@@ -135,11 +136,6 @@ struct HelixPDFContainer: NSViewRepresentable {
             view.backgroundColor = NSColor(Color.helixSidebar)
             // Dropped files belong to the panel, not to PDFKit.
             view.unregisterDraggedTypes()
-            thumbnails.pdfView = view
-            thumbnails.thumbnailSize = CGSize(width: 56, height: 74)
-            thumbnails.backgroundColor = NSColor(Color.helixSidebar)
-            thumbnails.isHidden = true
-            columns.addSubview(thumbnails)
             columns.addSubview(view)
             columns.arrange()
             content = columns
@@ -237,7 +233,7 @@ struct HelixPDFContainer: NSViewRepresentable {
             })
             // A selection bar must not drift away from its text.
             DispatchQueue.main.async { [weak self] in
-                guard let self, let clip = self.view.documentView?.enclosingScrollView?.contentView else { return }
+                guard let self, self.tab.viewer === self, let clip = self.view.documentView?.enclosingScrollView?.contentView else { return }
                 clip.postsBoundsChangedNotifications = true
                 self.observers.append(center.addObserver(forName: NSView.boundsDidChangeNotification, object: clip,
                                                          queue: .main) { [weak self] _ in
@@ -251,12 +247,23 @@ struct HelixPDFContainer: NSViewRepresentable {
             observers.forEach(NotificationCenter.default.removeObserver)
             observers = []
             if tab.viewer === self { tab.viewer = nil }
-            thumbnails.pdfView = nil
+            thumbnails?.pdfView = nil
+            view.document = nil
             content.removeFromSuperview()
         }
 
         func update() {
-            if thumbnails.isHidden == tab.thumbnails {
+            // PDFKit observes the document even when its thumbnails are hidden.
+            // Attach the strip on first use and keep its place across toggles.
+            if tab.thumbnails && thumbnails == nil {
+                let strip = PDFThumbnailView()
+                strip.thumbnailSize = CGSize(width: 56, height: 74)
+                strip.backgroundColor = NSColor(Color.helixSidebar)
+                strip.pdfView = view
+                columns.addSubview(strip, positioned: .below, relativeTo: view)
+                thumbnails = strip
+                columns.arrange()
+            } else if let thumbnails, thumbnails.isHidden == tab.thumbnails {
                 thumbnails.isHidden = !tab.thumbnails
                 columns.arrange()
             }
@@ -401,7 +408,7 @@ struct HelixPDFContainer: NSViewRepresentable {
         private func selectionChanged() {
             guard let selection = view.currentSelection, let page = selection.pages.first,
                   let text = selection.string?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
-                if tab.selection?.image == nil { tab.selection = nil }
+                if tab.selection?.area == nil { tab.selection = nil }
                 return
             }
             let bounds = selection.bounds(for: page)
@@ -412,7 +419,7 @@ struct HelixPDFContainer: NSViewRepresentable {
             guard !rect.isNull, !rect.isEmpty else { return }
             let text = page.selection(for: rect)?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             tab.selection = HelixSelection(at: location(page: page, rect: rect), text: text,
-                                           rect: place(rect, on: page), image: HelixPDFView.png(page, rect))
+                                           rect: place(rect, on: page), area: .pdf(page, rect), revision: tab.revision)
         }
 
         private func moved() {

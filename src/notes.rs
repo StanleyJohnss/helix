@@ -2,6 +2,27 @@
 //! written from notes that have changed since is refused rather than merged.
 use crate::*;
 
+pub async fn prepare(
+    app: &App,
+    cmd: &str,
+    args: &Value,
+    id: &str,
+) -> Result<helix_memory::Excerpts> {
+    let excerpts = helix_memory::Excerpts::default();
+    {
+        let db = app.db.lock();
+        if find(&db, "SELECT id FROM receipts WHERE id=?", [id])?.is_some() {
+            return Ok(excerpts);
+        }
+        let run = Run::get(&db, required(args, "run")?)?;
+        ensure!(run.thread == required(args, "thread")?, "The chat changed.");
+        run.context(&db, &app.root)?
+            .with_excerpts(&excerpts)
+            .prepare_note_excerpts(cmd == "memory.undo")?;
+    }
+    sources::read_excerpts(excerpts, &CancellationToken::new()).await
+}
+
 /// Old versions stored the complete conflicting note in a receipt that
 /// outlived the chat. Only memory.edit returned this exact pair of fields.
 /// Keep the request ID and digest so a retry still cannot apply the edit.
@@ -52,9 +73,15 @@ pub fn replay_conflict(app: &Service, db: &Connection, args: &Value) -> Result<V
     Ok(json!({"conflict":note, "revision":revision}))
 }
 
-pub fn command(app: &App, db: &Connection, cmd: &str, args: &Value) -> Result<Value> {
+pub fn command(
+    app: &App,
+    db: &Connection,
+    cmd: &str,
+    args: &Value,
+    excerpts: &helix_memory::Excerpts,
+) -> Result<Value> {
     let run = owner(app, db, args)?;
-    let memory = run.context(db, &app.root)?;
+    let memory = run.context(db, &app.root)?.with_excerpts(excerpts);
     if cmd == "memory.undo" {
         let base = args["base"].as_i64().context("Missing notes version.")?;
         return memory.undo_note(base);

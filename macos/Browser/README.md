@@ -10,7 +10,9 @@ Use **Take Control** during automation to stop input and invalidate pending hand
 
 Use the globe button or ⇧⌘B to open the browser beside the conversation. In narrow windows the panel overlays the chat. Drag its left edge to resize it or double-click the divider to restore the automatic width.
 
-Click **Expand Panel** next to the **+** to fill the Helix window. **Restore Panel** brings back the chat and the previous panel width. To use the entire screen, also click the green macOS window button. **Hide Panel** keeps tabs and their current pages until you close the tabs or quit the interface. Opening a tab for an agent leaves the current application in front.
+Click **Expand Panel** next to the **+** to fill the Helix window. **Restore Panel** brings back the chat and the previous panel width. To use the entire screen, also click the green macOS window button. **Hide Panel** keeps the tabs and pauses their media. Opening a tab for an agent leaves the current application in front.
+
+Helix keeps up to 12 recently used manual pages live, or six under memory pressure. Older tabs stay in the strip. Selecting one can reload its page with WebKit’s navigation history and scroll position. Script state can change after a reload. Task tabs, login popups, downloads and pages with detected edits stay live even above the limit.
 
 Press ⌘L to enter a web address or search phrase. Helix sends search text to Google only when you press Return. You can also open a source link from chat. Press ⌘W while editing the address or using the page to close the selected browser tab.
 

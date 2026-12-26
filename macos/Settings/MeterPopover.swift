@@ -76,6 +76,8 @@ private struct MeterDismissal: NSViewRepresentable {
         override var isFlipped: Bool { true }
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
+        deinit { if let monitor { NSEvent.removeMonitor(monitor) } }
+
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             if let monitor { NSEvent.removeMonitor(monitor) }

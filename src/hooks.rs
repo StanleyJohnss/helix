@@ -32,7 +32,7 @@ pub fn init(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Hooks {
     before_tool: Vec<Hook>,
@@ -52,6 +52,11 @@ pub struct Hook {
 }
 
 fn load(home: &Path) -> Result<Option<Hooks>> {
+    static CACHE: config::Cached<Option<Hooks>> = config::Cached::new();
+    CACHE.read(home.join("hooks.json"), || read_hooks(home))
+}
+
+fn read_hooks(home: &Path) -> Result<Option<Hooks>> {
     let bytes = match fs::read(home.join("hooks.json")) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -422,14 +427,22 @@ pub async fn monitor(app: App) {
     }
     let mut seen = -1;
     loop {
+        // Register before checking the cursor. Coalesce bursts and retry
+        // failures as before, without a recurring timer on an idle service.
+        let moved = app.moved.notified();
+        tokio::pin!(moved);
+        moved.as_mut().enable();
+        if app.cursor.load(Ordering::Acquire) == seen {
+            tokio::select! {
+                _ = app.shutdown.cancelled() => return,
+                _ = &mut moved => {}
+            }
+        }
         tokio::select! {
             _ = app.shutdown.cancelled() => return,
             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
         }
         let cursor = app.cursor.load(Ordering::Acquire);
-        if cursor == seen {
-            continue;
-        }
         match lifecycle(&app).await {
             Ok(()) => seen = cursor,
             Err(error) => eprintln!("Unable to run hooks: {error:#}"),

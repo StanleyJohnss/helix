@@ -17,7 +17,15 @@ async fn read(data: &[u8], width: usize, limits: &PlanLimits) -> Result<Terminal
     let response = http::Response::new(body).into();
     // Even a damaged stream cannot have more events than bytes.
     let (events, _rx) = mpsc::channel(data.len().max(1));
-    consume(response, &events, limits, &credentials(), MODEL).await
+    consume(
+        response,
+        &events,
+        limits,
+        &credentials(),
+        MODEL,
+        &Attempts::default(),
+    )
+    .await
 }
 
 #[tokio::test]

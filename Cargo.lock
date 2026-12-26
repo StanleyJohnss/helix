@@ -1301,6 +1301,7 @@ dependencies = [
  "parking_lot",
  "rcgen",
  "regex",
+ "regex-syntax",
  "rusqlite",
  "serde",
  "serde_json",

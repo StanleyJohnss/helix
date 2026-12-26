@@ -613,7 +613,8 @@ async fn context_usage_excludes_research_and_preserves_unknown_cache() -> Result
         )?;
         Ok(())
     })?;
-    let stats = inference::context_state(&app.db.lock(), &run, &app.root)?;
+    let config = config::load(&app.root);
+    let stats = inference::context_state(&app.db.lock(), &run, &app.root, &config)?;
     let last = &stats["last_request"];
     assert_eq!(last["input_tokens"], 80);
     assert_eq!(last["cached_tokens"], 60);
@@ -628,7 +629,7 @@ async fn context_usage_excludes_research_and_preserves_unknown_cache() -> Result
     app.db
         .lock()
         .execute("UPDATE requests SET cached=NULL WHERE kind='model'", [])?;
-    let unknown = inference::context_state(&app.db.lock(), &run, &app.root)?;
+    let unknown = inference::context_state(&app.db.lock(), &run, &app.root, &config)?;
     assert!(unknown["last_request"]["cache_share"].is_null());
     Ok(())
 }
@@ -882,7 +883,7 @@ fn failed_update_before_window_health_does_not_commit_a_new_schema() -> Result<(
     let _startup = store::init(&mut db, tmp.path())?;
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        9
+        10
     );
     drop(db);
     let restored = Connection::open(file)?;
@@ -1146,7 +1147,7 @@ async fn standalone_chat_keeps_its_folder_after_detach_and_project_deletion() ->
         )?
         .is_none()
     );
-    assert!(workspace.is_dir());
+    assert!(!workspace.exists());
     Ok(())
 }
 
@@ -2309,13 +2310,35 @@ async fn copied_subfolder_inherits_git_rules_and_prefers_the_local_override() ->
 }
 
 #[tokio::test]
+async fn an_instruction_save_cannot_share_a_receipt_with_another_command() -> Result<()> {
+    let (_tmp, app, _) = setup().await?;
+    let key = uuid();
+    let old = guidance::settings(&app.home)?;
+    let (save, create) = tokio::join!(
+        commands::dispatch(&app, "instructions.set", json!({"text":"New text"}), &key),
+        commands::dispatch(&app, "thread.create", json!({"title":"Same id"}), &key)
+    );
+    assert_ne!(save.is_ok(), create.is_ok());
+    let current = guidance::settings(&app.home)?;
+    if let Ok(saved) = save {
+        assert_eq!(current, saved);
+        assert_eq!(current["text"], "New text");
+    } else {
+        assert_eq!(current, old);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn settings_preserve_an_external_instruction_edit() -> Result<()> {
     let (tmp, app, _) = setup().await?;
     let mut edit = commands::handle(&app, "instructions.get", &json!({}), &uuid()).await?;
     edit["previous"] = edit["text"].take();
     edit["text"] = json!("Draft");
+    let pending = guidance::prepare(&app.home, &edit)?;
     let path = tmp.path().join(".helix/agents.md");
     std::fs::write(&path, "External edit")?;
+    assert!(pending.publish(&app.home).is_err());
     assert!(
         commands::handle(&app, "instructions.set", &edit, &uuid())
             .await
@@ -2406,10 +2429,8 @@ async fn replacing_a_reviewed_copy_cannot_reuse_its_old_mcp_process() -> Result<
         current
     );
     commands::handle(&app, "project.delete", &args, &uuid()).await?;
-    assert_eq!(
-        std::fs::read_to_string(copy.join("closed.txt"))?.trim(),
-        current
-    );
+    assert!(!copy.exists());
+    assert!(original.is_dir());
     assert!(!original.join("calls.txt").exists());
     Ok(())
 }
@@ -3100,6 +3121,14 @@ async fn a_lost_connection_keeps_the_run_and_repeats_only_the_request() -> Resul
     ] {
         let (_tmp, app, run) = play(json!([[step], [drop, "Done."]])).await?;
         assert_eq!((run.status.as_str(), run.turns), (status, turns), "{drop}");
+        let samples = app.diagnostics.turns.snapshot();
+        let samples = samples.as_array().unwrap();
+        assert_eq!(samples[0]["tool_count"], 1);
+        assert_eq!(samples.len() as i64, turns + failed);
+        // Only the calls after the first tool and first lost response are retries.
+        for (index, sample) in samples.iter().enumerate() {
+            assert_eq!(sample["retries"], i64::from(index >= 2));
+        }
         assert_eq!(
             std::fs::read_to_string(run.cwd.join("count.txt"))?,
             "once\n"
@@ -3584,6 +3613,7 @@ async fn context_planning_preserves_the_prefix_until_a_selected_batch_is_applied
             .unwrap()
             .contains("150000")
     );
+    let config = config::load(&app.root);
     let db = app.db.lock();
     db.execute(
         "INSERT INTO requests(id,run,revision,kind,started_ms,status,input,cached)
@@ -3601,7 +3631,7 @@ async fn context_planning_preserves_the_prefix_until_a_selected_batch_is_applied
          VALUES(?,?,1,'model',200000,'completed',310000,150000)",
         params![uuid(), run.id],
     )?;
-    let near = inference::context_plan(&db, &run, &app.root, &json!({"op":"plan"}))?;
+    let near = inference::context_plan(&db, &run, &app.root, &json!({"op":"plan"}), &config)?;
     assert_eq!(near["estimated_requests_to_reserve"], 0);
     assert_eq!(near["last_request"]["near_limit"], true);
     assert_eq!(near["revision"], 1);

@@ -17,7 +17,12 @@ pub fn init(db: &Connection) -> Result<()> {
 
 /// One historical observation after all results of the producing request.
 /// Never use a different turn's usage or sum across provider retries.
-pub fn meter(db: &Connection, r: &Run, turn: &str, root: &Path) -> Result<Option<String>> {
+pub fn meter(
+    db: &Connection,
+    r: &Run,
+    turn: &str,
+    settings: &Result<config::Config>,
+) -> Result<Option<String>> {
     let usage = db
         .query_row(
             "SELECT input,cached FROM requests WHERE id=? AND run=? AND kind='model'
@@ -29,8 +34,7 @@ pub fn meter(db: &Connection, r: &Run, turn: &str, root: &Path) -> Result<Option
     let Some((tokens, cached)) = usage else {
         return Ok(None);
     };
-    let (window, _) =
-        inference::window_size(r.model.as_deref(), r.context_window, &config::load(root));
+    let (window, _) = inference::window_size(r.model.as_deref(), r.context_window, settings);
     let cache = cached
         .filter(|&n| n <= tokens)
         .map(|n| format!(", cache {:.1}%", 100.0 * n as f64 / tokens as f64))
@@ -146,6 +150,7 @@ mod tests {
     #[tokio::test]
     async fn measured_edits_follow_the_exact_request_and_preserve_the_receipt() -> Result<()> {
         let (_tmp, app, r) = crate::tests::setup().await?;
+        let settings = config::load(&app.root);
         let db = app.db.lock();
         let memory = r.history(&db, &app.root);
         let request = |id: &str, attempts: i64| -> Result<()> {
@@ -158,7 +163,7 @@ mod tests {
         };
         request("old", 1)?;
         record(&db, "old", 0, Change::default())?;
-        let observation = meter(&db, &r, "old", &app.root)?.unwrap();
+        let observation = meter(&db, &r, "old", &settings)?.unwrap();
         assert!(observation.contains("cache 90.0%"));
         let call =
             json!({"type":"function_call","call_id":"id","name":"workspace","arguments":"{}"});
@@ -184,11 +189,11 @@ mod tests {
         request("new", 1)?;
         record(&db, "new", 1, sample)?;
         request("retried", 2)?;
-        assert!(meter(&db, &r, "retried", &app.root)?.is_none());
-        let stats = inference::context_state(&db, &r, &app.root)?;
+        assert!(meter(&db, &r, "retried", &settings)?.is_none());
+        let stats = inference::context_state(&db, &r, &app.root, &settings)?;
         assert_eq!(stats["last_edit"]["common_prefix_bytes"], prefix);
         db.execute("DELETE FROM requests WHERE id='new'", [])?;
-        assert!(inference::context_state(&db, &r, &app.root)?["last_edit"].is_null());
+        assert!(inference::context_state(&db, &r, &app.root, &settings)?["last_edit"].is_null());
         Ok(())
     }
 }
