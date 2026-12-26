@@ -5,6 +5,7 @@ edition = "2024"
 license.workspace = true
 
 [dependencies]
+helix-cad-schema = { path = "../cad-schema" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }

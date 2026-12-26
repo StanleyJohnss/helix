@@ -104,11 +104,7 @@ fn walk(text: &str, mut f: impl FnMut(&str, &Attributes, bool) -> Result<()>) ->
             Event::Empty(e) => (e, true),
             Event::End(e) => {
                 depth = depth.saturating_sub(1);
-                f(
-                    &String::from_utf8_lossy(e.local_name().as_ref()),
-                    &none,
-                    true,
-                )?;
+                f(e.local_name().as_ref(), &none, true)?;
                 continue;
             }
             Event::Eof => {
@@ -123,17 +119,14 @@ fn walk(text: &str, mut f: impl FnMut(&str, &Attributes, bool) -> Result<()>) ->
             let value = a
                 .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                 .map_err(|e| anyhow!("The 3MF has broken XML: {e}"))?;
-            attributes.insert(
-                String::from_utf8_lossy(a.key.local_name().as_ref()).into_owned(),
-                value.into_owned(),
-            );
+            attributes.insert(a.key.local_name().as_ref().to_owned(), value.into_owned());
             ensure!(attributes.len() <= 64, "The 3MF has too many attributes.");
         }
         let name = element.local_name();
-        let name = String::from_utf8_lossy(name.as_ref());
-        f(&name, &attributes, false)?;
+        let name = name.as_ref();
+        f(name, &attributes, false)?;
         if empty {
-            f(&name, &none, true)?;
+            f(name, &none, true)?;
         } else {
             depth += 1;
             ensure!(depth <= 64, "The 3MF nests too deeply.");

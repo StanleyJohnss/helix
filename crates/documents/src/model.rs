@@ -2,7 +2,7 @@
 //! `param=NAME` sets one value in place.
 use crate::*;
 use anyhow::{Context, ensure};
-use helix_cad::{Model, revise};
+use helix_cad_schema::{Model, revise};
 use serde_json::json;
 
 fn source(bytes: &[u8]) -> Result<String> {
@@ -60,8 +60,12 @@ pub fn edit(bytes: &[u8], changes: &[Change]) -> Result<Vec<u8>> {
     Ok(next)
 }
 
-pub fn compare(before: &[u8], after: &[u8]) -> Result<Vec<Difference>> {
-    let found = revise::compare(&source(before)?, &source(after)?).unwrap_or_default();
+pub fn compare(
+    before: &[u8],
+    after: &[u8],
+    compare_model: impl FnOnce(&str, &str) -> Result<Vec<revise::Difference>>,
+) -> Result<Vec<Difference>> {
+    let found = compare_model(&source(before)?, &source(after)?).unwrap_or_default();
     if found.is_empty() {
         return text::compare(before, after);
     }

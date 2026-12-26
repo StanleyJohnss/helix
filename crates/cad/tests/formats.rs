@@ -117,7 +117,7 @@ fn read_3mf(bytes: &[u8]) -> Model {
             .map(|a| {
                 let a = a.unwrap();
                 (
-                    String::from_utf8(a.key.as_ref().to_vec()).unwrap(),
+                    a.key.as_ref().to_owned(),
                     a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
                         .unwrap()
                         .into_owned(),
@@ -125,7 +125,7 @@ fn read_3mf(bytes: &[u8]) -> Model {
             })
             .collect();
         let n = |k: &str| a[k].parse::<f64>().unwrap();
-        match e.name().as_ref() {
+        match e.name().as_ref().as_bytes() {
             b"model" => m.unit = a["unit"].clone(),
             b"basematerials" => {
                 group = a["id"].parse().unwrap();
