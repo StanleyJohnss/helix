@@ -57,7 +57,6 @@ struct ThemeCheck {
 
         var checked = 0
         for style in HelixStyle.all {
-            let instrument = style.id == HelixStyle.instrument.id
             let names: [NSAppearance.Name] = switch style.modes {
             case .both: [.aqua, .darkAqua, .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua]
             case .light: [.aqua, .accessibilityHighContrastAqua]
@@ -75,14 +74,10 @@ struct ThemeCheck {
                 let canvas = value(colors.canvas)
                 let surfaces = [("canvas", canvas), ("sidebar", over(value(colors.sidebar), canvas)),
                                 ("composer", over(value(colors.surface), canvas)), ("well", over(value(colors.well), canvas))]
-                var texts = [("ink", colors.ink), ("output", colors.output), ("muted", colors.muted),
-                             ("accent", colors.accentText), ("bad", colors.bad), ("amber", colors.amber)]
-                // Instrument keeps its established marks. All other palettes also
-                // meet the text floor for the five agent hues and selected icons.
-                if !instrument {
-                    texts += [("mint", colors.mint), ("azure", colors.azure), ("iris", colors.iris),
-                              ("rose", colors.rose), ("moss", colors.moss)]
-                }
+                let texts = [("ink", colors.ink), ("output", colors.output), ("muted", colors.muted),
+                             ("mint", colors.mint), ("azure", colors.azure), ("iris", colors.iris),
+                             ("rose", colors.rose), ("moss", colors.moss), ("accent", colors.accentText),
+                             ("bad", colors.bad), ("amber", colors.amber)]
                 for (surfaceName, surface) in surfaces {
                     for (textName, text) in texts { check("\(textName) on \(surfaceName)", text, on: surface) }
                 }
@@ -94,10 +89,8 @@ struct ThemeCheck {
                 check("bubble text", colors.ink, on: over(value(colors.bubble), canvas))
                 check("selected row", colors.rowSelectionInk,
                       on: over(value(colors.rowSelection), surfaces[1].1))
-                if !instrument {
-                    check("selected row marks", colors.rowSelectionMark,
-                          on: over(value(colors.rowSelection), surfaces[1].1))
-                }
+                check("selected row marks", colors.rowSelectionMark,
+                      on: over(value(colors.rowSelection), surfaces[1].1))
                 check("send button", colors.sendInk, on: over(value(colors.send), surfaces[2].1))
                 let hues = [colors.mint, colors.azure, colors.iris, colors.rose, colors.moss].map(value)
                 for first in hues.indices {

@@ -205,7 +205,10 @@ const V = {
     V.version = options.version
     V.comments = options.comments ?? V.comments
     V.differences = []
-    V.mark()
+    // A retained tab may first see a changed theme in the save receipt.
+    if (options.theme && Object.keys(options.theme).some(key => options.theme[key] !== V.theme[key])) {
+      V.setTheme(options.theme)
+    } else V.mark()
     V.report(true)
   },
 
@@ -354,9 +357,15 @@ const V = {
   setTheme(theme) {
     const dark = V.theme.dark
     V.theme = theme
+    V.options.theme = theme
+    // A redraw waiting on an active editor must keep the latest appearance.
+    if (V.later) V.later[1].theme = theme
     V.paint()
-    // Office colors are resolved while drawing. Text takes them from the style sheet.
-    if (V.model && dark !== theme.dark && !V.view.keeps) V.load(V.model, { ...V.options, at: undefined, theme, comments: V.comments })
+    // Office colors are resolved while drawing. Retained text can reflow
+    // without resizing the stage, so reposition its marks after changing CSS.
+    if (V.view && !V.later && dark !== theme.dark && !V.view.keeps) {
+      V.load(V.model, { ...V.options, at: undefined, comments: V.comments })
+    } else V.mark()
   },
 
   zoom(scale) {
