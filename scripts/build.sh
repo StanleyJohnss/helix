@@ -82,6 +82,10 @@ if ! $rg_ready || [[ scripts/notices.py -nt "$rg_notices" ]]; then
     /usr/bin/python3 -I -B scripts/notices.py "${sources[0]}" "$rg_notices"
     printf '%s' "$remap" > "$tools/flags"
 fi
+# Cargo watches each existing Swift input. Changing the list also catches additions
+# without tracking the contents of Tests, Viewer or the browser extension.
+printf -v HELIX_SWIFT_FILES '%s\n' macos/{UI,Settings,Artifacts,Planner,Browser,Workspace}/*.swift
+export HELIX_SWIFT_FILES
 cargo build "${cargo_args[@]}" --target-dir "$build_target"
 /usr/bin/python3 -I -B scripts/notices.py Cargo.toml "$tools/THIRD-PARTY-NOTICES.txt"
 standard=$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html

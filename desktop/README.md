@@ -15,6 +15,8 @@ The script compiles the Rust service, worker, command-line client and desktop la
 
 Release builds cache optimized Rust code for the service and desktop launcher. This speeds up rebuilds after Rust and Swift edits at the cost of extra disk space under the Cargo target directory. The first build with the new profile recompiles the interface. Set `CARGO_INCREMENTAL=0` for a build without the Rust incremental cache.
 
+`cargo test --workspace` exercises the Rust client without compiling the interface. Use `scripts/build.sh` to compile the app after adding Swift files. It tracks the source list and individual Swift files. Changing a test or viewer script leaves Swift objects alone. Packaging still picks up viewer changes.
+
 ## Install one copy for your user
 
 Use **Stop Helix Service** and **Quit Interface** before moving an existing build. Check **Settings → Background** first if you enabled system services. See the [system helper notes](../macos/System/README.md) before changing their paths. Keep `HELIX_UPDATE_FEED` unset for the local channel.
@@ -75,7 +77,7 @@ The app adds three actions to the Shortcuts app ([Shortcuts.swift](../macos/UI/S
 
 The actions run in the interface and use the default model. macOS starts the interface when it is closed. macOS can end an action that waits very long, and a restart of Helix for an update ends it too. The task itself goes on, and a later **Get Helix Chat Reply** returns its answer.
 
-macOS reads the list of actions from `Contents/Resources/Metadata.appintents`. [build.rs](build.rs) creates it from the literals in the Swift source with `appintentsmetadataprocessor` from Xcode. If that tool is missing or fails, the build prints a warning and makes an app without actions. After installing Xcode, change a Swift source or run `cargo clean -p helix-desktop` to try again. After the fixture build, `/usr/bin/python3 -B macos/UI/Tests/check-actions.py` runs the Shortcuts actions.
+macOS reads the list of actions from `Contents/Resources/Metadata.appintents`. [build.rs](build.rs) creates it from the literals in the Swift source with `appintentsmetadataprocessor` from Xcode. Builds reuse the metadata while the source list, compiler-generated literals, target and Xcode toolchain stay the same. If that tool is missing or fails, the build prints a warning and makes an app without actions. After installing Xcode, change a Swift source or run `cargo clean -p helix-desktop` to try again. After the fixture build, `/usr/bin/python3 -B macos/UI/Tests/check-actions.py` runs the Shortcuts actions.
 
 ## One-click updates
 
