@@ -546,6 +546,16 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             let sample = action == "sample" ? try HelixColorSample(request, bounds: source.bounds) : nil
             let format = try HelixSnapshotFormat(request)
             config.rect = try sample?.rect ?? HelixBrowserSafety.crop(for: request, bounds: source.bounds)
+            if let resolution = request.screenOption("resolution") {
+                guard sample == nil, let name = resolution as? String, ["points", "native"].contains(name) else {
+                    throw HelixBrowserError("Use resolution 'points' or 'native' for browser snapshots.")
+                }
+                if name == "points", let scale = web.window?.backingScaleFactor, scale > 1 {
+                    // WebKit takes a width in view points and applies the display
+                    // scale when rasterizing. Keep the crop in original points.
+                    config.snapshotWidth = NSNumber(value: max(1, config.rect.width / scale))
+                }
+            }
             // AppKit can keep the visible occlusion bit after orderOut.
             // The document's visibility is the clock WebKit actually uses.
             var fields: [[String: Any]]?

@@ -124,6 +124,10 @@ Snapshots use the [front-to-back order of visible windows](https://developer.app
 
 ## Snapshot comparison
 
+In foreground Code Mode, use `return screen({...page, action: "snapshot"})` or `print(frame)` with the original snapshot result to show the image to Astra. Stringifying the object sends text. Background jobs return text.
+
+For a quick overview on a Retina display, pass `"resolution":"points"` to a Helix browser snapshot or an action with `"observe":"snapshot"`. WebKit renders about one pixel per point. The smaller image can lose fine detail. Coordinates and crops still use the original viewport. Check `scale_x` and `scale_y` in the reply. Omit `resolution` or use `"native"` for the normal display resolution. A color sample always uses native rendering.
+
 The built-in browser and Mac return PNG by default. Use `"format":"jpeg"` for large photos and `"format":"png"` for small text or precise colors. JPEG uses ImageIO quality 0.9 and can lose fine detail. Both formats use the same point coordinates and report their actual dimensions and MIME type.
 
 Use `sample` to check several known positions in a single frame. It works in the Helix browser and on the foreground Mac window with the same access and coordinate system as `snapshot`. This Code Mode example uses an open tab.

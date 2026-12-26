@@ -324,7 +324,7 @@ pub async fn execute_with_preview(
                     );
                 } else {
                     help["code"]["screen"] = json!(
-                        "For dependent actions use screen(args). If it throws, check error.result and error.operation_id before retrying. Example with a known bundle: screen({surface:'mac',action:'focus',bundle}); return screen({surface:'mac',action:'read',bundle})"
+                        "For dependent actions use screen(args). If it throws, check error.result and error.operation_id before retrying. In foreground Code Mode, print or return a screen snapshot object to see the image. For a known browser tab: return screen({surface:'browser',tab,action:'snapshot',resolution:'points'})"
                     );
                 }
                 let shared: &[&str] = match s(topic) {
@@ -1232,6 +1232,13 @@ fn screen_observation(args: &Value) -> Result<Option<Value>> {
             args["format"].is_null() || matches!(s(&args["format"]), "png" | "jpeg"),
             "Use png or jpeg for the snapshot format."
         );
+        if !args["resolution"].is_null() {
+            ensure!(
+                surface == "browser" && matches!(s(&args["resolution"]), "native" | "points"),
+                "Use resolution:'points' or 'native' for Helix browser snapshots."
+            );
+            request["resolution"] = args["resolution"].clone();
+        }
         for key in ["rect", "compare", "format"] {
             if !args[key].is_null() {
                 request[key] = args[key].clone();
