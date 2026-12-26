@@ -14,9 +14,29 @@ enum HelixMotion {
     /// The shelf comes up from behind the composer.
     static let shelf = AnyTransition.asymmetric(insertion: .offset(y: 28).combined(with: .opacity), removal: .opacity)
 
-    /// Detail pages push in from the side they lead to.
-    static func page(_ forward: Bool) -> AnyTransition {
-        .asymmetric(insertion: .offset(x: forward ? 18 : -18).combined(with: .opacity), removal: .identity)
+    static let navigation = Animation.easeInOut(duration: 0.24)
+
+    static func page(from distance: CGFloat) -> AnyTransition {
+        .modifier(active: HelixPagePhase(progress: 0, distance: distance),
+                  identity: HelixPagePhase(progress: 1, distance: distance))
+    }
+}
+
+/// Header, list and detail share one clock. Only the faint ends of the fades
+/// overlap, so the two pages never compete for the reader's attention.
+struct HelixPagePhase: ViewModifier, Animatable {
+    var progress: CGFloat
+    let distance: CGFloat
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .offset(x: distance * (1 - progress))
+            .opacity(max(0, (progress - 0.45) / 0.55))
     }
 }
 

@@ -16,11 +16,10 @@ struct HelixWindow: View {
     @ObservedObject private var quickOpen = HelixQuickOpenState.shared
     @ObservedObject private var layout = HelixLayout.shared
     @State private var preferredBrowserWidth: CGFloat?
-    @State private var hoveringBrowserDivider = false
+    @State private var panelDrag: CGFloat?
     @AppStorage("HelixSidebarWidth") private var savedSidebarWidth = 264.0
     @AppStorage("HelixPanelWidth") private var savedPanelWidth = 376.0
-    private enum DividerID { case sidebar, panel }
-    @State private var drag: (id: DividerID, start: CGFloat, width: CGFloat)?
+    @State private var sidebarDrag: (start: CGFloat, width: CGFloat)?
     @State private var coveredBrowser = false
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -35,7 +34,7 @@ struct HelixWindow: View {
     /// The room around the content of a side pane. Panes run edge to edge.
     private static let margin: CGFloat = 8
     private static let sidebarRange: ClosedRange<CGFloat> = 220...380
-    private static let panelRange: ClosedRange<CGFloat> = 320...560
+    private static let minimumPanelWidth: CGFloat = 320
     /// What the chat keeps beside the panel, its margin included.
     private static let chatWidth: CGFloat = 424
     private static let minimumBrowserWidth: CGFloat = 336
@@ -48,13 +47,15 @@ struct HelixWindow: View {
             let sidebarShown = session.sidebar || !compact && session.settingsOpen
             let docked = !compact && sidebarShown
             let limit = min(Self.sidebarRange.upperBound, max(Self.sidebarRange.lowerBound, proxy.size.width - 520))
-            let sidebarWidth = min(limit, max(Self.sidebarRange.lowerBound, proposed(.sidebar, CGFloat(savedSidebarWidth))))
+            let sidebarWidth = min(limit, max(Self.sidebarRange.lowerBound, sidebarDrag?.width ?? CGFloat(savedSidebarWidth)))
             let column = docked ? sidebarWidth : 0
             let available = proxy.size.width - column
             let wide = available >= 800
             let panel = session.shownPanel
-            let panelLimit = wide ? min(Self.panelRange.upperBound, available - Self.chatWidth) : available - 2 * Self.margin
-            let panelWidth = min(panelLimit, max(Self.panelRange.lowerBound, proposed(.panel, CGFloat(savedPanelWidth))))
+            let panelLimit = wide ? max(560, available - Self.chatWidth) : available - 48
+            let panelWidth = min(panelLimit, max(Self.minimumPanelWidth, panelDrag ?? CGFloat(savedPanelWidth)))
+            // At intermediate widths a large panel can cover the chat instead of squeezing its controls.
+            let splitPanel = wide && available - panelWidth >= Self.chatWidth
             let expanded = browser.isPresented && session.browserExpanded
             // Open with 488 points for chat. A drag can give it the same minimum as the other panels.
             let initialLimit = available - 488
@@ -74,7 +75,7 @@ struct HelixWindow: View {
                 .accessibilityHidden(expanded)
                 .padding(.leading, expanded ? column : 0)
                 .padding(.trailing, browser.isPresented ? (splitBrowser ? browserWidth : 0)
-                         : (wide && panel != nil ? panelWidth + Self.margin : 0))
+                         : (splitPanel && panel != nil ? panelWidth : 0))
                 if browser.isPresented {
                     if !expanded && !splitBrowser { dim { browser.hideBrowser() } }
                     VStack(spacing: 0) {
@@ -89,25 +90,27 @@ struct HelixWindow: View {
                     .frame(width: expanded ? proxy.size.width : browserWidth)
                     .overlay(alignment: .leading) {
                         if !expanded {
-                            browserDivider(width: browserWidth, limit: maxBrowser)
+                            HelixPaneDivider(label: "Browser width", width: browserWidth,
+                                             minimum: Self.minimumBrowserWidth, limit: maxBrowser,
+                                             resize: { preferredBrowserWidth = $0 }, reset: { preferredBrowserWidth = nil })
                         }
                     }
                 } else if let inspector = panel {
-                    if !wide {
+                    if !splitPanel {
                         dim { session.closePanel() }
                     }
                     HelixSidePanel(session: session, inspector: inspector)
                         .frame(width: panelWidth)
-                        .padding(.vertical, Self.margin).padding(.trailing, Self.margin)
+                        .padding(.vertical, Self.margin)
                         .modifier(HelixPane(line: .leading))
                         .overlay(alignment: .leading) {
-                            if wide {
-                                resizer(.panel, "Panel width", width: panelWidth, range: Self.panelRange.lowerBound...panelLimit, grows: -1,
-                                        reset: { savedPanelWidth = 376 }) {
-                                    savedPanelWidth = Double($0)
-                                }
-                                .offset(x: -3)
+                            HelixPaneDivider(label: "Panel width", width: panelWidth,
+                                             minimum: Self.minimumPanelWidth, limit: panelLimit,
+                                             resize: { panelDrag = $0 }, reset: { savedPanelWidth = 376 }) {
+                                if let panelDrag { savedPanelWidth = Double(panelDrag) }
+                                panelDrag = nil
                             }
+                            .onDisappear { panelDrag = nil }
                         }
                         .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
@@ -120,11 +123,7 @@ struct HelixWindow: View {
                         sidebar(width: sidebarWidth, compact: compact)
                             .overlay(alignment: .trailing) {
                                 if !compact {
-                                    resizer(.sidebar, "Sidebar width", width: sidebarWidth,
-                                            range: Self.sidebarRange.lowerBound...limit, grows: 1,
-                                            reset: { savedSidebarWidth = 264 }) {
-                                        savedSidebarWidth = Double($0)
-                                    }
+                                    sidebarResizer(width: sidebarWidth, limit: limit)
                                     .offset(x: 3)
                                 }
                             }
@@ -156,12 +155,11 @@ struct HelixWindow: View {
                     withTransaction(transaction) { session.sidebar = false }
                 }
             }
-            .onChange(of: wide, initial: true) { _, wide in
+            .onChange(of: splitPanel, initial: true) { _, splitPanel in
                 var transaction = Transaction()
                 transaction.disablesAnimations = true
                 withTransaction(transaction) {
-                    session.activityRequested = false
-                    session.narrow = !wide
+                    session.narrow = !splitPanel
                 }
             }
             .onChange(of: session.page) {
@@ -193,13 +191,13 @@ struct HelixWindow: View {
                 }
             }
             .onChange(of: browser.isPresented) { _, open in
-                drag = nil
+                sidebarDrag = nil
                 session.browserExpanded = false
                 if open {
                     session.coverPanel()
                     if compact { session.sidebar = false }
                 } else {
-                    session.uncoverPanel(wide: wide)
+                    session.uncoverPanel(wide: splitPanel)
                 }
             }
             .onChange(of: session.activityPanel != nil) { _, open in
@@ -241,51 +239,28 @@ struct HelixWindow: View {
         })
     }
 
-    private func browserDivider(width: CGFloat, limit: CGFloat) -> some View {
-        func resize(_ value: CGFloat) { preferredBrowserWidth = min(limit, max(Self.minimumBrowserWidth, value.rounded())) }
-        return HelixBrowserDivider(width: width, resize: resize, reset: { preferredBrowserWidth = nil })
-            .frame(width: 13)
-            .background {
-                (hoveringBrowserDivider ? Color.helixMint : Color.helixLine)
-                    .frame(width: hoveringBrowserDivider ? 3 : 1)
-            }
-            .onHover { hoveringBrowserDivider = $0 }
-            .onDisappear { hoveringBrowserDivider = false }
-            .offset(x: -6)
-            .accessibilityElement()
-            .accessibilityLabel("Browser width")
-            .accessibilityValue("\(Int(width)) points")
-            .accessibilityAdjustableAction { resize(width + ($0 == .increment ? 32 : -32)) }
-    }
-
-    private func proposed(_ id: DividerID, _ saved: CGFloat) -> CGFloat {
-        guard let drag, drag.id == id else { return saved }
-        return drag.width
-    }
-
-    private func resizer(_ id: DividerID, _ label: String, width: CGFloat, range: ClosedRange<CGFloat>, grows: CGFloat,
-                         reset: (() -> Void)? = nil, set: @escaping (CGFloat) -> Void) -> some View {
-        func clamped(_ value: CGFloat) -> CGFloat { min(range.upperBound, max(range.lowerBound, value.rounded())) }
+    private func sidebarResizer(width: CGFloat, limit: CGFloat) -> some View {
+        func clamped(_ value: CGFloat) -> CGFloat { min(limit, max(Self.sidebarRange.lowerBound, value.rounded())) }
         return Color.clear
             .frame(width: 7)
             .contentShape(Rectangle())
             .background(HelixResizeCursor())
-            .onTapGesture(count: 2) { reset?() }
+            .onTapGesture(count: 2) { savedSidebarWidth = 264 }
             .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
                 .onChanged { value in
-                    let start = drag?.id == id ? drag?.start ?? width : width
-                    drag = (id, start, clamped(start + value.translation.width * grows))
+                    let start = sidebarDrag?.start ?? width
+                    sidebarDrag = (start, clamped(start + value.translation.width))
                 }
                 .onEnded { value in
-                    guard let current = drag, current.id == id else { return }
-                    drag = nil
-                    set(clamped(current.start + value.translation.width * grows))
+                    guard let current = sidebarDrag else { return }
+                    sidebarDrag = nil
+                    savedSidebarWidth = Double(clamped(current.start + value.translation.width))
                 })
-            .onDisappear { if drag?.id == id { drag = nil } }
-            .accessibilityLabel(label)
+            .onDisappear { sidebarDrag = nil }
+            .accessibilityLabel("Sidebar width")
             .accessibilityValue("\(Int(width)) points")
             .accessibilityAdjustableAction { direction in
-                set(clamped(width + (direction == .increment ? 32 : -32)))
+                savedSidebarWidth = Double(clamped(width + (direction == .increment ? 32 : -32)))
             }
     }
 
@@ -485,6 +460,74 @@ private struct HelixPane: ViewModifier {
                 Color.helixFrame.frame(width: max(1, HelixStyle.current.frame)).allowsHitTesting(false)
             }
     }
+}
+
+private struct HelixPaneDivider: View {
+    let label: String
+    let width: CGFloat
+    let minimum: CGFloat
+    let limit: CGFloat
+    let resize: (CGFloat) -> Void
+    let reset: () -> Void
+    var finish: () -> Void = {}
+    @State private var hovered = false
+
+    private func adjust(_ value: CGFloat) {
+        resize(min(limit, max(minimum, value.rounded())))
+    }
+
+    var body: some View {
+        HelixPaneHandle(width: width, resize: adjust, reset: reset, finish: finish)
+            .frame(width: 13)
+            .background {
+                (hovered ? Color.helixMint : Color.helixLine).frame(width: hovered ? 2 : 1)
+            }
+            .onHover { hovered = $0 }
+            .offset(x: -6)
+            .accessibilityElement()
+            .accessibilityLabel(label)
+            .accessibilityValue("\(Int(width)) points")
+            .accessibilityAdjustableAction {
+                adjust(width + ($0 == .increment ? 32 : -32))
+                finish()
+            }
+    }
+}
+
+/// Keep the drag in AppKit as the pointer crosses between the chat and WebKit.
+struct HelixPaneHandle: NSViewRepresentable {
+    let width: CGFloat
+    let resize: (CGFloat) -> Void
+    let reset: () -> Void
+    let finish: () -> Void
+
+    final class Handle: NSView {
+        var divider: HelixPaneHandle?
+        private var rightEdge: CGFloat?
+
+        override func resetCursorRects() { addCursorRect(bounds, cursor: .resizeLeftRight) }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override var mouseDownCanMoveWindow: Bool { false }
+        override func mouseDown(with event: NSEvent) {
+            guard let divider else { return }
+            if event.clickCount == 2 {
+                rightEdge = nil
+                divider.reset()
+            } else {
+                rightEdge = event.locationInWindow.x + divider.width
+            }
+        }
+        override func mouseDragged(with event: NSEvent) {
+            if let rightEdge { divider?.resize(rightEdge - event.locationInWindow.x) }
+        }
+        override func mouseUp(with event: NSEvent) {
+            rightEdge = nil
+            divider?.finish()
+        }
+    }
+
+    func makeNSView(context: Context) -> Handle { Handle() }
+    func updateNSView(_ view: Handle, context: Context) { view.divider = self }
 }
 
 /// AppKit invalidates cursor rectangles when a pane goes away during a drag.

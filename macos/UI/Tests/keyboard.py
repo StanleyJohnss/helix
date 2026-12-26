@@ -93,9 +93,12 @@ def prompt_edit(home):
     """Quick Open does not replace a prompt with unsaved changes."""
     for name in ("alpha", "beta"):
         call(home, "prompt.save", name=name, description="", body="Body")
-    state = interface(home, {"cmd": "show", "page": "settings", "pane": "prompts"}, WIDE, click(468, 192),
-                      keys("tab", "x", "cmd+shift+K", "b", "e", "t", "a", "cmd+return"), WIDE, LOOK)[-1]
-    expect(state, prompt="x")
+    # Tab order depends on keyboard navigation settings. Edit the name field directly.
+    rows = interface(home, {"cmd": "show", "page": "settings", "pane": "prompts"}, WIDE, click(468, 192),
+                     click(660, 151), keys("x"), keys("cmd+shift+K", "b", "e", "t", "a", "cmd+return"), WIDE, LOOK)
+    expect(rows[4], prompt="alphax")
+    state = rows[-1]
+    expect(state, prompt="alphax")
     assert "beta" in state["problem"], state
 
 
@@ -155,6 +158,41 @@ def narrow_sidebar(home):
     expect(last, sidebar=False, page=f'chat("{thread}")')
 
 
+def inspector_resize(home):
+    """Drag the panel in both layouts, keep the preference across resizes and reset it."""
+    view = {"cmd": "inspect"}
+    wide = dict(WIDE, width=1440, sidebar=False)
+    narrow = dict(wide, width=700)
+    show = {"cmd": "show", "page": "activity"}
+    rows = interface(home, {"cmd": "show", "thread": chat(home, "Panel")}, wide, show, view,
+                     dict(click(1064, 400), dragX=-344), view, narrow, view, wide, view,
+                     narrow, dict(click(48, 400), dragX=180), view,
+                     dict(click(228, 400), times=2), view)
+    sizes = [row.get("panel_width") for row in rows if "inspector" in row]
+    assert sizes == [376, 720, 652, 720, 472, 376], sizes
+
+
+def question_reply(home):
+    """A single choice waits for Send. A draft with a digit survives folding and appears with its prompt."""
+    thread = chat(home, "Range")
+    item = {"id": "range", "title": "Which days?", "options": ["Monday", "Tuesday"], "recommended": "Tuesday"}
+    script = [[{"name": "ask", "args": {"questions": [item]}}, {"name": "wait", "args": {"for": "answer"}}], ["Done."]]
+    call(home, "send", thread=thread, text="fixture:" + json.dumps(script))
+    view = {"cmd": "inspect"}
+
+    def press(control):
+        return {"cmd": "pressQuestion", "control": control}
+
+    rows = interface(home, {"cmd": "show", "thread": thread}, {"cmd": "wait", "status": "waiting"}, WIDE,
+                     press("option-0"), view, press("answer"), keys("w", "2", "escape"), press("expand"),
+                     press("submit"), {"cmd": "wait", "status": "completed"}, view)
+    pending, answered = [row for row in rows if "pending" in row]
+    assert pending["pending"] == 1 and not answered["pending"]
+    [question] = call(home, "snapshot", thread=thread)["questions"]
+    assert question["answers"] == {"range": "w2"}, question
+    assert answered["row_kinds"] == ["user", "header", "question", "answer"], answered["row_kinds"]
+
+
 def browser_resize(home):
     """Drag the browser edge, fill the window and return to the same split."""
     view = {"cmd": "inspect"}
@@ -168,7 +206,7 @@ def browser_resize(home):
 
 CHECKS = {item.__name__: item for item in (quick_open, prompt_fields, prompt_text, prompt_sent, prompt_edit, schedule_sheet,
                                           theme_sheet, theme_editor,
-                                          question_escape, question_search, question_write, narrow_sidebar, browser_resize)}
+                                          question_escape, question_search, question_write, question_reply, narrow_sidebar, inspector_resize, browser_resize)}
 
 
 def main():

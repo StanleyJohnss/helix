@@ -360,6 +360,26 @@ def views(home):
     still(lists[-2], lists[-1])
 
 
+def answers(home):
+    """Search reaches the same question and answer with steps open or closed. Export keeps both events."""
+    thread = keyboard.asking(home)
+    question = call(home, "snapshot", thread=thread)["questions"][0]
+    call(home, "answer", question=question["id"], answers={"range": "Last 7 days", "focus": "Net bookings"})
+    wait_for(lambda: call(home, "snapshot", thread=thread)["runs"][0]["status"] == "completed", "No reply")
+    hit = next(hit for hit in call(home, "chat.search", query="Net bookings")["results"] if hit["role"] == "user")
+    output = home / "briefing.md"
+    closed, opened = interface(home, show(thread), WIDE, {"cmd": "openMessage", "event": hit["event"]}, VIEW,
+                               {"cmd": "history", "level": "turn", "align": False}, VIEW,
+                               {"cmd": "exportChat", "thread": thread, "path": str(output), "format": "markdown"})
+    key = "question-" + question["id"]
+    for state in (closed, opened):
+        assert state["rows"].count(key) == 1 and not state["wrong"], state["rows"]
+        assert not any(row.endswith("-" + str(hit["event"])) for row in state["rows"]), state["rows"]
+    assert any(part.startswith(key) for part, *_ in closed["shown"]), closed["shown"]
+    text = output.read_text()
+    assert "Which period should I compare?" in text and "Net bookings" in text
+
+
 def paging(home):
     """An earlier page comes in above the reader and moves nothing."""
     thread = noted(home, "Paging")
@@ -409,7 +429,7 @@ def run(home, *commands):
 
 CHECKS = {item.__name__: item for item in (
     returning, top, growing, streaming, restarting, resizing, sources, steps, disclosures, leaving, sending, scrollkeys, pinned, blocks, rows, bars, hover, slash, popovers,
-    views, paging, voiceover, composer)}
+    views, answers, paging, voiceover, composer)}
 
 if __name__ == "__main__":
     failed = []

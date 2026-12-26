@@ -42,8 +42,13 @@ struct HelixAgentHistory {
         }
         // A sibling's progress or a scroll gesture does not change receipts.
         // The assignment has a separate section above the transcript.
-        entries = HelixRow.activity(events).filter {
-            $0.string("kind") != "activity" || $0.object("data").string("tool") != "agent"
+        var questions = Set<String>()
+        entries = HelixRow.activity(events).filter { event in
+            let kind = event.string("kind")
+            if kind == "ask" || kind == "answer", !event.questionID.isEmpty {
+                return questions.insert(event.questionID).inserted
+            }
+            return kind != "activity" || event.object("data").string("tool") != "agent"
         }
         loaded = true
     }
@@ -62,17 +67,20 @@ struct HelixAgentHistory {
     @State private var error: String?
     @State private var failedBefore: Int64?
     @State private var retry = 0
-    @State private var away = false
+    @Binding var hasMoreBelow: Bool
     @State private var following: Bool
-    @State private var jump = 0
+    let jump: Int
     @State private var latestPage = 0
 
     /// A finished agent opens at its task and result, a running one at its end.
-    init(session: HelixSession, item: HelixActivityItem, head: AnyView, tail: AnyView) {
+    init(session: HelixSession, item: HelixActivityItem, head: AnyView, tail: AnyView,
+         hasMoreBelow: Binding<Bool>, jump: Int) {
         self.session = session
         self.item = item
         self.head = head
         self.tail = tail
+        _hasMoreBelow = hasMoreBelow
+        self.jump = jump
         _following = State(initialValue: item.active)
     }
 
@@ -104,20 +112,7 @@ struct HelixAgentHistory {
                 }
                 .padding(.horizontal, 15).padding(.bottom, 10)
             }
-            if selected && history.loaded {
-                conversation
-            } else {
-                HelixFadingScroll {
-                    VStack(alignment: .leading, spacing: 12) {
-                        head
-                        if selected && error == nil && session.connected {
-                            ProgressView().controlSize(.small).frame(maxWidth: .infinity)
-                        }
-                        tail
-                    }
-                    .padding(.horizontal, 16).padding(.top, 8)
-                }
-            }
+            conversation
         }
         .task(id: revision) { await load(before: nil) }
         .task(id: before) {
@@ -155,12 +150,11 @@ struct HelixAgentHistory {
         if !answer.isEmpty, let last = entries.last, last.string("kind") == "assistant", last.string("text") == answer {
             entries.removeLast()
         }
-        return GeometryReader { [entries] area in
-            let height = area.size.height
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 12) {
-                        head
+        return ScrollViewReader { [entries] proxy in
+            HelixFadingScroll(onOverflow: { hasMoreBelow = $0 }) {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    head
+                    if history.loaded {
                         Text("Transcript").font(.system(size: 12, weight: .semibold)).accessibilityAddTraits(.isHeader)
                         if history.hasEarlier {
                             Button(before == nil ? "Show earlier messages" : "Loading earlier messages…") {
@@ -177,44 +171,31 @@ struct HelixAgentHistory {
                         ForEach(entries, id: \.transcriptID) { event in
                             HelixAgentMessage(session: session, event: event, item: item) { following = false }
                         }
-                        tail
-                        Color.clear.frame(height: 1).id("end")
+                    } else if selected && error == nil && session.connected {
+                        ProgressView().controlSize(.small).frame(maxWidth: .infinity)
                     }
-                    .padding(.horizontal, 16).padding(.top, 8)
-                    .background(HelixScrollMonitor(bottomMargin: 8) { pinned in
-                        if following != pinned { following = pinned }
-                    })
-                    .onGeometryChange(for: Bool.self, of: { layout in
-                        layout.frame(in: .named("agent-messages")).maxY > height + 8
-                    }, action: { away = $0 })
+                    tail
+                    Color.clear.frame(height: 12).id("end")
                 }
-                .coordinateSpace(name: "agent-messages")
-                .overlay(alignment: .bottom) { HelixEdgeFade(edge: .bottom, visible: away) }
-                .overlay(alignment: .bottomTrailing) { if away { jumpButton } }
-                .onChange(of: entries.first?.transcriptID) { old, next in
-                    guard let old, let next, next < old else { return }
-                    if let anchor = entries.first(where: { $0.transcriptID >= old }) {
-                        proxy.scrollTo(anchor.transcriptID, anchor: .top)
-                    }
+                .padding(.horizontal, 16).padding(.top, 8)
+                .background(HelixScrollMonitor(bottomMargin: 8) { pinned in
+                    if following != pinned { following = pinned }
+                })
+            }
+            .onChange(of: entries.first?.transcriptID) { old, next in
+                guard let old, let next, next < old else { return }
+                if let anchor = entries.first(where: { $0.transcriptID >= old }) {
+                    proxy.scrollTo(anchor.transcriptID, anchor: .top)
                 }
-                // The first page has already arrived when this view appears.
-                // Subsequent pages follow only while the reader stays at the end.
-                .onChange(of: latestPage, initial: true) {
-                    if following { proxy.scrollTo("end", anchor: .bottom) }
-                }
-                .onChange(of: jump) { proxy.scrollTo("end", anchor: .bottom) }
+            }
+            .onChange(of: latestPage) {
+                if following { proxy.scrollTo("end", anchor: .bottom) }
+            }
+            .onChange(of: jump) {
+                following = true
+                proxy.scrollTo("end", anchor: .bottom)
             }
         }
-    }
-
-    private var jumpButton: some View {
-        HelixIconButton("arrow.down", "Jump to latest message", size: 28, circular: true) {
-            following = true
-            jump += 1
-        }
-        .background(Color.helixSurface, in: Circle())
-        .overlay(Circle().strokeBorder(Color.helixComposerLine))
-        .padding(10)
     }
 }
 
@@ -235,18 +216,22 @@ private extension Dictionary where Key == String, Value == Any {
         let text = event.string("text")
         let data = event.object("data")
         let kind = event.string("kind")
-        if kind == "user" || kind == "answer" {
+        if kind == "ask" || kind == "answer", let question = session.snapshot.rows("questions").first(where: {
+            $0.string("run") == item.run && $0.recordID == event.questionID
+        }), question.string("status") != "open" {
+            HelixQuestionReceipt(session: session, question: question)
+        } else if kind == "user" || kind == "answer" {
             bubble("You", text, copy: true)
         } else if kind == "assistant" || kind == "commentary" {
             HelixMarkdown(text: text, citations: data.rows("citations"),
                           commentary: kind == "commentary", streaming: data.flag("streaming"), answeredAt: event.answeredAt)
         } else if kind == "summary" {
-            HelixReasoningSummary(event: event, onInspect: onInspect)
+            HelixReasoningSummary(event: event, expanded: expanded, toggle: toggle)
         } else if kind == "error" {
             Text(verbatim: text).foregroundStyle(Color.helixBad).textSelection(.enabled)
         } else if kind == "ask" {
             let question = session.snapshot.rows("questions").first {
-                $0.string("run") == item.run && $0.recordID == data.string("question")
+                $0.string("run") == item.run && $0.recordID == event.questionID
             }
             let titles = question?.rows("items").map { $0.string("title") }.joined(separator: "\n")
             bubble("Question", titles ?? text)

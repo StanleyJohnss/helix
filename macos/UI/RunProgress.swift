@@ -135,9 +135,9 @@ struct HelixRunHeader: View {
     private var label: String {
         let elapsed = HelixFormat.elapsed(run.number("ended") - run.number("started"))
         switch run.string("status") {
-        case "failed": return "Failed after " + elapsed
-        case "cancelled": return "Stopped after " + elapsed
-        default: return "Worked for " + elapsed
+        case "failed": return elapsed.isEmpty ? "Failed" : "Failed after " + elapsed
+        case "cancelled": return elapsed.isEmpty ? "Stopped" : "Stopped after " + elapsed
+        default: return elapsed.isEmpty ? "Worked" : "Worked for " + elapsed
         }
     }
 

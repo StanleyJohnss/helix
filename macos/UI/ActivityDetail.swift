@@ -7,7 +7,8 @@ import SwiftUI
     @ObservedObject private var stream = HelixStream.shared
     let item: HelixActivityItem
     var compact = false
-    @State private var hot: String?
+    @State private var hasMoreBelow = false
+    @State private var jump = 0
     @State private var following: Bool
 
     init(session: HelixSession, item: HelixActivityItem, compact: Bool = false) {
@@ -32,7 +33,8 @@ import SwiftUI
             switch item.kind {
             case .subagent:
                 HelixAgentTranscript(session: session, item: item,
-                                     head: AnyView(agentHead), tail: AnyView(agentCommands))
+                                     head: AnyView(agentHead), tail: AnyView(agentCommands),
+                                     hasMoreBelow: $hasMoreBelow, jump: jump)
             case .command:
                 command
             }
@@ -127,7 +129,7 @@ import SwiftUI
             if !mine.isEmpty {
                 section("Its commands").padding(.top, 8).padding(.bottom, 5)
                 ForEach(mine) { command in
-                    HelixActivityRow(session: session, item: command, hot: $hot) {
+                    HelixActivityRow(session: session, item: command) {
                         HelixActivityList.open(command, in: session)
                     }
                     .padding(.horizontal, -10)
@@ -180,6 +182,10 @@ import SwiftUI
             .font(.system(size: 11.5))
             .foregroundStyle(Color.helixMuted)
             .frame(maxWidth: .infinity, alignment: .leading)
+            // Keep the jump control off the result, even midway through a long report.
+            if item.kind == .subagent, hasMoreBelow {
+                HelixIconButton("arrow.down", "Jump to latest message", size: 26) { jump += 1 }
+            }
             if item.kind == .subagent, !compact,
                let child = session.run(id: item.run), !child.string("cwd").isEmpty {
                 HelixIconButton("folder", "Show Working Folder", size: 26) { reveal(child) }

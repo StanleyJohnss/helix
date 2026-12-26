@@ -49,7 +49,6 @@ struct HelixComposer: View {
     @State private var hoveringFiles = false
     @State private var focused = false
     @StateObject private var slash = HelixSlashController()
-    @ObservedObject private var voice = HelixVoiceInput.shared
     @StateObject private var prompts = HelixPrompts()
 
     private var showModel: Bool {
@@ -107,7 +106,7 @@ struct HelixComposer: View {
         draft.hasMessage
     }
     private var canSend: Bool {
-        !draft.sending && draft.pendingPaste == 0 && hasMessage && canAccept && !voice.busy(draft)
+        !draft.sending && draft.pendingPaste == 0 && hasMessage && canAccept
     }
     private var canAccept: Bool {
         session.current && !session.assigningProject && session.connected && (active != nil || session.canStart)
@@ -161,7 +160,7 @@ struct HelixComposer: View {
     // Never displace a message being composed, including uncommitted IME
     // input. The user can explicitly open the question whenever ready.
     private func collapsed(_ id: String) -> Binding<Bool> {
-        Binding(get: { draft.foldedRequests.contains(id) || writingMessage || draft.step != nil || voice.busy(draft) }, set: { fold in
+        Binding(get: { draft.foldedRequests.contains(id) || writingMessage || draft.step != nil }, set: { fold in
             if fold {
                 draft.foldedRequests.insert(id)
             } else {
@@ -208,8 +207,8 @@ struct HelixComposer: View {
                 }
             }
             VStack(spacing: 0) {
-                shelf(answerHeight: answerHeight)
-                messageField(height: editor, tight: tight, answering: answering)
+                shelf
+                messageField(height: editor, tight: tight, answering: answering, answerHeight: answerHeight)
             }
             if !accountStatus.isEmpty && !session.otherAccount && !session.provider.flag("usage_limited") {
                 Button(accountStatus) {
@@ -262,24 +261,17 @@ struct HelixComposer: View {
     }
 
     /// Keep decisions and explicit wake controls close to the editor.
-    @ViewBuilder private func shelf(answerHeight: CGFloat) -> some View {
+    @ViewBuilder private var shelf: some View {
         let empty = active == nil && (session.composingNewChat || session.thread?.flag("empty") == true)
-        let question = session.selectedQuestion
         if let active, HelixWait.showsCountdown(active, in: session) {
             HelixWorkingStatus(session: session, run: active, compactWait: true)
                 .id("\(active.recordID) \(active.number("wait_id"))")
                 .frame(maxWidth: .infinity).padding(.bottom, 8)
-        } else if empty || question != nil || !session.pendingApprovals.isEmpty {
+        } else if empty || !session.pendingApprovals.isEmpty {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(session.pendingApprovals, id: \.recordID) { approval in
                     HelixApproval(session: session, approval: approval)
                     Color.helixLine.frame(height: 1)
-                }
-                if let question {
-                    let child = session.runs.first { $0.recordID == question.string("run") }?.string("parent") ?? ""
-                    HelixQuestion(session: session, question: question, child: !child.isEmpty,
-                                  answerHeight: answerHeight, collapsed: collapsed(question.recordID))
-                        .id(question.recordID)
                 }
                 if empty {
                     HelixProjectBar(session: session, draft: draft, threadID: threadID).id(threadID)
@@ -297,10 +289,20 @@ struct HelixComposer: View {
         }
     }
 
-    private func messageField(height: CGFloat, tight: Bool, answering: Bool) -> some View {
+    private func messageField(height: CGFloat, tight: Bool, answering: Bool, answerHeight: CGFloat) -> some View {
         let border = HelixShape(20, .continuous)
         let lift = HelixStyle.current.lift
         return VStack(alignment: .leading, spacing: 6) {
+            if let question = session.selectedQuestion {
+                let parent = session.run(id: question.string("run"))?.string("parent") ?? ""
+                HelixQuestion(session: session, question: question, child: !parent.isEmpty,
+                              answerHeight: answerHeight, collapsed: collapsed(question.recordID)) {
+                    controls(answering: true)
+                }
+                .id(question.recordID)
+                .modifier(HelixEntrance(active: settled))
+                if !answering { Color.helixLine.frame(height: 1) }
+            }
             if !answering {
                 if !draft.context.isEmpty { placeBar }
                 if !draft.files.isEmpty || draft.pendingPaste > 0 { fileBar }
@@ -319,11 +321,11 @@ struct HelixComposer: View {
                         .frame(height: height)
                 }
                 .padding(.horizontal, 4)
+                controls(answering: false)
             }
-            controls(answering: answering)
         }
         .disabled(draft.sending)
-        .padding(.horizontal, 8).padding(.top, answering ? 7 : tight ? 10 : 16).padding(.bottom, 8)
+        .padding(.horizontal, 8).padding(.top, session.selectedQuestion != nil || tight ? 10 : 16).padding(.bottom, 8)
         .background {
             border.fill(Color.helixComposer)
                 .shadow(color: lift?.color ?? .black.opacity(0.05), radius: lift == nil ? 7 : 0,
@@ -443,11 +445,7 @@ struct HelixComposer: View {
                 if panel.runModal() == .OK { attach(panel.urls) }
             }
 
-            if !answering, draft.step == nil {
-                HelixVoiceButton(session: session, draft: draft, slash: slash).id(ObjectIdentifier(draft))
-            }
-
-            Spacer(minLength: 4)
+            if !answering { Spacer(minLength: 4) }
 
             usage
                 .padding(.trailing, 4)
@@ -572,7 +570,6 @@ struct HelixComposer: View {
     }
 
     private func submit(interrupting run: HelixObject? = nil) {
-        if voice.busy(draft) { voice.finish(for: draft); return }
         guard canSend else { return }
         Task {
             do { try await session.submit(threadID, interrupting: run) }

@@ -3,6 +3,7 @@ import SwiftUI
 
 /// A list that continues past its edge fades out there, and ends clean when it does not.
 struct HelixFadingScroll<Content: View>: View {
+    var onOverflow: ((Bool) -> Void)? = nil
     @ViewBuilder let content: Content
     @State private var above = false
     @State private var below = false
@@ -16,7 +17,10 @@ struct HelixFadingScroll<Content: View>: View {
                     return [frame.minY < -2, frame.maxY > height + 2]
                 }, action: { edges in
                     above = edges[0]
-                    below = edges[1]
+                    if below != edges[1] {
+                        below = edges[1]
+                        onOverflow?(below)
+                    }
                 })
             }
             .coordinateSpace(name: "helix-fade")
@@ -72,7 +76,7 @@ struct HelixDetailKeys: NSViewRepresentable {
             }
         }
 
-        private func handle(_ event: NSEvent) -> Bool {
+        func handle(_ event: NSEvent) -> Bool {
             guard let window, event.window === window, window.attachedSheet == nil,
                   (window.firstResponder as? NSTextView)?.isEditable != true,
                   !HelixBrowserBroker.shared.hasBrowserFocus(in: window) else { return false }
