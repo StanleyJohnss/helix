@@ -47,6 +47,8 @@ return screen({...page, action: "read"});
 
 Coordinates are in points from the viewport’s top left. For a cropped snapshot, use `rect.x + pixelX / scale_x` and `rect.y + pixelY / scale_y`. After a resize or a page change, capture again. To skip a repeated PNG, use [snapshot comparison](#snapshot-comparison).
 
+For a visible canvas or iframe, `read` returns a `regions` entry with its kind, label and rectangle clipped to the viewport. Pass that `rect` to `snapshot` to inspect a small drawing or embedded widget at full detail. A region has no action ID. The adapter reads the surrounding document only.
+
 When WebKit pauses animation in a hidden task tab, `read` and `snapshot` advance one pending animation frame in the main document. Helix wraps `requestAnimationFrame` and its cancellation function on task pages. It also samples CSS transitions after clicks and on observations. If a running transition and its document clock both freeze, Helix advances it by elapsed time at its existing playback rate. Visible pages use WebKit’s clock. The fallback adds no timer between observations. Sites that stop their own work when hidden can still pause. In Code Mode, use `sleep(ms)` between short checks and set a deadline.
 
 Use `key` for a native keystroke in the selected tab. For example, `{"surface":"browser","action":"key","tab":"…","key":"enter","modifiers":["shift"]}` sends ⇧Return to the focused page control. A fresh `element` ID can focus a specific control first. Unhandled page shortcuts stay out of the composer and the app’s menus.
@@ -127,3 +129,5 @@ Run one of the following from the repository root with the installed Helix inter
 ```
 
 The [runner](Tests/live.py) serves sample data on loopback. One task selects a tour by time and capacity. The other uses a canvas drawn on its first animation frame, with randomized start and drop positions. The server checks the submitted data, counts saves and issues a new receipt. Passing requires one correct save, a completed chat and the matching number in the answer. `hidden` reports page visibility at submission. A passing result can still include tool retries. Check the chat activity for failed steps.
+
+An optional third task loads [Cloudflare’s interactive test widget](https://developers.cloudflare.com/turnstile/troubleshooting/testing/) from `challenges.cloudflare.com`. Run `/usr/bin/python3 -B macos/Browser/Tests/live.py turnstile` to authorize Astra to use the widget in this demo. The page enables Continue on the success callback and submits only local test state. This exercises the browser interaction. It cannot establish whether a production site would grant access.

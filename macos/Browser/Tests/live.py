@@ -66,6 +66,27 @@ board.onpointerup = e => {
 };
 </script>"""
 
+# Cloudflare's public interactive test sitekey. The callback enables a
+# local submit only. No response token goes into the form or the log.
+TURNSTILE = """
+<h1>Widget test</h1>
+<div class="cf-turnstile" data-sitekey="3x00000000000000000000FF"
+     data-response-field="false" data-callback="verified" data-expired-callback="expired"></div>
+<form><button disabled>Continue</button></form>
+<script>
+function verified() {
+    confirmed = true;
+    document.querySelector("button").disabled = false;
+    document.querySelector('[role="status"]').textContent = "Widget confirmed";
+}
+function expired() {
+    confirmed = false;
+    document.querySelector("button").disabled = true;
+    document.querySelector('[role="status"]').textContent = "Expired";
+}
+</script>
+<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" defer></script>"""
+
 PAGE = """<!doctype html><meta charset="utf-8"><title>Local browser check</title>
 <style>
 body {font: 18px system-ui; margin: 30px; color: #1d3240}
@@ -74,7 +95,7 @@ form {display: flex; flex-wrap: wrap; align-items: flex-end; gap: 14px; margin-t
 label {display: grid; gap: 6px}
 select, button, input {font: inherit; padding: 8px}
 </style>
-<script>let drop = null;</script>
+<script>let drop = null, confirmed = false;</script>
 CONTENT
 <p role="status"></p>
 <script>
@@ -82,7 +103,7 @@ document.querySelector("form").onsubmit = async e => {
     e.preventDefault();
     const fields = Object.fromEntries(new FormData(e.target));
     const reply = await fetch("/submit", {
-        method: "POST", body: JSON.stringify({fields, drop, hidden: document.hidden})
+        method: "POST", body: JSON.stringify({fields, drop, hidden: document.hidden, confirmed})
     });
     document.querySelector('[role="status"]').textContent = await reply.text();
 };
@@ -97,6 +118,11 @@ def check(command, case):
         task = "Reserve the earliest tour strictly after 14:00 with room for three guests. Book three for North Hall."
         content = FORM
         expected = {"tour": "D", "group": "North Hall", "guests": "3"}
+    elif case == "turnstile":
+        task = ("You have permission to complete Cloudflare's interactive test widget on this page "
+                "through its normal interface. Then choose Continue.")
+        content = TURNSTILE
+        expected = {}
     else:
         task = "Follow the instructions on the exhibit plan. Sign as North Hall."
         content = CANVAS.replace("POSITIONS", json.dumps(positions))
@@ -122,6 +148,8 @@ def check(command, case):
                 return self.send_error(404)
             event = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             valid = event["fields"] == expected
+            if case == "turnstile":
+                valid = valid and event.get("confirmed") is True
             if case == "canvas":
                 drop = event.get("drop") or []
                 valid = valid and len(drop) == 4 and all(
@@ -159,7 +187,8 @@ def check(command, case):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("case", choices=["form", "canvas"], help="Start one new chat in your installed app")
+    parser.add_argument("case", choices=["form", "canvas", "turnstile"],
+                        help="Start one new chat in the installed app. Only turnstile loads an external widget.")
     args = parser.parse_args()
     app = Path.home() / "Applications/Helix.app/Contents/MacOS/Helix"
     if not app.is_file():

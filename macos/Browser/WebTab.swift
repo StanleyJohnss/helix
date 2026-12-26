@@ -543,6 +543,10 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         }
         var arguments: [String: Any] = ["kind": "webkit", "lease": elementLease, "origin": site]
         for key in ["dy", "action", "element", "text", "value", "label"] { arguments[key] = request[key] }
+        let source = viewport()
+        if action == "read" {
+            arguments["viewport"] = ["width": source.bounds.width, "height": source.bounds.height, "zoom": source.zoom]
+        }
         let frame = action == "read" ? HelixWebFrames.advance : ""
         guard var result = try await web.callAsyncJavaScript(frame + "return helixPage(request);", arguments: ["request": arguments],
             in: nil, contentWorld: world) as? [String: Any], result["ok"] is Bool
@@ -550,7 +554,12 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         // A successful click can start a navigation. Reads must describe the same document.
         if action == "read" {
             guard current() else { throw HelixBrowserError("The page changed.") }
-            if result["ok"] as? Bool == true { captured = nil }
+            if result["ok"] as? Bool == true {
+                if result["regions"] != nil && source != viewport() {
+                    throw HelixBrowserError("The page size changed. Read this tab again.")
+                }
+                captured = result["regions"] == nil ? nil : source
+            }
         }
         if let hit = result.removeValue(forKey: "_pointer") as? [String: NSNumber],
            let x = hit["x"], let y = hit["y"], current() {

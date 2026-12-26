@@ -647,7 +647,13 @@ struct BrowserChecks {
                 });
             }
             """)
-        let crop = ["x": 41, "y": 66, "width": 260, "height": 100]
+        let layout = await run("read", target)
+        guard let regions = layout["regions"] as? [[String: Any]],
+              let crop = regions.first(where: { $0["kind"] as? String == "canvas" })?["rect"] as? [String: Int],
+              crop == ["x": 40, "y": 65, "width": 270, "height": 110],
+              regions.contains(where: { $0["kind"] as? String == "iframe" && $0["id"] == nil }) else {
+            throw HelixBrowserError("A read missed the canvas or embedded frame")
+        }
         func capture(_ compare: String) async -> [String: Any] {
             await run("snapshot", ["tab": target["tab"]!, "compare": compare, "rect": crop])
         }

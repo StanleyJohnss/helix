@@ -175,8 +175,25 @@ function helixPage(request) {
             }
             if (readable) text += chunk + "\n";
         }
-        return {ok: true, title: cut(document.title, 500), text: cut(text.trim()),
+        const result = {ok: true, title: cut(document.title, 500), text: cut(text.trim()),
             elements, truncated, y: window.scrollY};
+        // Embedded documents have their own controls. Report just the
+        // viewport crop, in the same points that snapshot and click accept.
+        if (request.kind === "webkit" && request.viewport) {
+            const {width, height, zoom} = request.viewport, regions = [];
+            for (const el of document.querySelectorAll("canvas,iframe")) {
+                if (regions.length === limit) { result.truncated = true; break; }
+                if (!controlStyle(el)) continue;
+                const box = el.getBoundingClientRect();
+                const x = Math.max(0, Math.floor(box.left * zoom)), y = Math.max(0, Math.floor(box.top * zoom));
+                const w = Math.min(width, Math.ceil(box.right * zoom)) - x;
+                const h = Math.min(height, Math.ceil(box.bottom * zoom)) - y;
+                if (w < 1 || h < 1) continue;
+                regions.push({kind: el.localName, label: label(el, ""), rect: {x, y, width: w, height: h}});
+            }
+            if (regions.length) result.regions = regions;
+        }
+        return result;
     }
     globalThis.__helixBindings = null;
     if (action === "key" && request.kind === "webkit" && request.element == null) {
