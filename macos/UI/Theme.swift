@@ -8,11 +8,11 @@ import SwiftUI
 struct HelixStyle: Identifiable, Equatable {
     enum Modes { case both, light, dark }
     enum Corner { case round, painted, cut }
-    enum Texture { case none, grain, scanlines, grid, halftone }
+    enum Texture { case none, grain, scanlines, grid, halftone, dots, fiber, fineGrain }
     /// What marks the composer and code blocks.
-    enum Mark { case none, stripe, ticks }
+    enum Mark { case none, stripe, ticks, brackets, doubleRule, bar }
     /// Paint or light laid over the canvas, away from text.
-    enum Decor { case none, swatches, glow }
+    enum Decor { case none, swatches, glow, vignette }
 
     var id: String
     var name: String
@@ -134,6 +134,11 @@ enum HelixTone {
     }
 }
 
+/// Syntax colors can be tuned for the code well independently of agent colors.
+struct HelixSyntaxPalette {
+    var string, literal, keyword, name, removed: Int
+}
+
 /// One mode of a custom theme.
 struct HelixSwatch {
     var canvas, side, surface, well: Int
@@ -141,6 +146,11 @@ struct HelixSwatch {
     var row, rowInk, bubble, send, sendInk: Int
     var mint, azure, iris, rose, moss: Int
     var bad, amber: Int
+    var syntax: HelixSyntaxPalette?
+
+    var code: HelixSyntaxPalette {
+        syntax ?? HelixSyntaxPalette(string: moss, literal: amber, keyword: iris, name: azure, removed: bad)
+    }
 }
 
 extension HelixColors {
@@ -165,7 +175,12 @@ extension HelixColors {
         send = c(\.send); sendInk = c(\.sendInk); knob = c(\.surface)
         mint = c(\.mint); azure = c(\.azure); iris = c(\.iris); rose = c(\.rose); moss = c(\.moss)
         machine = c(\.muted); bad = c(\.bad); amber = c(\.amber); accentText = c(\.mint); toggle = c(\.azure)
-        syntaxString = moss; syntaxLiteral = amber; syntaxKeyword = iris; syntaxName = azure; syntaxRemoved = bad
+        let day = l.code, night = d.code
+        syntaxString = HelixTone.tone(day.string, night.string)
+        syntaxLiteral = HelixTone.tone(day.literal, night.literal)
+        syntaxKeyword = HelixTone.tone(day.keyword, night.keyword)
+        syntaxName = HelixTone.tone(day.name, night.name)
+        syntaxRemoved = HelixTone.tone(day.removed, night.removed)
     }
 
     static let instrument: HelixColors = {
@@ -195,10 +210,11 @@ extension HelixColors {
             line: line, frame: line, composerLine: t(0x141A28, 0xFFFFFF, 0.14, 0.12, contrast: 0x8A8E98),
             hover: t(0x141A28, 0xFFFFFF, 0.04, 0.045), press: t(0x141A28, 0xFFFFFF, 0.08, 0.09),
             selection: selection, tint: tint,
-            rowSelection: selection, rowSelectionInk: ink, rowSelectionMark: muted, bubble: tint, send: ink, sendInk: canvas,
+            rowSelection: selection, rowSelectionInk: ink, rowSelectionMark: t(0x60656E, 0x9B9FA9, contrast: 0xC4C7D0),
+            bubble: tint, send: ink, sendInk: canvas,
             knob: t(0xFFFFFF, 0xFFFFFF),
-            mint: skyBlue, azure: cobalt, iris: iris, rose: t(0xBF3A82, 0xFF8FC6),
-            moss: t(0x527D12, 0xB6D968), machine: t(0x6D727C, 0x9A9EAA),
+            mint: skyBlue, azure: cobalt, iris: iris, rose: t(0xBB3980, 0xFF8FC6),
+            moss: t(0x4E7811, 0xB6D968), machine: t(0x6D727C, 0x9A9EAA),
             bad: t(0xC23A32, 0xFF837A), amber: t(0x855600, 0xF2B632), accentText: t(0x005F82, 0x80DFFF),
             toggle: t(0x6F63F0, 0x6F63F0),
             syntaxString: ink2(0x187143, 0xADDCA4), syntaxLiteral: ink2(0x924111, 0xF7B786),
@@ -346,6 +362,166 @@ extension HelixStyle {
         return style
     }()
 
-    static let all = [instrument, gouache, cyberpunk, blueprint, zine, ledger]
+    /// A reading lamp against plum velvet, with a rose-colored switch.
+    static let nightShift: HelixStyle = {
+        let night = HelixSwatch(
+            canvas: 0x150D19, side: 0x201625, surface: 0x2B1E32, well: 0x100B15,
+            ink: 0xF7EAF4, output: 0xDCC7DB, muted: 0xB49EBF, line: 0x392A43, frame: 0x584361, hover: 0x30213A,
+            row: 0x4E3457, rowInk: 0xFFEAF2, bubble: 0x42273F, send: 0xFF8FA3, sendInk: 0x260D1B,
+            mint: 0xFF8FA3, azure: 0x99C7FF, iris: 0xC9A2FF, rose: 0xFFB876, moss: 0x94DCBD,
+            bad: 0xFF8E79, amber: 0xF7C978,
+            syntax: HelixSyntaxPalette(string: 0xA7DFC6, literal: 0xFFC79B, keyword: 0xE1A4FF, name: 0xA8C9FF, removed: 0xFF8F9E))
+        var style = HelixStyle(id: "night-shift", name: "Night Shift", colors: HelixColors(light: night, dark: night))
+        style.modes = .dark
+        style.textFace = "Avenir Next"
+        style.headFace = "Palatino"
+        style.monoFace = "Menlo"
+        style.radius = 1.25
+        style.turn = 3.5
+        style.twist = [style.colors.azure, style.colors.iris, style.colors.mint]
+        style.decor = .vignette
+        style.inks = true
+        return style
+    }()
+
+    /// Warm phosphor on the glass of a laboratory terminal.
+    static let phosphor: HelixStyle = {
+        let glass = HelixSwatch(
+            canvas: 0x0D0B08, side: 0x17130D, surface: 0x211B12, well: 0x090805,
+            ink: 0xFFEBC3, output: 0xE2C69A, muted: 0xBAA47E, line: 0x3E301D, frame: 0x795A2B, hover: 0x302512,
+            row: 0xF2B449, rowInk: 0x1A1103, bubble: 0x362813, send: 0xF2B449, sendInk: 0x1A1103,
+            mint: 0xF2B449, azure: 0x88CBDC, iris: 0xCFADFF, rose: 0xFF9684, moss: 0xABCD7E,
+            bad: 0xFF8B72, amber: 0xFFD680,
+            syntax: HelixSyntaxPalette(string: 0xBAD790, literal: 0xFFAA6F, keyword: 0xF2B449, name: 0xFFDF99, removed: 0xFF8B72))
+        var style = HelixStyle(id: "phosphor", name: "Phosphor", colors: HelixColors(light: glass, dark: glass))
+        style.modes = .dark
+        style.textFace = "PT Sans"
+        style.headFace = "PT Mono"
+        style.monoFace = "PT Mono"
+        style.capitals = true
+        style.radius = 0.2
+        style.strand = 1.6
+        style.twist = [style.colors.amber, style.colors.mint, style.colors.rose]
+        style.texture = .scanlines
+        style.decor = .vignette
+        style.mark = .brackets
+        style.glow = true
+        style.inks = true
+        return style
+    }()
+
+    /// Sumi ink, long paper fibers and a vermilion seal.
+    static let washi: HelixStyle = {
+        let light = HelixSwatch(
+            canvas: 0xF6F1E6, side: 0xEBE6D8, surface: 0xFCF9F1, well: 0xEEE9DD,
+            ink: 0x242823, output: 0x44463E, muted: 0x626257, line: 0xDAD2C1, frame: 0xB4AB96, hover: 0xE1DBCB,
+            row: 0x333B34, rowInk: 0xFAF5E8, bubble: 0xE8DFCB, send: 0xAB3220, sendInk: 0xFFF8EC,
+            mint: 0xA3301D, azure: 0x255982, iris: 0x69438E, rose: 0x913865, moss: 0x35613F,
+            bad: 0xA21B30, amber: 0x7B4D06)
+        let dark = HelixSwatch(
+            canvas: 0x161914, side: 0x1E221D, surface: 0x272A22, well: 0x10130F,
+            ink: 0xF1ECDD, output: 0xD1CDBE, muted: 0xAAA99B, line: 0x363C33, frame: 0x615F4E, hover: 0x2B3027,
+            row: 0xDDD4BC, rowInk: 0x20231C, bubble: 0x363A2F, send: 0xE45F42, sendInk: 0x130B06,
+            mint: 0xFF8B66, azure: 0x8AC3E7, iris: 0xC5A9EA, rose: 0xF796BA, moss: 0x92D1A3,
+            bad: 0xFF8688, amber: 0xF1C276)
+        var style = HelixStyle(id: "washi", name: "Washi", colors: HelixColors(light: light, dark: dark))
+        style.textFace = "Charter"
+        style.headFace = "Athelas"
+        style.monoFace = "PT Mono"
+        style.headScale = 1.08
+        style.radius = 0.55
+        style.strand = 1.25
+        style.turn = 4
+        style.texture = .fiber
+        style.mark = .doubleRule
+        style.twist = [style.colors.moss, style.colors.amber, style.colors.mint]
+        style.inks = true
+        return style
+    }()
+
+    /// Indigo and teal ink on a dotted sketchbook page.
+    static let notebook: HelixStyle = {
+        let light = HelixSwatch(
+            canvas: 0xFEF9ED, side: 0xF0EDE2, surface: 0xFFFDF6, well: 0xF1EDE2,
+            ink: 0x202D46, output: 0x38476A, muted: 0x58647A, line: 0xD4D5CE, frame: 0x92A4AC, hover: 0xE3E5DF,
+            row: 0x364587, rowInk: 0xFFFDF7, bubble: 0xDCEBE4, send: 0x07665F, sendInk: 0xF7FFF8,
+            mint: 0x354397, azure: 0x006964, iris: 0x744198, rose: 0xA22758, moss: 0x4E611A,
+            bad: 0xA92B25, amber: 0x784A0D)
+        let dark = HelixSwatch(
+            canvas: 0x19212E, side: 0x141B26, surface: 0x232E3E, well: 0x111825,
+            ink: 0xF3F4EF, output: 0xCCDAE6, muted: 0xA8B6CD, line: 0x344256, frame: 0x617693, hover: 0x27354A,
+            row: 0xAEBEFF, rowInk: 0x151C34, bubble: 0x223F47, send: 0x6DE0CB, sendInk: 0x0C292E,
+            mint: 0xADBCFF, azure: 0x6DE0CB, iris: 0xD8A1FF, rose: 0xFF9DB4, moss: 0xBFD780,
+            bad: 0xFF9488, amber: 0xF2BF6F)
+        var style = HelixStyle(id: "notebook", name: "Notebook", colors: HelixColors(light: light, dark: dark))
+        style.textFace = "PT Sans"
+        style.headFace = "American Typewriter"
+        style.monoFace = "PT Mono"
+        style.radius = 0.4
+        style.texture = .dots
+        style.inks = true
+        return style
+    }()
+
+    /// A herbarium label on eucalyptus vellum, set in brass.
+    static let botanical: HelixStyle = {
+        let light = HelixSwatch(
+            canvas: 0xF2F5E9, side: 0xDFEADB, surface: 0xFAFCF1, well: 0xE3EBDD,
+            ink: 0x18372C, output: 0x385344, muted: 0x526556, line: 0xC0D0BF, frame: 0x91A58C, hover: 0xD2E1CE,
+            row: 0xE4CD92, rowInk: 0x2A331C, bubble: 0xDFEBD5, send: 0x775315, sendInk: 0xFFFAE7,
+            mint: 0x146049, azure: 0x1F587E, iris: 0x69418B, rose: 0x90344B, moss: 0x51600B,
+            bad: 0xA42E22, amber: 0x745013)
+        let dark = HelixSwatch(
+            canvas: 0x0A201C, side: 0x0F2A22, surface: 0x16352C, well: 0x071A16,
+            ink: 0xEAF2DD, output: 0xBFD7C4, muted: 0xA6BFA8, line: 0x29463B, frame: 0x597962, hover: 0x1D4035,
+            row: 0xD8BB73, rowInk: 0x12271E, bubble: 0x254638, send: 0xDCBD70, sendInk: 0x12271E,
+            mint: 0x71DDB7, azure: 0x8FC8F3, iris: 0xCEA7F9, rose: 0xFFA0AA, moss: 0xBDDC76,
+            bad: 0xFF9989, amber: 0xE8C97D)
+        var style = HelixStyle(id: "botanical", name: "Botanical", colors: HelixColors(light: light, dark: dark))
+        style.textFace = "Avenir Next"
+        style.headFace = "Baskerville"
+        style.headScale = 1.1
+        style.monoFace = "PT Mono"
+        style.radius = 0.75
+        style.turn = 3
+        style.texture = .fineGrain
+        style.mark = .doubleRule
+        style.twist = [style.colors.moss, style.colors.mint, style.colors.amber]
+        style.inks = true
+        return style
+    }()
+
+    /// Square type blocks, flat primaries and an offset press shadow.
+    static let bauhaus: HelixStyle = {
+        let light = HelixSwatch(
+            canvas: 0xF7F6F0, side: 0xECEBE6, surface: 0xFFFFFF, well: 0xE7E7E2,
+            ink: 0x17181B, output: 0x373A3F, muted: 0x595A5F, line: 0xC4C4BF, frame: 0x212226, hover: 0xDDDEDD,
+            row: 0xFFD437, rowInk: 0x131415, bubble: 0xDBE4F9, send: 0xC32316, sendInk: 0xFFFFFF,
+            mint: 0x1242C5, azure: 0x00685B, iris: 0x66329B, rose: 0xB31D10, moss: 0x546000,
+            bad: 0xAC1718, amber: 0x784900)
+        let dark = HelixSwatch(
+            canvas: 0x17181A, side: 0x202124, surface: 0x2A2B2E, well: 0x101113,
+            ink: 0xFAF9F2, output: 0xD6D7DC, muted: 0xACAEB5, line: 0x494B50, frame: 0xEBEAE2, hover: 0x35363C,
+            row: 0xFAD336, rowInk: 0x131415, bubble: 0x243A69, send: 0xFF6649, sendInk: 0x120D0B,
+            mint: 0x80ABFF, azure: 0x49DCBC, iris: 0xD3A0FF, rose: 0xFF8063, moss: 0xC6DF50,
+            bad: 0xFF887F, amber: 0xFFCD30)
+        var style = HelixStyle(id: "bauhaus", name: "Bauhaus", colors: HelixColors(light: light, dark: dark))
+        style.textFace = "Helvetica Neue"
+        // Futura on macOS lacks Cyrillic. Keep the geometry across both alphabets.
+        style.headFace = "Avenir Next"
+        style.monoFace = "Menlo"
+        style.capitals = true
+        style.radius = 0
+        style.frame = 1.5
+        style.strand = 2
+        style.twist = [style.colors.mint, style.colors.rowSelection, style.colors.send]
+        style.lift = HelixLift(color: HelixTone.tone(0x202124, 0x426CD6), x: 4, y: 4)
+        style.mark = .bar
+        style.inks = true
+        return style
+    }()
+
+    static let all = [instrument, gouache, cyberpunk, blueprint, zine, ledger,
+                      nightShift, phosphor, washi, notebook, botanical, bauhaus]
     static func named(_ id: String?) -> HelixStyle { all.first { $0.id == id } ?? instrument }
 }

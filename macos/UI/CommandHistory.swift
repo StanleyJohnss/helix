@@ -279,7 +279,7 @@ struct HelixLogButton: View {
             if !open, operation.status == "failed", !operation.failure.isEmpty {
                 // A failure explains itself without another click.
                 Text(verbatim: operation.failure)
-                    .font(.system(size: max(10, type.monoSize - 1), design: .monospaced)).lineSpacing(2)
+                    .font(type.code(max(10, type.monoSize - 1))).lineSpacing(2)
                     .foregroundStyle(Color.helixOutput).lineLimit(4)
                     .textSelection(.enabled)
                     .padding(.leading, 26)
@@ -379,7 +379,7 @@ struct HelixLogButton: View {
             }
             HStack(spacing: 6) {
                 if !elapsed.isEmpty {
-                    Text(elapsed).font(.system(size: 12, design: .monospaced))
+                    Text(elapsed).font(type.code(12))
                         .opacity(showActions ? 1 : 0)
                 }
                 Spacer()
@@ -448,7 +448,7 @@ private struct HelixLogText: View {
     let limit: CGFloat
     private var content: some View {
         Text(verbatim: (prompt ? "$ " : "") + text)
-            .font(.system(size: type.monoSize, design: .monospaced))
+            .font(type.code(type.monoSize))
             .lineSpacing(3.5)
             .frame(maxWidth: .infinity, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)

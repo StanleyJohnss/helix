@@ -57,7 +57,11 @@ enum HelixDialog: Identifiable {
 }
 
 @MainActor final class HelixDraft: ObservableObject {
-    @Published var text = ""
+    @Published var text = "" {
+        didSet { themeSelection = nil }
+    }
+    /// The selection in the editor being replaced by a theme change.
+    var themeSelection: NSRange?
     @Published var files: [String] = []
     /// Places the message points at.
     @Published var context: [HelixContext] = []

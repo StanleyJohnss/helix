@@ -131,8 +131,8 @@ struct HelixTypography: Hashable {
             let strong = intent.contains(.stronglyEmphasized)
             let italic = intent.contains(.emphasized)
             if intent.contains(.code) {
-                result[run.range].font = .system(size: max(12, points * 0.9), weight: strong ? .semibold : .regular,
-                                                 design: .monospaced)
+                let font = code(max(12, points * 0.9))
+                result[run.range].font = strong ? font.weight(.semibold) : font
                 result[run.range].backgroundColor = .helixLine
             } else if (inter || themed != nil) && (strong || italic) {
                 result[run.range].font = Font(readingFont(points, strong: strong, italic: italic))

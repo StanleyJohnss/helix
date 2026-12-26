@@ -170,6 +170,8 @@ import SwiftUI
 }
 
 @MainActor private struct HelixFolderChanges: View {
+    @Environment(\.helixType) private var type
+    @Environment(\.colorSchemeContrast) private var contrast
     @ObservedObject var session: HelixSession
     @StateObject private var model: HelixChangesModel
     @State private var confirmDiscard = false
@@ -294,7 +296,7 @@ import SwiftUI
             .toggleStyle(.checkbox).labelsHidden().disabled(!file.applicable).padding(.top, 1)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Text(verbatim: file.path).font(.callout.monospaced()).lineLimit(1).truncationMode(.middle)
+                    Text(verbatim: file.path).font(type.code(12)).lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 0)
                     badge(file.status)
                 }
@@ -348,7 +350,7 @@ import SwiftUI
     @ViewBuilder private var diff: some View {
         if let file = model.files.first(where: { $0.path == model.selection }) {
             HStack {
-                Text(verbatim: file.path).font(.caption.monospaced()).foregroundStyle(.secondary)
+                Text(verbatim: file.path).font(type.code(11)).foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 8)
                 Button("Discard…") { discarding = file }
@@ -361,11 +363,11 @@ import SwiftUI
                     ScrollView([.vertical, .horizontal]) {
                         VStack(alignment: .leading, spacing: 0) {
                             ForEach(Array(text.split(separator: "\n", omittingEmptySubsequences: false).enumerated()), id: \.offset) { _, line in
-                                Text(verbatim: String(line)).font(.system(size: 11, design: .monospaced))
+                                Text(verbatim: String(line)).font(type.code(11))
                                     .foregroundStyle(Self.color(for: line))
                                     .padding(.horizontal, 8)
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(Self.background(for: line))
+                                    .background(contrast == .increased ? .clear : Self.background(for: line))
                             }
                         }
                         .textSelection(.enabled)
@@ -374,6 +376,7 @@ import SwiftUI
                         .frame(minWidth: area.size.width, minHeight: area.size.height, alignment: .topLeading)
                     }
                 }
+                .background(Color.helixWell)
                 .frame(maxHeight: .infinity)
             } else {
                 Text(file.note ?? "No text diff for this file.").font(.callout).foregroundStyle(.secondary)
@@ -385,17 +388,17 @@ import SwiftUI
     }
 
     private static func color(for line: Substring) -> Color {
-        if line.hasPrefix("+++") || line.hasPrefix("---") { return .secondary }
-        if line.hasPrefix("+") { return Color(nsColor: .systemGreen) }
-        if line.hasPrefix("-") { return Color(nsColor: .systemRed) }
-        if line.hasPrefix("@@") { return Color(nsColor: .systemTeal) }
+        if line.hasPrefix("+++") || line.hasPrefix("---") { return .helixMuted }
+        let colors = HelixStyle.current.colors
+        if line.hasPrefix("+") { return colors.syntaxString }
+        if line.hasPrefix("-") { return colors.syntaxRemoved }
+        if line.hasPrefix("@@") { return colors.syntaxName }
         return Color.helixOutput
     }
 
     private static func background(for line: Substring) -> Color {
         if line.hasPrefix("+++") || line.hasPrefix("---") { return .clear }
-        if line.hasPrefix("+") { return Color(nsColor: .systemGreen).opacity(0.10) }
-        if line.hasPrefix("-") { return Color(nsColor: .systemRed).opacity(0.10) }
+        if line.hasPrefix("+") || line.hasPrefix("-") { return color(for: line).opacity(0.06) }
         return .clear
     }
 
