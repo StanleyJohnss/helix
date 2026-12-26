@@ -63,6 +63,7 @@ import SwiftUI
             let layout: NSTextLayoutManager
             if let known = self.layout { layout = known } else {
                 layout = NSTextLayoutManager()
+                layout.usesFontLeading = false
                 let container = NSTextContainer(size: .zero), storage = NSTextContentStorage()
                 container.lineFragmentPadding = 0
                 layout.textContainer = container

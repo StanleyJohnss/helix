@@ -59,9 +59,12 @@ struct MarkdownSegment {
         guard block.nesting.callout == nil, block.nesting.marker != "☑", block.nesting.marker != "☐" else { return false }
         switch block.kind {
         case .paragraph: return true
-        // TextKit cannot place a face that carries its own leading where SwiftUI does.
         case .heading(let level):
-            return face(type, type.size + [6, 4, 2, 1, 0, 0][min(5, max(0, level - 1))], heading: true).leading == 0
+            let points = type.size + [6, 4, 2, 1, 0, 0][min(5, max(0, level - 1))]
+            let font = face(type, points, heading: true)
+            // Keep headings with extra ascent in SwiftUI. Palatino reports zero leading,
+            // but TextKit still adds 4–6 points above each line at chat sizes.
+            return font.leading == 0 && font.familyName != "Palatino"
         case .code, .divider, .table, .formula: return false
         }
     }
@@ -415,6 +418,8 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
         container.lineFragmentPadding = 0
         container.widthTracksTextView = false
         let layout = NSTextLayoutManager()
+        // SwiftUI uses the paragraph spacing without adding the font's own leading.
+        layout.usesFontLeading = false
         layout.textContainer = container
         let storage = NSTextContentStorage()
         storage.addTextLayoutManager(layout)
