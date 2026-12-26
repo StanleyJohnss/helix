@@ -130,7 +130,9 @@ The one exception is an emergency step for a request that would otherwise fail. 
 - The chat shows **Compacted context**. Astra gets one event with the revision and how to return to the earlier view with `memory restore`. Restoring brings back the same history, note and sources, and keeps later input.
 - Without a reported size, for example at the start of a chat, the estimate of four bytes per token is a guess. Helix then sends requests up to a quarter of the window above the limit and lets ChatGPT decide.
 
-Requests below the limit are unchanged. Set `auto_compact` to `false` in `config.json` to let such requests fail instead.
+Set `auto_compact` to `false` in `config.json` to let oversized requests fail instead.
+
+If ChatGPT rejects the latest working note as invalid before starting work, Helix retries once with the previous note. This requires an HTTP 400 or 422 naming that input item, exactly one model edit since the preceding successful request and no intervening change. Helix saves the recovery as a new revision, keeps other selections and reports it to you and Astra. The original edit stays in the version history. Helix never repeats the tools that produced the note.
 
 1. Give the model a compact index with provenance, size, timestamp and location for each block. Show remaining context and time and which tasks are active. Avoid resending the entire project catalog on every request.
 2. Let the model choose, combine, remove, rearrange and restore working blocks, replace its notes and undo revisions. A short task may need no memory operations. Avoid automatic pruning based on age or cost, except in the emergency step above.

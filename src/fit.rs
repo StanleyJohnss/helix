@@ -1,6 +1,5 @@
-//! Last resort for a request that would not fit into the context window. The
-//! oldest work moves out of the input in a revision that can be undone. Below
-//! the limit nothing here changes a request.
+//! Recovery for context overflow and explicit rejection of a new working note.
+//! Each change is a new revision. The original history stays available.
 use crate::*;
 use helix_memory::{Fit, Oversize};
 use rusqlite::OptionalExtension;
@@ -186,6 +185,57 @@ pub fn answered(
     Ok(())
 }
 
+/// The provider named the new note before doing any work. Restore only
+/// its text, keeping the latest selections, tool results and user messages.
+/// Requiring a completed predecessor rules out a second recovery attempt.
+pub fn recover_note(app: &Service, db: &Connection, r: &Run, turn: &str) -> Result<bool> {
+    r.check(db)?;
+    let revision: Option<i64> = db
+        .query_row(
+            "SELECT s.revision FROM requests q JOIN context_samples s ON s.request_id=q.id
+             JOIN requests p ON p.rowid=(SELECT max(rowid) FROM requests
+                 WHERE run=q.run AND kind='model' AND rowid<q.rowid)
+             JOIN context_samples prior ON prior.request_id=p.id
+             WHERE q.id=?1 AND q.run=?2 AND q.revision=?3 AND q.kind='model' AND q.status='failed'
+               AND p.revision=q.revision AND p.status='completed' AND prior.revision+1=s.revision",
+            params![turn, r.id, r.revision],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(base) = revision else {
+        return Ok(false);
+    };
+    let memory = r.context(db, &app.root)?;
+    if memory.revision()? != base {
+        return Ok(false);
+    }
+    let (rejected, operation) = memory.note(base)?;
+    if !matches!(operation.as_str(), "edit" | "files") || rejected.is_empty() {
+        return Ok(false);
+    }
+    let previous = if base == 1 {
+        String::new()
+    } else {
+        memory.note(base - 1)?.0
+    };
+    if previous == rejected {
+        return Ok(false);
+    }
+    let saved = memory.command(json!({"op":"edit","base":base,"note":previous}))?;
+    memory.signal(&format!("note_rejected:{turn}"), &json!({
+        "event":"note_rejected","revision":saved["revision"],"rejected":base,
+        "note":"ChatGPT rejected the latest working note. Helix restored the previous note and kept your other changes. The rejected note is available in memory history."
+    }))?;
+    event(
+        db,
+        &r.id,
+        "activity",
+        "Restored the previous working note after ChatGPT rejected the new one",
+        json!({"tool":"memory","op":"edit","revision":saved["revision"],"automatic":true}),
+    )?;
+    Ok(true)
+}
+
 /// Returns true if the run can go on with a new request. This happens between
 /// exchanges, once until the next answer.
 pub fn make_room(
@@ -297,6 +347,43 @@ mod tests {
             refused,
         }
         .into()
+    }
+
+    #[tokio::test]
+    async fn a_rejected_note_recovers_once_without_overwriting_owner_edits() -> Result<()> {
+        let (_tmp, app, r) = crate::tests::setup().await?;
+        app.transaction(|db| {
+            let memory = r.context(db, &app.root)?;
+            let request = |id: &str, status: &str| -> Result<()> {
+                db.execute(
+                    "INSERT INTO requests(id,run,revision,kind,started_ms,status)
+                     VALUES(?,?,?,'model',0,?)",
+                    params![id, r.id, r.revision, status],
+                )?;
+                db.execute(
+                    "INSERT INTO context_samples(request_id,revision) VALUES(?,?)",
+                    params![id, memory.revision()?],
+                )?;
+                Ok(())
+            };
+            memory.write_note("", "owner")?;
+            request("accepted", "completed")?;
+            memory.command(json!({"op":"edit","note":"draft"}))?;
+            request("refused", "failed")?;
+            assert!(recover_note(&app, db, &r, "refused")?);
+            assert_eq!(memory.note(3)?.0, "owner");
+            assert_eq!(memory.note(2)?.0, "draft");
+            request("retry", "failed")?;
+            assert!(!recover_note(&app, db, &r, "retry")?);
+
+            request("next", "completed")?;
+            memory.command(json!({"op":"edit","note":"another draft"}))?;
+            request("late", "failed")?;
+            memory.write_note("another draft", "correction")?;
+            assert!(!recover_note(&app, db, &r, "late")?);
+            assert_eq!(memory.note(memory.revision()?)?.0, "correction");
+            Ok(())
+        })
     }
 
     #[tokio::test]

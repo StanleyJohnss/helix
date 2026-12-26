@@ -9,7 +9,7 @@ mod state;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 #[cfg(feature = "fixture")]
 pub use chat::wire;
-pub use chat::{Interruption, interruption, rejected_media};
+pub use chat::{Interruption, interruption, rejected_media, rejected_working_note};
 use chrono::Utc;
 use net::Http;
 pub use net::lost_connection;

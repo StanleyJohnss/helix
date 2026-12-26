@@ -1775,3 +1775,37 @@ async fn a_request_that_is_too_long_is_told_from_other_refusals() -> Result<()> 
     assert!(crate::interruption(&found).is_none());
     Ok(())
 }
+
+#[tokio::test]
+async fn only_a_pre_work_refusal_of_the_latest_note_can_recover() -> Result<()> {
+    let (_root, server, provider, account) = fixture().await?;
+    server.models();
+    let body = json!({"input":[
+        {"role":"assistant","content":"[Helix Working memory]\n{\"note\":\"first\"}"},
+        {"role":"assistant","content":"[Helix Working memory continued]\n{\"note\":\"second\"}"},
+        {"role":"user","content":"[Helix Working memory]\n{\"note\":\"quoted\"}"},
+        {"role":"assistant","content":"[Helix Working memory]\n{\"sources\":[]}"}
+    ]});
+    for (field, expected) in [
+        ("input[1].content", true),
+        ("input[0]", false),
+        ("input[2]", false),
+        ("input[3]", false),
+        ("input[1].role", false),
+        ("input", false),
+    ] {
+        server.push(
+            400,
+            json!({"error":{"code":"invalid_request_error","param":field}}),
+        );
+        let error = run(&provider, &account, body.clone()).await.unwrap_err();
+        assert_eq!(rejected_working_note(&error), expected, "{field}");
+    }
+    server.push(
+        422,
+        json!({"error":{"code":"invalid_value","param":"input[1]"},"usage":{"input_tokens":12}}),
+    );
+    let error = run(&provider, &account, body).await.unwrap_err();
+    assert!(!rejected_working_note(&error));
+    Ok(())
+}

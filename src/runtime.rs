@@ -458,6 +458,11 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
                 if app.transaction(|db| fit::make_room(app, db, &r, &turn, &error))? {
                     continue;
                 }
+                if helix_provider::rejected_working_note(&error)
+                    && app.transaction(|db| fit::recover_note(app, db, &r, &turn))?
+                {
+                    continue;
+                }
                 let Some(kind) = helix_provider::interruption(&error) else {
                     return Err(error);
                 };
