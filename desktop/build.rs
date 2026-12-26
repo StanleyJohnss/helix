@@ -111,6 +111,9 @@ fn main() -> std::io::Result<()> {
     // Link the objects directly to retain hardened library validation with ad hoc signatures.
     println!("cargo::rustc-link-arg-bin=Helix=-Wl,-rpath,/usr/lib/swift");
     println!("cargo::rustc-link-arg-bin=Helix=-mmacosx-version-min=14.4");
+    for framework in ["AVFoundation", "Speech"] {
+        println!("cargo::rustc-link-arg-bin=Helix=-Wl,-framework,{framework}");
+    }
     for object in objects {
         println!("cargo::rustc-link-arg-bin=Helix={}", object.display());
     }

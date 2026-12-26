@@ -44,14 +44,27 @@ import UniformTypeIdentifiers
         let source = URL(fileURLWithPath: made.string("path"), isDirectory: true)
         let file = source.appending(path: made.string("file"))
         let copies = (made["attachments"] as? String).map { ($0, parent.appending(path: $0)) }
-        try await Task.detached {
-            // Another disk makes this a copy, so keep it off the main thread.
-            let files = FileManager.default
-            defer { try? files.removeItem(at: source) }
-            if let (name, place) = copies { try files.moveItem(at: source.appending(path: name), to: place) }
+        try await publish(source: source, file: file, copies: copies, to: url)
+    }
+
+    /// Moving to another volume may copy every attachment. Keep the work off
+    /// the main actor while honoring cancellation of the original request.
+    @concurrent private static func publish(source: URL, file: URL, copies: (String, URL)?, to url: URL) async throws {
+        let files = FileManager.default
+        defer { try? files.removeItem(at: source) }
+        try Task.checkCancellation()
+        let data = try Data(contentsOf: file, options: .mappedIfSafe)
+        let attachments = try copies.map { name, place in
+            try HelixExportAttachments(from: source.appending(path: name), to: place)
+        }
+        do {
+            try Task.checkCancellation()
             // The panel already asked before replacing a file.
-            try Data(contentsOf: file).write(to: url, options: .atomic)
-        }.value
+            try data.write(to: url, options: .atomic)
+        } catch {
+            attachments?.rollback()
+            throw error
+        }
     }
 
     @MainActor private final class Options: NSObject {

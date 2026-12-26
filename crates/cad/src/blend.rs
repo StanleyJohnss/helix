@@ -573,7 +573,7 @@ fn plan(brep: &Brep, list: &[&Edge], how: &Blend) -> Result<BlendSpec> {
         };
         let curved = matches!(path, Path::Curve { .. });
         let mut ends = [End::Open { face: None }, End::Open { face: None }];
-        for k in 0..2 {
+        for (k, end) in ends.iter_mut().enumerate() {
             if closed {
                 continue;
             }
@@ -591,7 +591,7 @@ fn plan(brep: &Brep, list: &[&Edge], how: &Blend) -> Result<BlendSpec> {
                 .iter()
                 .find(|&&(j, m)| dot(d, list[j].out[m]) < -0.99999)
             {
-                ends[k] = if curved
+                *end = if curved
                     || !matches!(
                         brep.edges[list[j].index].curve,
                         Curve::Line { .. } | Curve::Circle { .. }
@@ -629,7 +629,7 @@ fn plan(brep: &Brep, list: &[&Edge], how: &Blend) -> Result<BlendSpec> {
                 "Inner and outer edges meet at {}. Round them in two steps.",
                 show(p)
             );
-            ends[k] = match mates[..] {
+            *end = match mates[..] {
                 [] => alone(e.convex),
                 _ if how.chamfer && e.convex => alone(true),
                 [(j, m)] => {

@@ -6,7 +6,11 @@ Your selected model and its subagents have tools by default in chats and schedul
 
 Settings open in the main window, in place of the chat. Click the gear at the bottom of the sidebar, choose **Settings** in the account menu beside it, or press ⌘,. **Back** or Esc returns to the chat. Unsaved instructions and a sign-in in progress stay until you quit the interface.
 
-**Settings → Appearance** changes the look of all Helix windows. **Theme** picks one of Instrument (default), Gouache, Cyberpunk, Blueprint, Zine or Ledger. **Mode** follows macOS by default; choose **Light** or **Dark** to override it on this Mac. Cyberpunk is dark only and Zine is light only, so **Mode** is unavailable with them and your choice returns with the next theme. **Dock icon** selects a white or black background for Coil while Helix runs. Helix remembers the choice on this Mac independently of theme and mode. The original white icon appears in Finder and in the Dock after you quit Helix. The chat preview reflects the same font and size as the View menu. New profiles use Inter at 14 points.
+Choose a [theme](../../docs/design/themes/README.md) in **Settings → Appearance** or **View → Theme**, or press ⇧⌘K and type its name, such as `Washi`. Helix starts in Instrument and follows macOS. Choose **Light** or **Dark** to override the system mode. Zine is always light. Cyberpunk, Night Shift and Phosphor are always dark. Your mode choice returns when you pick a theme that supports both.
+
+To use different themes during the day and at night, select **System** and turn on **Match System with Separate Themes**. Pick the light and dark themes independently. Helix switches when your Mac does. Choosing **Light** or **Dark** keeps that side of the pair until you return to **System**. Choosing a theme directly turns matching off and keeps the pair for next time.
+
+**Dock icon** selects a white or black background for Coil while Helix runs. Helix remembers the choice on this Mac independently of theme and mode. The original white icon appears in Finder and in the Dock after you quit Helix. The chat preview reflects the same font and size as the View menu. New profiles use Inter at 14 points.
 
 **Settings → Instructions → Global instructions** shows the active file for all chats, scheduled tasks and subagents on this Mac, across projects and ChatGPT accounts. Helix uses `~/.helix/agents.md` unless a nonempty `~/.helix/AGENTS.override.md` takes precedence. Edit the file directly or enter a preference such as “Ask me before deleting files or emails” and choose **Save** or press ⌘S. The change applies to subsequent requests. **Revert** discards unsaved changes. If the file changes elsewhere, copy any edits you want to keep before choosing **Discard Draft and Reload**.
 
@@ -27,6 +31,30 @@ Open the model menu in a chat to choose a model available to your account. GPT-6
 **Settings → [Background](../System/README.md)** shows whether the service is running in this session. **Start at macOS login** and **Wake this Mac** have separate switches. If macOS requires approval, the switch stays off. Choose **Open Login Items…** to allow Helix, or **Cancel Request…** to withdraw the request. In a personal build signed ad hoc or with Apple Development, turning on **Wake this Mac** asks an administrator to install a local helper for your Mac account. Turning it off cancels your next wake and removes the helper. A Developer ID build uses the notarized app’s bundled helper.
 
 **Stop Service…** in Background opens a confirmation before interrupting work. Settings still opens after the service stops. You can change appearance and review Mac permissions. Choose **Start Service** to edit instructions or manage accounts, startup and scheduled wake.
+
+## Mobile Remote
+
+On your Mac, open **Settings → Background → Mobile Remote**. Remote access is off by default. A paired device can read your chats and working-copy diffs, answer questions, approve actions, send messages and start or cancel tasks. The service must be running and the Mac must be awake.
+
+1. Choose **Tailscale** to connect over your tailnet, **Local Network** for trusted private Wi-Fi, or **Localhost only** to use a browser on this Mac. If you have several addresses, choose the one your device can reach. The default port is 7742.
+2. Turn on **Allow remote access**. For Local Network, compare the certificate’s SHA-256 fingerprint with the one in Settings before trusting it. If your phone can’t show the fingerprint, use Tailscale. Keep the service on a private network.
+3. Scan the QR code or choose **Copy One-Time Link** and open it on your device. Keep the link private. It works once and expires after five minutes. Enter a device name and tap **Pair Device**. To pair another device, choose **Pair Device** on the Mac.
+4. In Safari, use **Share → Add to Home Screen** for quick access. If the Home Screen app asks you to pair separately, paste a fresh link there.
+
+Use **Needs You** to find decisions. **Skip** leaves a question unanswered. Hide the card to write a separate message. **Wake & Send** resumes a waiting task on an awake Mac. **Changes** shows working-copy diffs for the chat’s project.
+
+Sessions last up to 30 days. **Revoke All Devices** invalidates every session and any unused code. Turning off remote access also closes the listener. Changing the network, address or port disconnects paired devices.
+
+## Voice input
+
+In **Settings → Background → Voice input**, choose **Apple Speech** or **Local Whisper**. Helix asks for the microphone when you start dictation. Apple Speech also asks for Speech Recognition. If access was denied, use the link beside the microphone to open **System Settings → Privacy & Security**.
+
+- **Apple Speech** runs on this Mac. **Auto** follows the current Russian or English keyboard, falling back to your preferred languages. Choose **RU** or **EN** to keep one language across keyboard changes. Names of open tabs, attached files and project folders and files help it recognize code. If the on-device language is missing, enable **System Settings → Keyboard → Dictation** for that language and wait for the download. Helix stops if local speech is unavailable.
+- **Local Whisper** needs a trusted [whisper.cpp](https://github.com/ggml-org/whisper.cpp) `whisper-cli` executable and a compatible model on your Mac, for example in `~/.helix/models/`. Choose a multilingual model for Russian and English. **Auto** lets Whisper detect the language. Helix passes a mono 16 kHz WAV to the program on standard input, leaves its default hardware acceleration enabled and reads the transcript from standard output. Metal and Core ML support depend on your local build and model. Helix includes no weights and downloads none.
+
+Under **Quick entry**, choose **Dictate from any app** to start dictation in the panel with a shortcut. Press the shortcut again to finish. It starts off and is separate from the shortcut for opening the panel without the microphone.
+
+Dictation writes text into the [message draft](../UI/README.md#dictating-a-message). Only the text you choose to send becomes part of your message. Attaching an audio file with **+** sends that file as an attachment.
 
 ## Usage limits
 

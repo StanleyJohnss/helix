@@ -2,7 +2,24 @@
 //! written from notes that have changed since is refused rather than merged.
 use crate::*;
 
-pub fn command(app: &App, db: &Connection, cmd: &str, args: &Value) -> Result<Value> {
+/// Old versions stored the complete conflicting note in a receipt that
+/// outlived the chat. Only memory.edit returned this exact pair of fields.
+/// Keep the request ID and digest so a retry still cannot apply the edit.
+pub fn forget_legacy_conflicts(db: &Connection) -> Result<()> {
+    db.execute(
+        r#"UPDATE receipts SET response='{"conflict":true}'
+           WHERE response GLOB '{"conflict":"*","revision":[0-9]*}'
+             AND length(command)=64 AND command NOT GLOB '*[^0-9a-f]*'
+             AND CASE WHEN json_valid(response) THEN
+               json_type(response,'$.conflict')='text'
+               AND json_type(response,'$.revision')='integer'
+               AND (SELECT count(*) FROM json_each(receipts.response))=2 END"#,
+        [],
+    )?;
+    Ok(())
+}
+
+fn owner(app: &Service, db: &Connection, args: &Value) -> Result<Run> {
     let thread = required(args, "thread")?;
     ensure!(
         !app.rewinding.lock().contains(thread),
@@ -18,7 +35,25 @@ pub fn command(app: &App, db: &Connection, cmd: &str, args: &Value) -> Result<Va
         latest.as_deref() == Some(id),
         "The chat has changed. Reopen the notes and try again."
     );
-    let run = Run::get(db, id)?;
+    Run::get(db, id)
+}
+
+/// The text that the editor needs can change while a reply is in flight.
+/// Never run the write again, even when the original base matches again.
+pub fn replay_conflict(app: &Service, db: &Connection, args: &Value) -> Result<Value> {
+    let run = owner(app, db, args)?;
+    let memory = run.context(db, &app.root)?;
+    let revision = memory.revision()?;
+    let note = if revision == 0 {
+        String::new()
+    } else {
+        memory.note(revision)?.0
+    };
+    Ok(json!({"conflict":note, "revision":revision}))
+}
+
+pub fn command(app: &App, db: &Connection, cmd: &str, args: &Value) -> Result<Value> {
+    let run = owner(app, db, args)?;
     let memory = run.context(db, &app.root)?;
     if cmd == "memory.undo" {
         let base = args["base"].as_i64().context("Missing notes version.")?;
@@ -103,6 +138,57 @@ mod tests {
                 .await
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_conflict_receipt_cannot_keep_or_rewrite_the_notes() -> Result<()> {
+        let (tmp, app, run) = crate::tests::setup().await?;
+        app.transaction(|db| finish(db, &run.id, "completed", None))?;
+        let edit = |base: &str, note: &str| json!({"thread":run.thread,"run":run.id,"base":base,"note":note});
+        let save = edit("", "Private note");
+        commands::handle(&app, "memory.edit", &save, &uuid()).await?;
+        let stale = edit("", "Old draft");
+        let key = uuid();
+        let retry = async |app: &App| commands::handle(app, "memory.edit", &stale, &key).await;
+        let conflict = retry(&app).await?;
+        assert_eq!(conflict["conflict"], "Private note");
+        let receipt = |app: &App, id: &str| {
+            one(
+                &app.db.lock(),
+                "SELECT response FROM receipts WHERE id=?",
+                [id],
+            )
+        };
+        assert!(receipt(&app, &key)?["conflict"].is_boolean());
+
+        // Upgrade an old receipt without losing its ID or touching a
+        // similar response from a different command.
+        let other = json!({"conflict":"Unrelated","revision":1,"extra":true});
+        app.db.lock().execute(
+            "UPDATE receipts SET response=? WHERE id=?",
+            params![conflict.to_string(), key],
+        )?;
+        app.db.lock().execute(
+            "INSERT INTO receipts VALUES('other',?,?)",
+            params![digest("other"), other.to_string()],
+        )?;
+        drop(app);
+        let app = Service::open(tmp.path().canonicalize()?, true).await?;
+        assert!(receipt(&app, &key)?["conflict"].is_boolean());
+        assert_eq!(receipt(&app, "other")?, other);
+        assert_eq!(retry(&app).await?, conflict);
+
+        // The original base is current again. A duplicate must remain a
+        // read-only conflict and must never reapply the draft.
+        commands::handle(&app, "memory.edit", &edit("Private note", ""), &uuid()).await?;
+        assert_eq!(retry(&app).await?, json!({"conflict":"","revision":2}));
+        let remove = json!({"thread":run.thread});
+        commands::handle(&app, "thread.delete", &remove, &uuid()).await?;
+        assert!(retry(&app).await.is_err());
+        let db = app.db.lock();
+        assert_eq!(find(&db, "PRAGMA quick_check", [])?.as_deref(), Some("ok"));
+        assert!(find(&db, "SELECT 'bad' FROM pragma_foreign_key_check", [])?.is_none());
         Ok(())
     }
 

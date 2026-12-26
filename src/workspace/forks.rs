@@ -16,6 +16,7 @@ pub struct Selection {
 
 impl Selection {
     pub fn new(app: &App, run: &Run, args: &Value) -> Result<Self> {
+        git::worktree::verify_run(&app.db.lock(), run)?;
         let mut selected = run.clone();
         let id = optional(args, "fork")?.or(run.fork.as_deref());
         let lease = if let Some(folder) = optional(args, "folder")? {

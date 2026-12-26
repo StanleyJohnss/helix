@@ -43,6 +43,7 @@ enum HelixInspector {
 
 enum HelixDialog: Identifiable {
     case usage
+    case worktrees(HelixObject, draft: String?)
     case newProject, linkProject(String), projectFolders(HelixObject), update, deleteProject(HelixObject), deleteThread(HelixObject)
     var id: String {
         switch self {
@@ -50,6 +51,7 @@ enum HelixDialog: Identifiable {
         case .newProject: return "new"
         case .linkProject(let id): return "link-" + id
         case .projectFolders(let record): return "folders-" + record.recordID
+        case .worktrees(let project, let draft): return "worktrees-" + (draft ?? project.recordID)
         case .update: return "update"
         case .deleteProject(let record), .deleteThread(let record): return record.recordID
         }
@@ -57,7 +59,11 @@ enum HelixDialog: Identifiable {
 }
 
 @MainActor final class HelixDraft: ObservableObject {
-    @Published var text = ""
+    @Published var text = "" {
+        didSet { themeSelection = nil }
+    }
+    /// The selection in the editor being replaced by a theme change.
+    var themeSelection: NSRange?
     @Published var files: [String] = []
     /// Places the message points at.
     @Published var context: [HelixContext] = []
@@ -383,6 +389,7 @@ extension Transport: HelixDocumentService {}
     private var listed = Date.distantPast
     var answerDrafts: [String: [String: HelixReply]] = [:]
     private var drafts: [String: HelixDraft] = [:]
+    var diffNotes: [HelixDiffScope: HelixDiffNotes] = [:]
     let quick = HelixQuickEntryState()
     private var openDrafts: [HelixDraft] { Array(drafts.values) + [quick.draft] }
     @Published private var pendingChats: [String: HelixObject] = [:]
@@ -431,7 +438,13 @@ extension Transport: HelixDocumentService {}
     var standalone: Bool { thread?.flag("standalone") == true }
     var assigningProject: Bool { threadID.map { working.contains("assign-" + $0) } ?? false }
     var canAssignProject: Bool {
-        current && connected && !assigningProject && active == nil && thread?.flag("can_assign") == true
+        current && connected && !assigningProject && active == nil && thread?.flag("can_assign") == true && worktree == nil
+    }
+    var worktree: HelixWorktree? {
+        guard let thread, let row = thread["worktree"] as? HelixObject,
+              let tree = HelixWorktree(row), tree.thread == thread.recordID, tree.project == thread.string("project")
+        else { return nil }
+        return tree
     }
     var current: Bool { composingNewChat || threadID != nil && snapshot.string("thread") == threadID }
     var hasEarlier: Bool { current && !composingNewChat && snapshot.flag("has_earlier") }
@@ -465,6 +478,10 @@ extension Transport: HelixDocumentService {}
     var connected: Bool { !snapshot.isEmpty && !stopped && offline == nil }
     var selectedModel: HelixObject {
         let choice = active?.string("model") ?? threadID.flatMap { drafts[$0]?.model } ?? ""
+        return catalogModel(choice)
+    }
+
+    private func catalogModel(_ choice: String) -> HelixObject {
         let slug = choice.isEmpty ? provider.string("model", "gpt-6.3-astra") : choice
         if let row = provider.rows("models").first(where: { $0.string("slug") == slug }) {
             return row
@@ -490,10 +507,13 @@ extension Transport: HelixDocumentService {}
     }
 
     func selectModel(_ slug: String) {
-        guard let id = threadID, current, active == nil, !otherAccount,
+        guard let id = threadID, current, active == nil, !otherAccount else { return }
+        selectModel(slug, in: draft(id))
+    }
+
+    private func selectModel(_ slug: String, in draft: HelixDraft) {
+        guard !draft.sending, slug != catalogModel(draft.model).string("slug"),
               let model = provider.rows("models").first(where: { $0.string("slug") == slug }) else { return }
-        let draft = draft(id)
-        guard !draft.sending, slug != selectedModel.string("slug") else { return }
         let supported = draft.mode == "persistent"
             ? model["persistent_available"] as? Bool != false
             : model.strings("effort_levels").contains(draft.effort)
@@ -1085,6 +1105,9 @@ extension Transport: HelixDocumentService {}
         }
         valid.formUnion(pendingChats.keys)
         drafts = drafts.filter { valid.contains($0.key) }
+        diffNotes = diffNotes.filter { scope, _ in
+            scope.thread.map(valid.contains) ?? projects.contains { $0.recordID == scope.project }
+        }
         let pending = Set(questions.map(\.recordID))
         answerDrafts = answerDrafts.filter { pending.contains($0.key) }
         if fetched {
@@ -1125,6 +1148,9 @@ extension Transport: HelixDocumentService {}
         if current, let id = threadID, let draft = drafts[id] {
             loadSelection(draft)
             if !draft.speed.isEmpty, !otherAccount, hasModel { dropSpeed(draft, for: selectedModel) }
+        }
+        if !quick.draft.speed.isEmpty, !quickEntryModel.flag("unavailable") {
+            dropSpeed(quick.draft, for: quickEntryModel)
         }
         collectPastes()
         markViewed()
@@ -1294,6 +1320,36 @@ extension Transport: HelixDocumentService {}
         show(.chat(id))
     }
 
+    /// A draft can own a checkout before the service has a conversation for it.
+    /// Never let a delayed create or remove response retarget the current chat.
+    func setWorktree(_ tree: HelixWorktree?, for id: String, project: String, replacing previous: String?) {
+        if var draft = pendingChats[id], draft.string("project") == project,
+           (draft["worktree"] as? HelixObject)?.recordID == previous {
+            draft["worktree"] = tree?.record
+            pendingChats[id] = draft
+        }
+        // Saved chats get the binding from the service's next list response.
+        listCursor = nil
+        reload()
+    }
+
+    /// A checkout survives even if the app quit before the first message.
+    func showWorktree(_ tree: HelixWorktree, draft: Bool) {
+        guard let id = tree.thread, projects.contains(where: { $0.recordID == tree.project }) else { return }
+        if let saved = threads.first(where: { $0.recordID == id }) {
+            guard saved.object("worktree").recordID == tree.id else { reload(); return }
+        } else {
+            guard draft, UUID(uuidString: id)?.uuidString.lowercased() == id else { reload(); return }
+            var record = pendingChats[id] ?? Self.localChat(id: id, project: tree.project)
+            guard record.string("project") == tree.project,
+                  record["worktree"] == nil || record.object("worktree").recordID == tree.id else { return }
+            record["worktree"] = tree.record
+            pendingChats[id] = record
+        }
+        dialog = nil
+        show(.chat(id))
+    }
+
     private func clearTranscript() {
         var empty = snapshot
         for key in ["events", "kept", "runs", "artifacts", "subagents", "background_commands", "followups"] {
@@ -1306,10 +1362,10 @@ extension Transport: HelixDocumentService {}
 
     func newChat(in project: String? = nil, section: String? = nil) {
         guard connected else { openWindow(); return }
-        // Reopen the unsent draft for this destination. No service-side
-        // conversation or filesystem workspace exists until the first send.
-        // A draft can have both, and then either + must find it again.
-        let drafts = pendingChats.map { id, chat in
+        // Reopen the unsent draft for this destination. A Git worktree is
+        // an explicit choice, never the implied target of a new project chat.
+        // A named section still reopens its own draft.
+        let drafts = pendingChats.filter { section != nil || $0.value["worktree"] == nil }.map { id, chat in
             (id: id, project: chat["project"] as? String, section: HelixSections.shared.section(of: id))
         }
         let match = section != nil ? drafts.first { $0.section == section }
@@ -1495,6 +1551,7 @@ extension Transport: HelixDocumentService {}
             dropSpeed(draft, for: selectedModel)
             if draft.mode == "local", !draft.speed.isEmpty { args["speed"] = draft.speed }
             let initial = composingNewChat
+            if !thread.string("project").isEmpty { args["worktree"] = worktree?.id as Any? ?? NSNull() }
             if initial || thread.flag("empty") { args["auto_title"] = true }
             if !provider.string("account").isEmpty { args["account"] = provider.string("account") }
             if let connectedMailbox { args["gmail"] = connectedMailbox }
@@ -1519,10 +1576,19 @@ extension Transport: HelixDocumentService {}
 
     // MARK: Quick entry
 
-    /// New chats start with this model until the owner picks another.
-    var quickEntryModel: HelixObject {
-        let slug = provider.string("model", "gpt-6.3-astra")
-        return provider.rows("models").first { $0.string("slug") == slug } ?? ["slug": slug, "unavailable": true]
+    /// Quick Entry has its own draft, even when the current chat is running.
+    var quickEntryModel: HelixObject { catalogModel(quick.draft.model) }
+
+    func selectQuickEntryModel(_ slug: String) {
+        selectModel(slug, in: quick.draft)
+    }
+
+    /// Compare the effective choices, including the model behind the default.
+    var quickEntryTarget: HelixQuickEntryState.Target {
+        let model = quickEntryModel, draft = quick.draft
+        return .init(project: quick.project, account: provider.string("account"), model: model.string("slug"),
+                     effort: draft.effort.isEmpty ? model.string("default_effort") : draft.effort,
+                     speed: draft.mode == "local" ? draft.speed : "", mailbox: connectedMailbox)
     }
 
     /// Why a quick message can’t start now, in words for the panel.
@@ -1531,7 +1597,13 @@ extension Transport: HelixDocumentService {}
         if restarting || !connected { return "Helix is connecting…" }
         if !provider.flag("connected") || !provider.flag("plan_enabled") { return "Connect ChatGPT in Settings to start a chat." }
         if provider.flag("usage_limited") { return "Plan limit reached" }
-        if quickEntryModel.flag("unavailable") { return "Your default model isn’t available. Start the chat in Helix and choose another." }
+        let model = quickEntryModel
+        if model.flag("unavailable") { return "Choose an available model below." }
+        let effort = quick.draft.effort
+        if effort == "persistent" ? model["persistent_available"] as? Bool == false
+            : !effort.isEmpty && !model.strings("effort_levels").contains(effort) {
+            return "Choose an available reasoning effort below."
+        }
         return nil
     }
 
@@ -1546,7 +1618,8 @@ extension Transport: HelixDocumentService {}
         }
         draft.sending = true
         defer { draft.sending = false }
-        let message = quick.message
+        if draft.mode == "local" { dropSpeed(draft, for: quickEntryModel) }
+        let message = quick.message, target = quickEntryTarget
         if quick.attempted != nil {
             // The reply to the last try was lost. The chat may exist already.
             guard let now = try? await transport.send("snapshot", ["draft": true, "windowed": true]) as? HelixObject else {
@@ -1561,8 +1634,17 @@ extension Transport: HelixDocumentService {}
             }
             if now.rows("threads").contains(where: { $0.recordID == quick.thread }) {
                 let same = quick.attempted == message
+                let delivered = quick.attemptedTarget
                 quick.attempted = nil
+                quick.attemptedTarget = nil
                 quick.thread = UUID().uuidString.lowercased()
+                if let delivered, delivered != target || delivered != quickEntryTarget {
+                    // Never report success for the new choices or start a second
+                    // paid task until the user knows the first one did start.
+                    quick.error = "The earlier chat started with different settings. Send again to start another chat."
+                    reload()
+                    return false
+                }
                 if same {
                     quick.clear()
                     reload()
@@ -1570,13 +1652,22 @@ extension Transport: HelixDocumentService {}
                 }
             }
         }
+        // A retry can wait on a snapshot. Never redirect the message to an
+        // account or model selected while the service was answering.
+        guard target == quickEntryTarget, quickEntryBlocker == nil else {
+            quick.error = "Your settings changed. Check your selection and send again."
+            return false
+        }
         var args: HelixObject = [
-            "thread": quick.thread, "project": quick.project as Any? ?? NSNull(), "text": draft.text, "mode": "local",
-            "model": quickEntryModel.string("slug"), "files": draft.files, "auto_title": true
+            "thread": quick.thread, "project": target.project as Any? ?? NSNull(), "text": draft.text, "mode": draft.mode,
+            "model": target.model, "files": draft.files, "auto_title": true
         ]
-        if !provider.string("account").isEmpty { args["account"] = provider.string("account") }
-        if let connectedMailbox { args["gmail"] = connectedMailbox }
+        if draft.mode == "local" && !draft.effort.isEmpty { args["effort"] = draft.effort }
+        if !target.speed.isEmpty { args["speed"] = target.speed }
+        if !target.account.isEmpty { args["account"] = target.account }
+        if let mailbox = target.mailbox { args["gmail"] = mailbox }
         quick.attempted = message
+        quick.attemptedTarget = target
         do {
             _ = try await transport.send("chat.start", args)
         } catch {
@@ -1880,7 +1971,8 @@ extension HelixSession {
                 row: draft.pinned || passage?.thread == id ? nil : draft.visibleRow, expanded: draft.expanded, question: draft.questionID,
                 effort: draft.effort, unsent: pendingChats[id] != nil, project: pendingChats[id]?["project"] as? String,
                 model: draft.selectionLoaded ? draft.model : nil, speed: draft.speed,
-                context: draft.context.isEmpty ? nil : draft.context
+                context: draft.context.isEmpty ? nil : draft.context,
+                worktree: pendingChats[id]?["worktree"] as? [String: String]
             )
         }
         if !quick.isEmpty {
@@ -1888,8 +1980,9 @@ extension HelixSession {
             // lost may have used this ID already, and that chat has its own draft.
             let taken = drafts[quick.thread] != nil || threads.contains { $0.recordID == quick.thread }
             saved[taken ? UUID().uuidString.lowercased() : quick.thread] = HelixRestartState.Draft(
-                text: quick.draft.text, files: quick.draft.files, mode: "local", row: nil, expanded: [:], question: nil,
-                effort: "", unsent: true, project: quick.project, model: nil, speed: "", context: nil
+                text: quick.draft.text, files: quick.draft.files, mode: quick.draft.mode, row: nil, expanded: [:], question: nil,
+                effort: quick.draft.effort, unsent: true, project: quick.project, model: quick.draft.model,
+                speed: quick.draft.speed, context: nil
             )
         }
         let pending = Set(questions.map(\.recordID))
@@ -1912,6 +2005,9 @@ extension HelixSession {
                 UUID(uuidString: id)?.uuidString.lowercased() == id {
                 let project = projects.first { $0.recordID == item.project }?.recordID
                 pendingChats[id] = Self.localChat(id: id, project: project)
+                if let saved = item.worktree, let tree = HelixWorktree(saved), tree.project == project, tree.thread == id {
+                    pendingChats[id]?["worktree"] = tree.record
+                }
                 valid.insert(id)
             }
             for (id, item) in state.drafts where valid.contains(id) {

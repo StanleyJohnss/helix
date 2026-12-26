@@ -79,7 +79,7 @@ struct HelixPrimaryButtonStyle: ButtonStyle {
             .padding(.horizontal, large ? 16 : 12)
             .frame(height: large ? 32 : size == .small ? 24 : 28)
             .background(Color.helixSend.opacity(configuration.isPressed ? 0.8 : 1),
-                        in: RoundedRectangle(cornerRadius: large ? 10 : 8, style: .continuous))
+                        in: HelixShape(large ? 10 : 8, .continuous))
             .opacity(enabled ? 1 : 0.45)
             .contentShape(Rectangle())
     }

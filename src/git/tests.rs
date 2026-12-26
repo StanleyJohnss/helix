@@ -592,3 +592,6 @@ async fn protected_mode_and_other_folders_are_refused() -> Result<()> {
     assert!(error.to_string().contains("Protected Mode"), "{error}");
     Ok(())
 }
+
+mod review;
+mod worktrees;

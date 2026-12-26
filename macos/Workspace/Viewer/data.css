@@ -1,0 +1,245 @@
+/* Loaded on the first data tab only. The grid uses the workspace's inks,
+   surfaces and selected typefaces. */
+#stage[data-kind=data] {
+  --data-rule: var(--frame, var(--line));
+  --data-well: var(--well, var(--sidebar));
+  --data-picked: color-mix(in srgb, var(--azure) 13%, var(--canvas));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--canvas);
+  container-type: inline-size;
+  font: 400 12.5px/1.35 var(--font);
+}
+#stage[data-kind=data] :is(button, select) {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 7px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  color: var(--output);
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+  min-width: 0;
+}
+#stage[data-kind=data] select {
+  text-overflow: ellipsis;
+  -webkit-appearance: none;
+  background: transparent;
+  padding-right: 19px;
+  background-image: linear-gradient(45deg, transparent 49%, var(--muted) 51%),
+                    linear-gradient(-45deg, transparent 49%, var(--muted) 51%);
+  background-size: 4px 4px;
+  background-position: right 10px center, right 6px center;
+  background-repeat: no-repeat;
+}
+#stage[data-kind=data] :is(button, select):hover:not(:disabled) { background-color: var(--hover); color: var(--ink) }
+#stage[data-kind=data] :is(button, select):focus-visible { outline-offset: -2px }
+#stage[data-kind=data] :is(button, select):disabled { cursor: default; color: var(--muted) }
+#stage[data-kind=data] button:is(.data-applied, [aria-pressed=true], .data-primary:not(:disabled)) {
+  background-color: var(--tint);
+  color: var(--accentText);
+  font-weight: 600;
+}
+.data-tools, .data-foot, .data-chips, .data-query, .data-detail, .data-progress, .data-banner {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 7px 9px;
+  flex: none;
+  border-bottom: 1px solid var(--line);
+}
+.data-filter {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  background: var(--data-well);
+  border: 1px solid var(--data-rule);
+  border-radius: 7px;
+}
+.data-filter:focus-within, #stage[data-kind=data] textarea:focus { border-color: var(--azure); outline: none }
+.data-filter select { flex: none; max-width: min(45%, 160px); font-size: 12px }
+.data-filter input {
+  -webkit-appearance: none;
+  flex: 1;
+  min-width: 0;
+  padding: 0 7px;
+  background: none;
+  border: 0;
+  border-left: 1px solid var(--data-rule);
+  color: var(--ink);
+  outline: none;
+  font: inherit;
+}
+.data-filter input::placeholder { color: var(--muted) }
+.data-tools > button, .data-foot > button { flex: none }
+.data-chips { overflow: auto; padding-block: 4px }
+#stage[data-kind=data] .data-chips button { background: var(--tint); max-width: 80%; flex: none; padding-block: 2px }
+.data-chips button span, .data-status, .data-top span, .data-metrics dd {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.data-query, .data-detail { align-items: start; max-height: 35% }
+#stage[data-kind=data] textarea {
+  resize: vertical;
+  min-width: 0;
+  flex: 1;
+  max-height: 26vh;
+  background: var(--data-well);
+  border: 1px solid var(--data-rule);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font: 400 12.5px/1.5 var(--mono);
+}
+.data-query-actions { display: grid; gap: 5px; justify-items: center }
+.data-profile {
+  flex: none;
+  max-height: 32%;
+  overflow: auto;
+  padding: 6px 10px 10px;
+  border-bottom: 1px solid var(--data-rule);
+  background: var(--surface);
+}
+.data-profile-title, .data-metrics, .data-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.data-profile-title select { background-color: var(--tint); max-width: 60% }
+.data-profile-title > span { flex: 1; color: var(--muted); overflow-wrap: anywhere }
+.data-profile-title button, .data-detail button, .data-banner button { flex: none }
+.data-metrics { flex-wrap: wrap; padding: 6px 0 3px }
+.data-histogram { width: 120px; height: 40px; fill: var(--azure) }
+.data-metrics dl {
+  margin: 0;
+  flex: 1;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(60px, 1fr));
+  gap: 5px;
+  min-width: min(100%, 260px);
+}
+.data-metrics dt, .data-top { font-size: 11.5px; color: var(--muted) }
+.data-metrics dd { font-weight: 550; font-variant-numeric: tabular-nums; margin: 2px 0 0 }
+.data-top { margin-top: 5px }
+.data-top span { background: var(--tint); color: var(--output); padding: 2px 6px; border-radius: 5px }
+.data-banner, .data-progress { background: var(--data-well); color: var(--output); padding-block: 4px }
+.data-banner > span { flex: 1; overflow-wrap: anywhere; max-height: 12vh; overflow: auto; user-select: text }
+.data-banner.data-error > span { color: var(--syntaxRemoved, var(--bad)) }
+.data-progress { justify-content: space-between }
+.data-foot, .data-detail, .data-progress { border: none; border-top: 1px solid var(--data-rule) }
+.data-foot { padding-block: 5px; background: var(--surface) }
+.data-foot select { max-width: 42% }
+.data-status { flex: 1; color: var(--muted); font-variant-numeric: tabular-nums; padding-inline: 3px }
+
+/* Row and column virtualization. The scrollbars measure the sizer. */
+.data-grid {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  outline: none;
+  font: 400 var(--data-size)/1.35 var(--font);
+  font-variant-numeric: tabular-nums;
+}
+.data-sizer { position: absolute; top: 0; left: 0; pointer-events: none }
+.data-pane {
+  position: sticky;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.data-body { position: absolute; top: var(--data-head); width: 100% }
+.data-row, .data-head {
+  position: absolute;
+  width: 100%;
+  height: var(--data-row);
+  background: var(--canvas);
+  border-bottom: 1px solid var(--line);
+}
+.data-head, .data-index, .data-corner { background: var(--sidebar); color: var(--muted) }
+.data-head {
+  top: 0;
+  z-index: 2;
+  height: var(--data-head);
+  border-bottom: 1px solid var(--data-rule);
+  font-size: max(11.5px, calc(var(--data-size) * .95));
+}
+.data-track {
+  position: absolute;
+  display: grid;
+  left: var(--data-left);
+  height: 100%;
+  grid-template-columns: var(--data-tracks);
+}
+.data-track > div, .data-index, .data-corner { border-right: 1px solid var(--line) }
+.data-index, #stage[data-kind=data] .data-corner {
+  position: absolute;
+  left: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  width: var(--data-gutter);
+  height: 100%;
+  padding-right: 9px;
+  border-radius: 0;
+  border-right: 1px solid var(--data-rule);
+  font-size: max(11px, calc(var(--data-size) * .88));
+  cursor: pointer;
+}
+.data-head [data-column] { position: relative; display: flex; align-items: center }
+#stage[data-kind=data] .data-name {
+  flex: 1;
+  display: block;
+  text-align: left;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  height: 100%;
+  border-radius: 0;
+  padding: 0 2px 0 8px;
+  color: var(--ink);
+}
+#stage[data-kind=data] .data-sort { flex: none; margin-right: 4px; padding: 2px 3px; color: var(--muted) }
+#stage[data-kind=data] .data-head [aria-sort]:not([aria-sort=none]) .data-sort { color: var(--azure); font-weight: 650 }
+.data-grip { position: absolute; inset: 0 -3px 0 auto; width: 7px; z-index: 1; cursor: col-resize }
+.data-grip:is(:hover, :focus) { background: linear-gradient(to right, transparent 2px, var(--azure) 2px 4px, transparent 4px) }
+.data-row [data-col] {
+  overflow: hidden;
+  padding: 0 9px;
+  line-height: calc(var(--data-row) - 1px);
+  text-overflow: ellipsis;
+  white-space: pre;
+  cursor: cell;
+}
+.data-row:hover { background: color-mix(in srgb, var(--ink) 3%, var(--canvas)) }
+.data-row .data-number { text-align: right }
+.data-row .data-null { color: var(--muted); font-size: .85em; font-family: var(--mono) }
+.data-grid [aria-selected=true] { background-color: var(--data-picked) }
+.data-head [aria-selected=true] { box-shadow: inset 0 -2px var(--azure) }
+.data-grid:focus-visible { outline: 1px solid var(--azure); outline-offset: -1px }
+.data-grid:focus-visible [aria-selected=true] { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--azure) 50%, transparent) }
+.data-empty { padding-top: calc(var(--data-head) + 30px); text-align: center; color: var(--muted) }
+.contrast #stage[data-kind=data] { --data-rule: var(--muted) }
+.contrast .data-row, .contrast .data-track > div { border-color: var(--muted) }
+@container (width < 460px) {
+  .data-profile-toggle span { display: none }
+  .data-tools { padding-inline: 6px; gap: 2px }
+  .data-histogram { width: 100%; height: 32px }
+  .data-metrics dl { grid-template-columns: repeat(auto-fit, minmax(54px, 1fr)) }
+  .data-query textarea { min-height: min(92px, 26vh) }
+}
+@container (width < 330px) {
+  .data-tools { flex-wrap: wrap }
+  .data-filter { flex-basis: 60% }
+  .data-foot { flex-wrap: wrap }
+  .data-foot select { max-width: 45% }
+}

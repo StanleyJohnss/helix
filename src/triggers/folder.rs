@@ -217,7 +217,13 @@ pub fn compare(mut known: HashMap<String, Stamp>, scan: Scan) -> Found {
     let mut added = vec![];
     for (path, stamp) in scan.files {
         match known.remove(&path) {
-            Some(old) if (old.size, old.modified) == (stamp.size, stamp.modified) => {}
+            Some(old) if (old.size, old.modified) == (stamp.size, stamp.modified) => {
+                // A replacement can preserve its timestamp. Keep the new
+                // identity for a later rename without reporting a save.
+                if old.inode != stamp.inode {
+                    found.files.push((path, Some(stamp)));
+                }
+            }
             Some(_) => {
                 found.items.push(json!({"path":path,"change":"changed"}));
                 found.files.push((path, Some(stamp)));

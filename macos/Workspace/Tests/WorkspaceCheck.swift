@@ -54,6 +54,7 @@ private struct Failure: LocalizedError {
                 try addresses()
                 try rules()
                 try await model(folder)
+                try await dataStudio(folder)
                 try await documents(folder)
                 try await panel(folder)
                 try media(folder)
@@ -198,6 +199,69 @@ private struct Failure: LocalizedError {
 
         try require(restored.close(restored.documents[1], web: []) == restored.documents.first?.id
                     && restored.selected?.path == a.path, "close selects neighbour")
+    }
+
+    /// Data files must never be copied into document history by opening or refreshing the grid.
+    static func dataStudio(_ folder: URL) async throws {
+        let file = folder.appendingPathComponent("Отчёт.csv")
+        try Data("city,cost\nМосква,9\n".utf8).write(to: file)
+        let service = Service(), workspace = HelixWorkspace()
+        workspace.service = service
+        let tab = workspace.open(HelixDocumentAddress(path: file.path))
+        defer { tab.stop() }
+        await tab.settled()
+        await tab.diskChanged()
+        try require(tab.model?.string("kind") == "data" && !tab.editable && service.calls.isEmpty,
+                    "opening a dataset went through the full-document editor")
+
+        // A profile calculation can finish after the user has switched chats.
+        final class Delayed: HelixDocumentService {
+            var resume: CheckedContinuation<Any, Never>?
+            var running: String?
+            var cancelled: String?
+            func send(_ cmd: String, _ args: HelixObject) async throws -> Any {
+                if cmd == "document.data" {
+                    running = args.string("request")
+                    return await withCheckedContinuation { resume = $0 }
+                }
+                if cmd == "document.data_cancel" { cancelled = args.string("request") }
+                return HelixObject()
+            }
+        }
+        let delayed = Delayed(), requests = HelixDataRequests()
+        tab.service = delayed
+        var thread = "first", attached = false, answered = false
+        workspace.thread = { thread }
+        workspace.ask = { _, _ in attached = true }
+        let request: HelixObject = ["type": "data", "slot": "ask", "revision": "r", "query": ["limit": 1],
+                                    "selection": ["c1": 0, "c2": 0, "r1": 0, "r2": 0]]
+        let reply: HelixObject = ["revision": "r", "columns": ["city"], "total": 1, "rows": [["Москва"]]]
+        requests.receive(request, tab: tab, workspace: workspace) { _ in answered = true }
+        try await wait("no selection query") { delayed.resume != nil }
+        thread = "second"
+        delayed.resume?.resume(returning: reply)
+        delayed.resume = nil
+        try await wait("no answer to the stale selection") { answered }
+        try require(!attached, "Data Studio attached a selection to a different chat")
+
+        requests.receive(request, tab: tab, workspace: workspace) { _ in attached = true }
+        try await wait("no second selection query") { delayed.resume != nil }
+        requests.cancelAll()
+        delayed.resume?.resume(returning: reply)
+        try await wait("the service kept profiling a closed tab") { delayed.cancelled != nil }
+        try require(delayed.running == delayed.cancelled && !attached, "cancelled query delivered a selection")
+
+        // Trimming an encoded sample by byte count used to cut the last row and split UTF-8.
+        let value = String(repeating: "Я", count: 28)
+        let row = Array(repeating: value, count: 10)
+        let selection: HelixObject = ["revision": "r", "query": HelixObject(),
+                                      "selection": ["c1": 0, "c2": 9, "r1": 0, "r2": 4]]
+        let result: HelixObject = ["revision": "r", "columns": (0..<10).map { "field\($0)" },
+                                   "rows": Array(repeating: row, count: 5), "total": 5]
+        let quote = HelixDataSelection.context(path: tab.path, message: selection, data: result)?.quote ?? ""
+        let sample = quote.split(separator: "\n").last?.drop(while: { $0 != "[" }) ?? ""
+        let decoded = try JSONSerialization.jsonObject(with: Data(sample.utf8)) as? [[String]]
+        try require(decoded?.first == row && quote.count <= HelixContext.quoteLimit, "broken data selection in chat")
     }
 
     static func documents(_ folder: URL) async throws {
@@ -494,6 +558,8 @@ private struct Failure: LocalizedError {
         workspace.service = service
         let tab = workspace.open(HelixDocumentAddress(path: file.path))
         await tab.settled()
+        // The fixtures below exercise the full CSV and text editors.
+        if tab.dataStudio { await tab.showDataStudio(false) }
         let window = host(HelixDocumentView(tab: tab, workspace: workspace, openLink: { _ in }))
         try await wait("\(name): the viewer page did not load") { !tab.position.isEmpty }
         guard let web = find(WKWebView.self, in: window.contentView!) else { throw Failure(errorDescription: "No web view") }
@@ -566,6 +632,22 @@ private struct Failure: LocalizedError {
         try require(fetched == "blocked", "fetch was reachable")
         let ink = try await run(web, "return getComputedStyle(document.documentElement).getPropertyValue('--ink')") as? String
         try require(ink?.hasPrefix("rgba(") == true, "theme colors")
+        // A background tab can receive a save and a theme switch in one update.
+        // Keep its editor, apply the new theme and clear both faces on switching back.
+        let ledger = HelixViewerTheme.values(dark: false, contrast: false, reduceMotion: true, size: 14, style: .ledger)
+        let themed = try await web.callAsyncJavaScript("""
+            const before = V.theme, field = document.querySelector('textarea');
+            workspace.load(V.model, { ...V.options, theme: ledger, at: undefined });
+            const font = node => getComputedStyle(node).fontFamily;
+            const ok = field === document.querySelector('textarea') &&
+                font(document.body).includes('Iowan Old Style') && font(field).includes('PT Mono') &&
+                font(field) === font(document.querySelector('.code-sheet')) &&
+                ['well', 'frame', 'syntaxRemoved'].every(key => ledger[key] &&
+                    document.documentElement.style.getPropertyValue('--' + key) === ledger[key]);
+            workspace.theme(before);
+            return ok && !font(field).includes('PT Mono') && !font(document.body).includes('Iowan Old Style');
+            """, arguments: ["ledger": ledger], contentWorld: .page)
+        try require(themed as? Bool == true, "theme fonts or code colors did not follow a switch")
         // One web view per tab: it survives its view, with the scroll in place.
         let held = web
         window.contentView = NSView()
@@ -581,6 +663,15 @@ private struct Failure: LocalizedError {
         (tab, service, window, web) = try await page(folder, "a.md",
             ["kind": "text", "markdown": true, "text": "# Title\n\nSome **bold** words.\n"])
         try require(try await run(web, "return document.querySelector('article.markdown h1')?.textContent") as? String == "Title", "markdown")
+        try require(try await run(web, """
+            workspace.comments([{ id: 'note', at: 'line=3', text: 'Comment' }]);
+            workspace.changes([{ change: 'added', at: 'line=3' }]);
+            const y = node => node.getBoundingClientRect().top;
+            const block = V.view.locate(V.parse('line=3'))[0], previous = y(block);
+            workspace.theme({ ...V.theme, size: 22 });
+            return y(block) > previous &&
+                ['.pin', '.change'].every(selector => Math.abs(y(document.querySelector(selector)) - y(block)) < 1);
+            """) as? Bool == true, "the comment and change stayed behind when Markdown reflowed")
         window.close()
         tab.stop()
 
@@ -2324,6 +2415,7 @@ private struct Failure: LocalizedError {
                     workspace.service = service
                     let tab = workspace.open(HelixDocumentAddress(path: file.path))
                     await tab.settled()
+                    if scene == "cut" { await tab.showDataStudio(false) }
                     let window = host(HelixDocumentView(tab: tab, workspace: workspace, openLink: { _ in })
                         .background(Color.helixSidebar).environment(\.colorScheme, dark ? .dark : .light),
                         width: width, height: 560)

@@ -13,6 +13,14 @@ final class Transport {
     var claude = true
     var server = "required"
 
+    var remote: [String: Any] = ["enabled": false, "bind_mode": "tailscale", "port": 7742,
+                                 "address": "", "addresses": [], "devices": []]
+
+    func remoteStatus() async throws -> Any {
+        guard !stopped else { throw CocoaError(.fileReadUnknown) }
+        return remote
+    }
+
     func serviceRunning() async -> Bool {
         serviceChecks += 1
         if starting { starting = false; return false }
@@ -45,6 +53,26 @@ final class Transport {
             return ["enabled": false]
         case "workflow.get":
             return ["enabled": true]
+        case "remote.set":
+            if args["enabled"] as? Bool == true {
+                precondition(args["bind_mode"] as? String == "loopback" && args["port"] as? Int == 8899)
+                remote.merge(args) { _, value in value }
+                remote["url"] = "http://127.0.0.1:8899"
+            } else {
+                precondition(args.count == 1 && args["enabled"] as? Bool == false)
+                remote["enabled"] = false
+                remote["url"] = nil
+            }
+            return remote
+        case "remote.pair":
+            remote["pair_id"] = "invitation"
+            remote["pair_expires"] = Date().timeIntervalSince1970 + 300
+            return remote.merging(["pair_url": "http://127.0.0.1:8899/#pair=sample"]) { _, value in value }
+        case "remote.revoke":
+            remote["devices"] = []
+            remote["pair_id"] = nil
+            remote["pair_expires"] = nil
+            return remote
         case "wake.refresh":
             return [:]
         case "mcp.status", "mcp.login", "mcp.logout":
@@ -85,6 +113,7 @@ struct ConnectionTests {
         stoppedSettings()
         instructionsDraft()
         backgroundRegistration()
+        remoteAccess()
         usageReset()
         cancelSignIn()
         serverSignIn()
@@ -401,6 +430,34 @@ struct ConnectionTests {
         until { model.servers.pending == nil }
         precondition(files().canSignIn && !files().saved)
         window.close()
+    }
+
+    /// A scan consumes only its own invitation. Invalid edits must never
+    /// block revocation or keep an existing listener open.
+    static func remoteAccess() {
+        let transport = Transport()
+        let model = MobileRemote(transport)
+        Task { await model.refresh() }
+        until { model.status != nil }
+        precondition(model.status?.enabled == false && transport.sent.isEmpty)
+        model.draft = .init(network: .loopback, port: "8899")
+        model.configure(true)
+        until { !model.busy }
+        precondition(transport.sent == ["remote.set", "remote.pair"] && model.invitation?.image != nil)
+
+        model.draft.port = "70000"
+        transport.remote["pair_id"] = nil
+        transport.remote["pair_expires"] = nil
+        transport.remote["devices"] = [["name": "Телефон", "created": 123, "expires": 456]]
+        Task { await model.refresh() }
+        until { model.status?.devices.count == 1 }
+        precondition(model.invitation == nil && model.draft.port == "70000" && model.draft.number == nil)
+        model.revoke()
+        until { !model.busy }
+        precondition(model.status?.devices.isEmpty == true && transport.sent.last == "remote.revoke")
+        model.configure(false)
+        until { !model.busy }
+        precondition(model.status?.enabled == false && transport.sent.last == "remote.set")
     }
 
     static func until(_ ready: () -> Bool) {

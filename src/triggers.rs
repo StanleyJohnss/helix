@@ -280,6 +280,32 @@ struct Folder {
     plan: folder::Plan,
 }
 
+impl Folder {
+    /// Listen before scanning so changes during the scan cause a follow-up.
+    fn reader(
+        &self,
+        path: String,
+        key: String,
+        sender: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> impl FnOnce(&Path, &Path) -> Result<folder::Scan, &'static str> + use<> {
+        // A queued or stuck disk read must not keep the event stream
+        // alive after the owner cancels or changes the schedule.
+        let slot = Arc::downgrade(&self.stream);
+        move |root, private| {
+            {
+                let slot = slot.upgrade().ok_or(folder::MISSING)?;
+                let mut stream = slot.lock();
+                if stream.is_none() {
+                    *stream = fsevents::Stream::new(&path, move || {
+                        let _ = sender.send(key.clone());
+                    });
+                }
+            }
+            folder::scan(root, private)
+        }
+    }
+}
+
 async fn folders(app: &App) {
     use tokio::time::Instant;
     let (sender, mut events) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -316,21 +342,9 @@ async fn folders(app: &App) {
             }
             entry.plan.start();
             checking.insert(seen.id.clone());
-            let (app, seen, path) = (app.clone(), seen.clone(), path.clone());
-            let (stream, sender) = (entry.stream.clone(), sender.clone());
+            let read = entry.reader(path.clone(), seen.key().to_owned(), sender.clone());
+            let (app, seen) = (app.clone(), seen.clone());
             checks.spawn(async move {
-                let key = seen.key().to_owned();
-                // Listen first, then read, so no change can fall between the two.
-                // The first read also covers changes made while the service was off.
-                let read = move |root: &Path, private: &Path| {
-                    let mut stream = stream.lock();
-                    if stream.is_none() {
-                        *stream = fsevents::Stream::new(&path, move || {
-                            let _ = sender.send(key.clone());
-                        });
-                    }
-                    folder::scan(root, private)
-                };
                 let ok = check_folder(&app, &seen, SCAN_LIMIT, now, read)
                     .await
                     .unwrap_or(false);

@@ -236,7 +236,7 @@ struct HelixEffortPicker: View {
         .background {
             // The night opens from the knob, so it reads as pulling through Max.
             ZStack {
-                LinearGradient(colors: [Color(red: 0.04, green: 0.06, blue: 0.16), Color(red: 0.08, green: 0.07, blue: 0.25)],
+                LinearGradient(colors: [Color(nsColor: HelixTone.srgb(0x0A0F29)), Color(nsColor: HelixTone.srgb(0x141240))],
                                startPoint: .topLeading, endPoint: .bottomTrailing)
                 if HelixSky.Renderer.pipeline != nil {
                     HelixSky(motion: motion, active: reveal > 0, still: reduceMotion)

@@ -195,6 +195,9 @@ fn skipped(list: Vec<(String, String)>) -> Vec<Value> {
 }
 
 pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
+    if let Some(changes) = git::worktree::changes(app, cmd, a).await? {
+        return Ok(changes);
+    }
     let id = required(a, "project")?.to_owned();
     let path = match a["folder"].as_str() {
         Some(path) => PathBuf::from(path),
@@ -225,7 +228,7 @@ pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
                 })
                 .collect();
             json!({"project":id,"copy":uses_copy(app, &id, &path),"trusted":trusted(app, &id),
-                   "original":path,"files":files,"truncated":truncated})
+                   "original":path,"workspace":has_copy.then_some(layout.work),"files":files,"truncated":truncated})
         }
         "project.apply" => {
             ensure!(has_copy, "This project has no working copy");

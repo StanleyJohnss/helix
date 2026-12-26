@@ -58,6 +58,9 @@ enum HelixRestartError: LocalizedError {
     private var appearanceChanges: AnyCancellable?
     private var iconChanges: AnyCancellable?
     private var themeChanges: AnyCancellable?
+    private var savedThemes: AnyCancellable?
+    private var systemAppearance: NSKeyValueObservation?
+    private let themes = NSMenu(title: "Theme")
     /// A link that starts the app arrives before the window is set up.
     private var linked: String?
     private var launched = false
@@ -83,13 +86,17 @@ enum HelixRestartError: LocalizedError {
         session.notifyApproval = { [weak self] approval in self?.notifyApproval(approval) }
         session.notifyEnded = { [weak self] thread in self?.notifyEnded(thread) }
 
-        #if !HELIX_UI_TESTING
+        #if HELIX_UI_TESTING
+        session.appearance.openThemes(in: Transport.root.appending(path: ".helix/themes"))
+        #else
+        session.appearance.openThemes(in: FileManager.default.homeDirectoryForCurrentUser.appending(path: ".helix/themes"))
         let defaults = UserDefaults.standard
         HelixBrowserBroker.shared.agentMediaPaused = defaults.bool(forKey: "PauseAgentBrowserMedia")
         let points = defaults.integer(forKey: "ChatTextSize")
         if HelixTypography.sizes.contains(points) { session.typography.size = CGFloat(points) }
         session.typography.system = defaults.bool(forKey: "SystemChatFont")
         session.appearance.load(from: defaults)
+        savedThemes = session.appearance.$selection.removeDuplicates().sink { $0.save(to: defaults) }
         #endif
         iconChanges = session.appearance.$icon.removeDuplicates().sink { icon in
             // Passing nil restores the signed bundle's original white icon.
@@ -98,31 +105,43 @@ enum HelixRestartError: LocalizedError {
             UserDefaults.standard.set(icon.rawValue, forKey: HelixAppearance.iconKey)
             #endif
         }
-        themeChanges = session.appearance.$theme.removeDuplicates()
-            .combineLatest(session.appearance.$style.removeDuplicates())
-            .sink { [weak self] theme, style in
+        session.appearance.editing = { [weak self] in
+            guard let self, let main = self.main else { return false }
+            return main.attachedSheet != nil || self.session.dialog != nil || self.session.rewindTarget != nil ||
+                HelixQuickOpenState.shared.presented ||
+                (main.firstResponder as? NSTextView)?.hasMarkedText() == true ||
+                (self.quickEntry.panel?.firstResponder as? NSTextView)?.hasMarkedText() == true
+        }
+        session.appearance.follow(NSApp.effectiveAppearance)
+        themeChanges = session.appearance.$displayed
+            .sink { [weak self] display in
                 guard let self else { return }
-                // Published values arrive before they are stored.
-                HelixStyle.current = style
-                NSApp.appearance = theme.appearance(in: style)
+                let style = display.style
+                // Published still holds the previous value here.
+                if style != self.session.appearance.displayed.style {
+                    HelixMessageEditor.rememberSelection(in: self.main)
+                    HelixMessageEditor.rememberSelection(in: self.quickEntry.panel)
+                }
+                NSApp.appearance = display.appearance
                 self.main?.backgroundColor = NSColor(Color.helixCanvas)
                 self.main?.invalidateShadow()
                 self.session.objectWillChange.send()
                 let face = NSApp.mainMenu?.items.lazy.compactMap { $0.submenu?.item(withTitle: "Chat Font")?.submenu }.first?.items.first
                 face?.title = style.textFace ?? "Inter"
                 face?.isEnabled = HelixTypography.available || style.textFace != nil
-                #if !HELIX_UI_TESTING
-                UserDefaults.standard.set(theme.rawValue, forKey: HelixAppearance.themeKey)
-                UserDefaults.standard.set(style.id, forKey: HelixAppearance.styleKey)
-                #endif
             }
+        systemAppearance = NSApp.observe(\.effectiveAppearance, options: [.initial, .new]) { [weak self] _, _ in
+            // Assigning NSApp.appearance can itself trigger this observation
+            // before the published selection has finished changing.
+            DispatchQueue.main.async { self?.session.appearance.follow(NSApp.effectiveAppearance) }
+        }
         // Forced and chosen modes name a contrast variant, so pick it again.
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let appearance = self?.session.appearance else { return }
-                NSApp.appearance = appearance.theme.appearance(in: appearance.style)
+                NSApp.appearance = appearance.displayed.appearance
             }
         }
         NSApp.mainMenu = mainMenu()
@@ -187,6 +206,7 @@ enum HelixRestartError: LocalizedError {
             HelixNotices.shared.refresh()
         }
         HelixQuickKeys.shared.action = { [weak self] in self?.quickEntry.toggle() }
+        HelixQuickKeys.shared.dictate = { [weak self] in self?.quickEntry.dictate() }
         HelixQuickKeys.shared.restore()
         session.start()
         launched = true
@@ -284,6 +304,7 @@ enum HelixRestartError: LocalizedError {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        HelixVoiceInput.shared.cancel()
         HelixBrowserBroker.shared.suspendInput()
         HelixBrowserBroker.shared.workspace.flush()
         if let item { NSStatusBar.system.removeStatusItem(item) }
@@ -312,7 +333,14 @@ enum HelixRestartError: LocalizedError {
     }
 
     func windowDidUpdate(_ notification: Notification) {
-        if notification.object as? NSWindow === main { measureControls() }
+        if notification.object as? NSWindow === main {
+            measureControls()
+            session.appearance.resumeIfNeeded()
+        }
+    }
+
+    func windowDidEndSheet(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in self?.session.appearance.resumeIfNeeded() }
     }
 
     /// Measured before the window is shown and on every update, because a
@@ -452,6 +480,8 @@ enum HelixRestartError: LocalizedError {
         view.addItem(withTitle: "Take Control", action: #selector(takeControl), keyEquivalent: "").target = self
         view.addItem(.separator())
         view.addItem(withTitle: "Daily Card", action: #selector(toggleDailyCard), keyEquivalent: "").target = self
+        themes.delegate = self
+        view.addItem(withTitle: themes.title, action: nil, keyEquivalent: "").submenu = themes
         let fonts = NSMenu(title: "Chat Font")
         for title in [HelixStyle.current.textFace ?? "Inter", "System"] {
             let option = fonts.addItem(withTitle: title, action: #selector(changeFont(_:)), keyEquivalent: "")
@@ -608,7 +638,7 @@ enum HelixRestartError: LocalizedError {
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
         // A sheet belongs to its page and goes with it, together with anything typed there.
-        case #selector(settingsAction), #selector(newChat), #selector(newProject), #selector(showChat),
+        case #selector(settingsAction), #selector(newChat), #selector(newProject), #selector(showChat), #selector(chooseTheme(_:)),
              #selector(scheduled), #selector(openStatusItem(_:)), #selector(quickOpen), #selector(findChats),
              #selector(archivedChats), #selector(showUsage): return main.attachedSheet == nil
         // A wide window always shows the list of settings.
@@ -657,6 +687,9 @@ enum HelixRestartError: LocalizedError {
     }
     @objc private func takeControl() { HelixBrowserBroker.shared.handoffIfActive() }
     @objc private func toggleDailyCard() { HelixDaily.shared.shown.toggle() }
+    @objc private func chooseTheme(_ item: NSMenuItem) {
+        if let id = item.representedObject as? String { session.appearance.style = .named(id) }
+    }
     @objc private func toggleSidebar() { session.openWindow(); session.sidebar.toggle() }
     @objc private func manageService() {
         showMain()
@@ -719,5 +752,18 @@ enum HelixRestartError: LocalizedError {
             Task { @MainActor in self.session.show(.chat(thread)) }
         }
         completionHandler()
+    }
+}
+
+extension HelixDelegate: NSMenuDelegate {
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === themes else { return }
+        menu.removeAllItems()
+        for style in HelixStyle.all {
+            let item = menu.addItem(withTitle: style.name, action: #selector(chooseTheme(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = style.id
+            item.state = session.appearance.style == style ? .on : .off
+        }
     }
 }

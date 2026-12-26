@@ -22,10 +22,17 @@ import SwiftUI
             switch dialog {
             case .newProject, .linkProject:
                 create
+            case .worktrees(let project, let draft):
+                HelixWorktreePanel(session: session, project: project, draft: draft)
             case .projectFolders(let project):
                 Label("Project Folders", systemImage: "folder")
                     .font(.title2.weight(.semibold))
-                Text(project.string("name")).lineLimit(1)
+                HStack {
+                    Text(project.string("name")).lineLimit(1)
+                    Spacer()
+                    Button("Git Worktrees…") { session.dialog = .worktrees(project, draft: nil) }
+                        .disabled(!session.connected || directories != project.folderPaths)
+                }
                 folders(project)
                 HStack {
                     Spacer()
@@ -159,12 +166,17 @@ import SwiftUI
         let title = item.string(isProject ? "name" : "title")
         let type = isProject ? "project" : "thread"
         let message = isProject
-            ? "Helix will permanently delete this project’s schedules, chats and saved records. Files in the project’s folders will stay on this Mac."
+            ? "Helix will permanently delete this project’s schedules, chats and saved records. Project files and Git worktrees will stay on this Mac."
             : "Helix will permanently delete this chat and its saved records. Workspace files will stay on this Mac."
         return Group {
             Text("Delete “\(title)”?").font(.title3.weight(.semibold)).lineLimit(3)
             Text(message)
                 .fixedSize(horizontal: false, vertical: true)
+            if !isProject, let tree = HelixWorktree(item.object("worktree")) {
+                Text("The worktree and all local changes on \(tree.branch) will stay in Git Worktrees for this project.")
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: tree.path).font(.caption).textSelection(.enabled)
+            }
             if !isProject, let folder = HelixLocalFolder.chat(item) {
                 Button("Show Chat Files") { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
             }

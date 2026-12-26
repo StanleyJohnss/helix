@@ -223,8 +223,12 @@ struct HelixWindow: View {
         .helixStandardSurface()
         .modifier(HelixInks())
         // A new theme redraws everything, AppKit text and layers included.
-        .id(HelixStyle.current.id)
+        .id(HelixStyle.current.renderID)
         .onAppear { browser.observeAppearance(session.appearance) }
+        .onPreferenceChange(HelixUnsavedForm.self) { session.appearance.unsavedForm = $0 }
+        .onChange(of: quickOpen.presented) { _, open in
+            if !open { session.appearance.resumeIfNeeded() }
+        }
         .sheet(item: $session.dialog) { HelixProjectDialog(session: session, dialog: $0) }
         .environment(\.openURL, OpenURLAction { url in
             if let address = HelixDocumentAddress(url: url) {
@@ -474,17 +478,6 @@ private struct HelixPane: ViewModifier {
             .overlay(alignment: line) {
                 Color.helixFrame.frame(width: max(1, HelixStyle.current.frame)).allowsHitTesting(false)
             }
-    }
-}
-
-/// Custom themes color system secondary text too. The default leaves it to AppKit.
-private struct HelixInks: ViewModifier {
-    func body(content: Content) -> some View {
-        if HelixStyle.current.inks {
-            content.foregroundStyle(Color.helixConversation, Color.helixOutput, Color.helixMuted).tint(.helixMint)
-        } else {
-            content
-        }
     }
 }
 

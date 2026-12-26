@@ -13,6 +13,10 @@ use tokio::{
     process::Command,
 };
 
+mod patch;
+mod review;
+pub(crate) mod worktree;
+
 const READ: Duration = Duration::from_secs(30);
 /// Commits run hooks and pushes send data. The interface waits as long.
 const WRITE: Duration = Duration::from_secs(570);
@@ -60,18 +64,21 @@ impl Default for Tools {
 }
 
 pub async fn command(app: &App, op: &str, a: &Value) -> Result<Value> {
-    let (protected, folder) = {
-        let db = app.db.lock();
-        (protected_mode(&db)?, folder(&db, a)?)
-    };
-    if protected {
-        ensure!(op == "status", "Git is off in Protected Mode");
+    if protected_mode(&app.db.lock())? {
+        ensure!(
+            matches!(op, "status" | "worktree_status" | "worktree_list"),
+            "Git is off in Protected Mode"
+        );
         return Ok(json!({"protected":true}));
     }
     let tools = Tools {
         stop: app.shutdown.clone(),
         ..Default::default()
     };
+    if op.starts_with("worktree_") {
+        return worktree::command(app, &tools, op, a).await;
+    }
+    let (folder, _lease) = worktree::git_folder(&app.db.lock(), a)?;
     act(&tools, op, &folder, a).await
 }
 
@@ -100,20 +107,31 @@ async fn act(tools: &Tools, op: &str, folder: &Path, a: &Value) -> Result<Value>
         ensure!(op == "status", "This folder is not a Git repository");
         return Ok(json!({"repo":false}));
     };
+    let edit = patch::Editing::begin(&repo.root, op)?;
     match op {
         "status" => {}
+        "diff" => return repo.diff(a).await,
+        "stage_hunk" | "unstage_hunk" | "discard_hunk" | "stage_lines" | "unstage_lines" => {
+            repo.edit(op, a).await?;
+        }
         "stage" | "unstage" => repo.stage(op == "stage", a).await?,
         "commit" => repo.commit(a).await?,
         "push" => repo.push(a).await?,
+        "history" => return repo.history(a).await,
+        "commit_diff" => return repo.commit_diff(a).await,
+        "pr_list" => return Ok(Repo::gh_result(repo.open_pulls(a).await)),
+        "pr_view" => return repo.view_pull(a).await,
         "pr" => return repo.pull_request().await,
         "pr_create" => return repo.create_pull_request(a).await,
         _ => bail!("Unknown Git command"),
     }
+    drop(edit);
     Ok(repo.state().await?.view(&repo.root))
 }
 
 struct Finished {
     ok: bool,
+    code: Option<i32>,
     out: Vec<u8>,
     err: Vec<u8>,
 }
@@ -226,6 +244,7 @@ async fn run(
     );
     Ok(Finished {
         ok: status.success(),
+        code: status.code(),
         out,
         err,
     })
@@ -402,7 +421,10 @@ impl<'a> Repo<'a> {
         if !found.ok && String::from_utf8_lossy(&found.err).contains("not a git repository") {
             return Ok(None);
         }
-        repo.root = found.check()?.text().into();
+        // The final LF belongs to rev-parse. Any preceding whitespace belongs
+        // to the directory and trimming it could redirect writes to a sibling.
+        let root = String::from_utf8(found.check()?.out).context("Expected a UTF-8 Git root")?;
+        repo.root = root.strip_suffix('\n').unwrap_or(&root).into();
         Ok(Some(repo))
     }
 
@@ -455,7 +477,7 @@ impl<'a> Repo<'a> {
         Ok(())
     }
 
-    async fn state(&self) -> Result<State> {
+    async fn file_status(&self) -> Result<State> {
         let listed = self
             .read(&[
                 "status",
@@ -466,7 +488,11 @@ impl<'a> Repo<'a> {
             ])
             .await?
             .check()?;
-        let mut state = parse_status(&listed.out)?;
+        parse_status(&listed.out)
+    }
+
+    async fn state(&self) -> Result<State> {
+        let mut state = self.file_status().await?;
         if state.head.is_some() {
             state.subject = self.read(&["log", "-1", "--format=%s"]).await?.text();
         }
@@ -621,12 +647,8 @@ impl<'a> Repo<'a> {
         run(command, input, limit, &self.tools.stop).await
     }
 
-    /// The repository `gh` opens pull requests in, and this branch's name there.
-    async fn base(&self, state: &State) -> Result<(Value, String)> {
-        let branch = state
-            .branch
-            .as_deref()
-            .context("Check out a branch first")?;
+    /// The repository `gh` opens pull requests in, including on a detached HEAD.
+    async fn repository(&self) -> Result<Value> {
         let found = self
             .gh(
                 &[
@@ -646,6 +668,20 @@ impl<'a> Repo<'a> {
             .ok()
             .and_then(|url| url.host_str().map(str::to_owned))
             .context("Unexpected answer from gh")?;
+        Ok(
+            json!({"name":name,"host":host,"id":format!("{host}/{name}"),
+                   "default":found["defaultBranchRef"]["name"]}),
+        )
+    }
+
+    /// The repository and this branch's name there.
+    async fn base(&self, state: &State) -> Result<(Value, String)> {
+        let branch = state
+            .branch
+            .as_deref()
+            .context("Check out a branch first")?;
+        let mut repo = self.repository().await?;
+        let name = s(&repo["name"]);
         // From a fork, GitHub needs the account that holds the branch.
         let home = name.split('/').next().unwrap_or_default();
         let mut holder = home.to_owned();
@@ -666,27 +702,28 @@ impl<'a> Repo<'a> {
         } else {
             format!("{holder}:{branch}")
         };
-        Ok((
-            json!({"name":name,"host":host,"id":format!("{host}/{name}"),
-                   "default":found["defaultBranchRef"]["name"],"holder":holder}),
-            head,
-        ))
+        repo["holder"] = json!(holder);
+        Ok((repo, head))
+    }
+
+    async fn pull_request(&self) -> Result<Value> {
+        let state = self.state().await?;
+        Ok(Self::gh_result(self.read_pull_request(&state).await))
     }
 
     /// Problems with `gh` itself are part of the answer: the rest of the panel
     /// works without it.
-    async fn pull_request(&self) -> Result<Value> {
-        let state = self.state().await?;
-        match self.read_pull_request(&state).await {
-            Ok(value) => Ok(value),
+    fn gh_result(reply: Result<Value>) -> Value {
+        match reply {
+            Ok(value) => value,
             Err(error)
                 if error
                     .downcast_ref::<std::io::Error>()
                     .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
             {
-                Ok(json!({"installed":false}))
+                json!({"installed":false})
             }
-            Err(error) => Ok(json!({"installed":true,"error":clip(&error.to_string(), 1000)})),
+            Err(error) => json!({"installed":true,"error":clip(&error.to_string(), 1000)}),
         }
     }
 

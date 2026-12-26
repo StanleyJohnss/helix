@@ -247,7 +247,7 @@ pub fn enter(db: &Connection, run: &str, note: Option<&str>) -> Result<()> {
 
 /// A single run can go to sleep several times in the same revision. Bind the
 /// button to the observed wait, so a delayed click cannot end a later one.
-pub fn wake(db: &Connection, args: &Value, request: &str) -> Result<Value> {
+pub fn checked_wait(db: &Connection, args: &Value) -> Result<(Run, i64)> {
     let run = Run::get(db, required(args, "run")?)?;
     let wait = args["wait_id"].as_i64().context("Missing wait ID")?;
     ensure!(
@@ -264,6 +264,11 @@ pub fn wake(db: &Connection, args: &Value, request: &str) -> Result<Value> {
             )?,
         "This task is no longer in the same wait."
     );
+    Ok((run, wait))
+}
+
+pub fn wake(db: &Connection, args: &Value, request: &str) -> Result<Value> {
+    let (run, wait) = checked_wait(db, args)?;
     notify(
         db,
         &run.id,
