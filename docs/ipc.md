@@ -112,11 +112,13 @@ Send the chat's `thread` with Git and review commands for its primary folder. In
 
 ## Documents
 
-The [workspace contract](design/workspace/DESIGN.md) lists every `document.*` command, reply and address. State is kept in `documents/<id>/` of the data directory and reading happens off the database lock. These commands write no receipts. Beyond the contract:
+The [workspace contract](design/workspace/DESIGN.md) describes the document editor, replies and addresses. State is kept in `documents/<id>/` of the data directory and reading happens off the database lock. These commands write no receipts. Beyond the contract:
 
 - `document.open` adds `media`, the folder holding the model's pictures, when there are any. With an earlier `version`, `document.source` names a file with that version's bytes. A file Helix can't parse opens without a model and says why in `document.reason`.
 - `document.edit`, `document.restore` and `document.review` return `{document,versions}`. Versions are listed oldest first.
 - Files over 200 MiB open without versions. PDF text and recognized scans come from the `helix-document` helper and are cached by content digest.
+- `document.data` reads a [Data Studio](../crates/data/README.md) window directly from a file, including files above the editor limit. Send `{path,request,offset,limit}` with zero-based row offsets and a unique request ID. Use `open:true` to record the path in Recent and `preview:true` for an initial sample. Repeat without preview when `partial` is true. Table, filters, sort, SQL and column profiles are optional. A new `revision` invalidates earlier rows.
+- `document.data_cancel` accepts `{request}` and returns `{cancelled}`. Closing the socket also cancels a pending read. `document.data_close` takes `{path}` and frees cached windows and query results. These commands never add a document version or a model tool.
 - `send`, `chat.start`, `steer` and `followup.queue` accept `context`. It is stored as `data.context` on the user event and in a queued follow-up. `followup.retract` returns it. Comments named by `id` become `sent`, and drafts again when the follow-up is withdrawn.
 - `show` reaches the interface through `broker.next` as `{id,request:{surface:"workspace",action:"show",path or url,at?,note?,thread,owner}}`. Reply with `broker.reply` `{id,result:{ok:true}}` within five seconds, or `shown:false` for a tab that was not presented.
 - A `result` event of the `document` tool carries `path`, `at` or `url` when the call named a place.

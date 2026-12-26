@@ -152,7 +152,29 @@ const V = {
 
   // MARK: Lifecycle
 
+  // Most document pages will never need a data grid. Load its local assets once,
+  // only on demand, and leave a newer document alone if it got here first.
+  prepareData(model, options) {
+    V.commit()
+    V.view?.close?.()
+    V.view = V.model = null
+    V.options = options
+    V.stage.replaceChildren(V.el('div', { class: 'empty' }, 'Opening Data Studio…'))
+    const asset = (tag, attrs) => new Promise((resolve, reject) => {
+      document.head.append(V.el(tag, { ...attrs, onload: resolve, onerror: reject }))
+    })
+    V.dataAssets ??= Promise.all([asset('link', { rel: 'stylesheet', href: 'data.css' }), asset('script', { src: 'data.js' })])
+    V.dataAssets.then(() => {
+      V.dataReady = true
+      if (V.options === options) V.load(model, options)
+    }, () => {
+      V.dataAssets = null
+      if (V.options === options) V.stage.replaceChildren(V.el('div', { class: 'empty' }, 'Couldn’t load Data Studio. Try Reload.'))
+    })
+  },
+
   load(model, options = {}) {
+    if (model.kind === 'data' && !V.dataReady) return V.prepareData(model, options)
     const again = V.model && V.model.kind === model.kind && V.view
     if (again && !options.at) {
       // The user's own save coming back: the page already shows it.
@@ -181,7 +203,7 @@ const V = {
     V.stage.removeAttribute('style')
     V.marks = null
     V.selected = null
-    const kind = { xlsx: 'sheet', csv: 'sheet', docx: 'word', pptx: 'slides', text: 'text', image: 'image' }[model.kind]
+    const kind = { xlsx: 'sheet', csv: 'sheet', data: 'data', docx: 'word', pptx: 'slides', text: 'text', image: 'image' }[model.kind]
     V.view = V.views[kind]
     if (!V.view) throw new Error('Unknown document kind')
     V.stage.dataset.kind = kind
@@ -352,6 +374,8 @@ const V = {
       if (typeof value === 'string') root.style.setProperty('--' + key, value)
     }
     if (theme.size) root.style.setProperty('--size', theme.size + 'px')
+    if (!V.view) V.options.theme = theme
+    else if (V.view.load === V.options.load) V.view.themeChanged?.()
   },
 
   setTheme(theme) {
@@ -381,6 +405,7 @@ const V = {
   top: () => V.view?.position?.()?.at,
 
   show(at) {
+    if (!V.view) { V.options.at = at; return true }
     const place = V.parse(at)
     if (V.view.show) return V.view.show(place)
     const nodes = V.view.locate(place)
@@ -710,6 +735,8 @@ window.workspace = {
   find: (query, step) => V.find(query, step),
   zoom: scale => V.zoom(scale),
   cells: (sheet, payload) => V.view?.cells?.(sheet, payload),
+  data: response => V.view?.receive?.(response),
+  focusDataFilter: () => V.view?.focusFilter?.(),
   commit: () => V.commit(),
   snapshot: () => V.snapshot()
 }

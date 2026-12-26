@@ -95,6 +95,7 @@ pub struct Documents {
     #[cfg(test)]
     pub hook: Mutex<Option<Hook>>,
     pub solids: super::solid::Solids,
+    pub data: super::data::Data,
     /// What each chat last read of a file: (thread, path) to digest.
     read: Mutex<HashMap<(String, PathBuf), String>>,
 }
@@ -109,6 +110,7 @@ impl Default for Documents {
             #[cfg(test)]
             hook: Mutex::default(),
             solids: Default::default(),
+            data: Default::default(),
             read: Mutex::default(),
         }
     }
