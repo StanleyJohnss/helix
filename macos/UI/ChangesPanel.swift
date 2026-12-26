@@ -21,6 +21,9 @@ import SwiftUI
     @Published var copy = false
     @Published var trusted = false
     @Published var original = ""
+    /// The file under review may exist only in Helix's working copy.
+    @Published private(set) var workspace: String?
+    var reviewRoot: String { workspace ?? folder }
     @Published var files: [File] = []
     @Published var truncated = false
     @Published var checked: Set<String> = []
@@ -57,6 +60,7 @@ import SwiftUI
             copy = result.flag("copy")
             trusted = result.flag("trusted")
             original = result.string("original")
+            workspace = result["workspace"] as? String
             truncated = result.flag("truncated")
             let old = files
             files = result.rows("files").map {
@@ -146,6 +150,7 @@ import SwiftUI
         if let record = session.projects.first(where: { $0.recordID == project }) {
             let paths = record.folderPaths
             let folder = paths.contains(selection) ? selection : record.string("path")
+            let scope = HelixDiffScope(session, project: project, folder: folder)
             VStack(spacing: 0) {
                 if paths.count > 1 {
                     Picker("Folder", selection: Binding(get: { folder }, set: { selection = $0 })) {
@@ -164,14 +169,16 @@ import SwiftUI
                     // Keep a review, including checked digests, local to this folder.
                     HelixFolderChanges(session: session, project: project, folder: folder).id(folder)
                 }
+                HelixDiffNoteBar(session: session)
             }
+            .environmentObject(session.reviewNotes(scope))
+            .id(scope)
         }
     }
 }
 
 @MainActor private struct HelixFolderChanges: View {
     @Environment(\.helixType) private var type
-    @Environment(\.colorSchemeContrast) private var contrast
     @ObservedObject var session: HelixSession
     @StateObject private var model: HelixChangesModel
     @State private var confirmDiscard = false
@@ -323,7 +330,8 @@ import SwiftUI
     }
 
     private func open(_ file: HelixChangesModel.File) {
-        let path = (model.folder as NSString).appendingPathComponent(file.path)
+        let root = file.status == "deleted" ? model.folder : model.reviewRoot
+        let path = (root as NSString).appendingPathComponent(file.path)
         HelixBrowserBroker.shared.openDocument(HelixDocumentAddress(path: path))
     }
 
@@ -359,25 +367,9 @@ import SwiftUI
             }
             .padding(.horizontal, 12).padding(.vertical, 4)
             if let text = file.diff, !text.isEmpty {
-                GeometryReader { area in
-                    ScrollView([.vertical, .horizontal]) {
-                        VStack(alignment: .leading, spacing: 0) {
-                            ForEach(Array(text.split(separator: "\n", omittingEmptySubsequences: false).enumerated()), id: \.offset) { _, line in
-                                Text(verbatim: String(line)).font(type.code(11))
-                                    .foregroundStyle(Self.color(for: line))
-                                    .padding(.horizontal, 8)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(contrast == .increased ? .clear : Self.background(for: line))
-                            }
-                        }
-                        .textSelection(.enabled)
-                        .padding(.vertical, 4)
-                        // A short diff starts at the top left instead of the center.
-                        .frame(minWidth: area.size.width, minHeight: area.size.height, alignment: .topLeading)
-                    }
-                }
-                .background(Color.helixWell)
-                .frame(maxHeight: .infinity)
+                let source = HelixDiffSource(root: model.reviewRoot, label: "Working copy", revision: file.digest)
+                HelixWorkingDiff(session: session, source: source, path: file.path, patch: text)
+                    .id([file.path, file.digest])
             } else {
                 Text(file.note ?? "No text diff for this file.").font(.callout).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center).padding(12)
@@ -385,21 +377,6 @@ import SwiftUI
         } else {
             Spacer()
         }
-    }
-
-    private static func color(for line: Substring) -> Color {
-        if line.hasPrefix("+++") || line.hasPrefix("---") { return .helixMuted }
-        let colors = HelixStyle.current.colors
-        if line.hasPrefix("+") { return colors.syntaxString }
-        if line.hasPrefix("-") { return colors.syntaxRemoved }
-        if line.hasPrefix("@@") { return colors.syntaxName }
-        return Color.helixOutput
-    }
-
-    private static func background(for line: Substring) -> Color {
-        if line.hasPrefix("+++") || line.hasPrefix("---") { return .clear }
-        if line.hasPrefix("+") || line.hasPrefix("-") { return color(for: line).opacity(0.06) }
-        return .clear
     }
 
     @ViewBuilder private var notices: some View {
@@ -434,5 +411,35 @@ import SwiftUI
             .padding(.horizontal, 12)
         }
         .padding(.vertical, 10)
+    }
+}
+
+@MainActor private struct HelixWorkingDiff: View {
+    let session: HelixSession
+    let source: HelixDiffSource
+    let path: String
+    let patch: String
+    @State private var file: HelixPatch.File?
+    @State private var error: String?
+
+    var body: some View {
+        Group {
+            if let file {
+                HelixDiffView(session: session, source: source, file: file)
+            } else if let error {
+                Text(verbatim: error).foregroundStyle(Color.helixBad).padding(12)
+            } else {
+                ProgressView().controlSize(.small)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task {
+            do {
+                let diff = try await HelixPatch.read(patch, paths: [.init(name: path)])
+                if !Task.isCancelled { file = diff.files.first }
+            } catch {
+                if !Task.isCancelled { self.error = error.localizedDescription }
+            }
+        }
     }
 }

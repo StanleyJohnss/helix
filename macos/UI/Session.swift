@@ -387,6 +387,7 @@ extension Transport: HelixDocumentService {}
     private var listed = Date.distantPast
     var answerDrafts: [String: [String: HelixReply]] = [:]
     private var drafts: [String: HelixDraft] = [:]
+    var diffNotes: [HelixDiffScope: HelixDiffNotes] = [:]
     let quick = HelixQuickEntryState()
     private var openDrafts: [HelixDraft] { Array(drafts.values) + [quick.draft] }
     @Published private var pendingChats: [String: HelixObject] = [:]
@@ -1096,6 +1097,9 @@ extension Transport: HelixDocumentService {}
         }
         valid.formUnion(pendingChats.keys)
         drafts = drafts.filter { valid.contains($0.key) }
+        diffNotes = diffNotes.filter { scope, _ in
+            scope.thread.map(valid.contains) ?? projects.contains { $0.recordID == scope.project }
+        }
         let pending = Set(questions.map(\.recordID))
         answerDrafts = answerDrafts.filter { pending.contains($0.key) }
         if fetched {
