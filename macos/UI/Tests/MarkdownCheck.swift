@@ -320,19 +320,27 @@ import SwiftUI
               case .flow(let states) = MarkdownDiagram.parse("stateDiagram-v2\n[*] --> Idle\nIdle --> Busy: start\nBusy --> [*]"), states.nodes.count == 4,
               MarkdownDiagram.parse("gantt\ntitle x") == nil, MarkdownDiagram.parse("graph TD\nA[broken") == nil,
               MarkdownDiagram.parse("") == nil, MarkdownDiagram.parse("pie\n\"A\": -1") == nil else { fail("A sequence, state or unsupported diagram was read incorrectly.") }
-        let hostile = Date()
+        // These cases catch quadratic parser work. Other builds on the same Mac
+        // can take most of the wall time while this process is off the CPU.
+        func checkBudget(_ name: String, since start: clock_t, seconds: Double = 1) {
+            let cpu = Double(clock() - start) / Double(CLOCKS_PER_SEC)
+            guard cpu < seconds else { fail("\(name) took \(cpu) CPU seconds (limit \(seconds)).") }
+        }
+        let hostile = clock()
         // A row spacing that never closes moved the parser past the end.
         _ = MarkdownMath.parse("\\begin{matrix}\\begin{matrix}a\\\\[")
         // Long words in a stylesheet or in markup, and many formulas in one paragraph.
         for (language, word) in [("css", "a"), ("html", "a.")] {
-            let began = Date()
+            let began = clock()
             _ = MarkdownSyntax.highlight(String(repeating: word, count: 16_000 / word.count), language: language)
-            guard Date().timeIntervalSince(began) < 1 else { fail("Highlighting \(language) took \(Date().timeIntervalSince(began)) s.") }
+            checkBudget("Highlighting \(language)", since: began)
         }
-        let many = Date()
+        let many = clock()
         let formulas = HelixMarkdown.parse(String(repeating: "the value \\(x\\) and ", count: 1_000))
-        guard formulas.first?.text.hasSuffix("x and ") == true || formulas.first?.text.hasSuffix("x and") == true,
-              Date().timeIntervalSince(many) < 1.5 else { fail("A paragraph of formulas took \(Date().timeIntervalSince(many)) s.") }
+        guard formulas.first?.text.hasSuffix("x and ") == true || formulas.first?.text.hasSuffix("x and") == true else {
+            fail("A paragraph of formulas lost its final value.")
+        }
+        checkBudget("A paragraph of formulas", since: many, seconds: 1.5)
         // A lazy last line of a list or a quote gets a column past the end.
         let cited = [MarkdownSource((0, ["url": "https://example.invalid/a", "title": "A", "start_index": 0, "end_index": 3]))!]
         for text in ["- a\nm\n", "- a\n*m*", "> a\nm\n"] {
@@ -342,9 +350,9 @@ import SwiftUI
         guard HelixMarkdown.parse("a\0b\n", sources: cited).first?.text.hasSuffix("[1]") == true else { fail("A NUL byte lost a citation.") }
         // Every unclosed opener searched the rest of the paragraph again.
         for open in ["\\(a ", "\\[a "] {
-            let began = Date()
+            let began = clock()
             _ = MarkdownMath.extract(String(repeating: open, count: 60_000 / open.utf8.count), streaming: false)
-            guard Date().timeIntervalSince(began) < 1 else { fail("Unclosed formulas took \(Date().timeIntervalSince(began)) s.") }
+            checkBudget("Unclosed formulas", since: began)
         }
         // A failed search says nothing about the text after a blank line or a code span.
         guard MarkdownMath.extract("\\( a\n\n\\(x\\) \\( b `c` \\(y\\)", streaming: false).spans.map(\.source) == ["x", "y"] else {
@@ -359,9 +367,9 @@ import SwiftUI
         // made the arrow pattern take quadratic time.
         _ = MarkdownDiagram.parse("stateDiagram\nstate as x\nA --> B")
         for run in [" ", "."] {
-            let began = Date()
+            let began = clock()
             _ = MarkdownDiagram.parse("graph TD\nA-- x" + String(repeating: run, count: 30_000))
-            guard Date().timeIntervalSince(began) < 1 else { fail("A long diagram line took \(Date().timeIntervalSince(began)) s.") }
+            checkBudget("A long diagram line", since: began)
         }
         guard case .flow(let dotted) = MarkdownDiagram.parse("graph TD\nA-. a. b .->B"), dotted.edges.first?.label == "a. b",
               dotted.edges.first?.dashed == true else { fail("A dotted link lost its label.") }
@@ -377,7 +385,7 @@ import SwiftUI
         guard case .root = MarkdownMath.parse(deep) else { fail("A formula of ordinary depth was given up.") }
         guard let formula = ImageRenderer(content: MarkdownFormula(source: deep, commentary: false).frame(width: 600)).nsImage, formula.size.height > 0 else { fail("A deep formula did not draw.") }
         _ = HelixMarkdown.parse(String(repeating: "<b>x ", count: 2_000))
-        guard Date().timeIntervalSince(hostile) < 3 else { fail("Hostile Markdown took \(Date().timeIntervalSince(hostile)) s.") }
+        checkBudget("Hostile Markdown", since: hostile, seconds: 3)
     }
 
     static func verifyCallouts() {

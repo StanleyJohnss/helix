@@ -8,8 +8,7 @@ case "${1:-}" in
 esac
 stage=$(mktemp -d "${TMPDIR:-/tmp}/helix-system.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
-xcrun swiftc -parse-as-library -swift-version 6 -warnings-as-errors \
-    -target "$(uname -m)-apple-macosx14.4" -D HELIX_UI_TESTING -D HELIX_LOCAL_WAKE \
+../Tests/swiftc.sh -swift-version 6 -D HELIX_UI_TESTING -D HELIX_LOCAL_WAKE \
     WakeAuthorize.swift WakeInstall.swift \
     WakeProtocol.swift WakeQueue.swift WakeServer.swift Services.swift PowerTests.swift \
     -o "$stage/PowerTests"
