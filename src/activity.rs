@@ -196,6 +196,7 @@ mod tests {
         let db = Connection::open_in_memory()?;
         db.execute_batch(include_str!("schema.sql"))?;
         db.execute_batch(include_str!("migration_002.sql"))?;
+        db.execute_batch("CREATE TEMP VIEW live_events AS SELECT * FROM events")?;
         db.execute_batch(
             "INSERT INTO projects VALUES('p','Example','/test',0);
              INSERT INTO threads VALUES('a','p','One',0),('b','p','Two',0);
