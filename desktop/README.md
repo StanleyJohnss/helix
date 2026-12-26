@@ -83,9 +83,11 @@ To prepare an update without replacing even an inactive app, run
 scripts/build.sh --release --update
 ```
 
-This writes a signed `latest.json` and a versioned ZIP beside it. A checkout build uses `dist/Updates`. A user installation uses the hidden channel described above. The service verifies and unpacks the update in the background. Choose **Update & Restart** once ready, or **Update When Ready** during active work. **Helix → Check for Updates…** requests a fresh check. No compiler runs during installation.
+This writes a signed `latest.json` and a versioned ZIP beside it. A checkout build uses `dist/Updates`. A user installation uses the hidden channel described above. The service verifies and unpacks the update in the background. Click the up arrow beside your name to restart and install. During active work, the restart waits for a safe pause. **Helix → Check for Updates…** requests a fresh check. No compiler runs during installation.
 
 The first build creates the local Ed25519 signing key at `~/Library/Application Support/org.helix.signing/update/channel.key` with mode 0600 in mode 0700 directories. Each macOS user has one key, shared by that user’s checkouts and kept outside them. Keep a private backup of this folder and of the monotonic build counter, `.helix-local/update/last-build`. A build moves a key left in `.helix-local/update/` to the new folder. It stops without changing either file if both places hold a key. Only the public key goes in the bundle. A missing or changed key requires a manual install to trust a new channel. Existing builds from before update support also need a one-time manual replacement.
+
+For public Mac builds, `scripts/build.sh --github` prepares [GitHub Releases assets](../crates/updater/README.md#github-releases) with a separate signing key. Users who install that ZIP receive verified updates directly from GitHub. Personal builds and fixtures keep their local channels.
 
 For an existing HTTPS feed, set `HELIX_UPDATE_FEED` to the absolute URL of its `latest.json` for the initial build and every replacement. Use HTTPS without a username, password, query or fragment. The app will check this URL instead of the sibling directory. Building and staging are always local. Neither command uploads files.
 

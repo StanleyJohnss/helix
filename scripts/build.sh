@@ -10,6 +10,7 @@ profile=debug
 update=false
 fixture=false
 migrate=false
+github=false
 cargo_args=(--locked -p helix -p helix-worker -p helix-desktop -p helix-updater --bins)
 for arg in "$@"; do
     case "$arg" in
@@ -24,17 +25,35 @@ for arg in "$@"; do
         --update)
             update=true
             ;;
+        --github)
+            github=true
+            ;;
         --migrate-signing)
             migrate=true
             ;;
         *)
-            echo 'Usage: scripts/build.sh [--release] [--fixture] [--update] | --migrate-signing' >&2
+            echo 'Usage: scripts/build.sh [--release] [--fixture] [--update] | --github | --migrate-signing' >&2
             exit 2
             ;;
     esac
 done
 build_target="$target"
-if $migrate; then
+if $github; then
+    if $fixture || $migrate || [[ -n "${HELIX_UPDATE_FEED:-}" || "${HELIX_SIGN_IDENTITY:-}" == "-" ]]; then
+        echo 'GitHub releases require Developer ID Application signing and the built-in GitHub feed.' >&2
+        exit 2
+    fi
+    if ! /usr/bin/security find-identity -v -p codesigning | grep -F '"Developer ID Application:' >/dev/null; then
+        echo 'No valid Developer ID Application identity found for GitHub distribution.' >&2
+        exit 1
+    fi
+    export HELIX_SIGN_IDENTITY="${HELIX_SIGN_IDENTITY:-Developer ID Application}"
+    update=github
+    if [[ "$profile" == debug ]]; then
+        profile=release
+        cargo_args+=(--release)
+    fi
+elif $migrate; then
     if $fixture || $update || [[ ! -f "$root/.helix-local/update/installation.json" ]]; then
         echo 'Use --migrate-signing alone in the checkout that installed Helix.' >&2
         exit 2

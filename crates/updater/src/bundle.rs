@@ -425,7 +425,11 @@ pub fn stage(private: &Path, app: &Path, feed: &Path) -> Result<()> {
         "Select a real update directory."
     );
     let feed = feed.canonicalize()?;
-    let latest = feed.join("latest.json");
+    let latest = if info.feed.as_ref().is_some_and(|url| *url == github_feed()) {
+        feed.join(github_manifest())
+    } else {
+        feed.join("latest.json")
+    };
     let lease = File::options()
         .write(true)
         .create(true)
