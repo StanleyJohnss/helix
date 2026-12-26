@@ -29,8 +29,8 @@ private struct Failure: LocalizedError {
         if !value { throw Failure(errorDescription: "Line \(line): \(message)") }
     }
 
-    static func wait(_ message: String, line: Int = #line, _ done: () async -> Bool) async throws {
-        for _ in 0..<200 {
+    static func wait(_ message: String, attempts: Int = 200, line: Int = #line, _ done: () async -> Bool) async throws {
+        for _ in 0..<attempts {
             if await done() { return }
             try await Task.sleep(for: .milliseconds(25))
         }
@@ -1391,6 +1391,7 @@ private struct Failure: LocalizedError {
         sheet.setCurrentSelection(sheet.document!.page(at: 2)!.selection(for: NSRange(location: 0, length: 9)), animate: false)
         let picked = sheet.currentSelection?.string
         let point = sheet.currentDestination!.point
+        let pdfViewer = Held(paper.page!)
         let documents = [Held(sheet), Held(sheet.document!)]
         sheet = nil
 
@@ -1419,11 +1420,11 @@ private struct Failure: LocalizedError {
         try await wait("views stayed: \(tabs.filter { $0.page != nil }.map(\.name))") { evicted.allSatisfy { $0.page == nil } }
         try require(form.page != nil && refused.page != nil, "a tab with words of its own was evicted")
         try require(tabs.filter { $0.page != nil }.count == HelixWorkspace.liveLimit, "kept \(tabs.filter { $0.page != nil }.count)")
-        try await wait("views were not released \(gone.map { $0.value != nil }) \(documents.map { $0.value != nil })") {
+        try await wait("the tab kept its PDF viewer") { pdfViewer.value == nil }
+        try await wait("web views were not released or reused") {
             // A dropped web view is gone, or has been emptied for the next tab.
             let dropped = Set(evicted.map(\.name))
-            return documents.allSatisfy { $0.value == nil }
-                && gone.allSatisfy { !dropped.contains(($0.value as? WKWebView)?.accessibilityLabel() ?? "") }
+            return gone.allSatisfy { !dropped.contains(($0.value as? WKWebView)?.accessibilityLabel() ?? "") }
         }
         let waiting = workspace.pages.spares.map(\.web)
         try require((1...HelixViewerPages.limit).contains(waiting.count) && waiting.allSatisfy { $0.window == nil },
@@ -1453,6 +1454,10 @@ private struct Failure: LocalizedError {
         _ = try await page(book)
         try await wait("sheet came back at \(book.position)") { book.position == "Data · B7" }
 
+        // PDFKit can keep the detached view and document for over eight seconds.
+        try await wait("PDF view or document was not released", attempts: 600) {
+            documents.allSatisfy { $0.value == nil }
+        }
         workspace.select(paper)
         try await wait("PDF came back") { find(PDFView.self, in: window.contentView!)?.document != nil }
         sheet = find(PDFView.self, in: window.contentView!)!
@@ -1648,7 +1653,7 @@ private struct Failure: LocalizedError {
         try wave.write(to: folder.appendingPathComponent("silence.wav"))
         let panel = Panel(folder)
         let live = try await panel.open("sound.html", """
-            <audio id=a src=silence.wav autoplay loop></audio>
+            <audio id=a src=silence.wav loop></audio>
             <script>window.c = new AudioContext(); const o = c.createOscillator(), g = c.createGain()
             g.gain.value = 0; o.connect(g).connect(c.destination); o.start()</script>
             """)
@@ -1657,7 +1662,12 @@ private struct Failure: LocalizedError {
             let value = try await run(view, "return [!a.paused, a.currentTime, c.currentTime]") as? [Any] ?? []
             return (value[0] as? Bool ?? false, value[1] as? Double ?? 0, value[2] as? Double ?? 0)
         }
-        try await wait("did not play") { (try? await state())?.playing == true }
+        // WebKit can block autoplay in an offscreen window.
+        try await run(view, "a.play(); c.resume()")
+        try await wait("did not play") {
+            guard let now = try? await state() else { return false }
+            return now.playing && now.time > 0 && now.clock > 0
+        }
         let other = try await panel.open("other.html", "<p>x</p>")
         _ = try await panel.page(other)
         try await Task.sleep(for: .milliseconds(500))
@@ -2035,14 +2045,16 @@ private struct Failure: LocalizedError {
             V.view.span();
             V.view.selected();
             const input = document.querySelector('.formula input'), before = input.value;
-            input.focus();
+            // In an inactive window focus() can change activeElement without firing focus.
+            input.dispatchEvent(new FocusEvent('focus'));
             input.value = 'new';
-            input.blur();
+            input.dispatchEvent(new FocusEvent('blur'));
             return before
             """) as? String
         await tab.commit()
         try await wait("formula bar") { !service.changes.isEmpty }
-        try require(bar == "merged" && service.changes.first?["at"] as? String == "cells=Data!A1",
+        try require(bar == "merged" && service.changes.first?["at"] as? String == "cells=Data!A1"
+                    && service.changes.first?["value"] as? String == "new",
                     "merged cell showed \(bar ?? "") and wrote \(service.changes)")
         window.close()
         tab.stop()
