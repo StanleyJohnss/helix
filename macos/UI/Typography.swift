@@ -93,8 +93,11 @@ struct HelixTypography: Hashable {
         return readingFont(points, strong: true)
     }
 
-    func nativeCode(_ points: CGFloat) -> NSFont {
-        mono.flatMap { NSFont(name: $0, size: points) } ?? .monospacedSystemFont(ofSize: points, weight: .regular)
+    func nativeCode(_ points: CGFloat, strong: Bool = false) -> NSFont {
+        if let mono, let font = NSFont(name: mono, size: points) {
+            return strong ? NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask) : font
+        }
+        return .monospacedSystemFont(ofSize: points, weight: strong ? .semibold : .regular)
     }
 
     var editor: NSFont { readingFont(size) }
@@ -131,8 +134,8 @@ struct HelixTypography: Hashable {
             let strong = intent.contains(.stronglyEmphasized)
             let italic = intent.contains(.emphasized)
             if intent.contains(.code) {
-                result[run.range].font = .system(size: max(12, points * 0.9), weight: strong ? .semibold : .regular,
-                                                 design: .monospaced)
+                let font = code(max(12, points * 0.9))
+                result[run.range].font = strong ? font.weight(.semibold) : font
                 result[run.range].backgroundColor = .helixLine
             } else if (inter || themed != nil) && (strong || italic) {
                 result[run.range].font = Font(readingFont(points, strong: strong, italic: italic))

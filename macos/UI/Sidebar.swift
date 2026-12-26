@@ -722,7 +722,10 @@ private struct HelixMoreRow: View {
     }
 
     private func title(_ recent: HelixArchive.Recent) -> String {
-        recent.chats.count == 1 ? "Archived “\(recent.title)”" : "Archived \(recent.chats.count) chats"
+        if session.threads.contains(where: { recent.chats.contains($0.recordID) && $0["worktree"] is HelixObject }) {
+            return recent.chats.count == 1 ? "Archived. Worktree kept." : "Archived \(recent.chats.count). Worktrees kept."
+        }
+        return recent.chats.count == 1 ? "Archived “\(recent.title)”" : "Archived \(recent.chats.count) chats"
     }
 
     private func note(_ recent: HelixArchive.Recent) -> some View {

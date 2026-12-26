@@ -6,6 +6,7 @@ use helix_documents::{Change, Kind, LIMIT, Location, Match, Opened, address};
 use std::{fs, os::unix::fs::PermissionsExt};
 
 pub mod context;
+mod data;
 mod pdf;
 mod solid;
 mod store;
@@ -686,6 +687,9 @@ fn run(app: &Service, op: &str, args: &Value) -> Result<Value> {
 /// `document.*` commands of the interface. Files are read and parsed off the
 /// database lock and off the async executor.
 pub async fn command(app: &App, op: &str, args: Value) -> Result<Value> {
+    if matches!(op, "data" | "data_cancel" | "data_close") {
+        return data::command(app, op, args).await;
+    }
     let (app, op) = (app.clone(), op.to_owned());
     tokio::task::spawn_blocking(move || run(&app, &op, &args)).await?
 }

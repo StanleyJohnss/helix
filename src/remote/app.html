@@ -1,0 +1,1185 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="same-origin">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme:light)">
+<meta name="theme-color" content="#131417" media="(prefers-color-scheme:dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/coil.svg" type="image/svg+xml">
+<title>Helix Remote</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --canvas: #fff; --pane: #f5f6f8; --well: #eef0f3; --line: #dcdee4;
+  --ink: #17191d; --muted: #545964; --accent: #0b5fac; --tint: #e7f2ff;
+  --attention: #805205; --warm: #fff3d9; --bad: #ae302d; --removed: #ffebe9;
+  --good: #146347; --added: #def5e7; --mono: ui-monospace, "SF Mono", Menlo, monospace;
+  font: 400 16px/1.45 -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  -webkit-text-size-adjust: 100%;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --canvas: #131417; --pane: #202228; --well: #0d0e11; --line: #3b3e44;
+    --ink: #eeeff2; --muted: #aeb3be; --accent: #84c1ff; --tint: #1c324a;
+    --attention: #ffcc70; --warm: #3b2c15; --bad: #ff9690; --removed: #411e23;
+    --good: #82e5b5; --added: #133929;
+  }
+}
+@media (prefers-contrast: more) {
+  :root { --muted: var(--ink); --line: var(--ink) }
+  button, select, input, textarea { outline: 1px solid var(--ink) }
+}
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+body { margin: 0; color: var(--ink); background: var(--canvas); overflow: hidden }
+#shell {
+  display: flex; flex-direction: column; margin: auto; width: 100%; max-width: 48rem;
+  height: 100vh; height: 100dvh; padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+}
+h1, h2, h3, h4, p, ul, ol, pre, blockquote { margin: 0 }
+h1 { font-size: 1.1rem; line-height: 1.25; letter-spacing: -.025em }
+h2 { font-size: 1.3rem; line-height: 1.3; letter-spacing: -.02em }
+h3 { font-size: 1.12rem }
+small, .meta { font-size: .827rem; color: var(--muted); line-height: 1.4 }
+a, button { color: var(--accent); touch-action: manipulation }
+button, input, select, textarea {
+  font: inherit; color: inherit; background: var(--pane); border: 1px solid var(--line);
+  min-height: 44px; min-width: 0; max-width: 100%; border-radius: 12px; padding: 8px 12px;
+}
+input, select, textarea { width: 100%; accent-color: var(--accent) }
+select, #filters select {
+  appearance: none; -webkit-appearance: none; padding-right: 34px;
+  background: linear-gradient(45deg, transparent 49%, var(--muted) 50% 68%, transparent 69%) right 17px center / 6px 6px no-repeat,
+              linear-gradient(-45deg, transparent 49%, var(--muted) 50% 68%, transparent 69%) right 12px center / 6px 6px no-repeat,
+              var(--pane);
+}
+textarea { resize: none; display: block; max-height: 24dvh }
+::placeholder { color: var(--muted); opacity: 1 }
+button {
+  cursor: pointer; font-size: .94rem; font-weight: 550; letter-spacing: -.01em;
+  color: var(--accent); background: transparent; border-color: transparent;
+}
+button:disabled { opacity: .5; cursor: default }
+button:not(:disabled):active, summary:active { background: var(--well) }
+button.primary { background: var(--accent); color: var(--canvas) }
+button.primary:not(:disabled):active { background: var(--ink) }
+button.soft { background: var(--pane) }
+button.danger, .error { color: var(--bad) }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px }
+.row { display: flex; align-items: center; gap: 8px; min-width: 0 }
+.wrap { flex-wrap: wrap }
+.stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px }
+.grow { flex: 1; min-width: 0 }
+.cut { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.scroll { overflow: auto; overscroll-behavior: contain; min-height: 0; overflow-wrap: anywhere }
+.padded { padding: 18px }
+#pairPage { flex: 1; padding: 32px 22px max(32px, env(safe-area-inset-bottom)) }
+#pair { max-width: 23rem; margin: clamp(0px, 12dvh, 120px) auto 0; gap: 18px }
+#pair h1 { font-size: 1.65rem }
+.field { display: grid; gap: 6px; font-weight: 550; font-size: .88rem }
+.field :is(input, select) { font-weight: normal; font-size: 1rem }
+header { flex: none; padding: 10px 14px; border-bottom: 1px solid var(--line); min-height: 64px }
+header button { padding-inline: 6px }
+#back { width: 44px; margin-left: -8px; flex: none }
+svg { width: 23px; height: 23px; display: block; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; fill: none }
+#newButton { padding-inline: 10px }
+#newButton svg { width: 19px }
+#notice { padding: 4px 14px; background: var(--warm); color: var(--attention); font-size: .88rem; overflow-wrap: anywhere; max-height: 22dvh; overflow: auto }
+#notice button { color: inherit }
+#main { flex: 1; overflow-anchor: none; padding-bottom: max(16px, env(safe-area-inset-bottom)) }
+#filters { padding: 18px 16px 0 }
+#filters select { border: 0 }
+#tabs { display: flex; gap: 6px; padding: 8px 0 2px; border-bottom: 1px solid var(--line) }
+#tabs button { color: var(--muted); border-radius: 0; padding-inline: 4px; flex: 1; white-space: nowrap }
+#tabs button[aria-pressed=true] { color: var(--ink); box-shadow: 0 2px var(--accent) }
+#chats { padding: 0 16px }
+.chatLink {
+  width: 100%; display: grid; gap: 5px 8px; grid-template-columns: minmax(0, 1fr) auto;
+  border-bottom-color: var(--line); border-radius: 0; text-align: left; padding: 16px 0;
+  color: var(--ink); font-size: 1rem; align-items: center;
+}
+.chatLink b { font-weight: 590; line-height: 1.35; overflow-wrap: anywhere }
+.chatLink small { font-weight: 400; letter-spacing: normal }
+.chatLink time { font-size: .79rem; font-weight: 400; color: var(--muted); text-align: end }
+.badge { justify-self: end; font-size: .77rem; font-weight: 550; border-radius: 8px; padding: 3px 7px }
+.attention { background: var(--warm); color: var(--attention) }
+.running { color: var(--accent); background: var(--tint) }
+.empty { margin: 2rem 0; text-align: center; color: var(--muted) }
+#earlier { margin: 8px auto 0; display: block }
+#messages { padding: 18px 16px 8px; display: flex; flex-direction: column; gap: 22px }
+article { min-width: 0; overflow-wrap: anywhere }
+article .meta { display: flex; align-items: baseline; gap: 8px; margin-bottom: 5px }
+article time { font-variant-numeric: tabular-nums; font-size: .76rem }
+article b { font-weight: 600 }
+.user { align-self: flex-end; max-width: 92%; padding: 10px 14px; border-radius: 18px 18px 5px 18px; background: var(--pane); white-space: pre-wrap }
+.assistant b { color: var(--accent) }
+.commentary, .activity { color: var(--muted); font-size: .94rem }
+.prose > * + * { margin-top: .7em }
+.prose :is(ul, ol) { padding-left: 1.5em }
+.prose p, .activity p { white-space: pre-wrap }
+blockquote { color: var(--muted); padding-left: 12px; border-left: 3px solid var(--line) }
+pre, code { font: .86rem/1.55 var(--mono) }
+code { background: var(--well); padding: .1em .25em; border-radius: 4px }
+pre { overflow-x: auto; padding: 12px; background: var(--well); border-radius: 12px; tab-size: 4 }
+pre code { background: none; padding: 0; font: inherit }
+table { border-spacing: 0; font-size: .93rem; text-align: left; white-space: nowrap }
+th, td { padding: 6px 10px; border-bottom: 1px solid var(--line) }
+summary { padding: 10px 0; min-height: 44px; cursor: pointer; font-weight: 550 }
+.activity { padding-left: 12px; border-left: 2px solid var(--line) }
+.activity p + p { margin-top: 8px }
+#live { padding: 4px 16px; font-size: .9rem; color: var(--muted); white-space: pre-wrap }
+#changesPage details { padding: 0 4px; border-top: 1px solid var(--line) }
+#changesPage pre { padding: 8px; margin-bottom: 12px }
+.diff { display: block; min-width: 100%; width: max-content }
+.plus { background: var(--added); color: var(--good) }
+.minus { background: var(--removed); color: var(--bad) }
+.hunk { background: var(--tint); color: var(--accent) }
+footer { flex: none; border-top: 1px solid var(--line); padding: 6px 14px max(10px, env(safe-area-inset-bottom)); max-height: 66dvh }
+#actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: .87rem }
+#actions button, #questionBar button { padding: 6px 8px }
+#questionBar { color: var(--attention) }
+#questionBar strong { font-size: .9rem }
+#previous, #next { min-width: 44px; font-size: 1.25rem }
+#decision { min-height: 0; border: 0; margin: 0; padding: 0; min-width: 0 }
+#decisionBody { padding-bottom: 6px; gap: 8px }
+#decisionBody .stack { gap: 8px }
+#decisionBody .choice { color: var(--ink); background: var(--pane); text-align: left; overflow-wrap: anywhere }
+#decisionBody .choice[aria-pressed=true] { color: var(--accent); border-color: var(--accent); background: var(--tint) }
+#decisionBody .row .choice { flex: none }
+#decisionBody .choice small { display: block; color: var(--muted); font-weight: 400 }
+#decisionBody pre { white-space: pre-wrap; overflow-wrap: anywhere }
+#destination { color: var(--attention); overflow-wrap: anywhere; padding: 4px 0; font-size: .88rem }
+#retarget { margin-top: 6px; text-align: left }
+#composer { align-items: flex-end; gap: 6px; padding: 6px 0 2px }
+#message { border: 0; border-radius: 16px; padding: 10px 14px; line-height: 1.5 }
+#send { flex: none; min-width: 44px; padding: 8px; max-width: 42%; border-radius: 16px }
+#send svg { margin: auto }
+@media (max-height: 470px) {
+  header { min-height: 48px; padding-block: 3px }
+  #pair { margin-top: 0 }
+  #pairPage { padding-block: 12px }
+}
+</style>
+</head>
+<body>
+<div id="shell">
+  <section id="pairPage" class="scroll" hidden>
+    <form class="stack" id="pair" autocomplete="off">
+      <img width="52" height="52" src="/coil.svg" alt="">
+      <h1>Pair with Helix</h1>
+      <p id="pairHelp"></p>
+      <label class="field" id="linkLabel">One-time link
+        <input type="password" id="link" placeholder="Paste the link from your Mac" autocomplete="off" autocapitalize="none" spellcheck="false">
+      </label>
+      <label class="field">Device name
+        <input id="device" required maxlength="100" autocomplete="off" placeholder="My iPhone">
+      </label>
+      <button class="primary" id="connect">Pair Device</button>
+      <p class="error" role="alert" id="pairError"></p>
+      <small>This device can read chats, approve actions and start tasks with your Mac account’s access to files and apps.</small>
+    </form>
+  </section>
+  <header id="header" class="row" hidden>
+    <img id="brand" width="32" height="32" src="/coil.svg" alt="">
+    <button id="back" aria-label="Back" hidden>
+      <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M13 3 6 10l7 7"/></svg>
+    </button>
+    <div class="grow">
+      <h1 class="cut" id="title" tabindex="-1">Helix</h1>
+      <div class="cut meta" id="subtitle"></div>
+    </div>
+    <button id="newButton" class="row soft">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8.25 3H5a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2V7.75M7 9l.35-1.75 4.7-4.7a1 1 0 0 1 1.4 1.4l-4.7 4.7Z"/></svg>
+      New Chat
+    </button>
+    <button id="changesButton" hidden>Changes</button>
+  </header>
+  <div id="notice" role="alert" class="row" hidden>
+    <span id="noticeText" class="grow"></span><button id="retry">Retry</button><button id="dismiss" aria-label="Dismiss">Close</button>
+  </div>
+  <main id="main" class="scroll" aria-label="Helix Remote">
+    <p class="empty" id="loading" role="status">Connecting to Helix…</p>
+    <section id="listPage" hidden>
+      <div id="filters">
+        <select id="projectFilter" aria-label="Filter by project"></select>
+        <div id="tabs" role="group" aria-label="Filter by status">
+          <button aria-pressed="true">All</button><button aria-pressed="false">Needs You</button><button aria-pressed="false">Running</button>
+        </div>
+      </div>
+      <div id="chats"></div>
+    </section>
+    <section id="newPage" class="stack padded" hidden>
+      <label class="field">Project<select id="project"></select></label>
+      <label class="field">Mode<select id="mode"><option value="local">Local</option><option value="persistent">Persistent</option></select></label>
+      <p class="meta" id="newModel"></p>
+    </section>
+    <section id="chatPage" hidden>
+      <button id="earlier" hidden>Load earlier messages</button>
+      <div id="messages"></div>
+      <div id="live"></div>
+    </section>
+    <section id="changesPage" class="stack padded" hidden>
+      <div class="row">
+        <select aria-label="Folder" id="folder" class="grow"></select>
+        <button id="reloadDiff">Refresh</button>
+      </div>
+      <p id="diffStatus" class="meta" role="status"></p>
+      <div id="files"></div>
+    </section>
+  </main>
+  <footer id="dock" class="scroll" hidden>
+    <div id="actions" hidden>
+      <span id="status" class="grow" role="status"></span>
+      <button id="wake" hidden>Wake</button><button class="danger" id="cancel">Cancel run</button>
+    </div>
+    <fieldset id="decision" hidden>
+      <div class="row" id="questionBar">
+        <strong id="questionLabel" class="grow"></strong>
+        <button id="previous" aria-label="Previous request">‹</button>
+        <button id="next" aria-label="Next request">›</button>
+        <button id="collapse" aria-expanded="true" aria-controls="decisionBody">Hide</button>
+      </div>
+      <div id="decisionBody" class="stack"></div>
+    </fieldset>
+    <div id="destination" role="status" hidden>
+      <p id="targetNote"></p>
+      <button id="retarget" class="soft" hidden></button>
+    </div>
+    <form class="row" id="composer" autocomplete="off">
+      <textarea class="grow" rows="1" id="message" aria-label="Message" placeholder="Message Astra"></textarea>
+      <button class="primary" id="send" aria-label="Send">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 12.75v-9.5M4 7.25l4-4 4 4"/></svg>
+        <span hidden></span>
+      </button>
+    </form>
+  </footer>
+</div>
+<script>
+"use strict";
+const ui = Object.fromEntries([...document.querySelectorAll("[id]")].map(el => [el.id, el]));
+const element = (tag, cls, text) => {
+  const el = document.createElement(tag);
+  if (cls) el.className = cls;
+  if (text != null) el.textContent = text;
+  return el;
+};
+function button(text, handler, cls = "") {
+  const el = element("button", cls, text);
+  el.type = "button";
+  el.addEventListener("click", handler);
+  return el;
+}
+function options(select, choices) {
+  if (select.length === choices.length &&
+      choices.every(([value, label], index) => select[index].value === value && select[index].text === label)) return;
+  const previous = select.value;
+  select.replaceChildren(...choices.map(([value, label]) => new Option(label, value)));
+  if (choices.some(([value]) => value === previous)) select.value = previous;
+}
+function write(el, text) {
+  if (el.textContent !== text) el.textContent = text;
+}
+function uuid() {
+  // The HTTP origin inside Tailscale need not expose randomUUID().
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  return Array.from(bytes, (b, i) =>
+    ([4, 6, 8, 10].includes(i) ? "-" : "") + b.toString(16).padStart(2, "0")).join("");
+}
+const clock = new Intl.DateTimeFormat(undefined, {hour: "numeric", minute: "2-digit"});
+const calendar = new Intl.DateTimeFormat(undefined, {month: "short", day: "numeric"});
+function when(seconds) {
+  const date = new Date(seconds * 1000);
+  const today = date.toDateString() === new Date().toDateString();
+  const el = element("time", "", (today ? clock : calendar).format(date));
+  el.dateTime = date.toISOString();
+  el.title = date.toLocaleString();
+  return el;
+}
+
+// The one-time secret never goes into a request URL, storage, or a history entry we create.
+function pairingToken(raw) {
+  try {
+    const link = new URL(raw);
+    if (link.origin === location.origin) return /^#pair=([a-zA-Z0-9_-]{43})$/.exec(link.hash)?.[1];
+  } catch { /* An incomplete pasted link is just a draft. */ }
+}
+let scanned = pairingToken(location.href);
+history.replaceState(null, "", "/");
+ui.device.value = /iPhone/.test(navigator.userAgent) ? "iPhone" :
+  /iPad/.test(navigator.userAgent) ? "iPad" : "My device";
+
+let route = {view: "list"}, snapshot, page = [], kept = [], earlier = false, epoch = 0, paired = false;
+let online = false, stream, retryTimer, delay = 1000, reading, dirty = false, pending;
+let filter = 0, decisionId, decisionKey, collapsed = false, chatListScroll = 0;
+const drafts = new Map(), answers = new Map();
+const active = run => ["ready", "running", "waiting", "paused"].includes(run?.status);
+const thread = () => snapshot?.threads.find(item => item.id === route.thread);
+const root = () => snapshot?.runs?.findLast(run => !run.parent && run.thread === route.thread);
+const draftId = () => route.thread ?? "new";
+const projectName = id => snapshot?.projects.find(project => project.id === id)?.name || "Standalone";
+const requests = () => [
+  ...(snapshot?.questions ?? []).filter(q => q.status === "open"),
+  ...(snapshot?.approvals ?? []).filter(a => a.status === "pending")
+];
+const decisions = () => requests().filter(d => d.thread === route.thread);
+const nearEnd = () => ui.main.scrollHeight - ui.main.scrollTop - ui.main.clientHeight < 48;
+const scrollToEnd = () => { ui.main.scrollTop = ui.main.scrollHeight; };
+
+function notice(text = "", retry = false) {
+  ui.notice.hidden = !text;
+  ui.noticeText.textContent = text;
+  ui.retry.hidden = !retry;
+  ui.dismiss.hidden = retry;
+}
+class ReplyError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+async function call(path, data, signal) {
+  const request = {cache: "no-store", credentials: "same-origin", redirect: "error", signal};
+  if (data) Object.assign(request, {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(data)
+  });
+  const response = await fetch("/api/" + path, request);
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}));
+    throw new ReplyError(response.status, error.error || "Helix couldn’t complete the request.");
+  }
+  return response.json();
+}
+function pause() {
+  clearTimeout(retryTimer);
+  stream?.close();
+  stream = null;
+  reading?.abort();
+  reading = null;
+  dirty = false;
+  online = false;
+  controls();
+}
+function pairPage(reason = "") {
+  ++epoch;
+  pause();
+  paired = false;
+  snapshot = pending = decisionId = decisionKey = null;
+  page = [];
+  kept = [];
+  drafts.clear();
+  answers.clear();
+  route = {view: "list"};
+  history.replaceState(null, "", "/");
+  ui.message.value = "";
+  ui.title.textContent = "Helix";
+  ui.subtitle.textContent = "";
+  ui.subtitle.removeAttribute("title");
+  for (const el of [ui.chats, ui.messages, ui.files, ui.live, ui.decisionBody,
+                    ui.projectFilter, ui.project, ui.folder, ui.diffStatus, ui.newModel, ui.status,
+                    ui.targetNote, ui.retarget]) el.replaceChildren();
+  ui.main.hidden = ui.header.hidden = ui.dock.hidden = true;
+  ui.pairPage.hidden = false;
+  ui.linkLabel.hidden = !!scanned;
+  ui.pairHelp.textContent = scanned ? "Choose a name you’ll recognize in Settings on your Mac." :
+    "On your Mac, open Settings → Background → Mobile Remote. Scan the QR code or paste a new link below.";
+  ui.pairError.textContent = reason;
+  ui.connect.disabled = false;
+  notice();
+}
+ui.pair.onsubmit = async event => {
+  event.preventDefault();
+  if (ui.connect.disabled) return;
+  const token = scanned || pairingToken(ui.link.value.trim());
+  const name = ui.device.value.trim();
+  if (!token || !name) {
+    ui.pairError.textContent = !name ? "Enter a device name." : "Paste a one-time link from this Mac.";
+    return;
+  }
+  ui.connect.disabled = true;
+  ui.pairError.textContent = "";
+  try {
+    await call("pair", {token, name});
+    scanned = undefined;
+    ui.link.value = "";
+    ui.pairPage.hidden = true;
+    ui.main.hidden = false;
+    navigate({view: "list"}, true);
+  } catch (error) {
+    if (error instanceof ReplyError) {
+      scanned = undefined;
+      ui.link.value = "";
+      pairPage("Pairing failed. Get a new code on your Mac and try again.");
+    } else {
+      pairPage("Check your connection to the Mac and try again.");
+    }
+  }
+};
+
+// Live events carry invalidations. One snapshot at a time folds a burst into
+// a single follow-up read. A failed write is never retried in the background.
+function reconnect() {
+  if (stream || !paired || document.hidden) return;
+  stream = new EventSource("/api/events");
+  stream.onmessage = event => {
+    if (event.target !== stream) return;
+    delay = 1000;
+    if (JSON.parse(event.data).cursor !== snapshot?.cursor) refresh();
+  };
+  stream.onerror = event => {
+    if (event.target !== stream) return;
+    stream.close();
+    stream = null;
+    // EventSource hides the HTTP status. A snapshot detects revoked cookies.
+    scheduleRetry();
+  };
+}
+function scheduleRetry() {
+  if (document.hidden) return;
+  clearTimeout(retryTimer);
+  retryTimer = setTimeout(refresh, delay);
+  delay = Math.min(delay * 2, 15000);
+}
+// Replacements retain their original run order. List deltas can also
+// remove rows or change their ordering. Never merge across a service reset.
+function mergeById(previous, updates, removed = [], order) {
+  if (!updates.length && !removed.length) return previous;
+  const byId = new Map(previous.map(row => [row.id, row]));
+  for (const row of updates) byId.set(row.id, row);
+  for (const id of removed) byId.delete(id);
+  const rows = Array.from(byId.values());
+  return order ? rows.sort(order) : rows;
+}
+const eventOrder = (a, b) => a.id - b.id;
+function mergeSnapshot(fresh) {
+  if (!snapshot || fresh.unchanged) return;
+  if (fresh.lists_after != null && fresh.lists_after === snapshot.cursor) {
+    fresh.threads = mergeById(snapshot.threads, fresh.threads, fresh.threads_removed,
+      (a, b) => b.updated - a.updated || b.seq - a.seq);
+    fresh.projects = mergeById(snapshot.projects, fresh.projects, fresh.projects_removed,
+      (a, b) => a.created - b.created || a.seq - b.seq);
+  }
+  if (fresh.runs_after != null && fresh.runs_after === snapshot.cursor)
+    fresh.runs = mergeById(snapshot.runs, fresh.runs);
+}
+// Kept messages belong to turns that span pages. They appear above the
+// loaded activity but never become the boundary for Load Earlier.
+function mergeHistory(fresh) {
+  const previous = page.at(-1)?.id;
+  if (fresh.events_after == null || fresh.events_after !== previous) {
+    page = fresh.events ?? [];
+    earlier = !!fresh.has_earlier;
+    kept = earlier ? fresh.kept ?? [] : [];
+    return;
+  }
+  const first = page[0].id;
+  if (kept.length) {
+    const edits = new Map(fresh.events.map(event => [event.id, event]));
+    kept = kept.map(event => edits.get(event.id) ?? event);
+  }
+  // A delta can edit an older event we have never loaded. Sorting it into
+  // this page would skip every record between that edit and our first ID.
+  const visible = earlier ? fresh.events.filter(event => event.id >= first) : fresh.events;
+  page = mergeById(page, visible, [], eventOrder);
+  const count = fresh.page_events;
+  if (!(count > 0) || page.length < 2 * count || page.at(-1).id === previous ||
+      ui.earlier.disabled || !nearEnd() || document.getSelection()?.isCollapsed === false ||
+      ui.messages.querySelector("details[open]")) return;
+  const runs = new Map(fresh.runs.map(run => [run.id, run]));
+  const turn = event => runs.get(event.run)?.root_run ?? event.run;
+  const preserve = new Set([turn(page.at(-count)), fresh.runs.findLast(run => !run.parent)?.id]);
+  kept = [...kept, ...page.slice(0, -count)].filter(event => preserve.has(turn(event)) &&
+    (["ask", "error"].includes(event.kind) ||
+     (event.run === turn(event) && ["user", "answer", "assistant"].includes(event.kind))));
+  page = page.slice(-count);
+  earlier = true;
+}
+async function refresh() {
+  if (document.hidden || !ui.pairPage.hidden) return;
+  if (reading) { dirty = true; return; }
+  const request = reading = new AbortController();
+  const query = new URLSearchParams();
+  if (route.thread) query.set("thread", route.thread);
+  if (snapshot) {
+    query.set("cursor", snapshot.cursor);
+    query.set("lists_after", snapshot.cursor);
+    if (page.length) {
+      query.set("after_event", page.at(-1).id);
+      query.set("run_deltas", "true");
+    }
+  }
+  try {
+    const fresh = await call("snapshot?" + query, null, request.signal);
+    if (request !== reading) return;
+    mergeSnapshot(fresh);
+    if (route.thread && !fresh.unchanged &&
+        (fresh.thread !== route.thread || !fresh.threads.some(item => item.id === route.thread))) {
+      navigate({view: "list"}, true);
+      notice("This chat is no longer available.");
+      return;
+    }
+    paired = online = true;
+    if (!ui.retry.hidden) notice();
+    if (!fresh.unchanged) {
+      mergeHistory(fresh);
+      snapshot = fresh;
+      render();
+    }
+    reconnect();
+  } catch (error) {
+    if (request !== reading) return;
+    if (error.status === 401) { pairPage(paired ? "Your session ended. Pair this device again." : ""); return; }
+    online = false;
+    notice(error instanceof ReplyError ? error.message : "Can’t reach Helix. Reconnecting…", true);
+    scheduleRetry();
+  } finally {
+    if (request === reading) {
+      reading = null;
+      controls();
+      if (dirty) { dirty = false; refresh(); }
+    }
+  }
+}
+function navigate(next, replace = false, fromHistory = false) {
+  const old = route;
+  if (old.view === "list" && snapshot) chatListScroll = ui.main.scrollTop;
+  if (!fromHistory) history[replace ? "replaceState" : "pushState"](next, "", "/");
+  route = next;
+  ++epoch;
+  reading?.abort();
+  reading = null;
+  dirty = false;
+  decisionKey = null;
+  diffRequest?.abort();
+  diffScope = null;
+  notice();
+  ui.header.hidden = false;
+  ui.brand.hidden = ui.newButton.hidden = route.view !== "list";
+  ui.back.hidden = route.view === "list";
+  ui.changesButton.hidden = ui.dock.hidden = true;
+  for (const view of ["list", "chat", "changes", "new"]) ui[view + "Page"].hidden = true;
+  ui.main.scrollTop = 0;
+  if (old.thread !== route.thread || !snapshot) {
+    snapshot = null;
+    page = [];
+    kept = [];
+    ui.messages.replaceChildren();
+    ui.decisionBody.replaceChildren();
+    ui.live.replaceChildren();
+    ui.earlier.hidden = true;
+    ui.title.textContent = route.thread ? "Chat" : "Helix";
+    ui.subtitle.textContent = "";
+    ui.loading.hidden = false;
+  }
+  const draft = drafts.get(draftId());
+  if (next.view === "new") {
+    // An explicit Standalone draft has a null project. Seed from the
+    // list filter only for an entirely new draft, never a restored one.
+    const selected = draft ? draft.project ?? "" : ui.projectFilter.value;
+    ui.project.replaceChildren(new Option("", selected));
+    ui.mode.value = draft?.mode ?? "local";
+  }
+  ui.message.value = draft?.text ?? "";
+  ui.message.style.height = "auto";
+  if (snapshot) render();
+  refresh();
+}
+ui.dismiss.onclick = () => notice();
+ui.retry.onclick = () => { clearTimeout(retryTimer); refresh(); };
+ui.back.onclick = () => history.back();
+window.onpopstate = event => {
+  if (!paired) return;
+  navigate(event.state ?? {view: "list"}, false, true);
+};
+ui.newButton.onclick = () => navigate({view: "new"});
+ui.changesButton.onclick = () => navigate({view: "changes", thread: route.thread});
+window.addEventListener("pagehide", pause);
+window.addEventListener("pageshow", event => { if (event.persisted) refresh(); });
+document.addEventListener("visibilitychange", () => document.hidden ? pause() : refresh());
+window.addEventListener("online", () => refresh());
+
+function render() {
+  const first = !ui.loading.hidden, pinned = first || nearEnd();
+  ui.header.hidden = false;
+  ui.loading.hidden = true;
+  ui[route.view + "Page"].hidden = false;
+  ui.dock.hidden = !["chat", "new"].includes(route.view);
+  const project = thread()?.project;
+  ui.subtitle.removeAttribute("title");
+  ui.changesButton.hidden = route.view !== "chat" || !project;
+  if (route.view !== "chat") ui.actions.hidden = ui.decision.hidden = true;
+  if (route.view === "list") {
+    ui.title.textContent = "Helix";
+    ui.subtitle.textContent = "Chats";
+    options(ui.projectFilter, [["", "All projects"], ...snapshot.projects.map(p => [p.id, p.name])]);
+    showChats();
+    if (first) ui.main.scrollTop = chatListScroll;
+  } else if (route.view === "new") {
+    ui.title.textContent = "New Chat";
+    ui.subtitle.textContent = "Helix";
+    const projects = snapshot.projects.map(p => [p.id, p.name]);
+    if (ui.project.value && !projects.some(([id]) => id === ui.project.value))
+      projects.push([ui.project.value, "Project unavailable"]);
+    options(ui.project, [["", "Standalone"], ...projects]);
+    ui.newModel.textContent = [snapshot.provider?.label, snapshot.provider?.model].filter(Boolean).join(" · ") ||
+      "Choose an available ChatGPT account and model on your Mac.";
+    ui.composer.hidden = false;
+  } else if (route.view === "changes") {
+    ui.title.textContent = "Changes";
+    ui.subtitle.textContent = thread().title;
+    const owner = snapshot.projects.find(p => p.id === project);
+    const scope = JSON.stringify([project, owner?.path, owner?.folders, owner?.copy, owner?.trusted, thread().worktree]);
+    if (scope !== diffScope) {
+      diffScope = scope;
+      ui.folder.replaceChildren();
+      loadChanges();
+    }
+  } else {
+    ui.title.textContent = thread().title || "Untitled chat";
+    const selected = destination();
+    ui.subtitle.textContent = [selected.projectName, selected.owner, selected.model, selected.effort, selected.speed]
+      .filter(Boolean).join(" · ");
+    ui.subtitle.title = ui.subtitle.textContent;
+    renderEvents();
+    showDecision();
+  }
+  controls();
+  if (first && !ui.dock.hidden && ui.message.value) sizeMessage();
+  if (route.view === "chat" && pinned) scrollToEnd();
+}
+
+function showChats() {
+  const waiting = new Set(requests().map(d => d.thread));
+  const project = ui.projectFilter.value;
+  const rows = snapshot.threads.filter(t => (!project || t.project === project) &&
+    (filter === 0 || (filter === 1 ? waiting.has(t.id) : active(t))));
+  const projects = new Map(snapshot.projects.map(p => [p.id, p.name]));
+  // Most invalidations update a running transcript without changing the
+  // list. Keep the existing tap targets and accessibility focus in place.
+  for (const [index, t] of rows.entries()) {
+    const name = projects.get(t.project) || "Standalone";
+    const previous = ui.chats.children[index];
+    const version = JSON.stringify([t.id, t.title, name, t.status, waiting.has(t.id), t.updated]);
+    if (previous?.version === version) continue;
+    const row = button("", () => navigate({view: "chat", thread: t.id}), "chatLink");
+    row.version = version;
+    row.append(element("b", "", t.title || "Untitled chat"));
+    const label = waiting.has(t.id) ? ["attention", "Needs You"] : active(t)
+      ? ["running", ({paused: "Paused", waiting: "Waiting", ready: "Queued"})[t.status] || "Running"]
+      : ["meta", ({failed: "Failed", interrupted: "Interrupted", cancelled: "Stopped"})[t.status] || ""];
+    row.append(element("span", "badge " + label[0], label[1]),
+      element("small", "cut", name), when(t.updated));
+    if (previous) previous.replaceWith(row); else ui.chats.append(row);
+  }
+  while (ui.chats.children.length > rows.length) ui.chats.lastElementChild.remove();
+  if (!rows.length) ui.chats.append(element("p", "empty", filter || project ? "No matching chats." : "Start your first chat with Astra."));
+}
+ui.projectFilter.onchange = showChats;
+[...ui.tabs.children].forEach((tab, index) => {
+  tab.onclick = () => {
+    filter = index;
+    for (const item of ui.tabs.children) item.setAttribute("aria-pressed", String(item === tab));
+    showChats();
+  };
+});
+
+// Construct a small Markdown subset from text nodes. Never execute reply HTML,
+// fetch embedded images or turn an arbitrary URL scheme into a link.
+function inline(host, text) {
+  const tokens = /`([^`\n]+)`|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*|\[([^\[\]\n]+)\]\((https?:\/\/[^\s)]+)\)/gi;
+  let start = 0;
+  for (const match of text.matchAll(tokens)) {
+    host.append(text.slice(start, match.index));
+    const [, code, strong, em, label, href] = match;
+    if (href) {
+      const link = element("a", "", label);
+      link.href = href;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      host.append(link);
+    } else {
+      host.append(element(code ? "code" : strong ? "strong" : "em", "", code ?? strong ?? em));
+    }
+    start = match.index + match[0].length;
+  }
+  host.append(text.slice(start));
+  return host;
+}
+function prose(host, text) {
+  const lines = text.split(/\r?\n/);
+  const cells = line => line.trim().replace(/^\||\|$/g, "").split("|").map(value => value.trim());
+  let paragraph = [];
+  const flush = () => {
+    if (paragraph.length) host.append(inline(element("p"), paragraph.join("\n")));
+    paragraph = [];
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const fence = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    const heading = /^ {0,3}(#{1,6})\s+(.+)/.exec(line);
+    const list = /^\s*([-+*]|\d+[.)])\s+(.+)/.exec(line);
+    if (!line.trim()) { flush(); continue; }
+    if (fence) {
+      flush();
+      const start = ++i;
+      while (i < lines.length && !lines[i].trimStart().startsWith(fence[1])) i++;
+      const pre = element("pre");
+      pre.append(element("code", "", lines.slice(start, i).join("\n")));
+      host.append(pre);
+    } else if (heading) {
+      flush();
+      host.append(inline(element("h" + Math.min(heading[1].length + 1, 4)), heading[2]));
+    } else if (list) {
+      flush();
+      const tag = /^\d/.test(list[1]) ? "ol" : "ul";
+      if (host.lastElementChild?.localName !== tag) host.append(element(tag));
+      host.lastElementChild.append(inline(element("li"), list[2]));
+    } else if (line.startsWith("> ")) {
+      flush();
+      host.append(inline(element("blockquote"), line.slice(2)));
+    } else if (line.includes("|") && lines[i + 1]?.includes("|") &&
+               cells(lines[i + 1]).every(value => /^:?-{2,}:?$/.test(value))) {
+      flush();
+      const scroller = element("div", "scroll"), table = element("table");
+      const addRow = (line, tag) => {
+        const tr = element("tr");
+        for (const value of cells(line)) tr.append(inline(element(tag), value));
+        table.append(tr);
+      };
+      addRow(line, "th");
+      i++;
+      while (lines[i + 1]?.includes("|")) addRow(lines[++i], "td");
+      scroller.append(table);
+      host.append(scroller);
+    } else paragraph.push(line);
+  }
+  flush();
+}
+function eventRow(event, child) {
+  const {kind, text, at} = event;
+  const user = kind === "user" || kind === "answer";
+  const row = element("article", user ? "user" : kind);
+  const author = user ? "You" : child ? "Agent" : kind === "error" ? "Error" : "Astra";
+  const heading = element("div", "meta");
+  heading.append(element("b", "", author), when(event.data?.sent_at ?? at));
+  row.append(heading);
+  if (user || kind === "error") row.append(text);
+  else {
+    const body = element("div", "prose");
+    prose(body, text);
+    row.append(body);
+  }
+  return row;
+}
+// Keep a collapsed activity cheap even during a long sequence of tools.
+// Opening it creates the rows once. Streaming updates reuse existing nodes.
+function stepRows(details) {
+  const labels = details.open ? details.steps : [];
+  for (let i = 0; i < labels.length; i++) {
+    const row = details.children[i + 1];
+    if (row) write(row, labels[i]);
+    else details.append(element("p", "", labels[i]));
+  }
+  while (details.children.length > labels.length + 1) details.lastElementChild.remove();
+}
+function renderEvents() {
+  ui.earlier.hidden = !earlier;
+  const children = new Set(snapshot.runs.filter(run => run.parent).map(run => run.id));
+  const rows = [];
+  let activity;
+  for (const event of kept.length ? [...kept, ...page] : page) {
+    const {kind, text, id, data, run} = event;
+    const child = children.has(run);
+    if (text && (["user", "answer", "assistant", "commentary", "error", "ask"].includes(kind) &&
+        (!child || ["error", "ask", "answer"].includes(kind)))) {
+      activity = null;
+      rows.push({id, key: kind + (data?.sent_at ?? event.at) + text, make: () => eventRow(event, child)});
+    } else if (["tool", "status", "activity", "job", "summary", "result"].includes(kind) || child) {
+      const label = data?.title || text;
+      if (!label || label === "Result") continue;
+      if (!activity) {
+        activity = {id, items: []};
+        rows.push(activity);
+      }
+      activity.items.push((child ? "Agent · " : "") + label);
+    }
+  }
+  // Reuse unchanged rows, including code scroll positions and expanded steps.
+  const host = ui.messages;
+  for (let i = 0; i < rows.length; i++) {
+    const {id, key, items, make} = rows[i];
+    const row = host.children[i];
+    if (!items && row?.eventID === id && row.version === key) continue;
+    let next;
+    if (items) {
+      next = row?.eventID === id && row.steps ? row : element("details", "activity");
+      if (next !== row) {
+        next.append(element("summary"));
+        next.ontoggle = () => stepRows(next);
+      }
+      next.steps = items;
+      write(next.firstElementChild, items.length === 1 ? "1 step" : items.length + " steps");
+      if (next.open) stepRows(next);
+      if (next === row) continue;
+    } else next = make();
+    next.eventID = id;
+    next.version = key;
+    if (row) row.replaceWith(next); else host.append(next);
+  }
+  while (host.children.length > rows.length) host.lastElementChild.remove();
+  const run = root(), hints = [];
+  if (run?.status === "waiting" && run.wait_note) hints.push(run.wait_note);
+  if (run?.error && !page.some(event => event.kind === "error" && event.run === run.id)) hints.push(run.error);
+  for (const followup of snapshot.followups || []) {
+    if (["queued", "pending", "undelivered"].includes(followup.status))
+      hints.push((followup.status === "undelivered" ? "Not delivered · " : "Queued · ") + followup.text);
+  }
+  write(ui.live, hints.join("\n"));
+}
+ui.earlier.onclick = async () => {
+  const current = epoch, first = page[0]?.id;
+  if (first == null) return;
+  ui.earlier.disabled = true;
+  try {
+    const result = await call("history?" + new URLSearchParams({thread: route.thread, before: first}));
+    if (current !== epoch || result.thread !== route.thread || page[0]?.id !== first) return;
+    const height = ui.main.scrollHeight;
+    page = mergeById(page, result.events, [], eventOrder);
+    earlier = result.has_earlier;
+    kept = earlier ? mergeById(kept, result.kept ?? [], [], eventOrder)
+      .filter(event => event.id < page[0].id) : [];
+    renderEvents();
+    ui.main.scrollTop += ui.main.scrollHeight - height;
+  } catch (error) {
+    if (current === epoch) report(error);
+  } finally { ui.earlier.disabled = false; }
+};
+
+let diffRequest, diffScope;
+async function loadChanges() {
+  const project = snapshot.projects.find(p => p.id === thread().project);
+  const current = epoch;
+  diffRequest?.abort();
+  diffRequest = null;
+  ui.files.replaceChildren();
+  // Managed folders have no working copy. Additional roots and a chat’s
+  // isolated worktree still have their own review targets.
+  const managed = project?.copy === false && project?.trusted === false && !thread().worktree;
+  const folders = [managed ? null : project?.path, ...(project?.folders ?? [])].filter(Boolean);
+  ui.folder.hidden = !folders.length;
+  if (!folders.length) {
+    ui.diffStatus.textContent = project ? "This folder has no working copy." : "This chat has no linked project.";
+    return;
+  }
+  options(ui.folder, folders.map(path => [path, path]));
+  const query = new URLSearchParams({thread: route.thread, project: project.id, folder: ui.folder.value});
+  const request = diffRequest = new AbortController();
+  ui.diffStatus.textContent = "Comparing files…";
+  try {
+    const result = await call("changes?" + query, null, request.signal);
+    if (current !== epoch || request !== diffRequest || result.project !== thread()?.project) return;
+    const count = result.files.length;
+    ui.diffStatus.textContent = (count ? count + (count === 1 ? " file" : " files") :
+      result.copy ? "No changes to review." : "This folder has no working copy.") +
+      (result.truncated ? " Some files could not be shown." : "");
+    for (const file of result.files) {
+      const details = element("details");
+      const title = element("summary", "", file.path);
+      title.append(element("small", "", " · " + file.status + (file.conflict ? " · Conflict" : "")));
+      details.append(title);
+      if (file.note) details.append(element("p", "meta", file.note));
+      if (file.diff) {
+        details.addEventListener("toggle", () => {
+          const pre = element("pre");
+          for (const line of file.diff.split("\n")) {
+            const kind = line.startsWith("@@") ? "hunk" : line.startsWith("+") ? "plus" : line.startsWith("-") ? "minus" : "";
+            pre.append(element("span", "diff " + kind, line || " "));
+          }
+          details.append(pre);
+        }, {once: true});
+      }
+      ui.files.append(details);
+    }
+  } catch (error) {
+    if (current === epoch && request === diffRequest) {
+      ui.diffStatus.textContent = "Couldn’t load changes.";
+      report(error);
+    }
+  }
+}
+ui.folder.onchange = ui.reloadDiff.onclick = loadChanges;
+
+// Keep a partially answered form in place as other tasks stream. A skip is
+// explicit. An unanswered item and a recommended answer carry no consent.
+function showDecision() {
+  const queue = decisions();
+  const ticket = queue.find(d => d.id === decisionId) || queue[0];
+  ui.decision.hidden = !ticket;
+  if (!ticket) {
+    ui.decisionBody.replaceChildren();
+    decisionId = decisionKey = null;
+    ui.composer.hidden = false;
+    return;
+  }
+  if (ticket.id !== decisionId) {
+    decisionId = ticket.id;
+    collapsed = document.activeElement === ui.message || !!ui.message.value;
+  }
+  const index = queue.indexOf(ticket);
+  ui.questionLabel.textContent = (ticket.items ? "Question" : "Approval") +
+    (queue.length > 1 ? " " + (index + 1) + " of " + queue.length : "");
+  ui.previous.hidden = ui.next.hidden = queue.length < 2;
+  ui.previous.disabled = index === 0;
+  ui.next.disabled = index === queue.length - 1;
+  ui.previous.onclick = () => { decisionId = queue[index - 1].id; showDecision(); };
+  ui.next.onclick = () => { decisionId = queue[index + 1].id; showDecision(); };
+  ui.collapse.textContent = collapsed ? "Review" : "Hide";
+  ui.collapse.setAttribute("aria-expanded", String(!collapsed));
+  ui.collapse.onclick = () => { collapsed = !collapsed; showDecision(); controls(); };
+  ui.composer.hidden = !collapsed;
+  ui.decisionBody.hidden = collapsed;
+  const key = JSON.stringify(ticket);
+  if (key === decisionKey) return;
+  decisionKey = key;
+  ui.decisionBody.replaceChildren();
+  const target = {thread: route.thread, run: ticket.run};
+  if (ticket.items) {
+    const draft = answers.get(ticket.id) || new Map();
+    answers.set(ticket.id, draft);
+    const submit = button("Send Answer", () => {
+      if (decisionKey !== key || !complete()) return;
+      action("answer", {...target, question: ticket.id, answers: Object.fromEntries(draft)},
+        () => answers.delete(ticket.id));
+    }, "primary");
+    const complete = () => ticket.items.every(item => draft.get(item.id) === null || draft.get(item.id)?.trim());
+    for (const item of ticket.items) {
+      const group = element("div", "stack");
+      group.setAttribute("role", "group");
+      group.setAttribute("aria-label", item.title);
+      const title = element("strong", "", item.title);
+      const input = element("textarea");
+      input.placeholder = item.options?.length ? "Something else" : "Your answer";
+      input.rows = 1;
+      input.setAttribute("aria-label", item.title);
+      const choices = new Map(), writeIn = element("div", "row");
+      writeIn.append(input);
+      const update = () => {
+        for (const [value, el] of choices) el.setAttribute("aria-pressed", String(draft.get(item.id) === value));
+        choices.get(null).disabled = !!input.value.trim();
+        submit.disabled = !complete();
+      };
+      group.append(title);
+      for (const value of [...(item.options ?? []), null]) {
+        const choice = button(value ?? "Skip", () => {
+          draft.set(item.id, value);
+          input.value = "";
+          update();
+        }, "choice");
+        if (value && value === item.recommended) choice.append(element("small", "", "Recommended"));
+        choices.set(value, choice);
+        (value == null ? writeIn : group).append(choice);
+      }
+      const saved = draft.get(item.id);
+      if (saved && !choices.has(saved)) input.value = saved;
+      input.oninput = () => { draft.set(item.id, input.value); update(); };
+      group.append(writeIn);
+      ui.decisionBody.append(group);
+      update();
+    }
+    ui.decisionBody.append(submit);
+  } else {
+    ui.decisionBody.append(element("strong", "", ticket.title || "Approval needed"));
+    if (ticket.detail) ui.decisionBody.append(element("pre", "", ticket.detail));
+    const choices = element("div", "row wrap");
+    const decide = (label, decision, cls) => button(label, () => {
+      if (decisionKey === key) action("approval.decide", {...target, id: ticket.id, decision});
+    }, cls);
+    choices.append(decide("Deny", "deny", "danger"));
+    if (ticket.scopes?.includes("task")) choices.append(decide("Allow for this task", "task", "soft"));
+    choices.append(decide("Allow once", "once", "primary"));
+    ui.decisionBody.append(choices);
+  }
+}
+
+function canWake(run) {
+  return run?.status === "waiting" && run.wait_id != null &&
+    !["question", "answer", "interface"].includes(run.wait_for?.split(":")[0]) &&
+    !["wait_answer", "wait_interface"].includes(run.stage);
+}
+function progress(run) {
+  if (run.status === "paused") return "Paused";
+  if (run.status === "ready" || run.stage === "queued") return "Queued";
+  if (run.status === "waiting") {
+    if (decisions().length) return "Needs You";
+    return run.wake_at ? "Waiting until " + clock.format(new Date(run.wake_at * 1000)) : "Waiting";
+  }
+  if (run.stage === "streaming") return "Writing";
+  if (run.stage === "thinking") return "Thinking";
+  if (["command", "tool", "agent", "search"].includes(run.stage) ||
+      snapshot.runs.some(item => item.parent && item.status === "running")) return "Working";
+  return "Thinking";
+}
+// Keep a typed message attached to the account, project and model it
+// was written for. Incoming snapshots cannot make that choice for its owner.
+function destination() {
+  const run = root(), provider = snapshot?.provider;
+  const account = run?.account ?? provider?.account;
+  const project = route.view === "new" ? ui.project.value || null : thread()?.project ?? null;
+  const tree = thread()?.worktree;
+  return {
+    account, project, worktree: tree?.id ?? null, model: run?.model ?? provider?.model,
+    projectName: [projectName(project), tree?.branch].filter(Boolean).join(" · "),
+    owner: account === provider?.account ? provider?.label || "ChatGPT" : "Another ChatGPT account",
+    mode: run?.mode ?? (route.view === "new" ? ui.mode.value : "local"),
+    speed: run?.speed ?? null, effort: run?.effort ?? null, run: run?.id
+  };
+}
+function checkDraft(running) {
+  const draft = drafts.get(draftId()), target = destination(), provider = snapshot?.provider;
+  let problem = "", choice = "";
+  if (!running && (!provider?.account || provider.connected === false || !target.model))
+    problem = "Choose a ChatGPT account and model on your Mac to send a message.";
+  else if (!running && target.account !== provider?.account)
+    problem = "Switch to this chat’s ChatGPT account on your Mac before sending.";
+  else if (target.project && !snapshot?.projects.some(project => project.id === target.project))
+    problem = "That project is no longer available.";
+  else if (draft && ["account","project","worktree","model","mode","speed","effort","run"].some(field => draft[field] !== target[field])) {
+    const label = item => [item.projectName, item.owner, item.model, item.effort, item.speed].filter(Boolean).join(" · ");
+    problem = draft.run !== target.run ? "A new task started while you were writing." : "Draft for " + label(draft);
+    choice = "Use " + label(target);
+  }
+  ui.destination.hidden = !problem || ui.composer.hidden || !snapshot;
+  write(ui.targetNote, problem);
+  ui.retarget.hidden = !choice;
+  write(ui.retarget, choice);
+  ui.retarget.disabled = !!pending || !online;
+  return !problem;
+}
+ui.retarget.onclick = () => {
+  if (!ui.retarget.hidden && !pending && online) {
+    drafts.set(draftId(), {...destination(), text: ui.message.value});
+    controls();
+  }
+};
+function controls() {
+  const run = root(), running = active(run), locked = !!pending || !online;
+  ui.actions.hidden = !running || route.view !== "chat" || (!ui.decision.hidden && !collapsed);
+  if (running) {
+    write(ui.status, progress(run));
+    ui.wake.hidden = !canWake(run);
+  }
+  ui.decision.disabled = ui.cancel.disabled = ui.wake.disabled = locked;
+  ui.message.readOnly = !!pending;
+  const available = checkDraft(running);
+  ui.mode.disabled = ui.project.disabled = !!pending;
+  ui.send.disabled = locked || !ui.message.value.trim() || !available;
+  const label = !running ? "Send" : canWake(run) ? "Wake & Send" : "Queue";
+  ui.send.setAttribute("aria-label", label);
+  ui.send.querySelector("svg").style.display = running ? "none" : "block";
+  const caption = ui.send.querySelector("span");
+  caption.hidden = !running;
+  write(caption, label);
+}
+function report(error) {
+  if (error.status === 401) pairPage("Your session ended. Pair this device again.");
+  else notice(error instanceof ReplyError ? error.message : "Couldn’t reach your Mac.");
+}
+async function action(cmd, args, done) {
+  if (pending || !online) return;
+  const id = pending = uuid(), current = epoch;
+  notice();
+  controls();
+  try {
+    await call("action", {id, cmd, args});
+    if (pending !== id) return;
+    done?.();
+    if (epoch === current && cmd === "chat.start") navigate({view: "chat", thread: args.thread}, true);
+  } catch (error) {
+    if (pending !== id) return;
+    if (error instanceof ReplyError) report(error);
+    else notice("Delivery is uncertain. Check the chat on your Mac before trying again.");
+  } finally {
+    if (pending === id) {
+      pending = null;
+      // Wait for an authoritative post-action state before re-enabling commands.
+      online = false;
+      controls();
+      reading?.abort();
+      reading = null;
+      refresh();
+    }
+  }
+}
+function target(run) {
+  return {thread: route.thread, run: run.id, revision: run.revision, account: run.account};
+}
+ui.wake.onclick = () => {
+  const run = root();
+  if (canWake(run)) action("wake", {...target(run), wait_id: run.wait_id});
+};
+ui.cancel.onclick = () => {
+  const run = root();
+  if (active(run)) action("cancel", target(run));
+};
+function sizeMessage() {
+  ui.message.style.height = "auto";
+  ui.message.style.height = ui.message.scrollHeight + "px";
+}
+ui.project.onchange = ui.mode.onchange = () => {
+  const draft = drafts.get(draftId());
+  if (draft) {
+    const {project, projectName, mode} = destination();
+    Object.assign(draft, {project, projectName, mode});
+  }
+  controls();
+};
+ui.message.oninput = () => {
+  const key = draftId();
+  if (!ui.message.value) drafts.delete(key);
+  else drafts.set(key, {...(drafts.get(key) ?? destination()), text: ui.message.value});
+  const pinned = nearEnd();
+  sizeMessage();
+  controls();
+  if (pinned) scrollToEnd();
+};
+ui.composer.onsubmit = event => {
+  event.preventDefault();
+  if (ui.send.disabled || ui.composer.hidden || !checkDraft(active(root()))) return;
+  const key = draftId(), text = ui.message.value, run = root();
+  const selected = drafts.get(key) ?? destination();
+  const done = () => {
+    if (drafts.get(key)?.text === text) drafts.delete(key);
+    if (draftId() === key && ui.message.value === text) {
+      ui.message.value = "";
+      sizeMessage();
+    }
+  };
+  if (route.view === "new") {
+    action("chat.start", {thread: uuid(), project: selected.project, text, mode: selected.mode,
+      model: selected.model, account: selected.account}, done);
+  } else if (route.view === "chat" && thread()) {
+    if (active(run)) action("followup.queue", {...target(run), text, ...(canWake(run) ? {wait_id:run.wait_id} : {})}, done);
+    else action("send", {thread: route.thread, project: selected.project, worktree: selected.worktree,
+      last_run: thread().last_run ?? null, text,
+      mode: selected.mode, model: selected.model, account: selected.account,
+      effort: selected.effort, speed: selected.speed}, done);
+  }
+};
+
+// Keep the bottom card above the iOS keyboard without overriding pinch zoom.
+function fit() {
+  const viewport = window.visualViewport;
+  if (!viewport || viewport.scale !== 1) return;
+  const pinned = nearEnd();
+  ui.shell.style.height = viewport.height + "px";
+  ui.shell.style.marginTop = viewport.offsetTop + "px";
+  if (pinned && route.view === "chat") scrollToEnd();
+}
+window.visualViewport?.addEventListener("resize", fit);
+window.visualViewport?.addEventListener("scroll", fit);
+fit();
+if (scanned) pairPage(); else refresh();
+</script>
+</body>
+</html>

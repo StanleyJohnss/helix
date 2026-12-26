@@ -75,7 +75,7 @@ def scenario(scratch, development=False):
     support.mkdir(parents=True)
     for pattern in (
         "LICENSE", "desktop/package.py", "desktop/migrate_signing.py", "scripts/install.sh", "scripts/build.sh", "macos/Info.plist",
-        "macos/System/build.sh", "macos/System/Wake*.swift", "macos/System/org.helix.*.plist",
+        "macos/Helix.entitlements", "macos/System/build.sh", "macos/System/Wake*.swift", "macos/System/org.helix.*.plist",
         "macos/Video/build.sh", "macos/Video/*.swift",
         "macos/Documents/build.sh", "macos/Documents/*.swift",
         "macos/Browser/build.sh", "macos/Browser/BridgeProtocol.swift", "macos/Browser/Host/main.swift",

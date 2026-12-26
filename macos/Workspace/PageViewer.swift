@@ -65,21 +65,31 @@ final class HelixMediaScheme: NSObject, WKURLSchemeHandler {
     func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {}
 }
 
-/// The app's colors as the page's CSS.
+/// Colors and font families for the viewer's CSS.
 @MainActor enum HelixViewerTheme {
-    static func values(dark: Bool, contrast: Bool, reduceMotion: Bool, size: CGFloat) -> [String: Any] {
+    static func values(dark: Bool, contrast: Bool, reduceMotion: Bool, size: CGFloat,
+                       style: HelixStyle = .current) -> [String: Any] {
         let name: NSAppearance.Name = dark ? (contrast ? .accessibilityHighContrastDarkAqua : .darkAqua)
             : (contrast ? .accessibilityHighContrastAqua : .aqua)
         var result: [String: Any] = ["dark": dark, "contrast": contrast, "reduceMotion": reduceMotion, "size": Double(size)]
-        let colors = HelixStyle.current.colors
+        // Setting the empty string clears an old family on a reused web view.
+        func family(_ face: String?) -> String {
+            guard let face else { return "" }
+            let escaped = face.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+            return "\"\(escaped)\""
+        }
+        result["textFace"] = family(style.textFace)
+        result["monoFace"] = family(style.monoFace)
+        let colors = style.colors
         let table: [(String, Color)] = [
             ("canvas", colors.canvas), ("sidebar", colors.sidebar), ("surface", colors.surface), ("ink", colors.ink),
+            ("well", colors.well), ("frame", colors.frame),
             ("output", colors.output), ("muted", colors.muted), ("faint", colors.faint), ("line", colors.line),
             ("hover", colors.hover), ("selection", colors.selection), ("tint", colors.tint), ("mint", colors.mint),
             ("azure", colors.azure), ("rose", colors.rose), ("moss", colors.moss), ("amber", colors.amber),
             ("bad", colors.bad), ("iris", colors.iris), ("accentText", colors.accentText),
             ("syntaxString", colors.syntaxString), ("syntaxLiteral", colors.syntaxLiteral),
-            ("syntaxKeyword", colors.syntaxKeyword), ("syntaxName", colors.syntaxName)
+            ("syntaxKeyword", colors.syntaxKeyword), ("syntaxName", colors.syntaxName), ("syntaxRemoved", colors.syntaxRemoved)
         ]
         NSAppearance(named: name)?.performAsCurrentDrawingAppearance {
             for (key, color) in table {
@@ -300,6 +310,8 @@ struct HelixPageContainer: NSViewRepresentable {
     private var sent: NSDictionary?
     private var theme: [String: Any] = [:]
     private var scale = 1.0
+    private var data: HelixDataRequests?
+    private var dataLoad = 0
 
     private unowned let tab: HelixDocumentTab
 
@@ -329,6 +341,7 @@ struct HelixPageContainer: NSViewRepresentable {
     }
 
     func close() {
+        data?.cancelAll()
         page?.close()
         page = nil
     }
@@ -336,6 +349,7 @@ struct HelixPageContainer: NSViewRepresentable {
     /// Leaves the web view for the next tab.
     func recycle() {
         guard let page else { return }
+        data?.cancelAll()
         pages.size = content.frame.size
         self.page = nil
         ready = false
@@ -343,7 +357,10 @@ struct HelixPageContainer: NSViewRepresentable {
     }
 
     func failed() { tab.notice = "Helix couldn’t prepare the viewer." }
-    func lost() { ready = false }
+    func lost() {
+        data?.cancelAll()
+        ready = false
+    }
 
     /// Applies a pending edit and returns once it has arrived. A page that is
     /// stuck must not hold up closing a tab or quitting.
@@ -388,9 +405,13 @@ struct HelixPageContainer: NSViewRepresentable {
         let places = tab.review?.places
         if revision != tab.revision {
             revision = tab.revision
+            data?.cancelAll()
+            let load = tab.nextLoad()
+            data = tab.dataStudio ? HelixDataRequests() : nil
+            dataLoad = load
             var options: [String: Any] = ["theme": theme, "editable": tab.editable,
                                           "comments": tab.comments.map(\.wire), "version": tab.shown,
-                                          "load": tab.nextLoad(), "pictures": tab.pictures]
+                                          "load": load, "pictures": tab.pictures]
             if redrawn != tab.failures {
                 redrawn = tab.failures
                 options["reset"] = true
@@ -476,6 +497,11 @@ struct HelixPageContainer: NSViewRepresentable {
             revision = -1
             tab.typing = false
             update(theme)
+        case "data", "dataCancel":
+            guard ready, tab.dataStudio, tab.revision == revision, message.number("load") == dataLoad else { return }
+            data?.receive(message, tab: tab, workspace: workspace) { [weak self] response in
+                self?.call("workspace.data(response)", ["response": response])
+            }
         case "selection":
             if let at = message["at"] as? String, let rect = Self.rect(message["rect"]) {
                 tab.selection = HelixSelection(at: at, text: message.string("text"), rect: rect, image: picture(of: at))
@@ -497,6 +523,9 @@ struct HelixPageContainer: NSViewRepresentable {
         case "editing":
             tab.typing = message.flag("on")
         case "copy":
+            if let load = (message["load"] as? NSNumber)?.intValue {
+                guard tab.dataStudio, load == dataLoad, workspace?.selected === tab, revision == tab.revision else { return }
+            }
             HelixFormat.copy(message.string("text"))
         case "comment":
             tab.openComment = message.string("id")
@@ -546,6 +575,10 @@ struct HelixPageContainer: NSViewRepresentable {
     func zoom(_ step: Int) {
         scale = step == 0 ? 1 : min(3, max(0.5, ((scale + Double(step) * 0.1) * 10).rounded() / 10))
         call("workspace.zoom(scale)", ["scale": scale])
+    }
+
+    func focusDataFilter() {
+        call("workspace.focusDataFilter()", [:])
     }
 
     func clearSelection() {

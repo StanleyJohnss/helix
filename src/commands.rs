@@ -93,6 +93,9 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         }
         _ => {}
     }
+    if let Some(op) = cmd.strip_prefix("remote.") {
+        return remote::command(app, op, a).await;
+    }
     if let Some(op) = cmd.strip_prefix("git.") {
         return git::command(app, op, a).await;
     }
@@ -141,12 +144,18 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
                 return Ok(json!({"enabled":protected_mode(db)?}));
             }
             let receipt: Value = serde_json::from_str(&v)?;
+            if cmd == "memory.edit" && receipt.get("conflict").is_some() {
+                return notes::replay_conflict(app, db, a);
+            }
             if cmd.starts_with("schedule.") && !matches!(cmd, "schedule.run_now" | "schedule.delete") {
                 return helix_calendar::command(db, "get", receipt, now());
             }
             return Ok(receipt);
         }
         ensure!(find(db, "SELECT id FROM receipts WHERE id=?", [id])?.is_none(), "Command was already used for another action.");
+        if id.starts_with("remote:") {
+            remote::check_target(app, db, cmd, a)?;
+        }
         let result = match cmd {
             "instructions.set" => guidance::settings(&app.home, Some(a))?,
             "claude.set" => {
@@ -243,6 +252,7 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
             // Keep idempotency receipts free of prompts, account metadata and removed data.
             let receipt = match cmd {
                 "instructions.set" => json!({}),
+                "memory.edit" if result.get("conflict").is_some() => json!({"conflict":true}),
                 "schedule.create" | "schedule.update" | "schedule.pause" | "schedule.resume" |
                 "schedule.cancel" | "project.create" | "thread.create" | "thread.assign" | "thread.pin" |
                 "followup.retract" => json!({"id":result["id"]}),
@@ -523,6 +533,7 @@ fn remove(
     } else {
         ("t.id", required(a, "thread")?)
     };
+    git::worktree::before_delete(app, db, id, project)?;
     let owned = rows(
         db,
         &format!(
@@ -709,7 +720,10 @@ fn send(
         a.get("project").is_none_or(|project| project == &scope[0]),
         "The selected project changed. Check the folder and send again."
     );
-    let path = if scope[0].is_null() {
+    let worktree = git::worktree::cwd(db, a, &scope[0])?;
+    let path = if let Some(cwd) = &worktree {
+        cwd.clone()
+    } else if scope[0].is_null() {
         let task = if scheduled {
             Some(required(a, "id")?)
         } else {
@@ -723,7 +737,12 @@ fn send(
     };
     ensure!(path.is_dir(), "Project folder has moved");
     helix_worker::project_root(&path, &app.root)?;
-    let original = scope[1].as_str().map(Path::new).unwrap_or(&path);
+    // Read parent AGENTS.md files from this branch, including when the
+    // selected folder is a subdirectory of a repository.
+    let original = worktree
+        .as_deref()
+        .or_else(|| scope[1].as_str().map(Path::new))
+        .unwrap_or(&path);
     let instructions = guidance::project(db, app, original, &path)?;
     for p in &prior {
         ensure!(

@@ -126,6 +126,14 @@ private struct HelixQuickItem: Identifiable {
         add("Toggle Browser", "⇧⌘B", .globe) { HelixBrowserBroker.shared.toggle() }
         add("Open File…", "⌘O", .file) { HelixBrowserBroker.shared.chooseFile() }
         add("Find Chats", "⌘K", .search) { session.showSidebar(.search) }
+        if !text.isEmpty {
+            for style in HelixStyle.all {
+                items.append(HelixQuickItem(id: "theme-" + style.id, section: "Commands",
+                                           title: "Theme: \(style.name)", detail: style.modeNote, icon: .contrast) {
+                    session.appearance.style = style
+                })
+            }
+        }
         return items
     }
 
@@ -323,25 +331,26 @@ private struct HelixQuickItem: Identifiable {
     }
 
     private func row(_ item: HelixQuickItem, selected: Bool) -> some View {
-        Button { run(item) } label: {
+        let secondary = selected ? Color.helixOutput : Color.helixMuted
+        return Button { run(item) } label: {
             HStack(spacing: 10) {
                 Group {
                     if let strand = item.strand { HelixStrand(state: strand.state, hue: strand.hue) }
-                    else { HelixGlyph(item.icon, size: 15).foregroundStyle(Color.helixMuted) }
+                    else { HelixGlyph(item.icon, size: 15).foregroundStyle(secondary) }
                 }
                 .frame(width: 18)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(verbatim: item.title).lineLimit(1)
                     if let excerpt = item.excerpt {
-                        Text(excerpt).font(.system(size: 11.5)).foregroundStyle(Color.helixMuted).lineLimit(1)
+                        Text(excerpt).font(.system(size: 11.5)).foregroundStyle(secondary).lineLimit(1)
                     }
                 }
                 Spacer(minLength: 8)
                 if !item.detail.isEmpty {
-                    Text(verbatim: item.detail).font(.system(size: 11.5)).foregroundStyle(Color.helixMuted).lineLimit(1)
+                    Text(verbatim: item.detail).font(.system(size: 11.5)).foregroundStyle(secondary).lineLimit(1)
                 }
                 if !item.hint.isEmpty {
-                    Text(item.hint).font(.system(size: 11)).foregroundStyle(Color.helixMuted)
+                    Text(item.hint).font(.system(size: 11)).foregroundStyle(secondary)
                 }
             }
             .padding(.horizontal, 10)

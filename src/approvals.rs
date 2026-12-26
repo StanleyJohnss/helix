@@ -1,6 +1,6 @@
-//! Owner approvals. A request becomes a job in state `approval`; the model gets
-//! a receipt and continues. On approval the service runs the stored action as
-//! that job. Cards exist only in the native UI, which alone sends decisions.
+//! The model gets a receipt for a job in state `approval` and continues.
+//! The owner can decide on the Mac or a paired phone. The service runs
+//! the stored action as that job only after a current decision.
 use crate::*;
 use helix_worker::FetchPlan;
 use policy::Prepared;
@@ -140,7 +140,7 @@ pub async fn decide(app: &App, a: &Value) -> Result<Value> {
         let row = find(
             db,
             &format!(
-                "SELECT json_object('run',a.run,'class',a.class,'expired',a.expires<=?2,'paused',r.status='paused',
+                "SELECT json_object('run',a.run,'thread',r.thread,'class',a.class,'expired',a.expires<=?2,'paused',r.status='paused',
                    'current',a.revision=r.revision AND r.status IN {ACTIVE})
                  FROM approvals a JOIN runs r ON r.id=a.run WHERE a.id=?1 AND a.status='pending'"
             ),
@@ -149,6 +149,11 @@ pub async fn decide(app: &App, a: &Value) -> Result<Value> {
         .context("This request was already decided")?;
         let row: Value = serde_json::from_str(&row)?;
         let run = s(&row["run"]).to_owned();
+        ensure!(
+            a.get("thread").is_none_or(|t| t == &row["thread"])
+                && a.get("run").is_none_or(|r| r == &row["run"]),
+            "This request belongs to a different task."
+        );
         if row["expired"] == 1 {
             close(db, &run, id, "expired", "The approval request expired")?;
             return Ok(Err("This request expired"));

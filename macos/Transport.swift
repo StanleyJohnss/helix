@@ -125,6 +125,17 @@ final class Transport {
         return session == generation && !stopped && reply?["running"] as? Bool == true
     }
 
+    /// Visiting Background must never start a stopped service, even when it
+    /// disappears between the connection probe and the settings read.
+    func remoteStatus() async throws -> Any {
+        guard !stopped else { throw LinkError.stopped }
+        if case let .failure(error) = lease { throw error }
+        let session = generation
+        let value = try await exchange("remote.get", [:])
+        guard session == generation, !stopped else { throw LinkError.stopped }
+        return value
+    }
+
     /// The service went away, for example for a restart. It refused nothing.
     static func lostContact(_ error: Error) -> Bool {
         switch error {
@@ -416,8 +427,10 @@ private final class LocalWire: @unchecked Sendable {
         // time to report its decision, especially for probes that use the plan.
         let seconds: Int = switch cmd {
         case "service.status": 2
-        case "git.stage", "git.unstage", "git.commit", "git.push": 600
-        case "git.pr", "git.pr_create": 150
+        case "git.stage", "git.unstage", "git.commit", "git.push", "git.stage_hunk", "git.unstage_hunk",
+             "git.stage_lines", "git.unstage_lines", "git.discard_hunk", "git.worktree_create", "git.worktree_remove": 600
+        case "git.worktree_list", "git.worktree_status": 150
+        case "git.pr", "git.pr_create", "git.pr_list", "git.pr_view": 150
         case "provider.login", "gmail.login", "mcp.login", "provider.probe": 600
         case "provider.models", "provider.limits", "provider.select", "provider.logout", "gmail.logout", "mcp.logout": 150
         case "broker.next": 25

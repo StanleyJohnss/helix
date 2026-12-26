@@ -99,6 +99,7 @@ struct AccountNameEditor: View {
                 .disabled(tooLong || name == names.localName(for: account))
             }
         }
+        .preference(key: HelixUnsavedForm.self, value: draft != names.localName(for: account))
         .onChange(of: names.localName(for: account)) { _, value in draft = value }
     }
 

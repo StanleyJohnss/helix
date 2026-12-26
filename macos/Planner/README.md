@@ -21,7 +21,7 @@ To schedule a task with another model, choose it in the chat composer and ask He
 Under **Start**, choose **New mail** or **Folder change** instead of **At a time**.
 
 - **New mail** takes a [Gmail search](https://support.google.com/mail/answer/7190), such as `from:billing has:attachment`, and uses the Gmail account bound to the task. Helix checks about once a minute while the service runs. This uses no ChatGPT plan until a message matches.
-- **Folder change** watches a folder and its subfolders for added, changed, renamed and removed files. A run starts a few seconds after the changes stop. macOS may ask you to allow access to folders such as Documents.
+- **Folder change** watches a folder and its subfolders for added, changed, renamed and removed files. Helix compares sizes and modification times. Replacing a file while keeping both unchanged does not start a run. A later rename still counts as one change. A run starts a few seconds after the changes stop. macOS may ask you to allow access to folders such as Documents.
 - Mail and files that are already there do not start a run. The task shows **Watching** once Helix has recorded the starting point.
 - Each run gets your instructions and a list of up to 50 new messages (ID, sender and subject) or changed paths. Helix marks the list as external data.
 - Anything that arrives during a run waits for one follow-up run. **Runs per day, at most** is 20 unless you change it. Later arrivals wait until the next day.

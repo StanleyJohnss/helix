@@ -49,6 +49,7 @@ struct HelixComposer: View {
     @State private var hoveringFiles = false
     @State private var focused = false
     @StateObject private var slash = HelixSlashController()
+    @ObservedObject private var voice = HelixVoiceInput.shared
     @StateObject private var prompts = HelixPrompts()
 
     private var showModel: Bool {
@@ -106,7 +107,7 @@ struct HelixComposer: View {
         draft.hasMessage
     }
     private var canSend: Bool {
-        !draft.sending && draft.pendingPaste == 0 && hasMessage && canAccept
+        !draft.sending && draft.pendingPaste == 0 && hasMessage && canAccept && !voice.busy(draft)
     }
     private var canAccept: Bool {
         session.current && !session.assigningProject && session.connected && (active != nil || session.canStart)
@@ -160,7 +161,7 @@ struct HelixComposer: View {
     // Never displace a message being composed, including uncommitted IME
     // input. The user can explicitly open the question whenever ready.
     private func collapsed(_ id: String) -> Binding<Bool> {
-        Binding(get: { draft.foldedRequests.contains(id) || writingMessage || draft.step != nil }, set: { fold in
+        Binding(get: { draft.foldedRequests.contains(id) || writingMessage || draft.step != nil || voice.busy(draft) }, set: { fold in
             if fold {
                 draft.foldedRequests.insert(id)
             } else {
@@ -442,6 +443,10 @@ struct HelixComposer: View {
                 if panel.runModal() == .OK { attach(panel.urls) }
             }
 
+            if !answering, draft.step == nil {
+                HelixVoiceButton(session: session, draft: draft, slash: slash).id(ObjectIdentifier(draft))
+            }
+
             Spacer(minLength: 4)
 
             usage
@@ -567,6 +572,7 @@ struct HelixComposer: View {
     }
 
     private func submit(interrupting run: HelixObject? = nil) {
+        if voice.busy(draft) { voice.finish(for: draft); return }
         guard canSend else { return }
         Task {
             do { try await session.submit(threadID, interrupting: run) }
@@ -712,6 +718,12 @@ struct HelixMessageEditor: NSViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
+    static func rememberSelection(in window: NSWindow?) {
+        guard let text = window?.firstResponder as? NSTextView,
+              let editor = text.delegate as? Coordinator, text.string == editor.parent.draft.text else { return }
+        editor.parent.draft.themeSelection = text.selectedRange()
+    }
+
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = HelixDraftTextView.scrollableTextView()
         scroll.drawsBackground = false
@@ -738,6 +750,10 @@ struct HelixMessageEditor: NSViewRepresentable {
         text.textColor = NSColor(Color.helixConversation)
         text.insertionPointColor = NSColor(Color.helixMint)
         text.string = draft.text
+        if let selection = draft.themeSelection {
+            draft.themeSelection = nil
+            text.setSelectedRange(selection)
+        }
         text.setAccessibilityLabel("Message Helix")
         text.delegate = context.coordinator
         slash.edit(text, of: draft)

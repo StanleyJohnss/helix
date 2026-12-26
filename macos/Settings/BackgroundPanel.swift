@@ -167,6 +167,7 @@ struct BackgroundPanel: View {
         VStack(alignment: .leading, spacing: onStop == nil ? 14 : 24) {
             if let onStop {
                 SettingsGroup("Helix service") { sessionStatus(onStop) }
+                if running == true && !service.stopped { RemotePanel(transport: transport, check: check) }
                 SettingsGroup("Scheduled tasks") { services }
                 #if !HELIX_UI_TESTING
                 SettingsGroup("Terminal") { CommandLineRow() }
@@ -178,6 +179,7 @@ struct BackgroundPanel: View {
             #if !HELIX_UI_TESTING
             Button("Open Login Items…") { HelixServices.openSettings() }
             #endif
+            if onStop != nil { HelixVoicePanel() }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .disabled(controls.pending != nil)

@@ -8,10 +8,19 @@ import SwiftUI
     let draft = HelixDraft()
     @Published var project: String?
     @Published var error: String?
+    @Published var choosingModel = false
+    @Published var voiceRequested = false
     /// The chat the message will start. Kept until the service confirms it.
     var thread = UUID().uuidString.lowercased()
     /// The message last handed to the service under `thread`.
     var attempted: String?
+    /// What the panel chose for a send whose reply may have been lost.
+    struct Target: Equatable {
+        let project: String?
+        let account, model, effort, speed: String
+        let mailbox: String?
+    }
+    var attemptedTarget: Target?
 
     var isEmpty: Bool {
         draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && draft.files.isEmpty && draft.pendingPaste == 0
@@ -23,8 +32,13 @@ import SwiftUI
     func clear() {
         draft.text = ""
         draft.files = []
+        draft.model = ""
+        draft.effort = ""
+        draft.speed = ""
+        draft.speedReset = false
         error = nil
         attempted = nil
+        attemptedTarget = nil
         thread = UUID().uuidString.lowercased()
     }
 }
@@ -43,6 +57,11 @@ import SwiftUI
 
     func toggle() {
         if let panel, panel.isVisible, panel.isKeyWindow { close() } else { open() }
+    }
+
+    func dictate() {
+        open()
+        if panel != nil, !session.quick.draft.sending { session.quick.voiceRequested = true }
     }
 
     func open() {
@@ -95,6 +114,9 @@ import SwiftUI
         guard let panel else { return }
         self.panel = nil
         panel.delegate = nil
+        HelixVoiceInput.shared.cancel(for: session.quick.draft)
+        session.quick.voiceRequested = false
+        session.quick.choosingModel = false
         panel.orderOut(nil)
         // The view follows every snapshot, so it must not outlive the panel.
         panel.contentView = nil
@@ -102,7 +124,8 @@ import SwiftUI
 
     func windowDidResignKey(_ notification: Notification) {
         // A started message stays in view, for example while dragging a file to it.
-        if !choosing, session.quick.isEmpty { close() }
+        if !choosing, !session.quick.choosingModel, !HelixVoiceInput.shared.owns(session.quick.draft),
+           session.quick.isEmpty { close() }
     }
 
     private func chooseFiles() {
@@ -127,6 +150,7 @@ import SwiftUI
     }
 
     func send() {
+        guard !HelixVoiceInput.shared.busy(session.quick.draft) else { return }
         Task {
             if await session.startQuickEntry() { close() } else if panel == nil, let error = session.quick.error {
                 // Closed while sending. The message still waits in the panel.
@@ -171,6 +195,7 @@ struct HelixQuickEntryView: View {
     @ObservedObject var session: HelixSession
     @ObservedObject var state: HelixQuickEntryState
     @ObservedObject var draft: HelixDraft
+    @ObservedObject private var voice = HelixVoiceInput.shared
     let choose: () -> Void
     let send: () -> Void
     @StateObject private var slash = HelixSlashController()
@@ -179,13 +204,16 @@ struct HelixQuickEntryView: View {
     @State private var focused = false
     @State private var hoveringFiles = false
 
-    private var type: HelixTypography { session.typography }
+    private var type: HelixTypography { session.typography.themed(.current) }
     private var project: HelixObject? { session.projects.first { $0.recordID == state.project } }
     private var blocker: String? { session.quickEntryBlocker }
-    private var canSend: Bool { blocker == nil && !state.isEmpty && draft.pendingPaste == 0 && !draft.sending }
+    private var canSend: Bool {
+        blocker == nil && !state.isEmpty && draft.pendingPaste == 0 && !draft.sending && !voice.busy(draft)
+    }
 
     var body: some View {
         let border = HelixShape(20, .continuous)
+        let lift = HelixStyle.current.lift
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
                 if !draft.files.isEmpty || draft.pendingPaste > 0 {
@@ -200,11 +228,14 @@ struct HelixQuickEntryView: View {
                     HelixMessageEditor(draft: draft, slash: slash, height: $height, writing: $writing, focused: $focused,
                                        attach: attach, paste: { data in
                                            session.attachPaste(data, to: draft) { state.error = $0 }
-                                       }) { if canSend { send() } }
+                                       }) {
+                                           if voice.busy(draft) { voice.finish(for: draft) }
+                                           else if canSend { send() }
+                                       }
                         .frame(height: height)
                 }
                 .padding(.horizontal, 4)
-                if let message = state.error ?? blocker {
+                if let message = state.error ?? blocker ?? speedNotice {
                     Text(message).font(type.regular(12)).foregroundStyle(Color.helixMuted)
                         .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 4)
                 }
@@ -212,12 +243,20 @@ struct HelixQuickEntryView: View {
             }
             .disabled(draft.sending)
             .padding(.horizontal, 10).padding(.top, 14).padding(.bottom, 9)
-            .background { border.fill(Color.helixComposer).shadow(color: .black.opacity(0.22), radius: 14, y: 6) }
+            .background {
+                // Leave the space outside the card transparent. Only the backing
+                // shape casts a shadow, keeping the AppKit editor on its own layer.
+                border.fill(Color.helixCanvas)
+                    .shadow(color: lift?.color ?? Color(nsColor: HelixTone.srgb(0, alpha: 0.22)),
+                            radius: lift == nil ? 14 : 0, x: lift?.x ?? 0, y: lift?.y ?? 6)
+                HelixBackdrop(color: .helixComposer).clipShape(border)
+            }
             .overlay {
                 border.strokeBorder(hoveringFiles ? Color.helixMint : .helixComposerLine,
                                     lineWidth: hoveringFiles ? 2 : max(1, HelixStyle.current.frame))
                     .allowsHitTesting(false)
             }
+            .overlay { HelixFrameMark() }
             .dropDestination(for: URL.self) { urls, _ in
                 guard !draft.sending, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
                 attach(urls)
@@ -228,7 +267,45 @@ struct HelixQuickEntryView: View {
         .padding(24)
         .frame(width: Self.size.width, height: Self.size.height)
         .environment(\.helixType, type)
+        .helixStandardSurface()
+        .modifier(HelixInks())
+        .id(HelixStyle.current.renderID)
         .onChange(of: draft.text) { state.error = nil }
+        .onChange(of: draft.model) { state.error = nil }
+        .onChange(of: draft.effort) { state.error = nil }
+    }
+
+    private var speedNotice: String? {
+        draft.speedReset && draft.mode == "local" ? "The selected speed is unavailable. Using Standard." : nil
+    }
+
+    private var modelButton: some View {
+        let model = session.quickEntryModel
+        let name = HelixFormat.modelName(model.string("display_name", model.string("slug")))
+        let effort = draft.effort.isEmpty ? model.string("default_effort") : draft.effort
+        let speed = draft.mode == "local" ? HelixSpeed.offered(by: model).first { $0.id == draft.speed } : nil
+        let summary = [name, HelixEffortPicker.label(effort), speed?.name].compactMap { $0 }.joined(separator: ", ")
+        return Button { state.choosingModel = true } label: {
+            HelixEffortLabel(model: name, effort: effort, levels: model.strings("effort_levels"),
+                             presented: state.choosingModel, speed: speed)
+        }
+        .buttonStyle(.plain)
+        .help("Choose a model and reasoning effort for this chat")
+        .accessibilityLabel("Model and reasoning effort")
+        .accessibilityValue(summary)
+        .overlay(alignment: .trailing) {
+            Color.clear.frame(width: HelixEffortLabel.anchorWidth).allowsHitTesting(false).accessibilityHidden(true)
+                .popover(isPresented: $state.choosingModel, arrowEdge: .bottom) {
+                    HelixEffortPicker(
+                        model: model, models: session.provider.rows("models"), selection: $draft.effort,
+                        speed: Binding(get: { draft.speed }, set: { draft.speed = $0; draft.speedReset = false }),
+                        chooseModel: session.selectQuickEntryModel
+                    )
+                }
+        }
+        .onChange(of: state.choosingModel) { _, open in
+            if open { session.refreshModels() } else { draft.focus += 1 }
+        }
     }
 
     private var controls: some View {
@@ -243,12 +320,13 @@ struct HelixQuickEntryView: View {
             } label: {
                 Label(project?.string("name") ?? "No project", systemImage: "folder").lineLimit(1).truncationMode(.middle)
             }
-            .menuStyle(.borderlessButton).fixedSize()
+            .menuStyle(.borderlessButton)
+            .frame(maxWidth: 225, alignment: .leading)
             .accessibilityLabel("Project, " + (project?.string("name") ?? "none"))
             .help(project?.folderHint ?? "Start the chat without a project")
             Spacer(minLength: 8)
-            Text(HelixFormat.modelName(session.quickEntryModel.string("display_name", session.quickEntryModel.string("slug"))))
-                .lineLimit(1).help("New chats start with your default model")
+            HelixVoiceButton(session: session, draft: draft, slash: slash, quickRequest: $state.voiceRequested)
+            modelButton.layoutPriority(1)
             Button(action: send) {
                 HelixGlyph(.send)
                     .foregroundStyle(canSend ? Color.helixSendInk : .helixMuted)
