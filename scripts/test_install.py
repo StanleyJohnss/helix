@@ -17,6 +17,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
+BINARIES = ("Helix", "helix-service", "helix-update", "helix-worker")
 
 
 def wait_until(check):
@@ -49,6 +50,23 @@ def check_renewal():
     print("Verified Apple Development renewal and refusal to switch teams or fall back to ad hoc.")
 
 
+def check_symbols(build, app):
+    """Cargo's incremental profile can leave local functions in the packaged release."""
+    macos = app / "Contents/MacOS"
+    for name in BINARIES:
+        source = build / name
+        shipped = macos / name
+        uuids = subprocess.check_output(["xcrun", "dwarfdump", "--uuid", source, shipped], text=True)
+        original, bundled = (line.split()[1] for line in uuids.splitlines())
+        assert original == bundled, f"Crash report UUID mismatch for {name}"
+        assert b" t " in subprocess.check_output(["xcrun", "nm", "-U", source]), name
+        assert b" t " not in subprocess.check_output(["xcrun", "nm", "-U", shipped]), name
+    for executable in macos.iterdir():
+        if executable.is_file():
+            assert bytes(Path.home()) + b"/" not in executable.read_bytes(), executable.name
+    print("Verified local function symbols, matching stripped binaries and no builder home paths.")
+
+
 def scenario(scratch, development=False):
     checkout, home = scratch / "source", scratch / "home"
     build = checkout / "target/release"
@@ -70,7 +88,7 @@ def scenario(scratch, development=False):
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(source, dest)
     build.mkdir(parents=True)
-    for name in ("Helix", "helix-service", "helix-update", "helix-worker"):
+    for name in BINARIES:
         shutil.copy(TARGET / "release" / name, build / name)
     (tools / "bin").mkdir(parents=True)
     for item in ("bin/rg", "THIRD-PARTY-NOTICES.txt", "ripgrep-15.2.0-notices.txt"):
@@ -98,6 +116,7 @@ def scenario(scratch, development=False):
     keys = support / "org.helix.signing/update"
     key, legacy = keys / "channel.key", private / "channel.key"
     run(*package)
+    check_symbols(build, original)
     inode = original.stat().st_ino
     assert not legacy.exists() and key.stat().st_mode & 0o777 == 0o600
     assert all(p.stat().st_mode & 0o777 == 0o700 for p in (keys.parent, keys))
