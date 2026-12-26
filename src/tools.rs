@@ -150,6 +150,8 @@ fn selects_option(a: &Value) -> bool {
 fn screen_title(surface: &str, action: &str) -> &'static str {
     match (surface, action) {
         ("browser" | "mac", "sample") => "Read screen colors",
+        (_, "help") => "Loading tool details",
+        ("mac", "fill") => "Fill in a Mac form",
         ("mac", "click") => "Click in a Mac app",
         ("mac", "type" | "set_value") => "Type in a Mac app",
         ("mac", "key") => "Press a key in a Mac app",
@@ -383,20 +385,7 @@ pub async fn execute_with_preview(
                        "workspace":if r.standalone() { "A separate task folder shared by this schedule's runs. Include all instructions needed for a fresh start." } else { "The current project folder." }})
             }
             "artifact" => artifact::help(),
-            "screen" => {
-                let topic = &a["topic"];
-                let shared: &[&str] = match s(topic) {
-                    "browser" => &["actions", "web", "key", "js", "snapshot"],
-                    "personal" => &["actions", "web"],
-                    "mac" => &["actions", "key", "snapshot"],
-                    _ => &["actions"],
-                };
-                focused_help(
-                    serde_json::from_str(include_str!("../macos/Browser/help.json"))?,
-                    topic,
-                    shared,
-                )
-            }
+            "screen" => screen_help(&a["topic"])?,
             "extensions" => helix_extensions::help(),
             "agent" => {
                 let mut help = json!({"task":"Give the subagent a concrete assignment, including the user’s constraints.","files":"Optional array of relevant file paths. They guide the subagent in the shared workspace.","budget":"Optional positive number of model decisions, taken from your remaining budget. Defaults to half of what you can share; you keep one request to read results. Unused requests return to you when the agent ends.","workspace":"shared (default) edits the caller’s directory directly. Use fork or {mode:'fork',from?:snapshotOrForkId} for an independent APFS copy. Omitting from copies the current directory.",
@@ -1179,6 +1168,20 @@ async fn mail(
     result
 }
 
+fn screen_help(topic: &Value) -> Result<Value> {
+    let shared: &[&str] = match s(topic) {
+        "browser" => &["actions", "web", "key", "js", "snapshot"],
+        "personal" => &["actions", "web"],
+        "mac" => &["actions", "key", "snapshot"],
+        _ => &["actions"],
+    };
+    Ok(focused_help(
+        serde_json::from_str(include_str!("../macos/Browser/help.json"))?,
+        topic,
+        shared,
+    ))
+}
+
 /// Build a separate read so the service can confirm the action first. Never
 /// pass the input payload, element or coordinates on to the observation.
 fn screen_observation(args: &Value) -> Result<Option<Value>> {
@@ -1194,7 +1197,7 @@ fn screen_observation(args: &Value) -> Result<Option<Value>> {
                 "browser",
                 "open" | "navigate" | "reload" | "select" | "fill" | "drag"
             )
-            | ("mac", "focus" | "activate")
+            | ("mac", "focus" | "activate" | "fill")
     );
     ensure!(
         supported && matches!(s(observe), "read" | "snapshot"),
@@ -1261,13 +1264,14 @@ async fn fill_form(
         #[serde(alias = "value")]
         text: String,
     }
-    ensure!(
-        args["surface"] == "browser",
-        "Use fill in the Helix browser."
-    );
+    let target = match s(&args["surface"]) {
+        "browser" => "tab",
+        "mac" => "bundle",
+        _ => bail!("Use fill in the Helix browser or a Mac app."),
+    };
     let fields: Vec<Field> = serde_json::from_value(args["fields"].take())
         .context("Pass fields as an array of {element, text} pairs.")?;
-    let tab = required(&args, "tab")?;
+    let destination = required(&args, target)?;
     let mut seen = std::collections::HashSet::new();
     ensure!(
         !fields.is_empty()
@@ -1278,8 +1282,11 @@ async fn fill_form(
     );
     for (i, field) in fields.iter().enumerate() {
         let operation = format!("{id}:field:{i}");
-        let edit = json!({"surface":"browser","action":"type","tab":tab,
-                          "element":field.element,"text":field.text});
+        let mut edit = json!({"surface":args["surface"],"action":"type",(target):destination,
+                              "element":field.element,"text":field.text});
+        if target == "bundle" {
+            edit["focus_field"] = json!(true);
+        }
         let mut data = screen_action(app, r, Some(&operation), edit, cancel)
             .await
             .map_err(|error| {
@@ -1316,6 +1323,20 @@ async fn screen(
         "Unknown control surface"
     );
     let action = required(&a, "action")?;
+    ensure!(
+        surface != "mac" || action != "type" || a["focus_field"].is_null(),
+        "Use fill with explicit field IDs to move focus. Plain type requires the focused field."
+    );
+    if action == "help" {
+        let mut help = screen_help(&a["surface"])?;
+        help["ok"] = json!(true);
+        return Ok(help);
+    }
+    if surface == "browser" && matches!(action, "keydown" | "keyup" | "key_down" | "key_up") {
+        bail!(
+            "Use action:'key' with key or simultaneous keys and duration_ms. Helix releases them automatically."
+        );
+    }
     let observation = screen_observation(&a)?;
     let may_submit = matches!(action, "click" | "key");
     if !app.broker.available()

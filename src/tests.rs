@@ -1314,6 +1314,20 @@ async fn screen_advertises_the_fields_required_by_the_mac_broker() -> Result<()>
         assert!(chrome[section].is_string(), "missing {section}");
     }
     assert!(chrome.get("mac").is_none() && chrome.get("js").is_none());
+
+    // Astra can ask the surface for help before a tab or interface exists.
+    let browser = tools::execute(
+        &app,
+        &run,
+        &uuid(),
+        "screen",
+        json!({"surface":"browser","action":"help"}),
+        &CancellationToken::new(),
+    )
+    .await?;
+    assert_eq!(browser["ok"], true);
+    assert!(s(&browser["key"]).contains("duration_ms"));
+    assert!(browser.get("mac").is_none());
     Ok(())
 }
 
@@ -1368,6 +1382,11 @@ async fn screen_intent_starts_at_dispatch_and_an_explicit_refusal_is_retryable()
 
 #[tokio::test]
 async fn a_changed_form_field_stops_the_batch_and_keeps_the_first_receipt() -> Result<()> {
+    check_changed_field("browser", "tab", "form").await?;
+    check_changed_field("mac", "bundle", "org.helix.fixture.form").await
+}
+
+async fn check_changed_field(surface: &str, key: &str, target: &str) -> Result<()> {
     let (_tmp, app, r) = setup().await?;
     app.broker.arrived(&app, &uuid())?;
     let id = uuid();
@@ -1377,7 +1396,7 @@ async fn a_changed_form_field_stops_the_batch_and_keeps_the_first_receipt() -> R
         &r,
         &id,
         "screen",
-        json!({"surface":"browser","action":"fill","tab":"form","observe":"read","fields":[
+        json!({"surface":surface,"action":"fill",(key):target,"observe":"read","fields":[
             {"element":"city","text":"Leeds"},{"element":"date","text":"2027-01-10"},
             {"element":"guests","text":"2"}
         ]}),
@@ -1391,6 +1410,9 @@ async fn a_changed_form_field_stops_the_batch_and_keeps_the_first_receipt() -> R
             let edit = app.broker.next(&app, Some(1000)).await;
             assert_eq!(edit["request"]["action"], "type");
             assert_eq!(edit["request"]["element"], field);
+            assert_eq!(edit["request"][key], target);
+            assert_eq!(edit["request"]["surface"], surface);
+            assert_eq!(edit["request"]["focus_field"] == true, surface == "mac");
             app.broker.reply(json!({"id":edit["id"],"result":result}))?;
         }
         Ok::<_, anyhow::Error>(())
