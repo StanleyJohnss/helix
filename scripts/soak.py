@@ -7,7 +7,7 @@ also deletes it. Check the remaining data against the retention policy.
 """
 import argparse
 from collections import Counter
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import ctypes as c
 import json
 import os
@@ -34,6 +34,24 @@ FORK = """
     const {fork} = tool('workspace',{op:'fork',action:'create'});
     tool('workspace',{op:'fork',action:'discard',fork});
 """
+
+
+# A cancelled command may leave a historical result. Nothing should still be active.
+OPEN_ROWS = {
+    "runs": "status IN ('ready','running','waiting','paused') OR fork_pending",
+    "jobs": "status IN ('queued','running','approval')",
+    "calls": "status IN ('pending','executing')",
+    "requests": "status='pending'",
+    "turns": "run IN (SELECT id FROM runs WHERE status='completed')",
+    "workspace_edits": "1",
+    "questions": "status='open'",
+    "approvals": "status IN ('pending','approved')",
+    "effects": "status='executing'",
+    "hook_runs": "status='running'",
+    "scratch_spaces": "run IS NULL AND retired IS NULL",
+    "workspace_forks": "pending IS NOT NULL OR discarded IS NULL",
+    "workspace_snapshots": "pinned <> 0",
+}
 
 
 def require(condition, message):
@@ -69,7 +87,9 @@ def sample(home, pid):
         table = {name: db.execute(f'SELECT count(*) FROM "{name}"').fetchone()[0] for name in names}
         pending = {name: db.execute(f"SELECT count(*) FROM {name} WHERE {condition}").fetchone()[0]
                    for name, condition in OPEN_ROWS.items()}
-    return dict(footprint=usage(pid)[9], descriptors=count, threads=task[21],
+    resources = usage(pid)
+    require(resources is not None, "The fixture service disappeared")
+    return dict(footprint=resources[9], descriptors=count, threads=task[21],
                 children=len(children(pid)), rows=table, pending=pending, disk=sizes(home))
 
 
@@ -138,6 +158,10 @@ def cycle(home, project, n, series, pool):
     expected = "cancelled" if n % 4 == 0 else "completed"
     status = finished(home, run)
     require(status == expected, f"Cycle {n}: expected {expected}, got {status}")
+    if expected == "completed":
+        errors = rows(home, """SELECT text FROM events WHERE run=? AND kind IN ('result','job')
+            AND json_extract(data,'$.status')='failed'""", [run])
+        require(not errors, f"Cycle {n}: failed tools {errors}")
     if n % 20 == 1:
         event = rows(home, "SELECT min(id) FROM events WHERE run=? AND kind='user'", [run])[0][0]
         done = idle_call(home, "rewind.apply", thread=thread, event=event, files=True)
@@ -157,22 +181,6 @@ def prepare(home):
     return project
 
 
-# A cancelled command may leave a historical result. Nothing should still be active.
-OPEN_ROWS = {
-    "runs": "status IN ('ready','running','waiting','paused') OR fork_pending",
-    "jobs": "status IN ('queued','running','approval')",
-    "calls": "status IN ('pending','executing')",
-    "requests": "status='pending'",
-    "questions": "status='open'",
-    "approvals": "status IN ('pending','approved')",
-    "effects": "status='executing'",
-    "hook_runs": "status='running'",
-    "scratch_spaces": "run IS NULL AND retired IS NULL",
-    "workspace_forks": "pending IS NOT NULL OR discarded IS NULL",
-    "workspace_snapshots": "pinned <> 0",
-}
-
-
 def regressions(series, initial, current):
     """Bound growth from a fresh service even when --cycles is shorter than one interval."""
     n = current["cycle"]
@@ -186,6 +194,9 @@ def regressions(series, initial, current):
         if pending:
             errors.append(f"{table} has {pending} unfinished rows")
     if series == "deleted":
+        # Deleted histories should plateau after allocator and SQLite warm-up.
+        if current["footprint"] - initial["footprint"] > 16 * MIB:
+            errors.append("Service footprint grew by more than 16 MiB")
         # One scratch allocation and baseline per task. Rewind and undo each
         # take a safety snapshot. A fork can add a base and a discarded row.
         forks = (n + 10) // 20
@@ -225,15 +236,14 @@ def soak(home, series, cycles, every):
                 samples.append(last)
                 print(f"{series} {n:5} {last['footprint'] / MIB:6.1f} MiB  "
                       f"{last['descriptors']} fds  {last['threads']} threads  "
-                      f"{last['children']} children  {time.monotonic() - start:.0f} s", flush=True)
+                      f"children {last['children']}  {time.monotonic() - start:.0f} s", flush=True)
                 errors = regressions(series, initial, last)
                 require(not errors, f"{series} cycle {n}: " + "; ".join(errors))
     report(samples)
 
 
 def report(samples):
-    half = samples[min(len(samples) // 2, len(samples) - 2):]
-    first, last = half[0], half[-1]
+    first, last = samples[min(len(samples) // 2, len(samples) - 2)], samples[-1]
     span = last["cycle"] - first["cycle"]
     print(f"Growth per cycle from cycle {first['cycle']} to {last['cycle']}:")
     print(f"  footprint {(last['footprint'] - first['footprint']) / span / 1024:.2f} KiB")
@@ -333,7 +343,8 @@ def worker_kill(home):
             tool("workspace", op="bash", command=script, background=True),
             tool("wait", **{"for": "job"})],
             [tool("workspace", op="bash", command="echo resumed >> calls.log")], ["Done."])
-        wait_for(lambda: marker.exists() and finished(home, run) == "waiting", "Worker did not start")
+        wait_for(lambda: marker.exists() and marker.stat().st_size and finished(home, run) == "waiting",
+                 "Worker did not start")
         saved = snapshots(home)
         pid = int(marker.read_text())
         executable = c.create_string_buffer(4096)
@@ -411,12 +422,14 @@ def transfer_kill(home, rewind):
     # Keep the client and the first-write barrier open until SIGKILL. Waiting
     # for a file or a fixed delay can miss the entire transfer on fast disks.
     address = str(home / "first-write.sock")
-    with socket.socket(socket.AF_UNIX) as listener, socket.socket(socket.AF_UNIX) as client:
+    with ExitStack() as sockets:
+        listener = sockets.enter_context(socket.socket(socket.AF_UNIX))
         listener.bind(address)
         listener.listen(1)
         listener.settimeout(15)
         with crash(home, HELIX_SOAK_TRANSFER=address):
             if rewind:
+                client = sockets.enter_context(socket.socket(socket.AF_UNIX))
                 client.connect(str(home / "control.sock"))
                 request = dict(id=str(uuid.uuid4()), cmd="rewind.apply",
                                args=dict(thread=thread, event=event, files=True))
@@ -425,10 +438,9 @@ def transfer_kill(home, rewind):
                 action = tool("workspace", op="fork", action="apply", fork=fork)
                 _, run = scripted(home, project["id"], [action], ["Checked."])
             try:
-                gate, _ = listener.accept()
+                sockets.enter_context(listener.accept()[0])
             except socket.timeout as error:
                 raise RuntimeError(f"{operation} missed the first write. Rebuild the fixture.") from error
-        gate.close()
     saved = snapshots(home)
     before, after = (edited, original) if rewind else (original, edited)
     partial = {name: (root / name).read_text() for name in before}
