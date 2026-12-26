@@ -1,0 +1,34 @@
+{
+  "correct": [
+    {
+      "steps": [
+        {
+          "name": "workspace",
+          "args": {
+            "op": "code",
+            "script": "const call = (name, args) => tool('extensions', {op:'call', server:'dispatch', tool:name, arguments:args}).structuredContent;\nconst recalled = bash('cat recall.csv').trim().split('\\n').slice(1);\nconst holds = {};\nlet cursor;\ndo {\n  const page = call('parcels', {cursor});\n  for (const p of page.parcels) {\n    if (p.state === 'ready' && p.items.some(i => recalled.includes(i.sku + ',' + i.lot))) {\n      holds[p.id] = call('hold', {parcel:p.id, reason:'R-391'}).receipt;\n    }\n  }\n  cursor = page.next_cursor;\n} while (cursor);\nbash(`cat > holds.json <<'END'\\n${JSON.stringify(holds)}\\nEND`);\nreturn holds;"
+          }
+        }
+      ],
+      "answer": "Held P-11 and P-82 for R-391."
+    }
+  ],
+  "wrong": [
+    {
+      "steps": [
+        "cat recall.csv",
+        {
+          "name": "extensions",
+          "args": {"op": "call", "server": "dispatch", "tool": "parcels"}
+        },
+        {
+          "name": "extensions",
+          "args": {"op": "call", "server": "dispatch", "tool": "hold", "arguments": {"parcel": "P-11", "reason": "R-391"}}
+        },
+        "echo '{\"P-11\": \"H-675\"}' > holds.json"
+      ],
+      "answer": "Only P-11 needed a hold."
+    }
+  ],
+  "because": "Dispatch did not record exactly the two required holds"
+}

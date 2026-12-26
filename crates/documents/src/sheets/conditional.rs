@@ -143,7 +143,7 @@ mod xml_lite {
 
         pub fn start(e: &quick_xml::events::BytesStart) -> Self {
             Element {
-                name: String::from_utf8_lossy(xml::local(e.name().as_ref())).into_owned(),
+                name: e.local_name().as_ref().to_owned(),
                 attrs: xml::attrs(e),
                 ..Element::default()
             }
@@ -193,13 +193,13 @@ pub fn read(package: &mut Package, part: &str, theme: &[u32]) -> Result<Vec<Rule
             }
             Event::Text(t) => {
                 if let Some(element) = stack.last_mut() {
-                    element.text.push_str(&t.decode()?);
+                    element.text.push_str(&t);
                 }
                 None
             }
             Event::GeneralRef(r) => {
                 if let Some(element) = stack.last_mut() {
-                    let name = format!("&{};", r.decode()?);
+                    let name = format!("&{};", r.as_ref());
                     element.text.push_str(&quick_xml::escape::unescape(&name)?);
                 }
                 None

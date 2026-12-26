@@ -463,19 +463,17 @@ impl Run {
         Ok(self.history(db, root).with_family_lookup(self))
     }
 
+    /// Root runs share a chat history. Each agent keeps its own across restarts.
+    pub fn history_scope(&self) -> &str {
+        if self.parent.is_some() {
+            &self.id
+        } else {
+            &self.thread
+        }
+    }
+
     pub fn history<'a>(&'a self, db: &'a Connection, root: &'a Path) -> helix_memory::Memory<'a> {
-        // A child's working context is private even when the UI presents it in the parent conversation.
-        helix_memory::Memory::new(
-            db,
-            root,
-            &self.project,
-            if self.parent.is_some() {
-                &self.id
-            } else {
-                &self.thread
-            },
-            &self.id,
-        )
+        helix_memory::Memory::new(db, root, &self.project, self.history_scope(), &self.id)
     }
 }
 

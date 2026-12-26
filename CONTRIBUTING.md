@@ -56,6 +56,14 @@ Besides the [build requirements](README.md#build-from-source), the checks use
 - Node.js for the Chrome extension check
 - an unlocked desktop session for the checks that open windows
 
+Run [the same checks as CI](.github/workflows/ci.yml) on a Mac with [scripts/check.sh](scripts/check.sh). The default runs `--rust` and `--native`. Use `--full` to include all three additional checks.
+
+- `--deny` needs cargo-deny 0.22.3. It checks advisories, licenses, sources and duplicate versions against [the workspace policy](deny.toml). Unmaintained crates and duplicates produce warnings.
+- `--smoke` runs 200 seeds per fuzz target by default. Set `HELIX_FUZZ_SEEDS` to change the count.
+- `--fixture` builds a separate release fixture, reports elapsed time and binary sizes, compiles the Workspace checks and runs isolated service scenarios. Size and time budgets produce warnings. Cargo timings are under `target/fixture/cargo-timings/`.
+
+The native checks use headless WebKit. If the control page cannot send UDP or DNS traffic, the log identifies which checks were inconclusive. Run `macos/Artifacts/Tests/verify.sh` separately to require a working UDP control.
+
 Choose the checks that match your change.
 
 - For Rust changes, start with `cargo fmt --all -- --check` and run the relevant tests from the [verification log](docs/progress.md#reproduce).

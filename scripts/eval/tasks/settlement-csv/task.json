@@ -1,0 +1,10 @@
+{
+  "title": "Reconcile revised ledger entries into a closing statement",
+  "tags": ["csv", "money", "multi-file"],
+  "timeout": 900,
+  "messages": [
+    {
+      "text": "Write and run a reusable `python3 close.py` using only the standard library. Read accounts.csv and entries.csv without modifying either. For each entry ID across all accounts, take the greatest numeric revision, even if that moves it to another account. Exact duplicate rows count once. Only a latest state of posted counts. Add those signed amounts to each opening balance. Write closing.csv in UTF-8 with the header account,name,currency,posted_count,closing and one row per account in accounts.csv order, including inactive accounts. Preserve the first three fields exactly. All IDs are text. Use integer counts and exact amounts with two decimal places, including 0.00 for zero. Running it again after more entries arrive should replace the old statement."
+    }
+  ]
+}

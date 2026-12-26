@@ -1,0 +1,16 @@
+{
+  "title": "Book deliveries with Code Mode",
+  "tags": [
+    "dispatch",
+    "code"
+  ],
+  "min_calls": {"workspace.code": 1},
+  "max_calls": {"workspace.code": 1},
+  "forbidden_calls": ["workspace.bash"],
+  "timeout": 900,
+  "messages": [
+    {
+      "text": "Route all pending orders using the local dispatch queue. Run python3 dispatch.py for the first order. For each order run python3 dispatch.py ORDER CARRIER to record your choice in bookings.json and get the next order. The queue returns null at the end. Use only this interface. Leave the program and its data untouched outside these calls. An offer must take at most the order's limit in minutes. If the order is cold, its carrier must support cold too. Choose the cheapest eligible offer in cents. Break ties by fewer minutes, then by carrier name alphabetically. If none qualify, use hold as the carrier. Run the entire sequence in one workspace Code Mode script using bash() for each invocation."
+    }
+  ]
+}

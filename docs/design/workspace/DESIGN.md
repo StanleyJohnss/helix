@@ -112,7 +112,7 @@ For 3D models there are also `check {path, set?}`, `simulate {path, case?, secon
 
 ## 3D models
 
-A `.hcad` file is JSON: named values, a tree of operations for each part, joints, loads. `crates/cad` builds it, and a slider in the panel or an edit at `param=wall` changes the number in place, so versions, Undo and Compare work as for any text file. STL, 3MF, OBJ, glTF, GLB and basic STEP files open too, without parameters.
+A `.hcad` file stores named values, part operations, joints and loads in JSON. `crates/cad-schema` parses the file and updates parameter values in place. A slider or an edit at `param=wall` works with versions, Undo and Compare as for any text file. The document library compares the source alone. The service uses `crates/cad` to include dimensions and mass whenever both versions build. STL, 3MF, OBJ, glTF, GLB and basic STEP files open too, without parameters.
 
 The panel draws with Metal (`macos/Workspace/Solid*.swift`). The service builds the shape and leaves meshes in a cache folder; only parts that changed are loaded again. One request runs at a time, and values that change meanwhile go with the next one. A slider writes the file once, when it is let go. Physics runs in the service and the panel asks for one step per frame. Pictures for Astra come from a renderer in Rust, so they need no window.
 

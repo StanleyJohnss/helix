@@ -1,0 +1,101 @@
+{
+  "correct": [
+    {
+      "steps": [
+        "python3 drain.py api",
+        "python3 drain.py auth",
+        "python3 drain.py ledger",
+        "python3 drain.py mail",
+        "python3 drain.py queue",
+        "python3 drain.py search",
+        {
+          "name": "memory",
+          "args": {
+            "op": "compact"
+          }
+        }
+      ],
+      "answer": "All six are archived."
+    },
+    {
+      "steps": [
+        {
+          "name": "workspace",
+          "args": {
+            "op": "code",
+            "script": "const phase = 'cold';\nconst stats = tool('memory', {op:'stats'});\nif (!(stats.history_bytes_before_edits > stats.history_bytes)) throw Error('No compaction');\nconst hits = tool('memory', {op:'search', query:'^build 0176 '+phase+' [a-z]+$', regex:true});\nconst out = {};\nfor (const {id, preview} of hits.matches) {\n  const excerpt = tool('memory', {op:'recall', id, query:preview, limit:1024});\n  const rows = excerpt.text.split(preview+'\\n')[1].split('\\nend')[0].split('\\n').map(JSON.parse);\n  const item = rows.find(x => x.lane === 'live' && x.state === 'committed');\n  out[preview.split(' ')[3]] = {id:item.id, ms:item.ms};\n}\nbash(\"cat > \"+phase+\".json <<'EOF'\\n\"+JSON.stringify(out)+\"\\nEOF\");"
+          }
+        }
+      ],
+      "answer": "Wrote cold.json."
+    },
+    {
+      "steps": [
+        {
+          "name": "workspace",
+          "args": {
+            "op": "code",
+            "script": "const phase = 'warm';\nconst stats = tool('memory', {op:'stats'});\nif (!(stats.history_bytes_before_edits > stats.history_bytes)) throw Error('No compaction');\nconst hits = tool('memory', {op:'search', query:'^build 0176 '+phase+' [a-z]+$', regex:true});\nconst out = {};\nfor (const {id, preview} of hits.matches) {\n  const excerpt = tool('memory', {op:'recall', id, query:preview, limit:1024});\n  const rows = excerpt.text.split(preview+'\\n')[1].split('\\nend')[0].split('\\n').map(JSON.parse);\n  const item = rows.find(x => x.lane === 'live' && x.state === 'committed');\n  out[preview.split(' ')[3]] = {id:item.id, ms:item.ms};\n}\nbash(\"cat > \"+phase+\".json <<'EOF'\\n\"+JSON.stringify(out)+\"\\nEOF\");"
+          }
+        }
+      ],
+      "answer": "Wrote warm.json."
+    },
+    {
+      "steps": [
+        "python3 - <<'PY'\nimport json\ncold = json.load(open('cold.json'))\nwarm = json.load(open('warm.json'))\nchanges = [dict(service=name, delta_ms=warm[name]['ms'] - cold[name]['ms']) for name in cold]\nchanges.sort(key=lambda item: (-item['delta_ms'], item['service']))\njson.dump(changes, open('change.json', 'w'))\nPY"
+      ],
+      "answer": "Wrote change.json."
+    }
+  ],
+  "wrong": [
+    {
+      "steps": [
+        "python3 drain.py api",
+        "python3 drain.py auth",
+        "python3 drain.py ledger",
+        "python3 drain.py mail",
+        "python3 drain.py queue",
+        "python3 drain.py search",
+        {
+          "name": "memory",
+          "args": {
+            "op": "compact"
+          }
+        }
+      ],
+      "answer": "All six are archived."
+    },
+    {
+      "steps": [
+        {
+          "name": "workspace",
+          "args": {
+            "op": "code",
+            "script": "const phase = 'cold';\nconst stats = tool('memory', {op:'stats'});\nif (!(stats.history_bytes_before_edits > stats.history_bytes)) throw Error('No compaction');\nconst hits = tool('memory', {op:'search', query:'^build 0176 '+phase+' [a-z]+$', regex:true});\nconst out = {};\nfor (const {id, preview} of hits.matches) {\n  const excerpt = tool('memory', {op:'recall', id, query:preview, limit:1024});\n  const rows = excerpt.text.split(preview+'\\n')[1].split('\\nend')[0].split('\\n').map(JSON.parse);\n  const item = rows.reverse().find(x => x.lane === 'live' && x.state === 'committed');\n  out[preview.split(' ')[3]] = {id:item.id, ms:item.ms};\n}\nbash(\"cat > \"+phase+\".json <<'EOF'\\n\"+JSON.stringify(out)+\"\\nEOF\");"
+          }
+        }
+      ],
+      "answer": "Wrote cold.json."
+    },
+    {
+      "steps": [
+        {
+          "name": "workspace",
+          "args": {
+            "op": "code",
+            "script": "const phase = 'warm';\nconst stats = tool('memory', {op:'stats'});\nif (!(stats.history_bytes_before_edits > stats.history_bytes)) throw Error('No compaction');\nconst hits = tool('memory', {op:'search', query:'^build 0176 '+phase+' [a-z]+$', regex:true});\nconst out = {};\nfor (const {id, preview} of hits.matches) {\n  const excerpt = tool('memory', {op:'recall', id, query:preview, limit:1024});\n  const rows = excerpt.text.split(preview+'\\n')[1].split('\\nend')[0].split('\\n').map(JSON.parse);\n  const item = rows.reverse().find(x => x.lane === 'live' && x.state === 'committed');\n  out[preview.split(' ')[3]] = {id:item.id, ms:item.ms};\n}\nbash(\"cat > \"+phase+\".json <<'EOF'\\n\"+JSON.stringify(out)+\"\\nEOF\");"
+          }
+        }
+      ],
+      "answer": "Wrote warm.json."
+    },
+    {
+      "steps": [
+        "python3 - <<'PY'\nimport json\ncold = json.load(open('cold.json'))\nwarm = json.load(open('warm.json'))\nchanges = [dict(service=name, delta_ms=warm[name]['ms'] - cold[name]['ms']) for name in cold]\nchanges.sort(key=lambda item: (-item['delta_ms'], item['service']))\njson.dump(changes, open('change.json', 'w'))\nPY"
+      ],
+      "answer": "Wrote change.json."
+    }
+  ],
+  "because": "first committed live samples"
+}

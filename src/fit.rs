@@ -13,7 +13,12 @@ pub fn init(db: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS context_fit(
            scope TEXT PRIMARY KEY, model TEXT, size INTEGER, input INTEGER, compacted TEXT);
          DELETE FROM context_fit WHERE scope NOT IN (SELECT id FROM threads)
-           AND scope NOT IN (SELECT id FROM runs);",
+           AND scope NOT IN (SELECT id FROM runs);
+         CREATE TEMP TRIGGER IF NOT EXISTS forget_context_fit BEFORE DELETE ON main.threads
+         BEGIN
+             DELETE FROM context_fit WHERE scope=old.id OR scope IN
+                 (SELECT id FROM runs WHERE thread=old.id AND parent IS NOT NULL);
+         END;",
     )?;
     Ok(())
 }
@@ -35,11 +40,6 @@ impl std::fmt::Display for Overflow {
     }
 }
 impl std::error::Error for Overflow {}
-
-/// A subagent's history is separate from the chat it belongs to.
-fn scope(r: &Run) -> &str {
-    if r.parent.is_some() { &r.id } else { &r.thread }
-}
 
 /// A rough number of tokens, at four bytes each. The exact number comes from
 /// the last answer, and this only measures what changed since.
@@ -78,7 +78,7 @@ impl Scale {
             .query_row(
                 "SELECT size,input FROM context_fit
                  WHERE scope=? AND model IS ? AND size>0 AND input>0",
-                params![scope(r), r.model],
+                params![r.history_scope(), r.model],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
@@ -173,7 +173,7 @@ pub fn answered(
     let Some(input) = input.filter(|_| !searched) else {
         db.execute(
             "UPDATE context_fit SET compacted=NULL WHERE scope=?",
-            [scope(r)],
+            [r.history_scope()],
         )?;
         return Ok(());
     };
@@ -181,7 +181,7 @@ pub fn answered(
         "INSERT INTO context_fit(scope,model,size,input) VALUES(?,?,?,?)
          ON CONFLICT(scope) DO UPDATE SET
            model=excluded.model,size=excluded.size,input=excluded.input,compacted=NULL",
-        params![scope(r), r.model, size, input],
+        params![r.history_scope(), r.model, size, input],
     )?;
     Ok(())
 }
@@ -223,7 +223,7 @@ pub fn make_room(
     let marker = |memory: i64| format!("{}:{}:{memory}", r.id, r.revision);
     let again: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM context_fit WHERE scope=? AND compacted=?)",
-        [scope(r), &marker(full.base)],
+        [r.history_scope(), &marker(full.base)],
         |row| row.get(0),
     )?;
     ensure!(
@@ -259,7 +259,7 @@ pub fn make_room(
     db.execute(
         "INSERT INTO context_fit(scope,compacted) VALUES(?,?)
          ON CONFLICT(scope) DO UPDATE SET compacted=excluded.compacted",
-        [scope(r), &marker(revision)],
+        [r.history_scope(), &marker(revision)],
     )?;
     event(
         db,
@@ -352,6 +352,48 @@ mod tests {
         assert!(!app.transaction(|db| make_room(&app, db, &r, "d", &other))?);
         std::fs::write(app.root.join("config.json"), r#"{"auto_compact":false}"#)?;
         assert!(!make("e", 4, Some("Too long"))?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deleting_a_chat_drops_request_sizes_for_the_lead_and_agents() -> Result<()> {
+        let (_tmp, app, lead) = crate::tests::setup().await?;
+        let agent = uuid();
+        tools::execute(
+            &app,
+            &lead,
+            &agent,
+            "agent",
+            json!({"task":"Check the sample."}),
+            &CancellationToken::new(),
+        )
+        .await?;
+        let kept = uuid();
+        app.transaction(|db| {
+            let child = Run::get(db, &agent)?;
+            for owner in [&lead, &child] {
+                answered(db, owner, 100, &Value::Null, Some(40))?;
+            }
+            chats::insert(db, &kept, &Value::Null, "Other chat")?;
+            db.execute("INSERT INTO context_fit(scope) VALUES(?)", [&kept])?;
+            Ok(())
+        })?;
+        commands::handle(&app, "cancel", &json!({"run":lead.id}), &uuid()).await?;
+        commands::handle(
+            &app,
+            "thread.delete",
+            &json!({"thread":lead.thread}),
+            &uuid(),
+        )
+        .await?;
+        assert_eq!(
+            rows(
+                &app.db.lock(),
+                "SELECT json_quote(scope) FROM context_fit",
+                []
+            )?,
+            vec![json!(kept)]
+        );
         Ok(())
     }
 

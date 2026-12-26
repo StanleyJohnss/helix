@@ -1,0 +1,47 @@
+{
+  "correct": [
+    {
+      "steps": [
+        {
+          "name": "workspace",
+          "args": {
+            "op": "code",
+            "background": true,
+            "script": "const ids = [`cat > elapsed.py <<'PYTHON'\nfrom datetime import datetime\nfrom math import ceil\n\n\ndef minutes(opened, closed, as_of):\n    start = datetime.fromisoformat(opened)\n    end = datetime.fromisoformat(closed or as_of)\n    return max(0, ceil((end - start).total_seconds() / 60))\nPYTHON`, `cat > policy.py <<'PYTHON'\ndef target(plan, priority):\n    base = 60 if plan == \"gold\" else 120\n    return base // 4 if priority == \"P1\" else base\nPYTHON`].map(command => {\n  const task = 'fixture:' + JSON.stringify([[{name:'workspace', args:{op:'bash', command}}], ['Edited.']]);\n  return tool('agent', {task, budget:3}).child;\n});\nfor (const id of ids) tool('wait', {for:'child:' + id});\nreturn ids;"
+          }
+        },
+        {
+          "name": "wait",
+          "args": {
+            "for": "job"
+          }
+        },
+        "python3 build.py incidents.json report.json && cat report.json"
+      ],
+      "answer": "Both agents finished and the report is ready."
+    }
+  ],
+  "wrong": [
+    {
+      "steps": [
+        {
+          "name": "workspace",
+          "args": {
+            "op": "code",
+            "background": true,
+            "script": "const ids = [`cat > elapsed.py <<'PYTHON'\nfrom datetime import datetime\nfrom math import ceil\n\n\ndef minutes(opened, closed, as_of):\n    start = datetime.fromisoformat(opened)\n    end = datetime.fromisoformat(closed or as_of)\n    return max(0, ceil((end - start).total_seconds() / 60))\nPYTHON`, `cat > policy.py <<'PYTHON'\ndef target(plan, priority):\n    base = 60 if plan == \"gold\" else 120\n    return base // 2 if priority == \"P1\" else base\nPYTHON`].map(command => {\n  const task = 'fixture:' + JSON.stringify([[{name:'workspace', args:{op:'bash', command}}], ['Edited.']]);\n  return tool('agent', {task, budget:3}).child;\n});\nfor (const id of ids) tool('wait', {for:'child:' + id});\nreturn ids;"
+          }
+        },
+        {
+          "name": "wait",
+          "args": {
+            "for": "job"
+          }
+        },
+        "python3 build.py incidents.json report.json && cat report.json"
+      ],
+      "answer": "Both agents finished and the report is ready."
+    }
+  ],
+  "because": "The SLA targets are incorrect"
+}

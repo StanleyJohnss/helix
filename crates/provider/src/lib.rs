@@ -1,5 +1,9 @@
 //! ChatGPT-plan-only provider. All operations except interactive account
 //! selection are pinned to a local registration and its current session.
+#[cfg(test)]
+#[path = "../../../scripts/fuzz.rs"]
+mod fuzz;
+
 mod chat;
 mod limits;
 mod net;
@@ -9,7 +13,7 @@ mod state;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 #[cfg(feature = "fixture")]
 pub use chat::wire;
-pub use chat::{Interruption, interruption, rejected_media};
+pub use chat::{Interruption, interruption, prompt_cache_key, rejected_media};
 use chrono::Utc;
 use net::Http;
 pub use net::lost_connection;
@@ -171,8 +175,9 @@ impl Provider {
         Ok(self.status())
     }
 
-    /// Forward SSE JSON events unchanged. The caller must drain the receiver
-    /// concurrently and keep internal reasoning items out of user-facing logs.
+    /// Forward streaming updates and failures. A completed response is returned
+    /// only as the result. Drain the receiver concurrently and keep internal
+    /// reasoning items out of user-facing logs.
     pub async fn respond(
         &self,
         account: &str,

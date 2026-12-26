@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
-BINARIES = ("Helix", "helix-service", "helix-update", "helix-worker")
+BINARIES = ("Helix", "helix-cli", "helix-service", "helix-update", "helix-worker")
 
 
 def wait_until(check):
@@ -225,6 +225,12 @@ def scenario(scratch, development=False):
     try:
         socket = support / "org.helix.desktop/control.sock"
         wait_until(socket.exists)
+        # Exercise the production path check, which the fixture service skips.
+        for binary in ("helix-cli", "Helix"):
+            link = scratch / "helix"
+            link.symlink_to(live / "Contents/MacOS" / binary)
+            assert json.loads(run(link, "status", "--json").stdout) == []
+            link.unlink()
         run(install, "--undo", rejected=True)
 
         def prepared():

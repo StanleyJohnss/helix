@@ -212,6 +212,7 @@ impl Doc {
             .write(true)
             .mode(0o600)
             .open(dir.join("recover.lock"))?;
+        documents.reach("recover:locking");
         lock.lock()?;
         let damaged = match read_state(&dir)? {
             Ok(state) => return Ok(Self { dir, state }),

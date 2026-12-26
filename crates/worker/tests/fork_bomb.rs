@@ -42,6 +42,7 @@ async fn a_process_that_keeps_changing_its_id_ends_with_its_job() -> Result<()> 
     let root = store.join("projects/test/workspace");
     std::fs::create_dir_all(&root)?;
     let worker = Worker::with_private_root(&store)?;
+    let mut previous = 0;
     for round in 0..5 {
         // Stops by itself after a few seconds should the service fail.
         let script = r#"/usr/bin/perl -e 'use POSIX; exit if fork; POSIX::setsid(); $end=time+15; while (time<$end) { open F,">>beat"; syswrite F,"x"; close F; my $p=fork(); exit if $p }' >/dev/null 2>&1 & sleep 0.3; echo ok"#;
@@ -58,7 +59,10 @@ async fn a_process_that_keeps_changing_its_id_ends_with_its_job() -> Result<()> 
         assert_eq!(result["ok"], true, "{result}");
         let size = || std::fs::metadata(root.join("beat")).map(|m| m.len());
         let before = size()?;
-        assert!(before > 50, "The loop did not run: {before}");
+        // Check progress in this round. A cumulative throughput threshold can
+        // fail on a busy host and pass later rounds without any new writes.
+        assert!(before > previous + 1, "round {round}: no repeated activity");
+        previous = before;
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert_eq!(size()?, before, "round {round}: still running");
     }

@@ -1,6 +1,7 @@
-use std::fs;
+use std::{fs, io::Write};
 
 use anyhow::{Context, Result, ensure};
+use flate2::{Compression, write::GzEncoder};
 use helix_extensions::Pool;
 use serde_json::{Value, json};
 use tokio::{
@@ -21,6 +22,10 @@ async fn round_trip(legacy: bool, persistent: bool) -> Result<()> {
     fs::create_dir_all(root.join("extensions"))?;
     fs::create_dir_all(&cwd)?;
     // ${VAR} is accepted only in the user configuration.
+    let mut defaults = json!({"X-Client":"${HELIX_MCP_FIXTURE_CLIENT:-test}"});
+    if legacy {
+        defaults["Accept-Encoding"] = json!("identity");
+    }
     fs::write(
         root.join("extensions/mcp.json"),
         serde_json::to_vec(&json!({
@@ -29,7 +34,7 @@ async fn round_trip(legacy: bool, persistent: bool) -> Result<()> {
                     "type":"http",
                     "persistent":persistent,
                     "url":format!("http://{}/mcp", listener.local_addr()?),
-                    "headers":{"X-Client":"${HELIX_MCP_FIXTURE_CLIENT:-test}"}
+                    "headers":defaults
                 }
             }
         }))?,
@@ -106,6 +111,8 @@ async fn round_trip(legacy: bool, persistent: bool) -> Result<()> {
                 continue;
             }
             ensure!(headers.starts_with("post /mcp "));
+            let encoding = if legacy { "identity" } else { "gzip" };
+            ensure!(headers.contains(&format!("accept-encoding: {encoding}")));
             ensure!(headers.contains("text/event-stream") && headers.contains("application/json"));
             let len = headers
                 .lines()
@@ -154,25 +161,48 @@ async fn round_trip(legacy: bool, persistent: bool) -> Result<()> {
             };
             let response = json!({"jsonrpc":"2.0", "id":msg["id"],"result":result});
             let stream = reader.get_mut();
-            if step == "tools/call" {
+            let streaming = step == "tools/call";
+            let (content_type, data) = if streaming {
                 let progress = json!({"jsonrpc":"2.0","method":"notifications/progress"});
-                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nConnection: close\r\n\r\n: heartbeat\r\n\r\n").await?;
-                stream
-                    .write_all(
-                        format!("data: {progress}\r\n\r\nevent: message\ndata: {response}\n\n")
-                            .as_bytes(),
-                    )
-                    .await?;
-                // A valid response must not wait for the server to close the stream.
-                let mut byte = [0];
-                ensure!(reader.read(&mut byte).await? == 0);
+                (
+                    "text/event-stream; charset=utf-8",
+                    format!(
+                        ": heartbeat\r\n\r\ndata: {progress}\r\n\r\nevent: message\ndata: {response}\n\n"
+                    ),
+                )
             } else {
-                let session = if step == "initialize" {
-                    "Mcp-Session-Id: test-session\r\n"
+                ("application/json", response.to_string())
+            };
+            let session = if step == "initialize" {
+                "Mcp-Session-Id: test-session\r\n"
+            } else {
+                ""
+            };
+            let encoding = if legacy {
+                ""
+            } else {
+                "Content-Encoding: gzip\r\n"
+            };
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{session}{encoding}Connection: close\r\n\r\n"
+            );
+            stream.write_all(reply.as_bytes()).await?;
+            if legacy {
+                stream.write_all(data.as_bytes()).await?;
+            } else {
+                let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
+                gzip.write_all(data.as_bytes())?;
+                if streaming {
+                    // Flush an event without sending the gzip trailer or EOF.
+                    gzip.flush()?;
+                    stream.write_all(gzip.get_ref()).await?;
                 } else {
-                    ""
-                };
-                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{session}Connection: close\r\n\r\n{response}").as_bytes()).await?;
+                    stream.write_all(&gzip.finish()?).await?;
+                }
+            }
+            if streaming {
+                // The client must consume the result before the server closes.
+                ensure!(reader.read(&mut [0]).await? == 0);
             }
         }
         Ok::<_, anyhow::Error>(())

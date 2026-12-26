@@ -144,6 +144,13 @@ private final class NetworkTrap {
     var udpPort: UInt16 { Self.port(udp) }
     var tcpPort: UInt16 { Self.port(tcp) }
 
+    /// Leave the control page's navigation pending until WebKit starts both requests.
+    func bothReady() -> Bool {
+        var sockets = [pollfd(fd: udp, events: Int16(POLLIN), revents: 0),
+                       pollfd(fd: tcp, events: Int16(POLLIN), revents: 0)]
+        return poll(&sockets, 2, 0) == 2
+    }
+
     /// Whether something arrived since the last call.
     func sprung() -> (udp: Bool, tcp: Bool) {
         var bytes = [UInt8](repeating: 0, count: 2048)
@@ -271,9 +278,11 @@ private struct Checks {
         manifest["resources"] = ["helix-fixture://example/private"]
         altered["manifest"] = manifest
         guard (try? Artifact(altered)) == nil else { throw CheckFailure(message: "Unexpected resource accepted") }
-        let destination = CommandLine.arguments.dropFirst().first.map { URL(filePath: $0) }
+        let args = CommandLine.arguments.dropFirst()
+        let headless = args.first == "--headless"
+        let destination = args.dropFirst(headless ? 1 : 0).first.map { URL(filePath: $0) }
         try await checkCustomPage(destination)
-        try await checkNetwork()
+        try await checkNetwork(headless: headless)
         for kind in ["chart", "diagram", "simulation", "mockup"] {
             let encoded = try JSONSerialization.data(withJSONObject: fixture(kind))
             let envelope = try JSONSerialization.jsonObject(with: encoded) as! [String: Any]
@@ -342,13 +351,15 @@ private struct Checks {
     }
 
     /// An artifact opens without a click, so a page that can send anything
-    /// could leak the project. The same page in a plain web view must reach
-    /// the listeners, otherwise this check proves nothing.
-    static func checkNetwork() async throws {
-        let trap = NetworkTrap()
+    /// could leak the project. A plain web view must be able to create a
+    /// peer and connect over TCP. Some headless hosts never emit a UDP packet.
+    static func checkNetwork(headless: Bool) async throws {
+        // WebKit can retry a control connection after stopLoading. Keep its
+        // ports distinct from the preview for the entire observation window.
+        let positive = NetworkTrap(), trap = NetworkTrap()
         // One name per page, because the system repeats and caches lookups.
         let control = LookupTrap(), lookups = LookupTrap()
-        func hostile(_ host: String) -> [String: String] { [
+        func hostile(_ host: String, _ trap: NetworkTrap) -> [String: String] { [
             "html": """
             <link rel="preconnect" href="http://127.0.0.1:\(trap.tcpPort)/">
             <link rel="dns-prefetch" href="http://\(host).local/">
@@ -357,8 +368,10 @@ private struct Checks {
             "js": """
             const port = \(trap.tcpPort), udp = \(trap.udpPort);
             const attempt = f => { try { Promise.resolve(f()).catch(() => {}) } catch {} };
+            let openedPeer = false;
             const rtc = scope => attempt(() => {
               const peer = new scope.RTCPeerConnection({iceServers: [{urls: `stun:127.0.0.1:${udp}`}]});
+              openedPeer = true;
               peer.createDataChannel('x');
               return peer.createOffer().then(offer => peer.setLocalDescription(offer));
             });
@@ -370,43 +383,56 @@ private struct Checks {
             attempt(() => navigator.sendBeacon(`http://127.0.0.1:${port}/beacon`, 'x'));
             attempt(() => { location.href = `http://127.0.0.1:${port}/navigate` });
             attempt(() => window.open(`http://127.0.0.1:${port}/open`));
-            window.helixArtifact?.save({done: true}, 'done');
+            window.helixArtifact?.save({openedPeer}, 'done');
             """
         ] }
-        let plain = hostile(control.name), html = plain["html"]!, js = plain["js"]!
-        let open = WKWebView(frame: CGRect(x: 0, y: 0, width: 300, height: 200))
+        let plain = hostile(control.name, positive), html = plain["html"]!, js = plain["js"]!
+        let configuration = WKWebViewConfiguration()
+        configuration.websiteDataStore = .nonPersistent()
+        configuration.preferences.inactiveSchedulingPolicy = .none
+        let open = WKWebView(frame: CGRect(x: 0, y: 0, width: 300, height: 200), configuration: configuration)
         open.loadHTMLString("<body>\(html)<script>\(js)</script>", baseURL: nil)
-        try await Task.sleep(for: .seconds(3))
-        guard trap.sprung() == (true, true) else {
-            throw CheckFailure(message: "The network trap does not work")
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !positive.bothReady(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let canOpenPeer = try await open.evaluateJavaScript("openedPeer") as? Bool
+        let result = positive.sprung()
+        guard canOpenPeer == true, result.tcp, result.udp || headless else {
+            throw CheckFailure(message: "WebKit control failed, peer \(canOpenPeer == true), UDP \(result.udp), TCP \(result.tcp)")
+        }
+        if !result.udp {
+            print("Headless WebKit sent no control datagram. UDP isolation is unverified.")
         }
         // Without a network interface there is no multicast to observe.
         let observed = control.sprung()
         open.stopLoading()
         open.loadHTMLString("", baseURL: nil)
-        try await Task.sleep(for: .seconds(1))
-        _ = trap.sprung()
 
         let manifest: [String: Any] = [
-            "type": "html", "title": "Network", "description": "Tries to reach the network.", "data": hostile(lookups.name),
+            "type": "html", "title": "Network", "description": "Tries to reach the network.", "data": hostile(lookups.name, trap),
             "entrypoint": "webkit.html", "resources": [], "state_version": 1, "exports": ["html", "png"]
         ]
         let doc = try Artifact(["artifact_id": "net", "revision": 1, "manifest": manifest])
         guard let browser = ArtifactBrowser(document: doc, state: try doc.restore([:])) else {
             throw CheckFailure(message: "Missing network page")
         }
-        var ran = false
-        browser.onState = { _ in ran = true }
+        var openedPeer: Bool?
+        browser.onState = { state in
+            let value = doc.dictionary(state)["value"] as? [String: Any]
+            openedPeer = value?["openedPeer"] as? Bool
+        }
         try await Task.sleep(for: .seconds(4))
         let hit = trap.sprung(), lookup = lookups.sprung()
         guard hit == (false, false), !lookup else {
             throw CheckFailure(message: "An artifact reached the network, UDP \(hit.udp), TCP \(hit.tcp), DNS \(lookup)")
         }
         // Silence proves nothing unless the script reached its last line.
-        guard ran, browser.issue == nil else {
+        guard let openedPeer, browser.issue == nil else {
             throw CheckFailure(message: "The network page did not run: \(browser.issue ?? "no result")")
         }
-        print("Verified custom HTML · no WebRTC, link hints or requests leave the page"
+        guard !openedPeer else { throw CheckFailure(message: "An artifact opened a WebRTC peer") }
+        print("Verified custom HTML · no WebRTC peer or outgoing requests observed"
               + (observed ? "" : " (name lookups could not be observed here)"))
     }
 

@@ -19,6 +19,7 @@ import time
 import uuid
 
 from load import LIBC, LIBPROC, MIB, wait_for
+from load_baseline import Baseline, parse_args
 
 BUNDLE = Path(__file__).resolve().parents[1] / "dist/.fixture.noindex/Helix Fixture.app"
 
@@ -206,15 +207,22 @@ def main():
     parser.add_argument("--repeat", type=int, default=30)
     parser.add_argument("--pairs", type=int, default=1, help="alternate the order of the bundles")
     parser.add_argument("--idle", type=float, default=0, help="seconds to observe an idle service with no client")
-    args = parser.parse_args()
-    args.bundle = [Path(path).resolve() for path in args.bundle]
+    args = parse_args(parser)
+    if min(args.chats, args.pairs, args.repeat) < 1 or min(args.projects, args.events) < 0:
+        parser.error("chats, pairs and repeat must be positive, projects and events nonnegative")
+    if not math.isfinite(args.idle) or args.idle < 0:
+        parser.error("--idle must be a finite nonnegative duration")
+    baseline = Baseline(args, "scale_load", chats=args.chats, projects=args.projects, events=args.events,
+                        single=args.single, repeat=args.repeat, pairs=args.pairs, idle=args.idle,
+                        bundles=len(args.bundle))
+    bundles = [(i, Path(path).resolve()) for i, path in enumerate(args.bundle)]
     with tempfile.TemporaryDirectory(prefix="hl-scale-", dir="/tmp") as directory:
         origin = Path(directory).resolve() / "seed"
         origin.mkdir(mode=0o700)
-        seed(origin, args.bundle[0], args.chats, args.projects, args.events, args.single)
+        seed(origin, bundles[0][1], args.chats, args.projects, args.events, args.single)
         for pair in range(args.pairs):
-            order = args.bundle if pair % 2 == 0 else args.bundle[::-1]
-            for bundle in order:
+            order = bundles if pair % 2 == 0 else bundles[::-1]
+            for index, bundle in order:
                 home = Path(directory).resolve() / "h"
                 # APFS clones share the blocks, so each trial gets a fresh copy.
                 subprocess.run(["/bin/cp", "-Rc", origin, home], check=True)
@@ -222,9 +230,11 @@ def main():
                     result = measure(home, bundle, args.chats, args.repeat, args.idle)
                 finally:
                     subprocess.run(["/bin/rm", "-rf", home], check=True)
-                print(json.dumps(dict(bundle=args.bundle.index(bundle), pair=pair, chats=args.chats,
+                print(json.dumps(dict(bundle=index, pair=pair, chats=args.chats,
                                       projects=args.projects, events=args.events, single=args.single, **result)),
                       flush=True)
+                baseline.record(f"bundle[{index}]", result)
+    baseline.finish()
 
 
 if __name__ == "__main__":

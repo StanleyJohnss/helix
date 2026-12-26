@@ -109,20 +109,20 @@ pub struct Built {
     pub mesh: Mesh,
 }
 
-impl Model {
-    /// Every part, in its own coordinates.
-    pub fn build(&self, cache: &Cache) -> Result<Vec<Built>> {
+impl helix_cad_schema::Builder for Cache {
+    type Part = Built;
+    fn build(&self, model: &Model) -> Result<Vec<Built>> {
         let until = Instant::now() + PATIENCE;
         let one = |i: usize| -> Result<Built> {
-            let part = &self.parts[i];
+            let part = &model.parts[i];
             let path = format!("model.parts[{i}].shape");
             let eval = Eval {
-                tolerance: self.tolerance,
-                cache,
+                tolerance: model.tolerance,
+                cache: self,
                 nodes: AtomicUsize::new(0),
                 until,
             };
-            let body = eval.body(&self.scope, &part.shape, &path, None, 0)?;
+            let body = eval.body(&model.scope, &part.shape, &path, None, 0)?;
             ensure!(!body.is_empty(), "{path}: nothing is left of this part.");
             Ok(Built {
                 mesh: body.mesh()?,
@@ -131,16 +131,16 @@ impl Model {
         };
         let workers = std::thread::available_parallelism()
             .map_or(4, usize::from)
-            .min(self.parts.len());
+            .min(model.parts.len());
         let next = AtomicUsize::new(0);
-        let mut out: Vec<Option<Result<Built>>> = (0..self.parts.len()).map(|_| None).collect();
+        let mut out: Vec<Option<Result<Built>>> = (0..model.parts.len()).map(|_| None).collect();
         let slots = Mutex::new(&mut out);
         std::thread::scope(|s| {
             for _ in 0..workers {
                 let work = || {
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
-                        if i >= self.parts.len() {
+                        if i >= model.parts.len() {
                             break;
                         }
                         let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

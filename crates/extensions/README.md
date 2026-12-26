@@ -135,6 +135,8 @@ Local servers use memory and temporary disk space. On APFS, Helix releases compl
 
 The client supports [stdio](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/stdio) and [Streamable HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http) with JSON or SSE responses. Helix probes `server/discover` for the 2026-07-28 protocol. When a server rejects discovery, including HTTP 4xx or 5xx, Helix tries the [legacy handshake](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports). After 150 ms with a silent stdio server it sends `initialize` while still accepting a late discovery reply. If the server closes the pipe during negotiation, Helix starts it once more with `initialize` first. Both attempts share the configured time budget and process slot.
 
+Helix accepts gzip for JSON responses and event streams. A server that compresses events should flush after each event. If it buffers them, set `"headers": {"Accept-Encoding": "identity"}` for that server.
+
 Tool failures report the server's JSON-RPC message and code. The client supports paginated tool lists and cancellation. It checks JSON schemas offline and returns text and structured results. It does not implement the obsolete separate HTTP+SSE endpoint, subscriptions, binary media or server requests for model, root or UI access.
 
 ## Verification

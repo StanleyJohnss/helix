@@ -1,5 +1,5 @@
 //! Compare previews on a generated transcript. See docs/context-benchmark.md.
-use std::{env, fs, time::Instant};
+use std::{env, fs, path::PathBuf, time::Instant};
 
 use anyhow::{Context, Result, ensure};
 use helix_memory::{Memory, init};
@@ -105,15 +105,56 @@ async fn answer(
     }
 }
 
+// An eval build must never fall back to the desktop registration.
+fn live_root(args: &[String]) -> Result<PathBuf> {
+    let home = env::home_dir().context("No login home")?.canonicalize()?;
+    match args {
+        [] if !cfg!(feature = "eval") => {
+            Ok(home.join("Library/Application Support/org.helix.desktop"))
+        }
+        [flag, folder] if flag == "--state" && cfg!(feature = "eval") => {
+            let state = PathBuf::from(folder).canonicalize()?;
+            ensure!(
+                state.join("helix-eval").is_file(),
+                "Expected an evaluation sign-in folder."
+            );
+            let root = state.join("data").canonicalize()?;
+            ensure!(
+                root.parent() == Some(state.as_path())
+                    && !root.starts_with(home.join("Library"))
+                    && !root.starts_with(home.join(".helix")),
+                "Keep evaluation data apart from Helix."
+            );
+            Ok(root)
+        }
+        _ if cfg!(feature = "eval") => {
+            anyhow::bail!("Use --live --state FOLDER with the eval build.")
+        }
+        _ => anyhow::bail!("Build with --features eval to use --state."),
+    }
+}
+
+#[cfg(all(test, feature = "eval"))]
+#[test]
+fn eval_live_requires_a_separate_registration() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let args = ["--state".into(), folder.path().display().to_string()];
+    let data = folder.path().join("data");
+    fs::create_dir(&data)?;
+    assert!(live_root(&[]).is_err());
+    assert!(live_root(&args).is_err());
+    fs::write(folder.path().join("helix-eval"), "")?;
+    assert_eq!(live_root(&args)?, data.canonicalize()?);
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     let provider = match args.as_slice() {
         [] => None,
-        [mode] if mode == "--live" => {
-            let root = env::home_dir()
-                .context("No login home")?
-                .join("Library/Application Support/org.helix.desktop");
+        [mode, options @ ..] if mode == "--live" => {
+            let root = live_root(options)?;
             ensure!(
                 root.join("chatgpt/registrations.json").is_file(),
                 "Connect ChatGPT in Helix first."
@@ -125,7 +166,7 @@ async fn main() -> Result<()> {
                 .to_owned();
             Some((provider, account))
         }
-        _ => anyhow::bail!("Usage: context_benchmark [--live]"),
+        _ => anyhow::bail!("Usage: context_benchmark [--live [--state FOLDER]]"),
     };
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("measurements.log");

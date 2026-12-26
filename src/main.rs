@@ -104,6 +104,8 @@ struct Service {
     cursor: AtomicI64,
     /// Signalled after each cursor step.
     moved: Notify,
+    #[cfg(test)]
+    retrying_storage: Notify,
     instance: i64,
     updates: updates::Updates,
     shutdown: CancellationToken,
@@ -194,6 +196,8 @@ impl Service {
             db: Mutex::new(db),
             cursor: AtomicI64::new(instance),
             moved: Notify::new(),
+            #[cfg(test)]
+            retrying_storage: Notify::new(),
             instance,
             updates,
             shutdown,
@@ -338,9 +342,13 @@ fn main() -> Result<()> {
 
 /// A Keychain prompt can block a thread for as long as nobody answers. Other
 /// blocking work gets the rest of the window, or a last second.
+fn stop_budget(now: std::time::Instant, end: std::time::Instant) -> Duration {
+    end.saturating_duration_since(now)
+        .max(Duration::from_secs(1))
+}
+
 fn wind_down(runtime: tokio::runtime::Runtime, end: std::time::Instant) {
-    let rest = end.saturating_duration_since(std::time::Instant::now());
-    runtime.shutdown_timeout(rest.max(Duration::from_secs(1)));
+    runtime.shutdown_timeout(stop_budget(std::time::Instant::now(), end));
 }
 
 const STOP_WINDOW: Duration = Duration::from_secs(7);
@@ -414,3 +422,7 @@ async fn serve() -> Result<Option<std::time::Instant>> {
 mod attacks;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "../scripts/fuzz.rs"]
+mod fuzz;

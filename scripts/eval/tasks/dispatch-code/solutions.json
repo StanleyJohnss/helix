@@ -1,0 +1,31 @@
+{
+  "correct": [
+    {
+      "steps": [
+        {
+          "name": "workspace",
+          "args": {
+            "op": "code",
+            "script": "const next = args => JSON.parse(bash('python3 dispatch.py ' + args));\nlet order = next('');\nwhile (order) {\n  const eligible = order.offers.filter(o => o.minutes <= order.limit && (!order.cold || o.cold));\n  eligible.sort((a,b) => a.cents - b.cents || a.minutes - b.minutes || (a.carrier < b.carrier ? -1 : 1));\n  order = next(order.order + ' ' + (eligible[0]?.carrier || 'hold'));\n}\nreturn 'Queue empty';"
+          }
+        }
+      ],
+      "answer": "Queue empty."
+    }
+  ],
+  "wrong": [
+    {
+      "steps": [
+        {
+          "name": "workspace",
+          "args": {
+            "op": "code",
+            "script": "const next = args => JSON.parse(bash('python3 dispatch.py ' + args));\nlet order = next('');\nwhile (order) {\n  const eligible = order.offers.filter(o => o.minutes < order.limit && (!order.cold || o.cold));\n  eligible.sort((a,b) => a.cents - b.cents || a.minutes - b.minutes || (a.carrier < b.carrier ? -1 : 1));\n  order = next(order.order + ' ' + (eligible[0]?.carrier || 'hold'));\n}\nreturn 'Queue empty';"
+          }
+        }
+      ],
+      "answer": "Queue empty."
+    }
+  ],
+  "because": "Order A37"
+}
