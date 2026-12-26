@@ -224,6 +224,7 @@ struct HelixWindow: View {
         .modifier(HelixInks())
         // A new theme redraws everything, AppKit text and layers included.
         .id(HelixStyle.current.id)
+        .onAppear { browser.observeAppearance(session.appearance) }
         .sheet(item: $session.dialog) { HelixProjectDialog(session: session, dialog: $0) }
         .environment(\.openURL, OpenURLAction { url in
             if let address = HelixDocumentAddress(url: url) {

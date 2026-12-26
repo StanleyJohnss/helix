@@ -477,6 +477,25 @@ struct BrowserChecks {
             throw HelixBrowserError("A task page should start in its own hidden window")
         }
         viewer.ignoresMouseEvents = true
+        // Switching themes without changing the Mac's light/dark mode
+        // should recolor the viewer without replacing its page or focus.
+        let appearance = HelixAppearance()
+        broker.observeAppearance(appearance)
+        guard let taskPage = broker.agentTab, let cursor = taskPage.pointer,
+              let host = viewer.contentView else { throw HelixBrowserError("Missing task page") }
+        let focus = viewer.firstResponder
+        cursor.show(at: CGPoint(x: 30, y: 30))
+        func accent() -> CGColor? {
+            (cursor.layer?.sublayers?.first?.sublayers?.first as? CAShapeLayer)?.strokeColor
+        }
+        let priorAccent = accent()
+        appearance.style = .gouache
+        for _ in 0..<40 where accent() == priorAccent { try await Task.sleep(for: .milliseconds(10)) }
+        try require(priorAccent != nil && accent() != nil && accent() != priorAccent &&
+                    viewer.contentView === host && viewer.firstResponder === focus &&
+                    taskPage.web.window === viewer && taskPage.pointer === cursor,
+                    "A theme change left the old pointer color or replaced the task page")
+        appearance.style = .instrument
         let target = ["tab": first["tab"] as! String]
         func scriptResult(_ script: String, args: [String: Any] = [:]) async throws -> Any {
             let value = await run("js", ["tab": target["tab"]!, "script": script, "args": args])

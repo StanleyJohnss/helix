@@ -56,6 +56,10 @@ final class HelixAgentPointer: NSView {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        refreshTint()
+    }
+
+    func refreshTint() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         tint()
