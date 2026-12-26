@@ -874,7 +874,18 @@ async fn work(
     selected: Option<&mut String>,
 ) -> Result<Value> {
     let args = auth.into_args();
-    let mut job = code::Job::start(app, r, id, background, args["op"] == "code", cancel).await?;
+    // Nested callbacks return their text directly to the calling script.
+    // Only model-facing jobs have a separate preview selection.
+    let mut job = code::Job::start(
+        app,
+        r,
+        id,
+        background,
+        args["op"] == "code",
+        selected.is_some(),
+        cancel,
+    )
+    .await?;
     let notes = app.transaction(|db| {
         if background {
             let state = Run::get(db, &r.id)?;
@@ -945,7 +956,7 @@ async fn work(
         .await;
     app.unconfined.lock().remove(id);
     let mut data = result.unwrap_or_else(|e| json!({"error":e.to_string()}));
-    job.finish(&mut data).await;
+    job.finish(&mut data, cancel).await;
     if r.fork.is_some() {
         data["fork"] = json!(r.fork);
     }
