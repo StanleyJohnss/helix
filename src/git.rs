@@ -413,7 +413,10 @@ impl<'a> Repo<'a> {
         if !found.ok && String::from_utf8_lossy(&found.err).contains("not a git repository") {
             return Ok(None);
         }
-        repo.root = found.check()?.text().into();
+        // The final LF belongs to rev-parse. Any preceding whitespace belongs
+        // to the directory and trimming it could redirect writes to a sibling.
+        let root = String::from_utf8(found.check()?.out).context("Expected a UTF-8 Git root")?;
+        repo.root = root.strip_suffix('\n').unwrap_or(&root).into();
         Ok(Some(repo))
     }
 

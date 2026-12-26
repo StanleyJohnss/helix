@@ -247,3 +247,24 @@ esac"#;
     assert!(world.act("pr_view", query).await.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn repository_names_that_end_in_whitespace_stay_distinct() -> Result<()> {
+    let world = World::new().await?;
+    let selected = world.tmp.path().join("repo ");
+    fs::create_dir(&selected)?;
+    world.git_in(&selected, &["init", "-q", "-b", "main"])?;
+    world.put("change", "untouched\n")?;
+    fs::write(selected.join("change"), "selected\n")?;
+    let status = act(
+        &world.tools,
+        "stage",
+        &selected,
+        &json!({"paths":["change"]}),
+    )
+    .await?;
+    assert_eq!(status["root"], json!(selected.canonicalize()?));
+    assert_eq!(world.git_in(&selected, &["show", ":change"])?, "selected");
+    assert_eq!(world.git(&["ls-files"])?, "");
+    Ok(())
+}
