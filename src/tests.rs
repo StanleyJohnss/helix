@@ -1414,6 +1414,42 @@ async fn a_changed_form_field_stops_the_batch_and_keeps_the_first_receipt() -> R
 }
 
 #[tokio::test]
+async fn a_mac_edit_reads_its_own_app_without_replaying_the_input() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    app.broker.arrived(&app, &uuid())?;
+    let id = uuid();
+    let cancel = CancellationToken::new();
+    let input = tools::execute(
+        &app,
+        &r,
+        &id,
+        "screen",
+        json!({"surface":"mac","action":"type","bundle":"org.helix.fixture.form",
+               "element":"field","text":"Exhibit","observe":"read"}),
+        &cancel,
+    );
+    let interface = async {
+        let edit = app.broker.next(&app, Some(1000)).await;
+        assert_eq!(edit["request"]["action"], "type");
+        app.broker
+            .reply(json!({"id":edit["id"],"result":{"ok":true,"matches":true}}))?;
+        let view = app.broker.next(&app, Some(1000)).await;
+        assert_eq!(
+            view["request"],
+            json!({"surface":"mac","action":"read","bundle":"org.helix.fixture.form","owner":r.id})
+        );
+        let elements = json!([{"id":"new","value":"Exhibit"}]);
+        app.broker
+            .reply(json!({"id":view["id"],"result":{"ok":true,"elements":elements}}))?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, ()) = tokio::try_join!(input, interface)?;
+    assert_eq!(result["matches"], true);
+    assert_eq!(result["elements"][0]["id"], "new");
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_failed_followup_read_preserves_the_confirmed_browser_click() -> Result<()> {
     let (_tmp, app, r) = setup().await?;
     app.broker.arrived(&app, &uuid())?;

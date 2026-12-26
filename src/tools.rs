@@ -73,7 +73,7 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         tool("extensions", "Skills and MCP. Start with op:'catalog'.", json!({"op":text})),
         tool(
             "screen",
-            "Helix {surface:'browser',action:'open',url,observe:'read'} returns a background tab and controls. Pass surface and tab next. Add observe:'read' or 'snapshot' to navigation or input for the resulting controls or image. Check the result before retrying after observation_error. Use elements[].id as element for click or type. For multiple fields use action:'fill',fields:[{element,text},...],observe:'read' then submit separately. Use option values for dropdowns. Each unchanged ID works once. Click clears old IDs. A checkbox’s label can toggle it. Full snapshot observations may include fresh empty fields. For visual targets use snapshot (optional regions[].rect from read), click x,y or drag path in points. Batch steps in workspace op:'code' with synchronous screen(args), which throws on failure. On Helix or Mac, action:'sample',points:[{x,y},...] returns rgb:[[r,g,b],...] from one frame. Use sleep(ms) between unchanged polls. For large Helix or Mac photos, snapshot with format:'jpeg' saves bytes. Default PNG keeps fine detail. Also navigate, reload, key, js with script. Shared Chrome: {surface:'personal',action:'status'} returns tab. Mac: {surface:'mac',action:'status'} returns foreground bundle. Use focus for a running app.",
+            "Helix {surface:'browser',action:'open',url,observe:'read'} returns a background tab and controls. Pass surface and tab next. On Helix browser or Mac add observe:'read' or 'snapshot' to input, navigation or app focus to get the next controls or image. Check the result before retrying after observation_error. Use elements[].id as element for click or type. For multiple fields use action:'fill',fields:[{element,text},...],observe:'read' then submit separately. Use option values for dropdowns. Each unchanged ID works once. Click clears old IDs. A checkbox’s label can toggle it. Full snapshot observations may include fresh empty fields. For visual targets use snapshot (optional regions[].rect from read), click x,y or drag path in points. Batch steps in workspace op:'code' with synchronous screen(args), which throws on failure. On Helix or Mac, action:'sample',points:[{x,y},...] returns rgb:[[r,g,b],...] from one frame. Use sleep(ms) between unchanged polls. For large Helix or Mac photos, snapshot with format:'jpeg' saves bytes. Default PNG keeps fine detail. Also navigate, reload, key, js with script. Shared Chrome: {surface:'personal',action:'status'} returns tab. Mac: {surface:'mac',action:'status'} returns foreground bundle. Try focus with bundle and observe:'read' for a running app.",
             json!({"surface":text,"action":text,"tab":text,"bundle":text,"element":text,"observe":{"enum":["read","snapshot"]},"format":{"enum":["png","jpeg"]}}),
         ),
         tool("gmail", "Connected mailbox. Use help for actions and write requirements.", json!({"action":text})),
@@ -1167,35 +1167,34 @@ async fn mail(
 
 /// Build a separate read so the service can confirm the action first. Never
 /// pass the input payload, element or coordinates on to the observation.
-fn browser_observation(args: &Value) -> Result<Option<Value>> {
+fn screen_observation(args: &Value) -> Result<Option<Value>> {
     let Some(observe) = args.get("observe").filter(|v| !v.is_null()) else {
         return Ok(None);
     };
     let action = s(&args["action"]);
-    ensure!(
-        args["surface"] == "browser"
-            && matches!(s(observe), "read" | "snapshot")
-            && matches!(
-                action,
-                "open"
-                    | "navigate"
-                    | "reload"
-                    | "select"
-                    | "click"
-                    | "fill"
-                    | "type"
-                    | "key"
-                    | "scroll"
-                    | "drag"
-            ),
-        "Use observe:'read' or 'snapshot' with a Helix browser navigation or input."
+    let surface = s(&args["surface"]);
+    let supported = matches!(
+        (surface, action),
+        ("browser" | "mac", "click" | "type" | "key" | "scroll")
+            | (
+                "browser",
+                "open" | "navigate" | "reload" | "select" | "fill" | "drag"
+            )
+            | ("mac", "focus" | "activate")
     );
-    let mut request = json!({"surface":"browser","action":observe});
-    if action != "open" {
+    ensure!(
+        supported && matches!(s(observe), "read" | "snapshot"),
+        "Use observe:'read' or 'snapshot' with Helix browser navigation, Mac focus or input on either surface."
+    );
+    let mut request = json!({"surface":surface,"action":observe});
+    if surface == "mac" {
+        request["bundle"] = args["bundle"].clone();
+    } else if action != "open" {
         request["tab"] = args["tab"].clone();
     }
     if observe == "snapshot" {
-        if matches!(action, "open" | "navigate" | "reload" | "click" | "drag")
+        if surface == "browser"
+            && matches!(action, "open" | "navigate" | "reload" | "click" | "drag")
             && args["rect"].is_null()
             && args["compare"].is_null()
         {
@@ -1303,7 +1302,7 @@ async fn screen(
         "Unknown control surface"
     );
     let action = required(&a, "action")?;
-    let observation = browser_observation(&a)?;
+    let observation = screen_observation(&a)?;
     let may_submit = matches!(action, "click" | "key");
     if !app.broker.available()
         && app.transaction(|db| {
@@ -1361,7 +1360,7 @@ async fn screen(
         if data["ok"] != true || data["loading"] == true || data["download"] == true {
             return Ok(data);
         }
-        if request["tab"].is_null() {
+        if request["surface"] == "browser" && request["tab"].is_null() {
             request["tab"] = data["tab"].clone();
         }
         if may_submit {
@@ -1372,14 +1371,14 @@ async fn screen(
                 _ = tokio::time::sleep(Duration::from_millis(180)) => {}
             }
         }
-        // Use the same owner and exact tab. The second dispatch rechecks the
-        // live task, cancellation and selection, including a manual takeover.
+        // Recheck the live task and selected tab or foreground app on a
+        // separate dispatch. A lost focus must never trigger reactivation.
         let view: Result<()> = async {
             let mut view = app.broker.execute(r, request, None, cancel, app).await?;
             ensure!(
                 view["ok"] == true,
                 "{}",
-                view["error"].as_str().unwrap_or("Check this tab again.")
+                view["error"].as_str().unwrap_or("Check the view again.")
             );
             sources::screen(app, r, id, &mut view).await?;
             if let Value::Object(fields) = view {
