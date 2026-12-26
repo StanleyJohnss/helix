@@ -48,7 +48,9 @@ The wire sorts JSON keys, so `input` comes first there. The comparison uses prom
 | Working memory note | The note after the history | 91% with a 900-byte note | Historical baseline. New notes now [keep their position](../crates/memory/README.md#stable-working-notes) when history grows |
 | Context usage reminder | The reminder after the history | 98.5% | Historical baseline. Threshold warnings still follow history. A per-step reading now stays with each measured exchange |
 | `AGENTS.md` edited | `input[0]`, byte 265 | 96% in a short chat, but all history follows it | Kept. New instructions must apply |
-| First video attached | `tools[0]`, byte 2 | 2 of 10,904 bytes | Reported. The `video_read` tool precedes `web_search`. Placing it last would save about 5.8 KB of tool definitions once per chat, and only a live request can show whether the route accepts and caches that |
+| First video attached | `tools[0]`, byte 2 | 2 of 10,904 bytes | Historical baseline. The current build appends `video_read` after `web_search` |
+
+On 26 December, the 0.3.0 fixture kept the entire previous prompt across all four transitions in `working_memory`. The audit now rejects a moving note. It counts the note and the tool arguments separately, with the same combined allowance for repeated text. The video fixture kept 5,935 bytes of shared tool definitions before appending `video_read`. These are local measurements of serialized requests.
 
 The current `thresholds` fixture also raises the configured context window in its first turn. This changes the instruction from 400,000 to 1,050,000 tokens, the reference model window. The audit allows that specific substitution on the first transition.
 

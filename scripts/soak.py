@@ -204,6 +204,10 @@ def regressions(series, initial, current):
                         workspace_snapshots=n + 2 * ((n + 19) // 20) + forks,
                         workspace_forks=forks)
         for table, count in current["rows"].items():
+            # FTS5 stores segments and tombstones here until it merges them.
+            # Count live documents in message_fts and charge segments to disk.
+            if table in ("message_fts_data", "message_fts_idx"):
+                continue
             limit = initial["rows"].get(table, 0) + retained.get(table, 0)
             if count > limit:
                 errors.append(f"{table} kept {count} rows (budget {limit})")
@@ -379,22 +383,59 @@ def migration_kill(home):
     # The experimental v7 workspace schema had snapshots but no settings
     # or approvals. Reconstruct it only in this closed, disposable database.
     with closing(sqlite3.connect(home / "history.sqlite3")) as db:
+        # Undo migration 10 as well. Its indexes and stream journal did
+        # not exist yet, and edit cursors were persistent until version 9.
         db.executescript("""
+            BEGIN;
+            DROP TRIGGER index_message;
+            DROP TRIGGER replace_message;
+            DROP TRIGGER forget_message;
+            DROP VIEW searchable;
+            DROP TABLE message_fts;
+            DROP TABLE stream_chunks;
+            DROP INDEX message_nul;
+            DROP INDEX questions_by_run;
+            DROP INDEX unfinished_messages;
+            DROP INDEX unfinished_searches;
+            DROP INDEX memory_event;
+            DROP INDEX requests_started;
+            DROP INDEX memory_age;
+            DROP INDEX threads_project;
+            DROP INDEX runs_root;
+            DROP INDEX runs_ended;
+            DROP INDEX forks_run;
+            DROP INDEX forks_agent;
+            DROP INDEX effects_run;
+            DROP INDEX artifacts_run;
+            CREATE TABLE event_edits(
+                event INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+                cursor INTEGER NOT NULL
+            );
+            CREATE INDEX event_cursor ON event_edits(cursor);
+            CREATE TRIGGER record_edit AFTER UPDATE OF text, kind, data ON events
+            BEGIN
+                INSERT OR REPLACE INTO event_edits VALUES(new.id,-1);
+            END;
             DROP TABLE service_settings;
             DROP TABLE approvals;
             DROP TABLE audit;
             PRAGMA user_version=7;
+            COMMIT;
         """)
     # A replacement process exposes a snapshot but cannot commit migrations
     # before the UI acknowledges health. No UI or installer is started here.
     with crash(home, HELIX_UPDATE_PENDING="1"):
         require(rows(home, "PRAGMA user_version") == [(7,)], "Migration committed prematurely")
     require(rows(home, "PRAGMA user_version") == [(7,)], "Migration did not roll back")
+    require(rows(home, "SELECT name FROM sqlite_master WHERE name IN ('record_edit','message_fts')")
+            == [("record_edit",)], "Rollback left a partial search migration")
     with service(home):
         require(rows(home, "PRAGMA user_version") == version, "Migration did not finish")
         require(rows(home, "SELECT protected FROM service_settings") == [(1,)],
                 "Lost the v7 settings default")
         require(rows(home, "SELECT id,kind,text FROM events ORDER BY id") == history, "History changed")
+        require(not rows(home, "SELECT id FROM searchable EXCEPT SELECT rowid FROM message_fts"),
+                "Migrated messages are missing from search")
         verify(home, root, {"note.md": "saved\n"}, saved)
     print("Killed an open migration, checked rollback and migrated v7 workspace data", flush=True)
 

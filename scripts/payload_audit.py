@@ -646,37 +646,36 @@ SHORT_REQUEST = 10300
 ATTACHMENT = "input[0].content[1].text"
 REPEATS = {
     "failing_command": {("input[0].content", "input[1].arguments"): 160},
-    "many_agents": {("input[4].content", "input[5].arguments"): 160},
-    "working_memory": {("input[0].content", "input[1].arguments"): 800},
-    # Eight sed reads of 60 lines, advancing by 30 each time.
-    "code_dialogue": {(f"input[{i}].output", f"input[{i+8}].output"): 320 for i in range(3, 59, 8)},
-    "needle": {("input[2].output", "input[8].output"): 960},
-    "cells": {
-        (ATTACHMENT, "input[4].content[1].text"): 160,
-        ("input[2].output(json)", "input[6].output(json)"): 560,
-        ("input[2].output", "input[6].output"): 480,
+    # Each measured tool exchange now includes a usage reading after its results.
+    "many_agents": {("input[5].content", "input[6].arguments"): 160},
+    # The anchored note appears before the call that saved it. Keep the
+    # same 1,600-byte total across the user message, note and arguments.
+    "working_memory": {
+        ("input[0].content", "input[1].content"): 800,
+        ("input[1].content", "input[2].arguments"): 160,
+        ("input[0].content", "input[2].arguments"): 640,
     },
-    "image_tool": {("input[2].output[1].image_url", "input[6].output[1].image_url"): 307726},
-    "text_twice": {(ATTACHMENT, "input[2].output"): 5120, (ATTACHMENT, "input[4].content[1].text"): 5120},
+    # Eight sed reads of 60 lines, advancing by 30 each time.
+    "code_dialogue": {(f"input[{i}].output", f"input[{i+11}].output"): 320 for i in range(3, 80, 11)},
+    "needle": {("input[2].output", "input[10].output"): 960},
+    "cells": {
+        (ATTACHMENT, "input[5].content[1].text"): 160,
+        ("input[2].output(json)", "input[7].output(json)"): 560,
+        ("input[2].output", "input[7].output"): 480,
+    },
+    "image_tool": {("input[2].output[1].image_url", "input[7].output[1].image_url"): 307726},
+    "text_twice": {(ATTACHMENT, "input[2].output"): 5120, (ATTACHMENT, "input[5].content[1].text"): 5120},
     # The file is attached, read twice, attached again, edited and read once more.
     "document": {
         (ATTACHMENT, "input[2].output"): 4800,
-        ("input[2].output(json)", "input[6].output(json)"): 5121,
-        ("input[2].output", "input[6].output"): 4960,
+        ("input[2].output(json)", "input[7].output(json)"): 5121,
+        ("input[2].output", "input[7].output"): 4960,
         # Source IDs differ. The scanner can match 30 or 31 whole blocks.
-        (ATTACHMENT, "input[8].content[1].text"): 4960,
-        ("input[2].output", "input[12].output"): 800,
-        (ATTACHMENT, "input[12].output"): 4000,
+        (ATTACHMENT, "input[10].content[1].text"): 4960,
+        ("input[2].output", "input[14].output"): 800,
+        (ATTACHMENT, "input[14].output"): 4000,
     },
 }
-
-
-def repeat_limit(name, body, source, path):
-    # The one requested note moves to the end of the input after each turn.
-    if name == "working_memory" and path == f"input[{len(body['input']) - 1}].content":
-        if component(body["input"][-1]) == "working memory":
-            return {"input[0].content": 640, "input[1].arguments": 160}.get(source, 0)
-    return REPEATS.get(name, {}).get((source, path), 0)
 
 
 def expected_change(name, index, old, new):
@@ -695,11 +694,6 @@ def expected_change(name, index, old, new):
     elif name == "thresholds" and index == 0 and "within 400000 tokens" in old.get("instructions", ""):
         # Raising the configured limit makes the reference model window effective.
         old = dict(old, instructions=old["instructions"].replace("within 400000 tokens", "within 1050000 tokens"))
-    elif name == "working_memory" and component(items[-1]) == "working memory":
-        # The same note moves behind the new history on each request.
-        if len(new["input"]) <= len(items) or new["input"][-1] != items[-1]:
-            return False
-        old = dict(old, input=items[:-1])
     elif name == "thresholds" and index == 4 and component(items[-1]) == "runtime notes":
         old = dict(old, input=items[:-1])
     else:
@@ -727,7 +721,7 @@ def violations(name, key, group, pairs):
             yield f"{key} {index}: short request uses {len(entry['raw'])} bytes, budget {SHORT_REQUEST}"
         _, found = repeated(body)
         for (source, path), count in found.items():
-            if key != "chat" or count > repeat_limit(name, body, source, path):
+            if key != "chat" or count > REPEATS.get(name, {}).get((source, path), 0):
                 yield f"{key} {index}: {count} repeated bytes from {source} at {path}"
 
 
