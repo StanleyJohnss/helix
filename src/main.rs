@@ -158,9 +158,14 @@ impl Service {
         let diagnostics = diagnostics::Diagnostics::new(&root);
         #[cfg(not(test))]
         diagnostics.install();
-        config::init(&root)?;
         let mut db = Connection::open(root.join("history.sqlite3"))?;
-        let startup = store::init(&mut db, &root)?;
+        // First-run config sync is independent of schema creation. Always
+        // join it before allowing the startup transaction to commit.
+        let directory = root.clone();
+        let settings = tokio::task::spawn_blocking(move || config::init(&directory));
+        let startup = store::init(&mut db, &root);
+        settings.await??;
+        let startup = startup?;
         let home = guidance::init(&db, &root, fixture || cfg!(feature = "eval"))?;
         // Existing tests exercise every tool. Protected mode has its own tests.
         #[cfg(test)]
