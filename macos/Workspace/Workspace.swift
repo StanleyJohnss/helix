@@ -299,18 +299,7 @@ final class HelixCommentDraft {
             leaving.removeAll { $0 === tab }
             guard tab.held != nil else {
                 tab.stop()
-                save()
-                // Closing the last viewer releases many short-lived allocations.
-                // Let AppKit drain the close callbacks before returning free pages.
-                if documents.isEmpty && leaving.isEmpty {
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self, self.documents.isEmpty, self.leaving.isEmpty else { return }
-                        DispatchQueue.global(qos: .utility).async {
-                            _ = malloc_zone_pressure_relief(malloc_default_zone(), 0)
-                        }
-                    }
-                }
-                return
+                return save()
             }
             // The last edit was refused after the tab left the strip.
             if let other = document(at: tab.path) {

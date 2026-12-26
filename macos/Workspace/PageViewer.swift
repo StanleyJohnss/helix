@@ -208,6 +208,7 @@ private final class HelixViewerMessages: NSObject, WKScriptMessageHandler {
 /// when it comes free, because dropping another kind of tab brings none back.
 @MainActor final class HelixViewerPages {
     private(set) var spares: [HelixViewerPage] = []
+    private var warming: Task<Void, Never>?
     /// Off while the Mac is short of memory.
     var keeps = true { didSet { if !keeps { drop() } } }
     /// The size the last viewer had, so a page is laid out before it is shown.
@@ -238,12 +239,24 @@ private final class HelixViewerMessages: NSObject, WKScriptMessageHandler {
     func prepare() {
         sweep()
         guard keeps, spares.isEmpty else { return }
-        let page = HelixViewerPage()
-        page.web.setFrameSize(size)
-        spares.append(page)
+        guard warming == nil else { return }
+        // Let the requested viewer load first. A rapid switch or close should
+        // not start a speculative WebContent process for each short visit.
+        warming = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            guard let self else { return }
+            warming = nil
+            sweep()
+            guard keeps, spares.isEmpty else { return }
+            let page = HelixViewerPage()
+            page.web.setFrameSize(size)
+            spares.append(page)
+        }
     }
 
     func drop() {
+        warming?.cancel()
+        warming = nil
         spares.forEach { $0.close() }
         spares = []
     }
