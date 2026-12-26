@@ -1,8 +1,16 @@
 # Themes
 
-Open [index.html](index.html) to switch between the mockups. It shows the window with the sidebar, chat, shelf, composer, effort control, Activity and Appearance settings. It is a sketch of the character of each theme: the app keeps its own layout, navigation and controls.
+Open [the gallery](../../images/themes.png) to see the same chat in all twelve built-in themes. Switch between the [interactive mockups](index.html) to compare the sidebar, chat, composer, effort control, Activity and Appearance settings. The app keeps its native layout, navigation and controls.
 
-A theme answers one question differently: what is this work written on? The strand, its state shapes and the five agent hues stay, so color still says who is working and shape still says the state.
+## Choose a theme
+
+Open **View → Theme** or press ⇧⌘K and type a name such as `Night Shift`. In **Settings → Appearance**, each thumbnail shows the theme’s texture, type and buttons. Picking a theme changes all Helix windows.
+
+To switch when macOS does, choose **System** and turn on **Match System with Separate Themes**. Pick a theme for each mode, such as Washi in daylight and Night Shift after dark. Each list includes only themes that support that mode. Choose **Light** or **Dark** to stay on one side of the pair. A direct choice from the grid, Quick Open or View turns off matching and saves the pair for later.
+
+## Surfaces and type
+
+What is the work written on? Each theme gives a different answer. Across all of them, color identifies the agent and shape shows its state.
 
 | Theme | Modes | Type | Surface | Shape and line | Selection / hover | Composer and effort | Motion |
 |---|---|---|---|---|---|---|---|
@@ -12,6 +20,12 @@ A theme answers one question differently: what is this work written on? The stra
 | Blueprint | light, dark | DIN Alternate, Menlo | 24 pt drafting grid | square, dashed rails and strands, registration ticks | solid ink / blue wash | ticked frame, hairline track, diamond knob | thin dashed strand |
 | Zine | light | Avenir Next, Superclarendon | newsprint with halftone corners | 2 pt ink outlines, pink offset shadow, dotted rail | navy / pink wash | outlined, pink shadow | chunky strand |
 | Ledger | light, dark | Iowan Old Style, PT Mono | plain page | hairlines, no floating panes, the prompt set as a headline | stone tint / lighter stone | one-line track, block knob | strand turns three times slower |
+| Night Shift | dark | Avenir Next, Palatino, Menlo | deep plum with a soft vignette | generous curves | dusk violet / plum | rose send | slow turn |
+| Phosphor | dark | PT Sans, PT Mono caps and code | warm black glass with fine scanlines | narrow corners, amber brackets | amber / umber | glowing marks and amber send | lit strand |
+| Washi | light, dark | Charter, Athelas, PT Mono | horizontal fibers on warm paper or black lacquer | fine double rule | ink or parchment / warm wash | vermilion seal | slow, fine strand |
+| Notebook | light, dark | PT Sans, American Typewriter, PT Mono | cream or slate with 18 pt dots | small rounded corners | indigo / cool wash | teal send | regular turn |
+| Botanical | light, dark | Avenir Next, Baskerville, PT Mono | eucalyptus vellum or deep green with fine grain | double rule | brass / leaf green | ochre send | slow turn |
+| Bauhaus | light, dark | Helvetica Neue, Avenir Next caps, Menlo | chalk or carbon | square corners and 1.5 pt frames | yellow / gray | hard offset shadow and red bar | thick strand |
 
 ## How it maps to SwiftUI
 
@@ -54,4 +68,4 @@ Nothing below is copied into the repository. The mockup's textures are generated
 | [Gouache guide](https://www.jacksonsart.com/en-us/a-guide-to-gouache), [gouache and watercolor](https://www.dickblick.com/learning-resources/how-to/gouache-vs-watercolor/) | opaque, matte, flat pigment | reference only |
 | [NEONFRAME build notes](https://abbod.de/projects/neonframe), [Cyberpunk UI](https://uilingo.dev/styles/cyberpunk-ui/) | two color channels, cut corners, glow without filters, lift dim text | reference only |
 
-Fonts are the ones macOS ships (PT Serif, Iowan Old Style, DIN, Menlo, Avenir Next, Superclarendon, PT Mono), named at run time and never redistributed. All except Avenir Next Condensed, which is unused, have Cyrillic on this Mac. Inter is already bundled under the [OFL](../../../assets/macos/Fonts/README.md). No brand names, characters or logos from games or films.
+The themes refer to macOS font families by name. Helix ships [Inter under the OFL](../../../assets/macos/Fonts/README.md). Bauhaus uses Avenir Next for headings because Futura on the test Mac lacks Cyrillic glyphs.
