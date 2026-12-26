@@ -70,7 +70,7 @@ def scenario(scratch, development=False):
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(source, dest)
     build.mkdir(parents=True)
-    for name in ("Helix", "helix-service", "helix-update", "helix-worker"):
+    for name in ("Helix", "helix-cli", "helix-service", "helix-update", "helix-worker"):
         shutil.copy(TARGET / "release" / name, build / name)
     (tools / "bin").mkdir(parents=True)
     for item in ("bin/rg", "THIRD-PARTY-NOTICES.txt", "ripgrep-15.2.0-notices.txt"):
@@ -206,6 +206,12 @@ def scenario(scratch, development=False):
     try:
         socket = support / "org.helix.desktop/control.sock"
         wait_until(socket.exists)
+        # Exercise the production path check, which the fixture service skips.
+        for binary in ("helix-cli", "Helix"):
+            link = scratch / "helix"
+            link.symlink_to(live / "Contents/MacOS" / binary)
+            assert json.loads(run(link, "status", "--json").stdout) == []
+            link.unlink()
         run(install, "--undo", rejected=True)
 
         def prepared():

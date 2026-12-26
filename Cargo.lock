@@ -1239,7 +1239,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "helix-desktop"
+name = "helix-cli"
 version = "0.2.1"
 dependencies = [
  "anyhow",
@@ -1247,6 +1247,13 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "uuid",
+]
+
+[[package]]
+name = "helix-desktop"
+version = "0.2.1"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

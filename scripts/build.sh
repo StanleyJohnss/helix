@@ -10,7 +10,7 @@ profile=debug
 update=false
 fixture=false
 migrate=false
-cargo_args=(--locked -p helix -p helix-worker -p helix-desktop -p helix-updater --bins)
+cargo_args=(--locked -p helix -p helix-worker -p helix-desktop -p helix-cli -p helix-updater --bins)
 for arg in "$@"; do
     case "$arg" in
         --release)
@@ -19,7 +19,7 @@ for arg in "$@"; do
             ;;
         --fixture)
             fixture=true
-            cargo_args+=(--features "helix/fixture helix-desktop/fixture")
+            cargo_args+=(--features "helix/fixture helix-desktop/fixture helix-cli/fixture")
             ;;
         --timings)
             cargo_args+=(--timings)
@@ -66,15 +66,29 @@ fi
 
 # Keep a standalone rg. Some Homebrew builds link PCRE2 from a path on the build host.
 tools="$target/helix-tools/$arch-$MACOSX_DEPLOYMENT_TARGET"
+rg_version=15.2.0
+rg_notices="$tools/ripgrep-$rg_version-notices.txt"
 # One built with other flags may still hold the builder's home folder.
-if ! [[ -x "$tools/bin/rg" && -e "$tools/ripgrep-15.2.0-notices.txt" &&
-        ! scripts/notices.py -nt "$tools/ripgrep-15.2.0-notices.txt" &&
-        "$(cat "$tools/flags" 2>/dev/null)" == "$remap" ]]; then
-    CARGO_ENCODED_RUSTFLAGS="$remap" cargo install --locked --force ripgrep --version 15.2.0 --root "$tools" --target-dir "$target/helix-tools/build"
-    sources=("${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/ripgrep-15.2.0/Cargo.toml)
-    /usr/bin/python3 -I -B scripts/notices.py "${sources[0]}" "$tools/ripgrep-15.2.0-notices.txt"
+rg_ready=false
+if [[ -x "$tools/bin/rg" && -e "$rg_notices" && "$(cat "$tools/flags" 2>/dev/null)" == "$remap" ]]; then
+    rg_ready=true
+fi
+if ! $rg_ready || [[ scripts/notices.py -nt "$rg_notices" ]]; then
+    # A change to the license collector only needs the existing crate sources.
+    registry="${CARGO_HOME:-$HOME/.cargo}/registry/src"
+    sources=("$registry"/*/"ripgrep-$rg_version/Cargo.toml")
+    if ! $rg_ready || [[ ! -f "${sources[0]}" ]]; then
+        CARGO_ENCODED_RUSTFLAGS="$remap" cargo install --locked --force ripgrep --version "$rg_version" \
+            --root "$tools" --target-dir "$target/helix-tools/build"
+        sources=("$registry"/*/"ripgrep-$rg_version/Cargo.toml")
+    fi
+    /usr/bin/python3 -I -B scripts/notices.py "${sources[0]}" "$rg_notices"
     printf '%s' "$remap" > "$tools/flags"
 fi
+# Cargo watches each existing Swift input. Changing the list also catches additions
+# without tracking the contents of Tests, Viewer or the browser extension.
+printf -v HELIX_SWIFT_FILES '%s\n' macos/{UI,Settings,Artifacts,Planner,Browser,Workspace}/*.swift
+export HELIX_SWIFT_FILES
 cargo build "${cargo_args[@]}" --target-dir "$build_target"
 /usr/bin/python3 -I -B scripts/notices.py Cargo.toml "$tools/THIRD-PARTY-NOTICES.txt"
 standard=$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html

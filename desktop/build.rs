@@ -1,10 +1,19 @@
 use std::{
+    collections::HashSet,
     env, fs,
+    os::unix::fs::symlink,
     path::{Path, PathBuf},
     process::Command,
 };
 
 fn main() -> std::io::Result<()> {
+    // Clippy checks the Rust entry point without linking it.
+    if cfg!(clippy) {
+        return Ok(());
+    }
+    println!("cargo::rerun-if-env-changed=HELIX_SWIFT_FILES");
+    println!("cargo::rerun-if-env-changed=DEVELOPER_DIR");
+    println!("cargo::rerun-if-env-changed=SDKROOT");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let ui = PathBuf::from("../macos");
     let mut sources = Vec::new();
@@ -13,9 +22,7 @@ fn main() -> std::io::Result<()> {
         "System/Services.swift",
         "System/WakeProtocol.swift",
     ] {
-        let path = ui.join(file);
-        println!("cargo::rerun-if-changed={}", path.display());
-        sources.push(path);
+        sources.push(ui.join(file));
     }
     for directory in [
         "UI",
@@ -25,9 +32,7 @@ fn main() -> std::io::Result<()> {
         "Browser",
         "Workspace",
     ] {
-        let path = ui.join(directory);
-        println!("cargo::rerun-if-changed={}", path.display());
-        for entry in fs::read_dir(path)? {
+        for entry in fs::read_dir(ui.join(directory))? {
             let path = entry?.path();
             if path.extension().is_some_and(|ext| ext == "swift") {
                 sources.push(path);
@@ -42,8 +47,31 @@ fn main() -> std::io::Result<()> {
     let mut outputs = serde_json::json!({"":{"swift-dependencies":out.join("HelixUI.swiftdeps")}});
     let mut objects = Vec::new();
     let mut constants = Vec::new();
-    for path in &sources {
-        let base = out.join(path.file_name().unwrap());
+    let mut names = HashSet::new();
+    for path in &mut sources {
+        println!("cargo::rerun-if-changed={}", path.display());
+        let relative = path.strip_prefix(&ui).unwrap();
+        let base = out.join("objects").join(relative);
+        fs::create_dir_all(base.parent().unwrap())?;
+
+        // Swift 6.4 rejects duplicate basenames even with distinct object paths.
+        // Give later occurrences a stable input name without modifying the checkout.
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if !names.insert(name.to_owned()) {
+            let mut alias = relative.to_str().unwrap().replace('/', "_");
+            while !names.insert(alias.clone()) {
+                alias.insert(0, '_');
+            }
+            let link = out.join(alias);
+            let source = path.canonicalize()?;
+            if fs::read_link(&link).as_ref().ok() != Some(&source) {
+                if link.is_symlink() {
+                    fs::remove_file(&link)?;
+                }
+                symlink(source, &link)?;
+            }
+            *path = link;
+        }
         let object = base.with_extension("o");
         outputs[path.to_str().unwrap()] = serde_json::json!({
             "object":object, "swift-dependencies":base.with_extension("swiftdeps"),
@@ -97,9 +125,17 @@ fn main() -> std::io::Result<()> {
     if env::var("PROFILE").as_deref() == Ok("release") {
         compiler.arg("-O");
     }
-    let status = compiler.args(&sources).status()?;
+    let mut compilation = compiler.args(&sources).spawn()?;
+    // Shortcuts needs the Xcode build number. Look it up while Swift compiles.
+    let lookup = Command::new("xcrun")
+        .args(["xcodebuild", "-version"])
+        .output();
+    let status = compilation.wait()?;
     assert!(status.success(), "Could not compile the Helix interface");
-    actions(&out, target, &sources, &constants)?;
+    let output = lookup?;
+    let version = String::from_utf8_lossy(&output.stdout);
+    let xcode = version.split_whitespace().last().unwrap_or("0");
+    actions(&out, target, xcode, &sources, &constants)?;
     // Link the objects directly to retain hardened library validation with ad hoc signatures.
     println!("cargo::rustc-link-arg-bin=Helix=-Wl,-rpath,/usr/lib/swift");
     println!("cargo::rustc-link-arg-bin=Helix=-mmacosx-version-min=14.4");
@@ -113,6 +149,7 @@ fn main() -> std::io::Result<()> {
 fn actions(
     out: &Path,
     target: &str,
+    xcode: &str,
     sources: &[PathBuf],
     constants: &[PathBuf],
 ) -> std::io::Result<()> {
@@ -128,14 +165,28 @@ fn actions(
     };
     let compiler = PathBuf::from(xcrun(&["--find", "swiftc"])?);
     let toolchain = compiler.ancestors().nth(3).unwrap();
-    let version = Command::new("xcrun")
-        .args(["xcodebuild", "-version"])
-        .output()?;
-    let version = String::from_utf8_lossy(&version.stdout).into_owned();
-    let xcode = version.split_whitespace().last().unwrap_or("0").to_owned();
     // OUT_DIR is somewhere below <target>/<profile>/build. How deep depends on Cargo.
     let build = out.ancestors().find(|path| path.ends_with("build"));
     let folder = build.unwrap().with_file_name("HelixActions");
+    // The extraction tool reads the compiler's literals. Compare their contents
+    // because recompiling unrelated Swift code may update their timestamps.
+    let sdk = xcrun(&["--show-sdk-path"])?;
+    let stamp = folder.join("inputs.json");
+    let values = constants
+        .iter()
+        .map(fs::read_to_string)
+        .collect::<std::io::Result<Vec<_>>>();
+    let inputs = values.ok().map(|values| {
+        serde_json::to_vec(&(target, xcode, &sdk, toolchain, sources, values)).unwrap()
+    });
+    let metadata = folder.join("Metadata.appintents");
+    if let Some(inputs) = &inputs
+        && metadata.join("extract.actionsdata").is_file()
+        && metadata.join("version.json").is_file()
+        && fs::read(&stamp).as_ref().ok() == Some(inputs)
+    {
+        return Ok(());
+    }
     if folder.exists() {
         fs::remove_dir_all(&folder)?;
     }
@@ -146,8 +197,8 @@ fn actions(
         .args(["--module-name", "HelixUI", "--platform-family", "macOS"])
         .args(["--deployment-target", "14.4", "--target-triple", target])
         .args(["--bundle-identifier", "org.helix.desktop"])
-        .args(["--xcode-version", &xcode])
-        .args(["--sdk-root", &xcrun(&["--show-sdk-path"])?])
+        .args(["--xcode-version", xcode])
+        .args(["--sdk-root", &sdk])
         .arg("--toolchain-dir")
         .arg(toolchain)
         .arg("--source-file-list")
@@ -158,11 +209,13 @@ fn actions(
         .arg(&folder)
         .output()?;
     // The app works without its actions, so a Mac without this Xcode tool still builds it.
-    if !result.status.success() || !folder.join("Metadata.appintents").is_dir() {
+    if !result.status.success() || !metadata.is_dir() {
         let text = String::from_utf8_lossy(&result.stderr);
         let reason = text.lines().last().unwrap_or("no details");
         println!("cargo::warning=Helix is built without its Shortcuts actions: {reason}");
         fs::remove_dir_all(&folder)?;
+    } else if let Some(inputs) = inputs {
+        fs::write(stamp, inputs)?;
     }
     Ok(())
 }

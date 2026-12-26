@@ -1,0 +1,15 @@
+[package]
+name = "helix-cli"
+version = "0.2.1"
+edition = "2024"
+license.workspace = true
+
+[features]
+fixture = []
+
+[dependencies]
+anyhow.workspace = true
+libc = "0.2"
+serde_json.workspace = true
+sha2 = "0.10"
+uuid.workspace = true

@@ -129,8 +129,7 @@ pub fn authorized(socket: &UnixStream, fixture: bool) -> bool {
     if cfg!(feature = "eval") || cfg!(feature = "fixture") && fixture {
         return true;
     }
-    let Ok(exe) = std::env::current_exe().and_then(|p| p.with_file_name("Helix").canonicalize())
-    else {
+    let Ok(service) = std::env::current_exe().and_then(|p| p.canonicalize()) else {
         return false;
     };
     let mut token = [0u32; 8];
@@ -145,7 +144,10 @@ pub fn authorized(socket: &UnixStream, fixture: bool) -> bool {
             return false;
         }
     }
-    path.split(|b| *b == 0).next() == Some(exe.as_os_str().as_bytes())
+    let peer = path.split(|b| *b == 0).next();
+    ["Helix", "helix-cli"]
+        .iter()
+        .any(|name| peer == Some(service.with_file_name(name).as_os_str().as_bytes()))
 }
 
 async fn closed(socket: &UnixStream) {
