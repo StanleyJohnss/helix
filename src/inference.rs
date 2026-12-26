@@ -1,5 +1,6 @@
 use crate::*;
 use rusqlite::OptionalExtension;
+use std::time::Instant;
 use tokio::sync::mpsc;
 
 // Public Astra model reference. Plan or workspace policy may impose a smaller limit.
@@ -410,14 +411,19 @@ pub async fn respond(
     research: Option<Value>,
     cancel: &CancellationToken,
 ) -> Result<Value> {
+    let public = research.is_some();
+    let mut timing = app
+        .diagnostics
+        .turns
+        .start(&r.id, turn, public, app.fixture, cancel);
     let _permit = tokio::select! {
         biased;
         _ = cancel.cancelled() => bail!("Cancelled"),
         p = app.models.acquire() => p?,
     };
+    timing.admitted = Some(Instant::now());
     // Waiting agents retain neither replay data nor an early copy of the inbox.
     // Intake and registration commit together after the run is revalidated.
-    let public = research.is_some();
     let (mut request, recall, base, started) = app.transaction(|db| {
         r.check(db)?;
         let (body, recall) = match research {
@@ -431,7 +437,7 @@ pub async fn respond(
         Ok((body, recall, base, started))
     })?;
     let (sender, mut rx) = mpsc::channel::<Value>(64);
-    let attempts = helix_provider::Attempts::default();
+    let attempts = timing.attempts.insert(helix_provider::Attempts::default());
     let size = std::sync::atomic::AtomicU64::new(0);
     // Read the files off the database lock. The usual cancellation and request
     // accounting paths also cover a stop or revision change during the read.
@@ -440,11 +446,13 @@ pub async fn respond(
             sources::auto_recall(app, r, plan, &mut request, cancel).await?;
         }
         if public {
+            timing.sending = Some(Instant::now());
             return provider(app, r, request, sender, cancel, public, attempts.clone()).await;
         }
         // This is the payload as sent, with new messages and recalled text.
         let sent = fit::check(app, r, base, &request)?;
         size.store(sent, std::sync::atomic::Ordering::Relaxed);
+        timing.sending = Some(Instant::now());
         provider(app, r, request, sender, cancel, public, attempts.clone())
             .await
             .map_err(|error| fit::refused(error, base, sent))
@@ -494,6 +502,7 @@ pub async fn respond(
             }
         }
     };
+    timing.returned = Some(Instant::now());
     // Admission failures can update the account without producing any SSE.
     availability::refresh_after_request(app);
     // The provider can complete in the same poll that delivered its last
@@ -567,6 +576,7 @@ pub async fn respond(
         }
         Ok(())
     })?;
+    timing.completed = result.is_ok();
     result
 }
 

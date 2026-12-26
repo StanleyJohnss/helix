@@ -11,6 +11,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -85,6 +86,12 @@ struct RunUsage {
     #[serde(flatten)]
     counts: Usage,
     incomplete: u64,
+    #[serde(skip)]
+    sent: Option<Instant>,
+    #[serde(skip)]
+    first_byte: Option<Instant>,
+    #[serde(skip)]
+    finished: Option<Instant>,
 }
 
 impl Attempts {
@@ -94,14 +101,34 @@ impl Attempts {
         json!(&*self.0.lock().expect("run usage"))
     }
 
+    /// Attempts dispatched and, if streaming began, time to the first body
+    /// byte and time in the stream. Admission retries count towards the wait.
+    /// If interrupted, use the time the caller stopped polling the response.
+    pub fn timings(&self, stopped: Instant) -> (u64, Option<(Duration, Duration)>) {
+        let run = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let times = run
+            .sent
+            .zip(run.first_byte)
+            .map(|(sent, first)| (first - sent, run.finished.unwrap_or(stopped) - first));
+        (run.counts.requests, times)
+    }
+
     pub(crate) fn begin(&self) {
         let mut run = self.0.lock().expect("run usage");
         run.counts.begin();
         run.incomplete += 1;
+        run.sent.get_or_insert_with(Instant::now);
+    }
+
+    pub(crate) fn first_byte(&self) {
+        self.0.lock().expect("run usage").first_byte = Some(Instant::now());
     }
 
     pub(crate) fn settle(&self, usage: &Value) {
         let mut run = self.0.lock().expect("run usage");
+        if run.first_byte.is_some() {
+            run.finished = Some(Instant::now());
+        }
         if run.counts.settle(usage) {
             run.incomplete -= 1;
         }

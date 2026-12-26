@@ -852,6 +852,7 @@ async fn consume(
     limits: &PlanLimits,
     credentials: &Credentials,
     model: &str,
+    attempts: &Attempts,
 ) -> Result<Terminal> {
     limits.headers(response.headers(), Some(model));
     let id = request_id(&response);
@@ -864,7 +865,18 @@ async fn consume(
             usage,
         });
     }
-    let mut stream = response.bytes_stream().eventsource();
+    // A chunk may carry only part of an event. Time the first bytes before
+    // SSE decoding, without taking the usage lock for subsequent chunks.
+    let mut first = true;
+    let mut stream = response
+        .bytes_stream()
+        .inspect(|chunk| {
+            if first && chunk.as_ref().is_ok_and(|bytes| !bytes.is_empty()) {
+                first = false;
+                attempts.first_byte();
+            }
+        })
+        .eventsource();
     let mut completed = std::collections::BTreeMap::new();
     while let Some(frame) = stream.next().await {
         let data = frame
@@ -1197,6 +1209,7 @@ impl Provider {
                 &account.session.limits,
                 &credentials,
                 slug,
+                attempts,
             )
             .await?;
             let response = &terminal.event["response"];

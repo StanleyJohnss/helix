@@ -439,7 +439,11 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
             continue;
         }
         let turn = uuid();
-        let response = match inference::respond(app, &r, &turn, None, cancel).await {
+        let response = inference::respond(app, &r, &turn, None, cancel).await;
+        if outage.failures > 0 {
+            app.diagnostics.turns.retried_after_outage(&turn);
+        }
+        let response = match response {
             Ok(response) => response,
             Err(error) => {
                 if cancel.is_cancelled() {
@@ -612,6 +616,7 @@ async fn execute_turn(
         if !active {
             continue;
         }
+        let tool_start = std::time::Instant::now();
         let details = if name == "help" {
             parsed.clone()
         } else {
@@ -648,6 +653,9 @@ async fn execute_turn(
                 json!({"error":clip(&e.to_string(),2048),"operation_id":id})
             }
         };
+        app.diagnostics
+            .turns
+            .tool(turn, tool_start.elapsed(), data.get("error").is_some());
         app.transaction(|db| {
             let status = if data.get("error").is_some() {
                 "error"
