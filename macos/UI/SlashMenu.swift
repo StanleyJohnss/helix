@@ -30,7 +30,7 @@ enum HelixPromptStep: Equatable {
     weak var draft: HelixDraft? { didSet { if draft !== oldValue { editor = nil } } }
     /// The list is out of sight while a step asks for values.
     var blocked: () -> Bool = { false }
-    private weak var editor: NSTextView?
+    private(set) weak var editor: NSTextView?
     var source: () -> [HelixSlashEntry] = { [] }
     var choose: (HelixSlashEntry, HelixSlashQuery) -> Void = { _, _ in }
 

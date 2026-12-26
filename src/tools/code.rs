@@ -111,6 +111,8 @@ impl<'a> Job<'a> {
     ) -> Result<Value> {
         let app = self.app;
         let started = Instant::now();
+        ensure!(!cancel.is_cancelled(), "Cancelled");
+        let command = runtime::prepare_command(app, self.run, &args).await?;
         let run = app.transaction(|db| {
             ensure!(!cancel.is_cancelled(), "Cancelled");
             let mut current = Run::get(db, &self.run.id)?;
@@ -144,7 +146,7 @@ impl<'a> Job<'a> {
                 current.revision,
                 chrono::Utc::now().timestamp_millis()
             ])?;
-            runtime::tool_started(db, &current, &app.root, id, &name, &args)?;
+            runtime::tool_started(db, &current, &app.root, id, &name, &args, command)?;
             Ok(current)
         })?;
         let topic = json!({"name":args["name"]});

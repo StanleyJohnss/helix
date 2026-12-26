@@ -13,6 +13,7 @@ import WebKit
     @Published var selection: HelixSelection?
     @Published private(set) var marks: [Mark] = []
     var selected: (HelixSelection?) -> Void = { _ in }
+    private(set) var edited = false
     private weak var web: WKWebView?
     private var shown: [[String: Any]] = []
 
@@ -24,9 +25,13 @@ import WebKit
         let pages = NSMapTable<WKWebView, HelixWebMarks>.weakToWeakObjects()
         func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
             MainActor.assumeIsolated {
-                guard message.frameInfo.isMainFrame, let web = message.webView,
+                guard let web = message.webView,
                       let body = message.body as? [String: Any] else { return }
-                pages.object(forKey: web)?.receive(body)
+                if body["type"] as? String == "edited" {
+                    pages.object(forKey: web)?.edited = true
+                } else if message.frameInfo.isMainFrame {
+                    pages.object(forKey: web)?.receive(body)
+                }
             }
         }
     }
@@ -47,6 +52,25 @@ import WebKit
 
     static func install(on controller: WKUserContentController) {
         controller.add(router, contentWorld: world, name: handler)
+        // Any frame can hold a draft. Record only the fact of a change.
+        let edits = """
+        (() => {
+            let edited = false;
+            function changed() {
+                if (edited) return;
+                edited = true;
+                window.webkit.messageHandlers.helixMarks.postMessage({type:'edited'});
+            }
+            for (const name of ['input', 'change', 'drop']) {
+                addEventListener(name, changed, {once:true,capture:true});
+            }
+            addEventListener('pointerdown', event => {
+                if (event.target instanceof HTMLCanvasElement) changed();
+            }, true);
+        })();
+        """
+        controller.addUserScript(WKUserScript(source: edits, injectionTime: .atDocumentStart,
+                                              forMainFrameOnly: false, in: world))
         controller.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentEnd,
                                               forMainFrameOnly: true, in: world))
     }
@@ -57,6 +81,12 @@ import WebKit
         hold = Self.holds.object(forKey: controller) ?? Hold(controller)
         Self.holds.setObject(hold, forKey: controller)
         Self.router.pages.setObject(self, forKey: web)
+    }
+
+    func detach() {
+        if let web { Self.router.pages.removeObject(forKey: web) }
+        web = nil
+        hold = nil
     }
 
     /// A new page has nothing selected.

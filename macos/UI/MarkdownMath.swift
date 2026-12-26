@@ -1,3 +1,4 @@
+import CoreText
 import SwiftUI
 
 /// LaTeX in replies. Inline formulas become text that wraps and copies with
@@ -497,230 +498,294 @@ indirect enum MarkdownMath: Equatable {
     }
 }
 
+private struct RootShape {
+    let lead: CGFloat
+
+    func path(in rect: CGRect) -> CGPath {
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: 1, y: rect.maxY - rect.height * 0.42))
+        path.addLine(to: CGPoint(x: lead * 0.28, y: rect.maxY - rect.height * 0.48))
+        path.addLine(to: CGPoint(x: lead * 0.55, y: rect.maxY - 1))
+        path.addLine(to: CGPoint(x: lead, y: 1))
+        path.addLine(to: CGPoint(x: rect.maxX, y: 1))
+        return path
+    }
+}
+
+private struct FenceShape {
+    let mark: String
+
+    func path(in rect: CGRect) -> CGPath {
+        let flip = [")", "]", "}", "⟩", "⌋", "⌉"].contains(mark)
+        let (w, h) = (rect.width, rect.height)
+        func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: (flip ? 1 - x : x) * w, y: y * h) }
+        let path = CGMutablePath()
+        switch mark {
+        case "(", ")":
+            path.move(to: p(0.85, 0))
+            path.addQuadCurve(to: p(0.85, 1), control: p(-0.25, 0.5))
+        case "[", "]", "⌊", "⌋", "⌈", "⌉":
+            path.move(to: p(0.85, 0))
+            if mark == "⌊" || mark == "⌋" { path.move(to: p(0.3, 0)) } else { path.addLine(to: p(0.3, 0)) }
+            path.addLine(to: p(0.3, 1))
+            if mark != "⌈", mark != "⌉" { path.addLine(to: p(0.85, 1)) }
+        case "{", "}":
+            path.move(to: p(0.9, 0))
+            path.addCurve(to: p(0.1, 0.5), control1: p(0.2, 0), control2: p(0.8, 0.46))
+            path.addCurve(to: p(0.9, 1), control1: p(0.8, 0.54), control2: p(0.2, 1))
+        case "⟨", "⟩", "<", ">":
+            path.move(to: p(0.8, 0))
+            path.addLine(to: p(0.2, 0.5))
+            path.addLine(to: p(0.8, 1))
+        case "‖":
+            for x in [0.3, 0.7] { path.move(to: p(x, 0)); path.addLine(to: p(x, 1)) }
+        default:
+            path.move(to: p(0.5, 0))
+            path.addLine(to: p(0.5, 1))
+        }
+        return path
+    }
+}
+
 // MARK: Display
+
+/// The measured tree never changes after it leaves the layout task. Core Text
+/// draws its lines only on the main thread. The color follows the live theme.
+private struct MathBox {
+    var width: CGFloat = 0
+    var height: CGFloat = 0
+    var baseline: CGFloat = 0
+    var line: CTLine?
+    var stroke: CGPath?
+    var children: [(box: MathBox, origin: CGPoint)] = []
+
+    mutating func place(_ child: MathBox, x: CGFloat, y: CGFloat) {
+        children.append((child, CGPoint(x: x, y: y)))
+    }
+
+    func draw(in context: CGContext) {
+        if let line {
+            context.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
+            context.textPosition = CGPoint(x: 0, y: baseline)
+            CTLineDraw(line, context)
+        }
+        if let stroke {
+            context.addPath(stroke)
+            context.strokePath()
+        }
+        for (box, point) in children {
+            context.saveGState()
+            context.translateBy(x: point.x, y: point.y)
+            box.draw(in: context)
+            context.restoreGState()
+        }
+    }
+
+    static func bar(_ width: CGFloat, at y: CGFloat) -> CGPath {
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: 0, y: y))
+        path.addLine(to: CGPoint(x: width, y: y))
+        return path
+    }
+
+    /// Cells on the same line share a baseline even when one is a fraction.
+    static func row(_ cells: [MathBox], gap: CGFloat, widths: [CGFloat]? = nil, leading: Bool = true) -> MathBox {
+        let above = cells.map(\.baseline).max() ?? 0
+        let below = cells.map { $0.height - $0.baseline }.max() ?? 0
+        var result = MathBox(height: above + below, baseline: above)
+        for (i, cell) in cells.enumerated() {
+            let width = widths?[i] ?? cell.width
+            if i > 0 { result.width += gap }
+            result.place(cell, x: result.width + (leading ? 0 : (width - cell.width) / 2), y: above - cell.baseline)
+            result.width += width
+        }
+        return result
+    }
+}
+
+private extension MarkdownMath {
+    func measure(_ size: CGFloat) -> MathBox {
+        if Task.isCancelled { return MathBox() }
+        let small = max(9, (size * 0.72).rounded())
+        let axis = size * 0.27
+        switch self {
+        case .text(let value, let italic):
+            let large = ["∑", "∏", "∫", "∬", "∭", "∮", "⋃", "⋂"].contains(value)
+            let font = NSFont.systemFont(ofSize: large ? size * 1.5 : size, weight: large ? .light : .regular)
+            var face = font.fontDescriptor.withDesign(.serif) ?? font.fontDescriptor
+            if italic { face = face.withSymbolicTraits(.italic) }
+            let text = NSAttributedString(string: value, attributes: [
+                .font: NSFont(descriptor: face, size: font.pointSize) ?? font,
+                NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String): true
+            ])
+            let line = CTLineCreateWithAttributedString(text)
+            var above: CGFloat = 0, below: CGFloat = 0
+            let width = CTLineGetTypographicBounds(line, &above, &below, nil)
+            return MathBox(width: CGFloat(width), height: ceil(above) + ceil(below), baseline: ceil(above), line: line)
+        case .row(let items):
+            return .row(items.map { $0.measure(size) }, gap: 0.5)
+        case .fraction(let top, let bottom, let bar):
+            let a = top.measure(size * 0.92), b = bottom.measure(size * 0.92)
+            let gap: CGFloat = bar ? 7 : 5
+            let width = max(a.width, b.width) + 4
+            var result = MathBox(width: width, height: a.height + gap + b.height, baseline: a.height + gap / 2 + axis)
+            if bar { result.stroke = MathBox.bar(width, at: a.height + gap / 2) }
+            result.place(a, x: (width - a.width) / 2, y: 0)
+            result.place(b, x: (width - b.width) / 2, y: a.height + gap)
+            return result
+        case .root(let body, let index):
+            let base = body.measure(size), power = index?.measure(small * 0.9)
+            let rise = size * 0.45
+            let start = max(0, (power?.width ?? 0) - 5)
+            let top = max(4, (power?.baseline ?? 0) + rise - base.baseline)
+            let width = size * 0.75 + base.width + 2
+            let height = max(top + base.height, top + base.baseline - rise + (power?.height ?? 0) - (power?.baseline ?? 0))
+            var result = MathBox(width: start + width, height: height, baseline: top + base.baseline)
+            if let power { result.place(power, x: 0, y: result.baseline - rise - power.baseline) }
+            let path = RootShape(lead: size * 0.7).path(in: CGRect(x: 0, y: 0, width: width, height: height))
+            result.place(MathBox(stroke: path), x: start, y: 0)
+            result.place(base, x: start + size * 0.75, y: top)
+            return result
+        case .script(let base, let up, let down, let limits):
+            let middle = base.measure(size), a = up?.measure(small), b = down?.measure(small)
+            if limits {
+                let width = max(middle.width, a?.width ?? 0, b?.width ?? 0) + 4
+                let top = a.map { $0.height + 1 } ?? 0
+                let bottom = b.map { $0.height + 1 } ?? 0
+                var result = MathBox(width: width, height: top + middle.height + bottom, baseline: top + middle.baseline)
+                if let a { result.place(a, x: (width - a.width) / 2, y: 0) }
+                result.place(middle, x: (width - middle.width) / 2, y: top)
+                if let b { result.place(b, x: (width - b.width) / 2, y: top + middle.height + 1) }
+                return result
+            }
+            let raise = size * 0.42
+            let lower = max(size * 0.24, (a?.height ?? 0) - (a?.baseline ?? 0) - raise + (b?.baseline ?? 0) + 1)
+            let above = max(middle.baseline, (a?.baseline ?? 0) + raise, (b?.baseline ?? 0) - lower)
+            let below = max(middle.height - middle.baseline, (a?.height ?? 0) - (a?.baseline ?? 0) - raise,
+                            b.map { $0.height - $0.baseline + lower } ?? 0)
+            let x = middle.width + 1
+            var result = MathBox(width: x + max(a?.width ?? 0, b?.width ?? 0), height: above + below, baseline: above)
+            result.place(middle, x: 0, y: above - middle.baseline)
+            if let a { result.place(a, x: x, y: above - a.baseline - raise) }
+            if let b { result.place(b, x: x, y: above - b.baseline + lower) }
+            return result
+        case .fence(let open, let body, let close):
+            let base = body.measure(size)
+            let frame = CGRect(x: 0, y: 0, width: size * 0.42, height: base.height)
+            func fence(_ mark: String) -> MathBox {
+                MathBox(width: frame.width, height: base.height, baseline: base.baseline, stroke: FenceShape(mark: mark).path(in: frame))
+            }
+            var cells = [base]
+            if !open.isEmpty { cells.insert(fence(open), at: 0) }
+            if !close.isEmpty { cells.append(fence(close)) }
+            return .row(cells, gap: 2)
+        case .matrix(let rows, let leading):
+            let cells = rows.map { $0.map { $0.measure(size) } }
+            var widths = [CGFloat](repeating: 0, count: cells.map(\.count).max() ?? 0)
+            for line in cells {
+                for (index, cell) in line.enumerated() { widths[index] = max(widths[index], cell.width) }
+            }
+            var result = MathBox()
+            for line in cells {
+                let row = MathBox.row(line, gap: leading ? 4 : 14, widths: widths, leading: leading)
+                if !result.children.isEmpty { result.height += 7 }
+                result.place(row, x: 0, y: result.height)
+                result.width = max(result.width, row.width)
+                result.height += row.height
+            }
+            result.baseline = result.height / 2 + axis
+            return result
+        case .accent(let body, let mark):
+            if case .text(let text, let italic) = body { return Self.text(text + mark, italic: italic).measure(size) }
+            let base = body.measure(size)
+            var result = MathBox(width: base.width, height: base.height + 3, baseline: base.baseline + 3,
+                                 stroke: MathBox.bar(base.width, at: 0.5))
+            result.place(base, x: 0, y: 3)
+            return result
+        }
+    }
+}
+
+private struct FormulaKey: Equatable {
+    let source: String
+    let size: CGFloat
+}
+
+private final class FormulaLayout: @unchecked Sendable {
+    let key: FormulaKey
+    let label: String
+    let box: MathBox
+
+    init(_ key: FormulaKey) {
+        self.key = key
+        let tree = MarkdownMath.parse(key.source)
+        box = tree.measure(key.size)
+        label = String(tree.inline().characters)
+    }
+}
+
+private struct FormulaDrawing: NSViewRepresentable {
+    let layout: FormulaLayout
+    let ink: Color
+
+    final class Drawing: NSView {
+        var layout: FormulaLayout?
+        var ink = NSColor.labelColor
+        override var isFlipped: Bool { true }
+
+        override func draw(_ dirtyRect: NSRect) {
+            guard let context = NSGraphicsContext.current?.cgContext, let layout else { return }
+            context.saveGState()
+            defer { context.restoreGState() }
+            context.translateBy(x: 2, y: 2)
+            ink.set()
+            context.setLineWidth(1.1)
+            layout.box.draw(in: context)
+        }
+    }
+
+    func makeNSView(context: Context) -> Drawing { Drawing() }
+
+    func updateNSView(_ view: Drawing, context: Context) {
+        view.layout = layout
+        view.ink = NSColor(ink)
+        view.needsDisplay = true
+    }
+}
 
 /// One formula on its own line. A wide one scrolls sideways.
 struct MarkdownFormula: View {
     let source: String
     let commentary: Bool
     @Environment(\.helixType) private var type
+    @State private var layout: FormulaLayout?
 
     var body: some View {
-        let node = MarkdownMath.parse(source)
-        let formula = FormulaLayout.make(node, size: type.size + 3)
-            .view(ink: commentary ? .helixOutput : .helixConversation)
-            .padding(.vertical, 6)
-        ViewThatFits(in: .horizontal) {
-            formula.fixedSize().frame(maxWidth: .infinity)
-            ScrollView(.horizontal) { formula.fixedSize().padding(.bottom, 8) }.fixedSize(horizontal: false, vertical: true)
+        let key = FormulaKey(source: source, size: type.size + 3)
+        let ink = commentary ? Color.helixOutput : .helixConversation
+        Group {
+            if let layout, layout.key == key {
+                let formula = FormulaDrawing(layout: layout, ink: ink)
+                    .frame(width: ceil(layout.box.width) + 4, height: ceil(layout.box.height) + 4)
+                ViewThatFits(in: .horizontal) {
+                    formula.frame(maxWidth: .infinity)
+                    ScrollView(.horizontal) { formula.padding(.bottom, 8) }.fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                Text(verbatim: source).lineLimit(1).foregroundStyle(ink)
+            }
+        }
+        .padding(.vertical, 4)
+        .task(id: key) {
+            guard layout?.key != key else { return }
+            let task = Task.detached(priority: .userInitiated) { FormulaLayout(key) }
+            let result = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+            if !Task.isCancelled { layout = result }
         }
         .textSelection(.disabled)
         .contentShape(Rectangle())
         .contextMenu { Button("Copy LaTeX") { HelixFormat.copy(source.trimmingCharacters(in: .whitespacesAndNewlines)) } }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Formula: " + String(node.inline().characters))
-    }
-}
-
-/// A formula is a single drawing. Each term contributes its width, the room
-/// above and below its baseline, and a few glyphs or rules. A streamed equation
-/// no longer builds and measures a nested SwiftUI view for each symbol.
-private struct FormulaLayout {
-    private enum Mark {
-        case glyph(Text)
-        case rule(Path, CGFloat)
-    }
-
-    private var width, height, baseline: CGFloat
-    private var marks: [(CGPoint, Mark)] = []
-
-    private init(_ width: CGFloat, _ height: CGFloat, _ baseline: CGFloat) {
-        (self.width, self.height, self.baseline) = (width, height, baseline)
-    }
-
-    private mutating func add(_ part: Self, _ x: CGFloat, _ y: CGFloat) {
-        for (point, mark) in part.marks { marks.append((CGPoint(x: point.x + x, y: point.y + y), mark)) }
-    }
-
-    private mutating func line(_ y: CGFloat, inset: CGFloat = 0) {
-        var rule = Path()
-        rule.move(to: CGPoint(x: inset, y: y))
-        rule.addLine(to: CGPoint(x: width - inset, y: y))
-        marks.append((.zero, .rule(rule, 1)))
-    }
-
-    func view(ink: Color) -> some View {
-        Canvas { context, _ in
-            // Leave room for italic overhangs and the tip of a radical.
-            context.translateBy(x: 2, y: 2)
-            for (point, mark) in marks {
-                switch mark {
-                case .glyph(let text):
-                    context.draw(text.foregroundColor(ink), at: point, anchor: .topLeading)
-                case .rule(let path, let weight):
-                    var pen = context
-                    pen.translateBy(x: point.x, y: point.y)
-                    pen.stroke(path, with: .color(ink), lineWidth: weight)
-                }
-            }
-        }
-        .frame(width: width + 4, height: height + 4)
-        .padding(-2)
-        .alignmentGuide(.firstTextBaseline) { _ in baseline }
-    }
-
-    private static func glyph(_ text: String, italic: Bool, size: CGFloat) -> Self {
-        let large = ["∑", "∏", "∫", "∬", "∭", "∮", "⋃", "⋂"].contains(text)
-        let points = large ? size * 1.5 : size
-        let regular = NSFont.systemFont(ofSize: points, weight: large ? .light : .regular)
-        let face = regular.fontDescriptor.withDesign(.serif).flatMap { NSFont(descriptor: $0, size: points) } ?? regular
-        let font = italic ? NSFontManager.shared.convert(face, toHaveTrait: .italicFontMask) : face
-        let bounds = (text as NSString).boundingRect(with: CGSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude),
-                                                    options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font])
-        var result = Self(ceil(bounds.width * 2) / 2, ceil(bounds.height), ceil(font.ascender))
-        result.marks = [(.zero, .glyph(Text(verbatim: text).font(Font(font))))]
-        return result
-    }
-
-    /// Place the terms on one baseline. Superscripts and subscripts share a column.
-    private static func row(_ terms: [Self], spacing: CGFloat, stacked: Bool = false) -> Self {
-        let above = terms.map(\.baseline).max() ?? 0
-        let below = terms.map { $0.height - $0.baseline }.max() ?? 0
-        var result = Self(0, above + below, above)
-        for term in terms {
-            let x = stacked ? 0 : result.width + (result.width > 0 ? spacing : 0)
-            result.add(term, x, above - term.baseline)
-            result.width = max(result.width, x + term.width)
-        }
-        return result
-    }
-
-    static func make(_ node: MarkdownMath, size: CGFloat) -> Self {
-        let small = max(9, (size * 0.72).rounded())
-        switch node {
-        case .text(let text, let italic):
-            return glyph(text, italic: italic, size: size)
-        case .row(let items):
-            return row(items.map { make($0, size: size) }, spacing: 0.5)
-        case .fraction(let top, let bottom, let bar):
-            let a = make(top, size: size * 0.92), b = make(bottom, size: size * 0.92)
-            let width = max(a.width, b.width) + 4, height = a.height + b.height + (bar ? 7 : 5)
-            var result = Self(width, height, height / 2 + size * 0.27)
-            result.add(a, (width - a.width) / 2, 0)
-            if bar { result.line(a.height + 3.5, inset: 2) }
-            result.add(b, (width - b.width) / 2, height - b.height)
-            return result
-        case .root(let body, let index):
-            let value = make(body, size: size), lead = size * 0.75
-            var root = Self(value.width + lead + 2, value.height + 4, value.baseline + 4)
-            root.add(value, lead, 4)
-            let path = RootShape(lead: size * 0.7).path(in: CGRect(x: 0, y: 0, width: root.width, height: root.height))
-            root.marks.append((.zero, .rule(path, 1.1)))
-            guard let index else { return root }
-            var power = make(index, size: small * 0.9)
-            power.baseline += size * 0.45
-            return row([power, root], spacing: -5)
-        case .script(let base, let up, let down, let limits):
-            let value = make(base, size: size)
-            var top = up.map { make($0, size: small) }, bottom = down.map { make($0, size: small) }
-            if limits {
-                let width = max(value.width, top?.width ?? 0, bottom?.width ?? 0) + 4
-                let y = top.map { $0.height + 1 } ?? 0
-                let height = y + value.height + (bottom.map { 1 + $0.height } ?? 0)
-                var result = Self(width, height, y + value.baseline)
-                result.add(value, (width - value.width) / 2, y)
-                if let top { result.add(top, (width - top.width) / 2, 0) }
-                if let bottom { result.add(bottom, (width - bottom.width) / 2, height - bottom.height) }
-                return result
-            }
-            top?.baseline += size * 0.42
-            bottom?.baseline -= size * 0.24
-            let column = row([top, bottom].compactMap { $0 }, spacing: 0, stacked: true)
-            return row([value, column], spacing: 1)
-        case .fence(let open, let body, let close):
-            let value = make(body, size: size), edge = size * 0.42
-            let before = open.isEmpty ? 0 : edge + 2, after = close.isEmpty ? 0 : edge + 2
-            var result = Self(before + value.width + after, value.height, value.baseline)
-            result.add(value, before, 0)
-            for (mark, x) in [(open, 0), (close, result.width - edge)] where !mark.isEmpty {
-                let path = FenceShape(mark: mark).path(in: CGRect(x: 0, y: 0, width: edge, height: value.height))
-                result.marks.append((CGPoint(x: x, y: 0), .rule(path, 1.15)))
-            }
-            return result
-        case .matrix(let rows, let leading):
-            let cells = rows.map { $0.map { make($0, size: size) } }
-            var widths = Array(repeating: CGFloat.zero, count: cells.map(\.count).max() ?? 0)
-            for row in cells { for (i, cell) in row.enumerated() { widths[i] = max(widths[i], cell.width) } }
-            let spacing: CGFloat = leading ? 4 : 14
-            var result = Self(widths.reduce(0, +) + CGFloat(max(0, widths.count - 1)) * spacing, 0, 0)
-            for row in cells {
-                let base = row.map(\.baseline).max() ?? 0
-                var x: CGFloat = 0
-                if result.height > 0 { result.height += 7 }
-                for (i, cell) in row.enumerated() {
-                    result.add(cell, x + (leading ? 0 : (widths[i] - cell.width) / 2), result.height + base - cell.baseline)
-                    x += widths[i] + spacing
-                }
-                result.height += base + (row.map { $0.height - $0.baseline }.max() ?? 0)
-            }
-            result.baseline = result.height / 2 + size * 0.27
-            return result
-        case .accent(let body, let mark):
-            if case .text(let text, let italic) = body { return glyph(text + mark, italic: italic, size: size) }
-            let value = make(body, size: size)
-            var result = Self(value.width, value.height + 3, value.baseline + 3)
-            result.add(value, 0, 3)
-            result.line(0.5)
-            return result
-        }
-    }
-}
-
-private struct RootShape: Shape {
-    let lead: CGFloat
-
-    func path(in rect: CGRect) -> Path {
-        Path { path in
-            path.move(to: CGPoint(x: 1, y: rect.maxY - rect.height * 0.42))
-            path.addLine(to: CGPoint(x: lead * 0.28, y: rect.maxY - rect.height * 0.48))
-            path.addLine(to: CGPoint(x: lead * 0.55, y: rect.maxY - 1))
-            path.addLine(to: CGPoint(x: lead, y: 1))
-            path.addLine(to: CGPoint(x: rect.maxX, y: 1))
-        }
-    }
-}
-
-private struct FenceShape: Shape {
-    let mark: String
-
-    func path(in rect: CGRect) -> Path {
-        let flip = [")", "]", "}", "⟩", "⌋", "⌉"].contains(mark)
-        let (w, h) = (rect.width, rect.height)
-        func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: (flip ? 1 - x : x) * w, y: y * h) }
-        return Path { path in
-            switch mark {
-            case "(", ")":
-                path.move(to: p(0.85, 0))
-                path.addQuadCurve(to: p(0.85, 1), control: p(-0.25, 0.5))
-            case "[", "]", "⌊", "⌋", "⌈", "⌉":
-                path.move(to: p(0.85, 0))
-                if mark == "⌊" || mark == "⌋" { path.move(to: p(0.3, 0)) } else { path.addLine(to: p(0.3, 0)) }
-                path.addLine(to: p(0.3, 1))
-                if mark != "⌈", mark != "⌉" { path.addLine(to: p(0.85, 1)) }
-            case "{", "}":
-                path.move(to: p(0.9, 0))
-                path.addCurve(to: p(0.1, 0.5), control1: p(0.2, 0), control2: p(0.8, 0.46))
-                path.addCurve(to: p(0.9, 1), control1: p(0.8, 0.54), control2: p(0.2, 1))
-            case "⟨", "⟩", "<", ">":
-                path.move(to: p(0.8, 0))
-                path.addLine(to: p(0.2, 0.5))
-                path.addLine(to: p(0.8, 1))
-            case "‖":
-                for x in [0.3, 0.7] { path.move(to: p(x, 0)); path.addLine(to: p(x, 1)) }
-            default:
-                path.move(to: p(0.5, 0))
-                path.addLine(to: p(0.5, 1))
-            }
-        }
+        .accessibilityLabel("Formula: " + (layout?.key == key ? layout?.label ?? source : source))
     }
 }

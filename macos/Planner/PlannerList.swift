@@ -31,8 +31,19 @@ struct PlannerQuery {
     }
 }
 
+/// Keep the same scroll view while hidden, but supply no future ticks.
+private struct PlannerClock: TimelineSchedule {
+    let visible: Bool
+
+    func entries(from startDate: Date, mode: Mode) -> AnySequence<Date> {
+        guard visible else { return AnySequence([startDate]) }
+        return AnySequence(EveryMinuteTimelineSchedule().entries(from: startDate, mode: mode))
+    }
+}
+
 @MainActor
 struct PlannerList<Create: View>: View {
+    @Environment(\.helixWindowVisible) private var visible
     @Environment(\.helixType) private var type
     let tasks: [PlannerSchedule]
     let context: PlannerContext
@@ -90,7 +101,7 @@ struct PlannerList<Create: View>: View {
                     Button("Clear filters") { query = PlannerQuery() }
                 }
             } else {
-                TimelineView(.everyMinute) { tick in
+                TimelineView(PlannerClock(visible: visible)) { tick in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 0) {
                             rows(active, now: tick.date)

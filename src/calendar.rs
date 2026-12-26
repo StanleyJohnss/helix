@@ -32,10 +32,15 @@ pub fn check_mode(app: &App, db: &Connection, op: &str, args: &Value) -> Result<
     Ok(())
 }
 
-pub fn run_now(app: &App, db: &Connection, args: &Value) -> Result<Value> {
+pub fn run_now(
+    app: &App,
+    db: &Connection,
+    args: &Value,
+    prepared: Option<&folders::Prepared>,
+) -> Result<Value> {
     let id = required(args, "id")?;
     let run = calendar::run_now(db, args, now(), |db, task| {
-        enqueue(app, db, task).map_err(|error| {
+        enqueue(app, db, task, prepared).map_err(|error| {
             let message = error.downcast_ref::<calendar::Blocked>().map_or(
                 "Could not start this task. Check the folder and ChatGPT profile.",
                 |blocked| blocked.0,
@@ -78,15 +83,87 @@ fn retire_at(db: &Connection, cancel: &mut Vec<String>, at: i64) -> Result<()> {
 
 // The provider request uses the Mac’s configured network route. A separate
 // reachability check can falsely reject a working VPN or proxy.
-pub(super) fn tick_at(app: &App, at: i64) -> Result<()> {
-    tick_with(app, at, |_| Ok(()))
+pub(super) async fn tick_at(app: &App, at: i64) -> Result<()> {
+    tick_with(app, at, |_| Ok(())).await
 }
 
 /// A trigger's new position, its arrivals and the run they start commit together.
-pub(super) fn tick_with(
+pub(super) async fn tick_with(
+    app: &App,
+    at: i64,
+    observe: impl Fn(&Connection) -> Result<()>,
+) -> Result<()> {
+    // Ask the calendar which projects actually need a launch. Roll back the
+    // observation with the probe, then repeat it against the current revision.
+    // A quiet tick completes immediately in the first transaction.
+    let mut projects = std::collections::BTreeSet::new();
+    let probe = tick(
+        app,
+        at,
+        &observe,
+        |_, task| {
+            projects.insert(folders::Target::schedule(
+                required(task, "project")?,
+                required(task, "id")?,
+            ));
+            Ok(None)
+        },
+        false,
+    );
+    if projects.is_empty() {
+        return probe;
+    }
+    if let Err(error) = probe
+        && !error.is::<PrepareProjects>()
+    {
+        return Err(error);
+    }
+    // Multiple ticks can overlap. Take project leases in the same order.
+    let mut ready = HashMap::new();
+    for project in projects {
+        let prepared = project.prepare(app, None).await;
+        ready.insert(project, prepared);
+    }
+    tick(
+        app,
+        at,
+        observe,
+        |db, task| {
+            let target =
+                folders::Target::schedule(required(task, "project")?, required(task, "id")?);
+            let prepared = match ready.get(&target) {
+                Some(Ok(prepared)) => Some(prepared),
+                Some(Err(_)) => bail!(calendar::Blocked(
+                    "Restore access to the original project folder."
+                )),
+                None => {
+                    // Another schedule became due while folders were loading.
+                    app.schedule.notify_one();
+                    return Ok(None);
+                }
+            };
+            enqueue(app, db, task, prepared)
+        },
+        true,
+    )
+}
+
+#[derive(Debug)]
+struct PrepareProjects;
+
+impl std::fmt::Display for PrepareProjects {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Project folders need preparation")
+    }
+}
+impl std::error::Error for PrepareProjects {}
+
+fn tick(
     app: &App,
     at: i64,
     observe: impl FnOnce(&Connection) -> Result<()>,
+    mut launch: impl FnMut(&Connection, &Value) -> Result<Option<String>>,
+    prepared: bool,
 ) -> Result<()> {
     let mut cancel = vec![];
     let launched = app.transaction(|db| {
@@ -118,15 +195,21 @@ pub(super) fn tick_with(
                 [run],
             )?;
         }
-        calendar::reconcile(
+        let mut requested = false;
+        let launched = calendar::reconcile(
             db,
             at,
             |db, id| {
                 Ok(find(db, "SELECT status FROM runs WHERE id=?", [id])?
                     .unwrap_or_else(|| "cancelled".into()))
             },
-            |db, task| enqueue(app, db, task),
-        )
+            |db, task| {
+                requested = true;
+                launch(db, task)
+            },
+        )?;
+        ensure!(!requested || prepared, PrepareProjects);
+        Ok(launched)
     })?;
     for id in cancel {
         app.cancel_tasks(&id);
@@ -138,7 +221,12 @@ pub(super) fn tick_with(
     Ok(())
 }
 
-fn enqueue(app: &App, db: &Connection, task: &Value) -> Result<Option<String>> {
+fn enqueue(
+    app: &App,
+    db: &Connection,
+    task: &Value,
+    prepared: Option<&folders::Prepared>,
+) -> Result<Option<String>> {
     if let Err(err) = commands::validate_accounts(app, task) {
         let reason = "Check this task’s ChatGPT profile, plan usage and model availability.";
         return Err(err.context(calendar::Blocked(reason)));
@@ -157,28 +245,14 @@ fn enqueue(app: &App, db: &Connection, task: &Value) -> Result<Option<String>> {
     };
     args["thread"] = thread["id"].clone();
     args["text"] = task["prompt"].clone();
-    let run = match commands::new_run(app, db, &args, true) {
-        Ok(run) => run,
-        Err(err) => {
-            // Recheck only after failure. The original check lives in new_run and
-            // applies to interactive as well as scheduled workspace access.
-            let paths = rows(
-                db,
-                "SELECT json_quote(path) FROM projects WHERE id=?1
-                UNION ALL SELECT json_quote(path) FROM project_folders WHERE project=?1",
-                [project],
-            )?;
-            if paths.iter().any(|folder| {
-                let path = Path::new(s(folder));
-                !path.is_dir() || path.canonicalize().ok().as_deref() != Some(path)
-            }) {
-                return Err(err.context(calendar::Blocked(
-                    "Restore access to the original project folder.",
-                )));
-            }
-            return Err(err);
-        }
-    };
+    let run = commands::send(
+        app,
+        db,
+        &args,
+        uploads::load(&args["files"]),
+        true,
+        prepared,
+    )?;
     let id = required(&run, "run")?;
     let mut meta = json!({
         "schedule": task["id"], "revision": task["revision"], "first_due": task["first_due"],
@@ -270,7 +344,7 @@ pub async fn run(app: App) {
             break;
         }
         availability::refresh_if_due(&app);
-        if let Err(e) = tick_at(&app, now()) {
+        if let Err(e) = tick_at(&app, now()).await {
             app.wake.lock()["error"] = json!(e.to_string());
             app.changed();
         }
@@ -343,7 +417,7 @@ mod tests {
         dispatch.await?;
         drop(app);
         let app = Service::open(root, true).await?;
-        tick_at(&app, now())?;
+        tick_at(&app, now()).await?;
         let after = commands::handle(&app, "schedule.get", &args, &uuid()).await?;
         assert_eq!(after["next_due"], task["next_due"]);
         assert_eq!(after["revision"], task["revision"]);
@@ -446,7 +520,7 @@ mod tests {
 
         let app = Service::open(root, true).await?;
         notify(&app.db.lock(), run, "job:other", "job", &json!({}))?;
-        tick_at(&app, due - 1)?;
+        tick_at(&app, due - 1).await?;
         let args = json!({"thread":thread});
         let view = commands::handle(&app, "snapshot", &args, &uuid()).await?;
         let current = &view["runs"][0];
@@ -460,8 +534,8 @@ mod tests {
             && item["data"]["phase"] == "commentary"
             && item["text"] == "The first check passed."));
         assert!(!updates.iter().any(|item| item["kind"] == "assistant"));
-        tick_at(&app, due + 7)?;
-        tick_at(&app, due + 8)?;
+        tick_at(&app, due + 7).await?;
+        tick_at(&app, due + 8).await?;
         let dispatch = tokio::spawn(runtime::dispatch(app.clone()));
         tokio::time::timeout(Duration::from_secs(10), app.schedule.notified()).await?;
         app.shutdown.cancel();
@@ -525,7 +599,7 @@ mod tests {
         let due = task["next_due"].as_i64().unwrap();
         let other = commands::handle(&app, "schedule.create", &request, &uuid()).await?;
         app.transaction(|db| finish(db, &owner.id, "completed", None))?;
-        tick_at(&app, due)?;
+        tick_at(&app, due).await?;
         let latest = |app: &App, key: &str| -> Result<Run> {
             let db = app.db.lock();
             let task = calendar::command(&db, "get", json!({"id":key}), due)?;
@@ -545,7 +619,7 @@ mod tests {
         })?;
         drop(app);
         let app = Service::open(root, true).await?;
-        tick_at(&app, due + 86_400)?;
+        tick_at(&app, due + 86_400).await?;
         let second = latest(&app, id)?;
         assert_eq!(second.model, first.model);
         assert_eq!(second.effort, first.effort);
@@ -603,9 +677,9 @@ mod tests {
             Ok((delayed, id.to_owned()))
         })?;
         std::fs::rename(path, &moved)?;
-        tick_at(&app, due)?;
+        tick_at(&app, due).await?;
         assert_eq!(delay(&app, due + 45)?, Duration::from_secs(10));
-        tick_at(&app, due + 60)?;
+        tick_at(&app, due + 60).await?;
         let waiting = app.transaction(|db| {
             assert_eq!(Run::get(db, &timer)?.status, "ready");
             assert!(pending(db, &timer)?);
@@ -633,8 +707,8 @@ mod tests {
 
         std::fs::rename(&moved, path)?;
         let late = due + 2 * 86_400 + 17 * 60;
-        tick_at(&app, late)?;
-        tick_at(&app, late)?;
+        tick_at(&app, late).await?;
+        tick_at(&app, late).await?;
         let db = app.db.lock();
         let history = calendar::command(&db, "history", delayed, late)?;
         assert_eq!(history.as_array().unwrap().len(), 1);
@@ -667,14 +741,14 @@ mod tests {
             profiles["provider"]["account"] = json!("other");
             profiles["provider"]["accounts"][0]["id"] = json!("other");
         }
-        tick_at(&app, due + 120)?;
+        tick_at(&app, due + 120).await?;
         assert_eq!(delay(&app, due + 120)?, Duration::from_secs(60));
         let blocked = calendar::command(&app.db.lock(), "get", task.clone(), due + 120)?;
         assert!(s(&blocked["blocked"]).contains("ChatGPT"));
         assert!(blocked["last"].is_null());
         *app.profiles.lock() = fixture::profiles();
         app.profiles.lock()["gmail"]["account"] = json!("other@example.invalid");
-        tick_at(&app, due + 180)?;
+        tick_at(&app, due + 180).await?;
         let run = app.transaction(|db| {
             let id = find(db, "SELECT id FROM runs", [])?.context("Missing scheduled run")?;
             db.execute("UPDATE runs SET status='running' WHERE id=?", [&id])?;

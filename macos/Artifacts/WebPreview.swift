@@ -12,6 +12,7 @@ final class ArtifactBrowser: NSObject, ObservableObject, WKNavigationDelegate, W
     private weak var inline: ArtifactMount?
     private weak var expanded: ArtifactMount?
     private(set) var showingExpanded = false
+    private(set) var interacted = false
     var onState: ((Artifact.State) -> Void)?
     @Published private(set) var height: CGFloat = 240
     @Published private(set) var loading = true
@@ -59,7 +60,13 @@ final class ArtifactBrowser: NSObject, ObservableObject, WKNavigationDelegate, W
     /// The page's content policy covers neither WebRTC nor the connections and
     /// name lookups of link hints, and a page opens without a click. Call
     /// before loading. Without isolation the page must not load.
+    private static var cachedRules: WKContentRuleList?
+
     private static func isolate(_ config: WKWebViewConfiguration) async throws {
+        if let cachedRules {
+            config.userContentController.add(cachedRules)
+            return
+        }
         let rules = #"""
         [{"trigger":{"url-filter":".*"},"action":{"type":"block"}},
          {"trigger":{"url-filter":"^data:"},"action":{"type":"ignore-previous-rules"}},
@@ -69,6 +76,7 @@ final class ArtifactBrowser: NSObject, ObservableObject, WKNavigationDelegate, W
         guard let list = try await WKContentRuleListStore.default()
             .compileContentRuleList(forIdentifier: "helix-artifact-offline", encodedContentRuleList: rules)
         else { throw CocoaError(.featureUnsupported) }
+        cachedRules = list
         config.userContentController.add(list)
     }
 
@@ -123,6 +131,7 @@ final class ArtifactBrowser: NSObject, ObservableObject, WKNavigationDelegate, W
         guard message.webView === web, !message.frameInfo.isMainFrame,
               let body = message.body as? [String: Any] else { return }
         switch body["kind"] as? String {
+        case "interaction": interacted = true
         case "size":
             let preferences = web.configuration.preferences
             if preferences.inactiveSchedulingPolicy == .none { preferences.inactiveSchedulingPolicy = .suspend }
@@ -180,6 +189,10 @@ final class ArtifactBrowser: NSObject, ObservableObject, WKNavigationDelegate, W
     (() => {
       if (window === top || parent !== top || location.href !== 'about:srcdoc') return;
       const post = message => window.webkit.messageHandlers.preview.postMessage(message);
+      // Canvas and script state may not have a serialized equivalent.
+      for (const name of ['pointerdown', 'input', 'keydown']) {
+        addEventListener(name, () => post({kind:'interaction'}), {capture:true, once:true});
+      }
       addEventListener('message', event => {
         if (event.source !== window || event.origin !== 'null' || event.data?.type !== 'helix-artifact-state') return;
         const json = event.data.state;
@@ -205,7 +218,7 @@ final class ArtifactBrowser: NSObject, ObservableObject, WKNavigationDelegate, W
 
 /// Security: this is the only script message handler for web content. It never
 /// reaches the service transport, and `receive` accepts only the fixed kinds
-/// size, state and error. Web content can never send approval commands.
+/// size, interaction, state and error. Web content can never send approval commands.
 @MainActor
 private final class PreviewMessages: NSObject, WKScriptMessageHandler {
     weak var browser: ArtifactBrowser?

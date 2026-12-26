@@ -85,33 +85,118 @@ pub fn global(home: &Path) -> Result<(&'static str, String)> {
     Ok((GLOBAL, String::new()))
 }
 
-pub fn settings(home: &Path, update: Option<&Value>) -> Result<Value> {
+pub fn settings(home: &Path) -> Result<Value> {
     let (name, text) = global(home)?;
-    let file = format!("~/.helix/{name}");
-    if let Some(args) = update {
-        let next = args["text"]
-            .as_str()
-            .context("Expected instruction text.")?;
-        ensure!(
-            args.get("previous").is_none_or(|v| v == &text)
-                && args.get("file").is_none_or(|v| v == &file),
-            "Instructions changed on disk. Reload the file before saving."
-        );
+    Ok(json!({"file":format!("~/.helix/{name}"), "text":text}))
+}
+
+#[derive(PartialEq)]
+struct Original {
+    name: &'static str,
+    text: String,
+    target: PathBuf,
+}
+
+impl Original {
+    fn read(home: &Path) -> Result<Self> {
+        let (name, text) = global(home)?;
         let path = home.join(name);
         let target = if path.is_symlink() {
             path.canonicalize()?
         } else {
             path
         };
-        stage(target.parent().context("Invalid instruction path")?, next)?.persist(target)?;
-        // Clearing an override exposes the base file again.
-        return settings(home, None);
+        Ok(Self { name, text, target })
     }
-    Ok(json!({"file":file, "text":text}))
+}
+
+pub struct Edit {
+    original: Original,
+    file: tempfile::NamedTempFile,
+}
+
+const CHANGED: &str = "Instructions changed on disk. Reload the file before saving.";
+
+/// Serialize only instruction saves. The short reservation is installed while
+/// holding the database writer, so no other command can claim this id between
+/// checking the receipt and publishing the replacement on disk.
+#[derive(Default)]
+pub struct Writer {
+    writes: Mutex<()>,
+    pending: Mutex<Option<String>>,
+    generation: std::sync::atomic::AtomicU64,
+}
+
+impl Writer {
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub fn reserved(&self, id: &str) -> bool {
+        self.pending.lock().as_deref() == Some(id)
+    }
+
+    // Runs on the blocking pool with the update activity held until commit.
+    pub fn save(&self, app: &Service, id: &str, args: &Value) -> Result<Value> {
+        let _write = self.writes.lock();
+        let key = digest(format!("instructions.set:{args}"));
+        {
+            let db = app.db.lock();
+            if let Some(saved) = find(&db, "SELECT command FROM receipts WHERE id=?", [id])? {
+                ensure!(saved == key, "Command was already used for another action.");
+                drop(db);
+                return settings(&app.home);
+            }
+            *self.pending.lock() = Some(id.to_owned());
+        }
+        let result = (|| {
+            let current = prepare(&app.home, args)?.publish(&app.home)?;
+            app.transaction(|db| {
+                self.generation.fetch_add(1, Ordering::Release);
+                // Never persist owner instructions in receipts.
+                db.execute("INSERT INTO receipts VALUES(?,?,'{}')", params![id, key])?;
+                Ok(())
+            })?;
+            app.dispatch.notify_one();
+            Ok(current)
+        })();
+        self.pending.lock().take();
+        result
+    }
+}
+
+pub fn prepare(home: &Path, args: &Value) -> Result<Edit> {
+    let next = args["text"]
+        .as_str()
+        .context("Expected instruction text.")?;
+    let original = Original::read(home)?;
+    let file = format!("~/.helix/{}", original.name);
+    ensure!(
+        args.get("previous").is_none_or(|v| v == &original.text)
+            && args.get("file").is_none_or(|v| v == &file),
+        CHANGED
+    );
+    let parent = original
+        .target
+        .parent()
+        .context("Invalid instruction path")?;
+    let file = stage(parent, next)?;
+    Ok(Edit { original, file })
+}
+
+impl Edit {
+    pub fn publish(self, home: &Path) -> Result<Value> {
+        // A second save, an override or a symlink retarget may have won
+        // while the blocking worker was syncing the replacement.
+        ensure!(Original::read(home)? == self.original, CHANGED);
+        self.file.persist(self.original.target)?;
+        // Clearing an override exposes the base file again.
+        settings(home)
+    }
 }
 
 /// In a folder, the first of these files that isn't empty counts.
-fn names(db: &Connection) -> Result<Vec<&'static str>> {
+pub fn names(db: &Connection) -> Result<Vec<&'static str>> {
     let mut names = OVERRIDES.to_vec();
     names.extend(["AGENTS.md", "agents.md"]);
     if claude(db)? {
@@ -120,7 +205,12 @@ fn names(db: &Connection) -> Result<Vec<&'static str>> {
     Ok(names)
 }
 
+#[cfg(test)]
 pub fn project(db: &Connection, app: &Service, original: &Path, cwd: &Path) -> Result<String> {
+    Ok(read_project(app, original, cwd, &names(db)?))
+}
+
+pub fn read_project(app: &Service, original: &Path, cwd: &Path, names: &[&str]) -> String {
     let mut dirs = vec![cwd];
     // A working copy may have its own .git. Locate the repository above
     // the selected folder using the original path, but read edits in the copy.
@@ -134,10 +224,9 @@ pub fn project(db: &Connection, app: &Service, original: &Path, cwd: &Path) -> R
                 .take_while(|dir| dir.starts_with(root)),
         );
     }
-    let names = names(db)?;
     let mut sections = Vec::new();
     for dir in dirs.into_iter().rev() {
-        for name in &names {
+        for name in names {
             let text = commands::project_guidance(&dir.join(name));
             if !text.trim().is_empty() {
                 sections.push(format!("## {}\n\n{text}", dir.join(name).display()));
@@ -145,7 +234,7 @@ pub fn project(db: &Connection, app: &Service, original: &Path, cwd: &Path) -> R
             }
         }
     }
-    Ok(sections.join("\n\n"))
+    sections.join("\n\n")
 }
 
 const NESTED: &str = "## Rules in subfolders\n\nThese files hold more rules for their own folders. Before you change something in or below such a folder, read its file. There it takes priority over the rules above.\n";

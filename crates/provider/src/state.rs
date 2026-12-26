@@ -11,6 +11,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -85,6 +86,12 @@ struct RunUsage {
     #[serde(flatten)]
     counts: Usage,
     incomplete: u64,
+    #[serde(skip)]
+    sent: Option<Instant>,
+    #[serde(skip)]
+    first_byte: Option<Instant>,
+    #[serde(skip)]
+    finished: Option<Instant>,
 }
 
 impl Attempts {
@@ -94,14 +101,34 @@ impl Attempts {
         json!(&*self.0.lock().expect("run usage"))
     }
 
+    /// Attempts dispatched and, if streaming began, time to the first body
+    /// byte and time in the stream. Admission retries count towards the wait.
+    /// If interrupted, use the time the caller stopped polling the response.
+    pub fn timings(&self, stopped: Instant) -> (u64, Option<(Duration, Duration)>) {
+        let run = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let times = run
+            .sent
+            .zip(run.first_byte)
+            .map(|(sent, first)| (first - sent, run.finished.unwrap_or(stopped) - first));
+        (run.counts.requests, times)
+    }
+
     pub(crate) fn begin(&self) {
         let mut run = self.0.lock().expect("run usage");
         run.counts.begin();
         run.incomplete += 1;
+        run.sent.get_or_insert_with(Instant::now);
+    }
+
+    pub(crate) fn first_byte(&self) {
+        self.0.lock().expect("run usage").first_byte = Some(Instant::now());
     }
 
     pub(crate) fn settle(&self, usage: &Value) {
         let mut run = self.0.lock().expect("run usage");
+        if run.first_byte.is_some() {
+            run.finished = Some(Instant::now());
+        }
         if run.counts.settle(usage) {
             run.incomplete -= 1;
         }
@@ -422,6 +449,7 @@ pub(crate) struct State {
     path: PathBuf,
     pub host: String,
     registry: Mutex<Registry>,
+    writer: Arc<tokio::sync::Semaphore>,
 }
 
 impl State {
@@ -486,6 +514,7 @@ impl State {
             path,
             host: registry.host_id.clone(),
             registry: Mutex::new(registry),
+            writer: Arc::new(tokio::sync::Semaphore::new(1)),
         })
     }
 
@@ -497,14 +526,33 @@ impl State {
         Ok(())
     }
 
-    fn transaction(&self, change: impl FnOnce(&mut Registry) -> Result<()>) -> Result<()> {
-        let mut registry = self.registry.lock().expect("ChatGPT state");
-        let mut next = registry.clone();
+    // During open the registry is still private to the blocking startup task.
+    pub fn finish_removal(&mut self, account: &Account, notice: &str) -> Result<()> {
+        let registry = self.registry.get_mut().expect("ChatGPT state");
+        let saved = registry.same_session(account)?;
+        saved.pending_removal = false;
+        saved.notice = Some(notice.into());
+        Self::persist(&self.path, registry)
+    }
+
+    async fn transaction(
+        self: &Arc<Self>,
+        change: impl FnOnce(&mut Registry) -> Result<()>,
+    ) -> Result<()> {
+        let permit = self.writer.clone().acquire_owned().await?;
+        let mut next = self.registry.lock().expect("ChatGPT state").clone();
         next.expire_usage_pauses(chrono::Utc::now().timestamp());
         change(&mut next)?;
-        Self::persist(&self.path, &next)?;
-        *registry = next;
-        Ok(())
+        // Cancellation after submission must not release the writer or the file
+        // lease between rename and publication. Readers see the last saved state.
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            Self::persist(&state.path, &next)?;
+            *state.registry.lock().expect("ChatGPT state") = next;
+            Ok(())
+        })
+        .await?
     }
 
     pub fn get(&self, id: &str) -> Result<Account> {
@@ -525,23 +573,29 @@ impl State {
         registry.account(id).cloned()
     }
 
-    pub fn select(&self, account: &Account) -> Result<()> {
+    pub async fn select(self: &Arc<Self>, account: &Account) -> Result<()> {
         self.transaction(|r| {
             r.active = Some(account.id.clone());
             Ok(())
         })
+        .await
     }
 
-    pub fn acknowledge(&self) -> Result<()> {
+    pub async fn acknowledge(self: &Arc<Self>) -> Result<()> {
         self.transaction(|r| {
             let id = r.active.as_deref().context("Sign in with ChatGPT first.")?;
             r.account(id)?.check_plan()?;
             r.acknowledged = true;
             Ok(())
         })
+        .await
     }
 
-    pub fn update(&self, account: &Account, change: impl FnOnce(&mut Account)) -> Result<()> {
+    pub async fn update(
+        self: &Arc<Self>,
+        account: &Account,
+        change: impl FnOnce(&mut Account),
+    ) -> Result<()> {
         self.transaction(|r| {
             let a = r.same_session(account)?;
             change(a);
@@ -552,9 +606,15 @@ impl State {
             a.persistent_reason = a.astra().and_then(|m| m.persistent_reason.clone());
             Ok(())
         })
+        .await
     }
 
-    pub fn start_attempt(&self, account: &Account, slug: &str, reasoning: &Value) -> Result<()> {
+    pub async fn start_attempt(
+        self: &Arc<Self>,
+        account: &Account,
+        slug: &str,
+        reasoning: &Value,
+    ) -> Result<()> {
         self.transaction(|r| {
             let a = r.same_session(account)?;
             a.check_inference()?;
@@ -562,22 +622,26 @@ impl State {
             a.usage.begin();
             Ok(())
         })
+        .await
     }
 
-    pub fn connect(&self, account: Account) -> Result<()> {
+    pub async fn connect(self: &Arc<Self>, account: &mut Account) -> Result<()> {
         self.transaction(|r| {
             r.active = Some(account.id.clone());
             if let Some(a) = r.accounts.iter_mut().find(|a| a.id == account.id) {
-                *a = account;
+                // Include usage published while this sign-in waited for the writer.
+                account.usage = a.usage.clone();
+                *a = account.clone();
             } else {
                 ensure!(
                     !r.accounts.iter().any(|a| a.client_id == account.client_id),
                     "This ChatGPT registration already exists. Sign in to its saved account."
                 );
-                r.accounts.push(account);
+                r.accounts.push(account.clone());
             }
             Ok(())
         })
+        .await
     }
 
     pub fn all(&self) -> Vec<Account> {

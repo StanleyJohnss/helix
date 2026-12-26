@@ -57,7 +57,7 @@ impl Workspace<'_> {
         from: Option<&str>,
         to: &str,
         paths: &[String],
-        before_write: impl FnOnce(&Connection, &str) -> Result<()>,
+        before_write: impl FnOnce(&str, &str) -> Result<()>,
     ) -> Result<Value> {
         let goal = self.snapshot(to)?;
         let live = self.git.capture(self.main())?;
@@ -89,16 +89,9 @@ impl Workspace<'_> {
                 .collect::<BTreeMap<_, _>>()
         };
         let (base, wanted) = (chosen(&base), chosen(&target));
-        // Keep both ends until the owner undoes or deletes the chat. Pins of
-        // rewinds are 2, so releasing them never touches a pin set by hand.
-        // The caller records the safety snapshot before anything changes.
-        self.app.transaction(|db| {
-            db.execute(
-                "UPDATE workspace_snapshots SET pinned=2 WHERE id IN (?1,?2) AND NOT pinned",
-                params![safety_id, to],
-            )?;
-            before_write(db, &safety_id)
-        })?;
+        // The caller must pin both snapshots and publish its undo record
+        // before this worker changes the folder.
+        before_write(to, &safety_id)?;
         let changes = self
             .transfer_detached(self.main(), &base, &current, &wanted, &goal)
             .with_context(|| format!("Restore interrupted. Safety snapshot {safety_id}"))?;
@@ -135,7 +128,7 @@ pub async fn revert(
     from: Option<String>,
     to: String,
     paths: Vec<String>,
-    before_write: impl FnOnce(&Connection, &str) -> Result<()> + Send + 'static,
+    before_write: impl FnOnce(&str, &str) -> Result<()> + Send + 'static,
 ) -> Result<Value> {
     detached(app, run, move |ws| {
         ws.revert(from.as_deref(), &to, &paths, before_write)

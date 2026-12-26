@@ -6,6 +6,7 @@ use helix_memory::{
     FileSlot, Held, PreparedFile,
     media::{self, mime},
 };
+use rusqlite::OptionalExtension;
 use std::os::unix::fs::OpenOptionsExt;
 
 const FILE_LIMIT: u64 = 12 * 1024 * 1024;
@@ -98,6 +99,8 @@ pub struct Loaded {
     requested: PathBuf,
     /// Where each parent of the requested path led before it was read.
     folders: Vec<PathBuf>,
+    /// The saved cwd and its resolved location when attaching to a live run.
+    workspace: Option<(PathBuf, PathBuf)>,
     file: Upload,
 }
 
@@ -133,16 +136,33 @@ pub async fn prepare(app: &App, args: &Value) -> Result<Vec<Loaded>> {
     if count == 0 {
         return load(&files);
     }
-    let slots = {
+    let (slots, workspace) = {
         let db = app.db.lock();
+        let workspace = match args["run"].as_str() {
+            Some(run) => find(&db, "SELECT cwd FROM runs WHERE id=?", [run])?.map(PathBuf::from),
+            None => None,
+        };
         // A longer list is refused below.
-        (0..count.min(8))
-            .map(|_| FileSlot::unowned(&db, &app.root))
-            .collect::<Result<Vec<_>>>()?
+        let slots = (0..count.min(8))
+            .map(|_| {
+                FileSlot::unowned(&db, &app.root)
+                    .map(|slot| slot.on_discard(crate::store::discard_copy))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        (slots, workspace)
     };
     let shutdown = app.shutdown.clone();
-    tokio::task::spawn_blocking(move || read_all(&files, Some(slots), &|| shutdown.is_cancelled()))
-        .await?
+    tokio::task::spawn_blocking(move || {
+        let mut loaded = read_all(&files, Some(slots), &|| shutdown.is_cancelled())?;
+        if let Some(first) = loaded.first_mut()
+            && let Some(cwd) = workspace
+        {
+            let resolved = cwd.canonicalize().unwrap_or_else(|_| cwd.clone());
+            first.workspace = Some((cwd, resolved));
+        }
+        Ok(loaded)
+    })
+    .await?
 }
 
 /// Read attachments into memory. The service uses [`prepare`] for files.
@@ -248,6 +268,7 @@ fn read_all(
         };
         saved.push(Loaded {
             requested: requested.to_owned(),
+            workspace: None,
             folders,
             file: Upload {
                 path,
@@ -285,8 +306,19 @@ fn copy(
 /// Accept attachments for a chat that works in `cwd`.
 pub fn capture(root: &Path, cwd: &Path, files: Result<Vec<Loaded>>) -> Result<Vec<Upload>> {
     let files = files?;
-    // Jobs can write in these folders, so a link there is not the owner's.
-    let shared = [cwd, root].map(|p| p.canonicalize().unwrap_or_else(|_| p.to_owned()));
+    // Service storage and a new run's workspace are already canonical at
+    // admission. Revalidate a live run's saved path before using its snapshot.
+    let workspace = match files.first().and_then(|item| item.workspace.as_ref()) {
+        Some((saved, resolved)) => {
+            ensure!(
+                saved == cwd,
+                "The task folder changed. Attach the file again."
+            );
+            resolved.as_path()
+        }
+        None => cwd,
+    };
+    let shared = [workspace, root];
     for item in &files {
         let path = &item.file.path;
         ensure!(
@@ -508,25 +540,131 @@ pub fn stage(db: &Connection, run: &str, source: &str, files: &mut [Upload]) -> 
     Ok(())
 }
 
-/// A waiting attachment as [`stage`] or an earlier version saved it.
-fn staged(root: &Path, row: &rusqlite::Row) -> Result<Upload> {
+/// Old versions queued attachment bodies in SQLite. Convert one at a time
+/// when the run resumes, without touching the original path or consuming the message.
+pub async fn prepare_legacy(app: &App, run: &str, cancel: &CancellationToken) -> Result<()> {
+    while !cancel.is_cancelled() {
+        let pending = app
+            .db
+            .lock()
+            .prepare_cached(
+                "SELECT source,position,path,body,excerpt IS NULL FROM pending_uploads
+             WHERE run=? AND file IS NULL AND body IS NOT NULL LIMIT 1",
+            )?
+            .query_row([run], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Vec<u8>>(3)?,
+                    row.get::<_, bool>(4)?,
+                ))
+            })
+            .optional()?;
+        let Some((source, position, path, bytes, needs_excerpt)) = pending else {
+            break;
+        };
+        let slot =
+            FileSlot::unowned(&app.db.lock(), &app.root)?.on_discard(crate::store::discard_copy);
+        let (prepared, preview) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let path = Path::new(&path);
+            let doc = document(path, &bytes).is_some();
+            // Intake reads only the header of held documents.
+            let preview = (doc && needs_excerpt).then(|| excerpt(path, &bytes));
+            Ok((slot.bytes(&bytes, mime(&bytes).is_some() || doc)?, preview))
+        })
+        .await??;
+        app.transaction(|db| {
+            // A withdrawal may have deleted this immutable inbox item.
+            if cancel.is_cancelled() || !db.prepare(
+                "SELECT 1 FROM pending_uploads WHERE run=? AND source=? AND position=? AND file IS NULL"
+            )?.exists(params![run, source, position])? {
+                return Ok(());
+            }
+            let held = prepared.hold(db)?;
+            db.execute(
+                "UPDATE pending_uploads SET file=?,size=?,digest=?,binary=?,body=NULL,excerpt=coalesce(excerpt,?)
+                 WHERE run=? AND source=? AND position=?",
+                params![held.id, held.size, held.digest, held.binary, preview, run, source, position],
+            )?;
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+/// Files are immutable under a held archive ID. Keep failed reads by ID as
+/// well, so withdrawing a message while reading it cannot fail the next turn.
+#[derive(Default)]
+pub struct Intake {
+    loaded: HashMap<String, Result<Vec<u8>>>,
+    missing: Vec<(PathBuf, Held)>,
+}
+
+fn held(row: &rusqlite::Row, id: String) -> Result<Held> {
+    Ok(Held {
+        id,
+        size: row.get("size")?,
+        digest: row.get("digest")?,
+        binary: row.get("binary")?,
+    })
+}
+
+impl Intake {
+    /// Call only when the current inbox has a steer or follow-up. The
+    /// (run,source,position) primary key bounds this scan to one run.
+    pub fn ready(&mut self, db: &Connection, run: &str) -> Result<bool> {
+        let mut statement = db.prepare_cached(
+            "SELECT path,file,size,digest,binary FROM pending_uploads WHERE run=? AND file IS NOT NULL",
+        )?;
+        let mut rows = statement.query([run])?;
+        // A follow-up can be replaced repeatedly during preparation. Carry
+        // over only the files still referenced by the current inbox.
+        let mut prior = std::mem::take(&mut self.loaded);
+        while let Some(row) = rows.next()? {
+            let id: String = row.get("file")?;
+            if let Some(bytes) = prior.remove(&id) {
+                self.loaded.insert(id, bytes);
+            } else {
+                self.missing
+                    .push((PathBuf::from(row.get::<_, String>("path")?), held(row, id)?));
+            }
+        }
+        Ok(self.missing.is_empty())
+    }
+
+    pub fn read(mut self, root: &Path, cancel: &CancellationToken) -> Result<Self> {
+        for (path, file) in self.missing.drain(..) {
+            ensure!(!cancel.is_cancelled(), "Cancelled");
+            let result = file.read(root, HEAD).and_then(|head| {
+                if file.size <= HEAD
+                    || mime(&head).is_some_and(|m| m.starts_with("video/"))
+                    || document(&path, &head).is_some()
+                {
+                    Ok(head)
+                } else {
+                    file.read(root, u64::MAX)
+                }
+            });
+            self.loaded.insert(file.id, result);
+        }
+        Ok(self)
+    }
+}
+
+/// Attach only what the current transaction still selects. The bytes read
+/// for withdrawn messages never enter history.
+fn staged(intake: &mut Intake, row: &rusqlite::Row) -> Result<Upload> {
     let path = PathBuf::from(row.get::<_, String>("path")?);
     let file = match row.get::<_, Option<String>>("file")? {
         Some(id) => {
-            let held = Held {
-                id,
-                size: row.get("size")?,
-                digest: row.get("digest")?,
-                binary: row.get("binary")?,
-            };
-            let mut bytes = held.read(root, HEAD)?;
-            let video = mime(&bytes).is_some_and(|m| m.starts_with("video/"));
-            if !video && document(&path, &bytes).is_none() {
-                bytes = held.read(root, u64::MAX)?;
-            }
+            let bytes = intake
+                .loaded
+                .remove(&id)
+                .context("Missing queued attachment")??;
             Some(Contents {
                 bytes,
-                copy: Copy::Held(held),
+                copy: Copy::Held(held(row, id)?),
             })
         }
         None => row
@@ -552,6 +690,7 @@ pub fn discard(db: &Connection, run: &str, source: &str) -> Result<()> {
 }
 
 pub fn include(
+    intake: &mut Intake,
     app: &Service,
     db: &Connection,
     r: &Run,
@@ -565,7 +704,7 @@ pub fn include(
     let mut rows = statement.query(params![r.id, source])?;
     let mut files = Vec::new();
     while let Some(row) = rows.next()? {
-        files.push(staged(&app.root, row)?);
+        files.push(staged(intake, row)?);
     }
     drop(rows);
     let key = format!("signal:{source}");
@@ -573,6 +712,41 @@ pub fn include(
     seen(app, &r.thread, &files);
     discard(db, &r.id, source)?;
     Ok(id)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn legacy_attachment_survives_restart_before_intake() -> Result<()> {
+    let (tmp, app, r) = crate::tests::setup().await?;
+    let bytes = b"Original contents";
+    app.transaction(|db| {
+        notify(db, &r.id, "queued", "steer", &json!({"text":"Check this"}))?;
+        db.execute(
+            "INSERT INTO pending_uploads(run,source,position,path,body) VALUES(?,'queued',0,'report.txt',?)",
+            params![r.id, bytes.as_slice()],
+        )?;
+        Ok(())
+    })?;
+    prepare_legacy(&app, &r.id, &CancellationToken::new()).await?;
+    drop(app);
+    let app = Service::open(tmp.path().canonicalize()?, true).await?;
+    let mut intake = Intake::default();
+    assert!(!intake.ready(&app.db.lock(), &r.id)?);
+    let mut intake = intake.read(&app.root, &CancellationToken::new())?;
+    app.transaction(|db| {
+        ensure!(
+            db.prepare("SELECT 1 FROM pending_uploads WHERE body IS NULL AND file IS NOT NULL")?
+                .exists([])?
+        );
+        include(&mut intake, &app, db, &r, "queued", "Check this", &[])?;
+        let saved = find(
+            db,
+            "SELECT digest FROM memory_blocks WHERE event_key='upload:signal:queued:0'",
+            [],
+        )?;
+        assert_eq!(saved, Some(digest(bytes)));
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -593,7 +767,13 @@ async fn attachments_are_read_and_parsed_before_the_database_is_locked() -> Resu
         stage(db, &r.id, "one", &mut files)?;
         let start = "UPDATE pending_uploads SET excerpt=replace(excerpt,'Quarterly','Saved')";
         assert_eq!(db.execute(start, [])?, 1);
-        let kept = include(&app, db, &r, "one", "Check this", &[])?;
+        Ok(())
+    })?;
+    let mut intake = Intake::default();
+    assert!(!intake.ready(&app.db.lock(), &r.id)?);
+    let mut intake = intake.read(&app.root, &CancellationToken::new())?;
+    app.transaction(|db| {
+        let kept = include(&mut intake, &app, db, &r, "one", "Check this", &[])?;
         let request = inference::request(&r, db, &app)?.to_string();
         assert!(!kept.is_empty() && request.contains("Its text:\\n[p=1] Saved numbers"));
         Ok(())
@@ -604,6 +784,8 @@ async fn attachments_are_read_and_parsed_before_the_database_is_locked() -> Resu
     std::fs::write(&path, &body)?;
     let before = evidence()?;
     drop(prepare(&app, &args).await?);
+    // A rejected command waits for its sweep, not the scheduling of Drop.
+    store::sweep_archive(&app).await?;
     assert_eq!(evidence()?, before);
     let loaded = prepare(&app, &args).await;
     app.transaction(|db| {

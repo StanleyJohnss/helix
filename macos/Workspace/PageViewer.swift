@@ -117,6 +117,24 @@ private final class HelixViewerMessages: NSObject, WKScriptMessageHandler {
 @MainActor final class HelixViewerPage: NSObject, WKNavigationDelegate {
     let web: WKWebView
     private let scheme: HelixMediaScheme
+    private static var cached: (rules: String, list: WKContentRuleList)?
+    private static var compiling: [String: [(WKContentRuleList?) -> Void]] = [:]
+
+    /// Share a compilation across simultaneous opens. Failed compilations
+    /// must still fail closed, and a later open must be able to retry.
+    private static func rules(_ done: @escaping (WKContentRuleList?) -> Void) {
+        let rules = HelixPageContainer.rules
+        if let cached, cached.rules == rules { return done(cached.list) }
+        compiling[rules, default: []].append(done)
+        guard compiling[rules]?.count == 1 else { return }
+        WKContentRuleListStore.default().compileContentRuleList(
+            forIdentifier: "helix-viewer", encodedContentRuleList: rules) { list, _ in
+            if let list { cached = (rules, list) }
+            let waiting = compiling.removeValue(forKey: rules) ?? []
+            waiting.forEach { $0(list) }
+        }
+    }
+
     private weak var owner: HelixPageViewer?
     /// The script has said it is there since the page was last loaded.
     private(set) var ready = false
@@ -141,8 +159,7 @@ private final class HelixViewerMessages: NSObject, WKScriptMessageHandler {
         web.setValue(false, forKey: "drawsBackground")
         web.unregisterDraggedTypes()
         // Load only once the block list is in place.
-        WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: "helix-viewer", encodedContentRuleList: HelixPageContainer.rules) { [weak self] list, _ in
+        Self.rules { [weak self] list in
             guard let self else { return }
             guard let list else {
                 self.failed = true
@@ -201,6 +218,7 @@ private final class HelixViewerMessages: NSObject, WKScriptMessageHandler {
 /// when it comes free, because dropping another kind of tab brings none back.
 @MainActor final class HelixViewerPages {
     private(set) var spares: [HelixViewerPage] = []
+    private var warming: Task<Void, Never>?
     /// Off while the Mac is short of memory.
     var keeps = true { didSet { if !keeps { drop() } } }
     /// The size the last viewer had, so a page is laid out before it is shown.
@@ -231,12 +249,24 @@ private final class HelixViewerMessages: NSObject, WKScriptMessageHandler {
     func prepare() {
         sweep()
         guard keeps, spares.isEmpty else { return }
-        let page = HelixViewerPage()
-        page.web.setFrameSize(size)
-        spares.append(page)
+        guard warming == nil else { return }
+        // Let the requested viewer load first. A rapid switch or close should
+        // not start a speculative WebContent process for each short visit.
+        warming = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            guard !Task.isCancelled, let self else { return }
+            warming = nil
+            sweep()
+            guard keeps, spares.isEmpty else { return }
+            let page = HelixViewerPage()
+            page.web.setFrameSize(size)
+            spares.append(page)
+        }
     }
 
     func drop() {
+        warming?.cancel()
+        warming = nil
         spares.forEach { $0.close() }
         spares = []
     }
@@ -460,19 +490,17 @@ struct HelixPageContainer: NSViewRepresentable {
         }
     }
 
-    private var cropped: (at: String, revision: Int, png: Data?)?
-
-    /// The picked part of an image, to travel with the question about it.
-    private func picture(of at: String) -> Data? {
-        guard tab.kind == .image, let area = HelixLocation(at).rect else { return nil }
-        if cropped?.at != at || cropped?.revision != tab.revision {
-            cropped = (at, tab.revision, Self.crop(tab.url, to: area))
+    private func makeSelection(_ at: String, _ text: String, _ rect: CGRect) -> HelixSelection {
+        var selection = HelixSelection(at: at, text: text, rect: rect)
+        if tab.kind == .image, let area = HelixLocation(at).rect {
+            selection.area = .image(area)
+            selection.revision = tab.revision
         }
-        return cropped?.png
+        return selection
     }
 
     /// `area` is in fractions of the picture as it is shown, turned upright.
-    static func crop(_ file: URL, to area: CGRect) -> Data? {
+    nonisolated static func crop(_ file: URL, to area: CGRect) -> Data? {
         let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
                                         kCGImageSourceCreateThumbnailWithTransform: true,
                                         kCGImageSourceThumbnailMaxPixelSize: 4096]
@@ -504,13 +532,13 @@ struct HelixPageContainer: NSViewRepresentable {
             }
         case "selection":
             if let at = message["at"] as? String, let rect = Self.rect(message["rect"]) {
-                tab.selection = HelixSelection(at: at, text: message.string("text"), rect: rect, image: picture(of: at))
+                tab.selection = makeSelection(at, message.string("text"), rect)
             } else {
                 tab.selection = nil
             }
         case "menu":
             if let at = message["at"] as? String, let rect = Self.rect(message["rect"]) {
-                let selection = HelixSelection(at: at, text: message.string("text"), rect: rect, image: picture(of: at))
+                let selection = makeSelection(at, message.string("text"), rect)
                 tab.selection = selection
                 menu(selection)
             }
@@ -557,7 +585,7 @@ struct HelixPageContainer: NSViewRepresentable {
         let menu = NSMenu()
         let tab = self.tab, comment = self.comment
         menu.addItem(HelixMenuItem("Ask Astra") {
-            workspace.ask(HelixContext(path: tab.path, title: tab.name, at: selection.at, quote: selection.text), selection.image)
+            workspace.ask(HelixContext(path: tab.path, title: tab.name, at: selection.at, quote: selection.text), tab.picture(for: selection))
         })
         menu.addItem(HelixMenuItem("Comment") { comment(selection) })
         menu.addItem(HelixMenuItem("Copy") { HelixFormat.copy(selection.text) })

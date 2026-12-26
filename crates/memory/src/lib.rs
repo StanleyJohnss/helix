@@ -14,10 +14,10 @@ use std::{cell::OnceCell, path::Path};
 
 use anyhow::{Result, bail, ensure};
 pub use archive::{
-    CopyPlan, FileSlot, Held, PreparedFile, ReadPlan, ReadResult, VideoPlan, collect,
-    delete_project, delete_thread, reassign_thread, ripgrep,
+    Collection, CopyPlan, FileSlot, Held, PreparedExchange, PreparedFile, ReadPlan, ReadResult,
+    RecordSync, VideoPlan, collect, delete_project, delete_thread, reassign_thread, ripgrep,
 };
-pub use context::{Checkout, Fit, Oversize, request_budget};
+pub use context::{Checkout, CheckoutEdit, CheckoutPlan, Excerpts, Fit, Oversize, request_budget};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
@@ -62,6 +62,8 @@ pub struct Memory<'a> {
     project: &'a str,
     thread: &'a str,
     run: &'a str,
+    defer_sync: bool,
+    excerpts: Option<&'a Excerpts>,
     family: OnceCell<Option<String>>,
     resolve: Option<&'a dyn FamilyLookup>,
 }
@@ -80,9 +82,26 @@ impl<'a> Memory<'a> {
             project,
             thread,
             run,
+            defer_sync: false,
+            excerpts: None,
             family: OnceCell::new(),
             resolve: None,
         }
+    }
+
+    /// Require detached source reads for this operation. Reopen Memory after
+    /// each blocking read to get a fresh family and revision.
+    #[must_use]
+    pub fn with_excerpts(mut self, excerpts: &'a Excerpts) -> Self {
+        self.excerpts = Some(excerpts);
+        self
+    }
+
+    /// The service drains RecordSync after commit and recovers it on startup.
+    #[must_use]
+    pub fn defer_record_sync(mut self) -> Self {
+        self.defer_sync = true;
+        self
     }
 
     /// Only the caller that resolved the run tree supplies these IDs.
@@ -160,6 +179,16 @@ impl<'a> Memory<'a> {
     /// Store all provider output in order, followed by all local call results.
     /// An incomplete pair is a service recovery obligation and cannot be hidden.
     pub fn exchange(&self, key: &str, output: &[Value], results: &[Value]) -> Result<String> {
+        self.commit_exchange(key, output, results, None)
+    }
+
+    pub fn commit_exchange(
+        &self,
+        key: &str,
+        output: &[Value],
+        results: &[Value],
+        prepared: Option<PreparedExchange>,
+    ) -> Result<String> {
         let mut open = std::collections::HashMap::new();
         for item in output {
             ensure!(
@@ -204,7 +233,7 @@ impl<'a> Memory<'a> {
         }
         ensure!(open.is_empty(), "A tool call still needs a result.");
         let items: Vec<_> = output.iter().chain(results).collect();
-        self.record(key, "exchange", &items)
+        self.record_prepared(key, "exchange", &items, prepared.map(|file| file.0))
     }
 
     /// Model-facing interface. The authenticated service decides the scope.

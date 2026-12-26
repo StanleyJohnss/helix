@@ -267,3 +267,59 @@ struct HelixMark: View {
             .accessibilityHidden(true)
     }
 }
+
+/// Snapshot values on the main actor. Encoding and atomic replacements share a
+/// serial queue so a slow write can never replace a newer one.
+@MainActor enum HelixPreferenceWrites {
+    private static let queue = DispatchQueue(label: "org.helix.desktop.preferences", qos: .utility)
+    static var report: (String) -> Void = { _ in }
+
+    static func write<Value: Encodable & Sendable>(_ value: Value, to file: URL, privateFile: Bool = false,
+                                                   done: @escaping @MainActor (Bool) -> Void) {
+        queue.async {
+            do {
+                try JSONEncoder().encode(value).write(to: file, options: .atomic)
+                if privateFile {
+                    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+                }
+                DispatchQueue.main.async { done(true) }
+            } catch {
+                DispatchQueue.main.async { done(false) }
+            }
+        }
+    }
+
+    /// The callback also runs after the main actor has applied earlier results.
+    static func afterWrites(_ perform: @escaping @MainActor () -> Void) {
+        queue.async { DispatchQueue.main.async { perform() } }
+    }
+
+    /// Only at an explicit flush, on exit or before handing over the interface.
+    static func select(_ thread: String, in file: URL) {
+        queue.async { try? thread.write(to: file, atomically: true, encoding: .utf8) }
+    }
+
+    static func flush() { queue.sync {} }
+}
+
+/// Sidebar changes appear immediately. If multiple consecutive writes fail,
+/// restore the last confirmed state, not an earlier unsaved edit.
+@MainActor final class HelixPreference<Value: Encodable & Sendable> {
+    private(set) var confirmed: Value
+    private var revision = 0
+
+    init(_ initial: Value) { confirmed = initial }
+
+    func save(_ value: Value, to file: URL, rollback: @escaping (Value) -> Void) {
+        revision += 1
+        let sent = revision
+        HelixPreferenceWrites.write(value, to: file) { [self] saved in
+            if saved {
+                confirmed = value
+            } else if sent == revision {
+                rollback(confirmed)
+                HelixPreferenceWrites.report("Helix couldn’t save your sidebar changes. The previous settings are back in place.")
+            }
+        }
+    }
+}

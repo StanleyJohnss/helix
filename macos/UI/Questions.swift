@@ -56,6 +56,7 @@ extension View {
     @State private var picked: String?
     /// Questions answered in the text field, whose text may match an option.
     @State private var typed: Set<String> = []
+    @State private var focusOnOpen = false
     @FocusState private var headerFocused: Bool
     @FocusState private var activeReply: String?
 
@@ -93,11 +94,6 @@ extension View {
                     HStack(spacing: 8) {
                         Button {
                             expand()
-                            // Esc folds the card again only while the keyboard is inside it.
-                            Task {
-                                await Task.yield()
-                                headerFocused = true
-                            }
                         } label: {
                             Label { Text("Answer question") } icon: { HelixStrand(state: .ask) }
                                 .font(type.medium(13)).foregroundStyle(Color.helixConversation)
@@ -123,7 +119,6 @@ extension View {
                 guard draft.questionFocus == focus, !Task.isCancelled else { return }
                 draft.questionFocus = nil
                 expand()
-                headerFocused = true
             }
         } else if !pending {
             receipt
@@ -131,7 +126,12 @@ extension View {
     }
 
     private func expand() {
-        collapsed = false
+        if collapsed {
+            focusOnOpen = true
+            collapsed = false
+        } else {
+            headerFocused = true
+        }
     }
 
     private func card(_ item: HelixObject, draft: HelixDraft) -> some View {
@@ -145,6 +145,13 @@ extension View {
                 }
                 .font(type.regular(13)).fixedSize()
                 .focusable().focused($headerFocused)
+                // Esc belongs to this card after an explicit visit. Set focus
+                // only once the header exists, never when a question arrives.
+                .task {
+                    guard focusOnOpen else { return }
+                    focusOnOpen = false
+                    headerFocused = true
+                }
                 .focusEffectDisabled()
                 .accessibilityAddTraits(.isHeader)
                 if child { agent }

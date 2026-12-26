@@ -307,6 +307,33 @@ fn a_parent_can_reopen_descendant_files_without_replaying_child_context() -> Res
 }
 
 #[test]
+fn detached_selection_rechecks_revision_and_access() -> Result<()> {
+    let (dir, db) = setup()?;
+    let history = || Memory::new(&db, dir.path(), "p", "chat", "run");
+    let parent = || history().with_descendants(vec!["agent".into()]);
+    let child = Memory::new(&db, dir.path(), "p", "agent", "agent");
+    let id = child.archive_bytes("log", b"first\nsecond", "log", false)?;
+    let edit = |line| json!({"op":"edit","evidence":[{"id":id,"start":line,"end":line}]});
+    parent().command(edit(1))?;
+    let reads = helix_memory::Excerpts::default();
+    let defer = || -> Result<bool> { panic!("consumed mail before reading current selection") };
+    assert!(parent().with_excerpts(&reads).input_after(defer)?.is_none());
+    let reads = reads.read(|| false)?;
+    parent().command(edit(2))?;
+    assert!(parent().with_excerpts(&reads).input_after(defer)?.is_none());
+    let reads = reads.read(|| false)?;
+    assert_eq!(parent().with_excerpts(&reads).input()?, parent().input()?);
+
+    let reads = helix_memory::Excerpts::default();
+    assert!(parent().with_excerpts(&reads).command(edit(1)).is_err());
+    assert!(reads.pending());
+    let reads = reads.read(|| false)?;
+    assert!(history().with_excerpts(&reads).command(edit(1)).is_err());
+    assert_eq!(history().revision()?, 2);
+    Ok(())
+}
+
+#[test]
 fn stale_or_forged_checkout_cannot_replace_the_current_view() -> Result<()> {
     let (dir, db) = setup()?;
     let m = Memory::new(&db, dir.path(), "alpha", "a", "run");
@@ -836,5 +863,53 @@ fn a_streamed_copy_that_fails_or_never_commits_leaves_no_file() -> Result<()> {
     collect(&db, dir.path())?;
     let read = memory.command(json!({"op":"read","id":held.id}))?;
     assert_eq!(read["text"], "body");
+    Ok(())
+}
+
+#[test]
+fn interrupted_message_sync_recovers_only_committed_pending_copies() -> Result<()> {
+    let (dir, db) = setup()?;
+    db.execute_batch("BEGIN")?;
+    let memory = Memory::new(&db, dir.path(), "project", "thread", "run").defer_record_sync();
+    let source = memory.user("first", "Original text")?;
+    db.execute_batch("COMMIT")?;
+    let path = dir.path().join("evidence").join(&source);
+    assert!(!path.exists());
+    assert_eq!(memory.preview(&source)?, "Original text");
+    let result = memory.command(json!({"op":"search","query":"Original"}))?;
+    assert_eq!(result["matches"][0]["id"], source);
+    assert!(!path.exists());
+    db.execute_batch("BEGIN")?;
+    memory.signal("discarded", &json!({"value":"discarded"}))?;
+    db.execute_batch("ROLLBACK")?;
+    fs::write(&path, "Orig")?;
+    drop(db);
+    let db = Connection::open(dir.path().join("service.sqlite"))?;
+    helix_memory::RecordSync::recover(&db, dir.path())?;
+    assert_eq!(fs::read_to_string(&path)?, "Original text");
+    assert!(!helix_memory::RecordSync::pending(&db)?);
+    fs::remove_file(&path)?;
+    helix_memory::RecordSync::recover(&db, dir.path())?;
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[test]
+fn broken_pending_copy_does_not_block_recovery_of_other_records() -> Result<()> {
+    let (dir, db) = setup()?;
+    db.execute_batch("BEGIN")?;
+    let memory = Memory::new(&db, dir.path(), "project", "thread", "run").defer_record_sync();
+    memory.user("first", "First")?;
+    memory.user("second", "Second")?;
+    db.execute_batch("COMMIT")?;
+    let first: String = db.query_row("SELECT id FROM memory_pending_sync", [], |r| r.get(0))?;
+    let broken = dir.path().join("evidence").join(&first);
+    fs::create_dir_all(&broken)?;
+    assert!(helix_memory::RecordSync::recover(&db, dir.path()).is_err());
+    let pending: Vec<String> = db
+        .prepare("SELECT id FROM memory_pending_sync")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    assert_eq!(pending, [first]);
     Ok(())
 }

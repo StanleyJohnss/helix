@@ -100,19 +100,38 @@ struct UsageSource: Decodable {
         return min(deadline, window.resetsAt ?? .distantFuture)
     }
 
+    /// The transport has already decoded the JSON. Reject booleans even
+    /// though Foundation also bridges them to NSNumber.
+    private static func number(_ value: Any?) -> Double? {
+        guard let value = value as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID(),
+              value.doubleValue.isFinite else { return nil }
+        return value.doubleValue
+    }
+
     static func report(for provider: [String: Any]) -> Self? {
         guard provider["connected"] as? Bool == true, provider["pending_removal"] as? Bool != true,
               let account = provider["account"] as? String, !account.isEmpty,
               let limits = provider["limits"] as? [String: Any],
               limits["account"] as? String == account,
               let list = limits["windows"] as? [[String: Any]], (1...Period.allCases.count).contains(list.count),
-              JSONSerialization.isValidJSONObject(limits),
-              let data = try? JSONSerialization.data(withJSONObject: limits) else { return nil }
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        decoder.dateDecodingStrategy = .secondsSince1970
-        guard let report = try? decoder.decode(Self.self, from: data), report.account == account,
-              Set(report.windows.map(\.period)).count == report.windows.count,
+              let observed = number(limits["observed_at"]) else { return nil }
+        var windows: [Window] = []
+        for row in list {
+            guard let raw = row["period"] as? String, let period = Period(rawValue: raw),
+                  let used = number(row["used"]), let remaining = number(row["remaining"]) else { return nil }
+            let resets = number(row["resets_at"])
+            let read = number(row["observed_at"])
+            let minutes = number(row["window_minutes"]).flatMap { Int(exactly: $0) }
+            func absent(_ key: String) -> Bool { row[key] == nil || row[key] is NSNull }
+            guard resets != nil || absent("resets_at"), read != nil || absent("observed_at"),
+                  minutes != nil || absent("window_minutes") else { return nil }
+            windows.append(Window(period: period, used: used, remaining: remaining,
+                                  resetsAt: resets.map { Date(timeIntervalSince1970: $0) },
+                                  observedAt: read.map { Date(timeIntervalSince1970: $0) },
+                                  windowMinutes: minutes))
+        }
+        let report = Self(account: account, observedAt: Date(timeIntervalSince1970: observed), windows: windows)
+        guard Set(report.windows.map(\.period)).count == report.windows.count,
               report.windows.allSatisfy({ limit in
                   (0...100).contains(limit.used) && (0...100).contains(limit.remaining)
                       && (1...527040).contains(limit.windowMinutes ?? 1)

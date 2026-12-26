@@ -1,5 +1,6 @@
 use crate::*;
 use rusqlite::OptionalExtension;
+use std::time::Instant;
 use tokio::sync::mpsc;
 
 // Public Astra model reference. Plan or workspace policy may impose a smaller limit.
@@ -13,7 +14,7 @@ pub fn last_request(
     run: &str,
     model: Option<&str>,
     window: Option<u64>,
-    root: &Path,
+    settings: &Result<config::Config>,
 ) -> Result<Value> {
     let (input, cached, output) = db
         .query_row(
@@ -24,8 +25,7 @@ pub fn last_request(
         )
         .optional()?
         .unwrap_or_default();
-    let settings = config::load(root);
-    let (window, source) = window_size(model, window, &settings);
+    let (window, source) = window_size(model, window, settings);
     let reserve = reserve(window);
     let mut report = helix_memory::request_budget(Some(window), input, cached, output, reserve);
     if let Err(error) = settings {
@@ -88,8 +88,14 @@ fn recent_inputs(db: &Connection, r: &Run, count: usize) -> Result<Vec<u64>> {
     Ok(samples)
 }
 
-pub fn context_plan(db: &Connection, r: &Run, root: &Path, args: &Value) -> Result<Value> {
-    let last = last_request(db, &r.id, r.model.as_deref(), r.context_window, root)?;
+pub fn context_plan(
+    db: &Connection,
+    r: &Run,
+    root: &Path,
+    args: &Value,
+    settings: &Result<config::Config>,
+) -> Result<Value> {
+    let last = last_request(db, &r.id, r.model.as_deref(), r.context_window, settings)?;
     let mut increases: Vec<u64> = recent_inputs(db, r, 17)?
         .windows(2)
         .filter_map(|pair| pair[0].checked_sub(pair[1]).filter(|n| *n > 0))
@@ -136,9 +142,15 @@ fn reminders(
     Ok(())
 }
 
-pub fn context_state(db: &Connection, r: &Run, root: &Path) -> Result<Value> {
+pub fn context_state(
+    db: &Connection,
+    r: &Run,
+    root: &Path,
+    settings: &Result<config::Config>,
+) -> Result<Value> {
     let mut stats = r.context(db, root)?.stats()?;
-    stats["last_request"] = last_request(db, &r.id, r.model.as_deref(), r.context_window, root)?;
+    stats["last_request"] =
+        last_request(db, &r.id, r.model.as_deref(), r.context_window, settings)?;
     let run = one(db,
         "SELECT json_object('elapsed_seconds',max(0,coalesce(ended,?1)-started),
             'usage',json_object('input_tokens',input,'cached_tokens',cached,'output_tokens',output,
@@ -161,10 +173,51 @@ pub fn context_state(db: &Connection, r: &Run, root: &Path) -> Result<Value> {
     Ok(stats)
 }
 
+/// Load disk-backed inputs after admission. The transaction below still owns
+/// inbox consumption, revision validation and authorization of archive reads.
+struct RequestFiles {
+    guidance: Option<Value>,
+    settings: Result<config::Config>,
+    linked_git: bool,
+    tools: Vec<Value>,
+}
+
+impl RequestFiles {
+    fn read(app: &Service, r: &Run, path: Option<String>) -> Result<Self> {
+        let mut tools = tools::definitions(r);
+        agents::offer(app, r, path.as_deref(), &mut tools);
+        Ok(Self {
+            guidance: guidance::message(&app.home, &r.cwd, &r.instructions)?,
+            settings: config::load(&app.root),
+            linked_git: r.protected && r.cwd.join(".git").is_file(),
+            tools,
+        })
+    }
+
+    async fn load(app: &App, r: &Run) -> Result<Self> {
+        let path = if r.parent.is_none() {
+            agents::project(&app.db.lock(), r)?
+        } else {
+            None
+        };
+        let (app, run) = (app.clone(), r.clone());
+        tokio::task::spawn_blocking(move || Self::read(&app, &run, path)).await?
+    }
+}
+
+#[cfg(test)]
 pub fn request(r: &Run, db: &Connection, app: &Service) -> Result<Value> {
-    let mut input = r.context(db, &app.root)?.input()?;
+    assemble(
+        r,
+        db,
+        RequestFiles::read(app, r, agents::project(db, r)?)?,
+        r.context(db, &app.root)?.input()?,
+    )
+}
+
+fn assemble(r: &Run, db: &Connection, files: RequestFiles, mut input: Vec<Value>) -> Result<Value> {
     folders::context(db, r, &mut input)?;
-    if let Some(message) = guidance::message(&app.home, &r.cwd, &r.instructions)? {
+    if let Some(message) = files.guidance {
         input.insert(0, message);
     }
     // A deadline is specific to one run. Old deadlines cannot renew or bind a new run.
@@ -186,7 +239,7 @@ pub fn request(r: &Run, db: &Connection, app: &Service) -> Result<Value> {
     instructions.push_str("\n## Environment and tools\n\n");
     if r.protected {
         instructions.push_str("Protected Mode: commands run offline (even localhost) with private HOME and TMPDIR, no login secrets. Write only in the workspace, scratch and temp. Web, extensions, Gmail, browser/Mac control and scheduling require disabling Protected Mode in Settings. For blocked commands show the owner what to run.");
-        instructions.push_str(if r.cwd.join(".git").is_file() {
+        instructions.push_str(if files.linked_git {
             " Git unavailable in this linked worktree or submodule."
         } else {
             " Project Git is read-only."
@@ -224,14 +277,13 @@ pub fn request(r: &Run, db: &Connection, app: &Service) -> Result<Value> {
              Prefer web_search when available. Cite verified links beside claims, cite documents with their returned link, and open a result with document show when it matters.",
         );
     }
-    let settings = config::load(&app.root);
+    let settings = files.settings;
     let (window, source) = window_size(r.model.as_deref(), r.context_window, &settings);
     instructions.push_str(&format!(
         "\nOn long tasks, manage working context within {window} tokens with memory. Use plan to select old outputs and edit to hide them in batches to preserve the cache. Read originals by ID instead of guessing."
     ));
     reminders(db, r, &mut input, window, source, settings.err())?;
-    let mut tools = tools::definitions(r);
-    agents::offer(app, db, r, &mut tools)?;
+    let mut tools = files.tools;
     if media::Attachments::from_input(&input).has_video() {
         tools.push(json!({"type":"video_read","execution":"client"}));
     }
@@ -295,6 +347,66 @@ struct Stream {
     searches: std::collections::BTreeMap<i64, Value>,
     summaries: std::collections::BTreeMap<i64, u64>,
     ready_summaries: std::collections::BTreeMap<i64, String>,
+}
+
+// Each acknowledged delta reaches the WAL exactly once. The temporary tail
+// serves live readers. Fold it into the base at geometrically growing sizes
+// so a long response never rewrites its entire prefix every 50 ms.
+fn append(db: &Connection, r: &Run, source: &str, kind: &str, delta: &str) -> Result<()> {
+    let previous = db
+        .prepare_cached(
+            "SELECT e.id,length(CAST(e.text AS BLOB)),coalesce(length(CAST(o.tail AS BLOB)),0)
+         FROM events e LEFT JOIN stream_overlay o ON o.event=e.id WHERE e.run=? AND e.source=?",
+        )?
+        .query_row(params![r.id, source], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, usize>(1)?,
+                row.get::<_, usize>(2)?,
+            ))
+        })
+        .optional()?;
+    let Some((id, base, tail)) = previous else {
+        return event_once(
+            db,
+            &r.id,
+            kind,
+            delta,
+            json!({"streaming":true}),
+            Some(source),
+        );
+    };
+    if tail + delta.len() >= base.max(32 * 1024) {
+        db.execute(
+            "UPDATE events SET text=(SELECT text FROM live_events WHERE id=?1)||?2 WHERE id=?1",
+            params![id, delta],
+        )?;
+    } else {
+        db.prepare_cached("INSERT INTO stream_chunks VALUES(?,?)")?
+            .execute(params![id, delta])?;
+        db.prepare_cached("INSERT INTO stream_overlay VALUES(?,?) ON CONFLICT(event) DO UPDATE SET tail=tail||excluded.tail")?.execute(params![id,delta])?;
+        db.prepare_cached(
+            "INSERT INTO event_edits VALUES(?,-1) ON CONFLICT(event) DO UPDATE SET cursor=-1",
+        )?
+        .execute([id])?;
+    }
+    Ok(())
+}
+
+// Preserve the first fragment's time and revision when replacing it.
+fn finish(
+    db: &Connection,
+    r: &Run,
+    source: &str,
+    kind: &str,
+    text: &str,
+    data: Value,
+) -> Result<()> {
+    db.prepare_cached("INSERT INTO events(run,kind,at,revision,text,data,source)
+        SELECT id,?1,?2,revision,?3,?4,?5 FROM runs WHERE id=?6
+        ON CONFLICT(run,source) DO UPDATE SET kind=excluded.kind,text=excluded.text,data=excluded.data")?
+        .execute(params![kind,now(),text,data.to_string(),source,r.id])?;
+    Ok(())
 }
 
 impl Stream {
@@ -363,9 +475,9 @@ impl Stream {
                         record_summary(db, r, &source, &full)?;
                     } else {
                         // Some streams deliver only the summary deltas.
-                        event_once(db, &r.id, "summary", "", json!({}), Some(&source))?;
-                        db.execute("UPDATE events SET text=text||?,data='{}' WHERE run=? AND source=? AND kind='summary'",
-                            params![text, r.id, source])?;
+                        let mut full=find(db,"SELECT text FROM live_events WHERE run=? AND source=? AND kind='summary'",params![r.id, source])?.unwrap_or_default();
+                        full.push_str(&text);
+                        finish(db,r,&source,"summary",&full,json!({}))?;
                     }
                 } else {
                     let kind = if self.summaries.contains_key(&index) {
@@ -375,14 +487,7 @@ impl Stream {
                     } else {
                         "assistant"
                     };
-                    // An UPSERT would override record_edit's conflict policy
-                    // when the same timeline row receives another delta.
-                    let appended = db
-                        .prepare_cached("UPDATE events SET text=text||? WHERE run=? AND source=?")?
-                        .execute(params![text, r.id, source])?;
-                    if appended == 0 {
-                        event_once(db, &r.id, kind, &text, json!({"streaming":true}), Some(&source))?;
-                    }
+                    append(db,r,&source,kind,&text)?;
                 }
             }
             Ok(())
@@ -390,16 +495,33 @@ impl Stream {
     }
 }
 
-/// Build the input and authorize any missing excerpts in the same transaction.
+#[cfg(test)]
 pub(super) fn prepare_request(
     db: &Connection,
     r: &Run,
     app: &Service,
 ) -> Result<(Value, Option<helix_memory::ReadPlan>)> {
     runtime::receive(app, db, r)?;
-    let body = request(r, db, app)?;
+    intake(
+        db,
+        r,
+        &app.root,
+        RequestFiles::read(app, r, agents::project(db, r)?)?,
+        r.context(db, &app.root)?.input()?,
+    )
+}
+
+/// Build the input and authorize any missing excerpts in the same transaction.
+fn intake(
+    db: &Connection,
+    r: &Run,
+    root: &Path,
+    files: RequestFiles,
+    input: Vec<Value>,
+) -> Result<(Value, Option<helix_memory::ReadPlan>)> {
+    let body = assemble(r, db, files, input)?;
     let input = body["input"].as_array().context("Missing replay")?;
-    let recall = r.history(db, &app.root).prepare_auto_recall(input)?;
+    let recall = r.history(db, root).prepare_auto_recall(input)?;
     Ok((body, recall))
 }
 
@@ -410,28 +532,71 @@ pub async fn respond(
     research: Option<Value>,
     cancel: &CancellationToken,
 ) -> Result<Value> {
+    let public = research.is_some();
+    let mut timing = app
+        .diagnostics
+        .turns
+        .start(&r.id, turn, public, app.fixture, cancel);
     let _permit = tokio::select! {
         biased;
         _ = cancel.cancelled() => bail!("Cancelled"),
         p = app.models.acquire() => p?,
     };
-    // Waiting agents retain neither replay data nor an early copy of the inbox.
-    // Intake and registration commit together after the run is revalidated.
-    let public = research.is_some();
-    let (mut request, recall, base, started) = app.transaction(|db| {
-        r.check(db)?;
-        let (body, recall) = match research {
-            Some(query) => (query, None),
-            None => prepare_request(db, r, app)?,
-        };
-        let base = r.history(db, &app.root).revision()?;
+    timing.admitted = Some(Instant::now());
+    // A new message can arrive while reading an attachment. Re-enter the
+    // transaction with the bytes we have, recheck the run, and select the
+    // current inbox. Only the successful pass consumes it and registers a call.
+    let mut research = research;
+    let mut queued = uploads::Intake::default();
+    let mut excerpts = helix_memory::Excerpts::default();
+    let (mut request, recall, base, started) = loop {
         ensure!(!cancel.is_cancelled(), "Cancelled");
-        let started = chrono::Utc::now().timestamp_millis();
-        db.execute("INSERT INTO requests(id,run,revision,kind,started_ms,status) VALUES(?,?,?,?,?,'pending')", params![turn, r.id, r.revision, if public { "search" } else { "model" }, started])?;
-        Ok((body, recall, base, started))
-    })?;
+        // Owner instructions can change while we read the attachments.
+        // Reload on every pass and reject a stale read before consuming mail.
+        let generation = app.instruction_writer.generation();
+        let files = if public {
+            None
+        } else {
+            Some(RequestFiles::load(app, r).await?)
+        };
+        let ready = app.transaction(|db| {
+            r.check(db)?;
+            ensure!(!cancel.is_cancelled(), "Cancelled");
+            let (body, recall) = match research.take() {
+                Some(query) => (query, None),
+                None => {
+                    if generation != app.instruction_writer.generation() {
+                        return Ok(None);
+                    }
+                    let memory = r.context(db, &app.root)?.with_excerpts(&excerpts);
+                    let Some(input) = memory.input_after(|| runtime::receive_ready(app, db, r, &mut queued))? else {
+                        return Ok(None);
+                    };
+                    intake(db, r, &app.root, files.context("Missing request inputs")?, input)?
+                }
+            };
+            let base = r.history(db, &app.root).revision()?;
+            ensure!(!cancel.is_cancelled(), "Cancelled");
+            let started = chrono::Utc::now().timestamp_millis();
+            db.execute("INSERT INTO requests(id,run,revision,kind,started_ms,status) VALUES(?,?,?,?,?,'pending')", params![turn, r.id, r.revision, if public { "search" } else { "model" }, started])?;
+            Ok(Some((body, recall, base, started)))
+        })?;
+        if let Some(request) = ready {
+            break request;
+        }
+        if excerpts.pending() {
+            excerpts = sources::read_excerpts(excerpts, cancel).await?;
+        } else {
+            let root = app.root.clone();
+            let stop = cancel.child_token();
+            let _cancel_on_drop = stop.clone().drop_guard();
+            queued = tokio::task::spawn_blocking(move || queued.read(&root, &stop)).await??;
+        }
+    };
+    drop(queued);
+    drop(excerpts);
     let (sender, mut rx) = mpsc::channel::<Value>(64);
-    let attempts = helix_provider::Attempts::default();
+    let attempts = timing.attempts.insert(helix_provider::Attempts::default());
     let size = std::sync::atomic::AtomicU64::new(0);
     // Read the files off the database lock. The usual cancellation and request
     // accounting paths also cover a stop or revision change during the read.
@@ -440,11 +605,13 @@ pub async fn respond(
             sources::auto_recall(app, r, plan, &mut request, cancel).await?;
         }
         if public {
+            timing.sending = Some(Instant::now());
             return provider(app, r, request, sender, cancel, public, attempts.clone()).await;
         }
         // This is the payload as sent, with new messages and recalled text.
         let sent = fit::check(app, r, base, &request)?;
         size.store(sent, std::sync::atomic::Ordering::Relaxed);
+        timing.sending = Some(Instant::now());
         provider(app, r, request, sender, cancel, public, attempts.clone())
             .await
             .map_err(|error| fit::refused(error, base, sent))
@@ -494,6 +661,7 @@ pub async fn respond(
             }
         }
     };
+    timing.returned = Some(Instant::now());
     // Admission failures can update the account without producing any SSE.
     availability::refresh_after_request(app);
     // The provider can complete in the same poll that delivered its last
@@ -562,11 +730,12 @@ pub async fn respond(
         if result.is_err() || cancel.is_cancelled() {
             interrupt(db, Some(&r.id), Some(turn))?;
         } else if !stream.summaries.is_empty() {
-            db.execute("UPDATE events SET data='{}' WHERE run=? AND source LIKE ? AND kind='summary'",
+            db.execute("UPDATE events SET text=(SELECT text FROM live_events WHERE id=events.id),data='{}' WHERE run=? AND source LIKE ? AND kind='summary' AND json_extract(data,'$.streaming')=1",
                 params![r.id,format!("{turn}:%")])?;
         }
         Ok(())
     })?;
+    timing.completed = result.is_ok();
     result
 }
 
@@ -580,7 +749,7 @@ pub fn interrupt(db: &Connection, run: Option<&str>, turn: Option<&str>) -> Resu
     } else {
         "?1 IS NULL"
     };
-    db.execute(&format!("UPDATE events SET kind=CASE WHEN kind='assistant' THEN 'commentary' ELSE kind END,
+    db.execute(&format!("UPDATE events SET text=(SELECT text FROM live_events WHERE id=events.id),kind=CASE WHEN kind='assistant' THEN 'commentary' ELSE kind END,
                 data=json_object('interrupted',json('true'))
                 WHERE {scope} AND (?2 IS NULL OR source LIKE ?2||':%')
                 AND kind IN ('assistant','commentary','summary') AND json_extract(data,'$.streaming')=1"),
@@ -609,11 +778,7 @@ fn summary(item: &Value) -> String {
 
 fn record_summary(db: &Connection, r: &Run, source: &str, text: &str) -> Result<()> {
     if !text.trim().is_empty() {
-        event_once(db, &r.id, "summary", text, json!({}), Some(source))?;
-        db.execute(
-            "UPDATE events SET text=?,data='{}' WHERE run=? AND source=? AND kind='summary'",
-            params![text, r.id, source],
-        )?;
+        finish(db, r, source, "summary", text, json!({}))?;
     }
     Ok(())
 }
@@ -634,12 +799,7 @@ fn record_search(
         (_, true) => "Searching the web",
         _ => "Searched the web",
     };
-    event_once(db, &r.id, "activity", label, data.clone(), Some(source))?;
-    db.execute(
-        "UPDATE events SET text=?,data=? WHERE run=? AND source=?",
-        params![label, data.to_string(), r.id, source],
-    )?;
-    Ok(())
+    finish(db, r, source, "activity", label, data)
 }
 
 pub fn safe_url(raw: &str) -> bool {
@@ -649,6 +809,13 @@ pub fn safe_url(raw: &str) -> bool {
             && u.password().is_none()
             && u.host_str().is_some()
     })
+}
+
+pub(super) fn fragment(part: &Value) -> &str {
+    part["text"]
+        .as_str()
+        .or(part["refusal"].as_str())
+        .unwrap_or_default()
 }
 
 pub fn record(db: &Connection, r: &Run, turn: &str, response: &Value, public: bool) -> Result<()> {
@@ -680,10 +847,7 @@ pub fn record(db: &Connection, r: &Run, turn: &str, response: &Value, public: bo
                 let mut citations = vec![];
                 let mut start = 0;
                 for part in item["content"].as_array().into_iter().flatten() {
-                    let fragment = part["text"]
-                        .as_str()
-                        .or(part["refusal"].as_str())
-                        .unwrap_or_default();
+                    let fragment = fragment(part);
                     text.push_str(fragment);
                     for a in part["annotations"].as_array().into_iter().flatten() {
                         if a["type"] == "url_citation" && safe_url(s(&a["url"])) {
@@ -702,11 +866,7 @@ pub fn record(db: &Connection, r: &Run, turn: &str, response: &Value, public: bo
                 // The first streamed fragment already has its own event time.
                 let data = json!({"citations":citations,"phase":item["phase"],
                     "public_research":public,"completed_at":now()});
-                event_once(db, &r.id, kind, &text, data.clone(), Some(&source))?;
-                db.execute(
-                    "UPDATE events SET kind=?,text=?,data=? WHERE run=? AND source=?",
-                    params![kind, text, data.to_string(), r.id, source],
-                )?;
+                finish(db, r, &source, kind, &text, data)?;
             }
             "web_search_call" => {
                 record_search(db, r, &source, response, item)?;
@@ -724,6 +884,39 @@ pub fn record(db: &Connection, r: &Run, turn: &str, response: &Value, public: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn acknowledged_tail_survives_restart_as_interrupted_commentary() -> Result<()> {
+        let (tmp, app, r) = crate::tests::setup().await?;
+        let mut text = String::new();
+        for delta in ["first", &"λ".repeat(18000), " second", " third"] {
+            app.transaction(|db| append(db, &r, "turn:0", "assistant", delta))?;
+            text.push_str(delta);
+            assert_eq!(
+                find(
+                    &app.db.lock(),
+                    "SELECT text FROM live_events WHERE source='turn:0'",
+                    []
+                )?,
+                Some(text.clone())
+            );
+        }
+        let root = app.root.clone();
+        drop(app);
+        let mut db = Connection::open(root.join("history.sqlite3"))?;
+        store::init(&mut db, &root)?.commit(&db, &root)?;
+        assert_eq!(
+            find(
+                &db,
+                "SELECT text FROM events WHERE source='turn:0' AND kind='commentary' AND json_extract(data,'$.interrupted')",
+                []
+            )?,
+            Some(text)
+        );
+        assert!(!db.prepare("SELECT 1 FROM stream_chunks")?.exists([])?);
+        drop(tmp);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn a_public_summary_finishes_before_search_and_never_exposes_other_reasoning()
@@ -747,7 +940,7 @@ mod tests {
         let visible = || {
             one(
                 &app.db.lock(),
-                "SELECT json_array(text,json(data)) FROM events WHERE source=? AND kind='summary'",
+                "SELECT json_array(text,json(data)) FROM live_events WHERE source=? AND kind='summary'",
                 [&source],
             )
         };

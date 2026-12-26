@@ -109,7 +109,11 @@ impl Workspace<'_> {
         } = version;
         let before = parent.map(|id| self.snapshot(id)).transpose()?;
         let parent_tree = before.as_ref().map(|s| s.tree.as_str());
-        let stats = self.git.diff(parent_tree, &image.tree, &[], false)?;
+        let stats = if parent_tree == Some(image.tree.as_str()) {
+            json!({"changed_files":0,"insertions":0,"deletions":0})
+        } else {
+            self.git.diff(parent_tree, &image.tree, &[], false)?
+        };
         let ignored = self.git.omissions(image, parent_tree)?;
         let id = uuid();
         // Publish a durable root before the row that makes it discoverable.

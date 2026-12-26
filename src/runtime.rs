@@ -1,4 +1,6 @@
 use crate::*;
+use helix_memory::PreparedFile;
+use rusqlite::OptionalExtension;
 
 pub async fn dispatch(app: App) {
     if !app.updates.wait_for_window(&app.shutdown).await {
@@ -11,10 +13,10 @@ pub async fn dispatch(app: App) {
         // Expire approval requests even while the app is closed, so a
         // waiting task resumes with a failure instead of waiting forever.
         if let Err(e) = approvals::sweep(&app) {
-            eprintln!("Unable to expire approvals: {}", e);
+            app.diagnostics.error("approval.sweep", &e);
         }
         if let Err(e) = claim(&app) {
-            eprintln!("Unable to schedule work: {}", e);
+            app.diagnostics.error("run.claim", &e);
         }
         tokio::select! {
             _ = app.shutdown.cancelled() => break,
@@ -37,7 +39,7 @@ pub async fn settle<T>(
     loop {
         match app.transaction(&mut change) {
             Err(error) if storage_failure(&error) && !app.shutdown.is_cancelled() => {
-                eprintln!("Unable to save finished work, trying again: {error}");
+                app.diagnostics.error("run.settle", &error);
                 tokio::select! {
                     _ = app.shutdown.cancelled() => {},
                     _ = tokio::time::sleep(delay) => {},
@@ -135,6 +137,7 @@ fn claim(app: &App) -> Result<()> {
             if let Err(error) = result
                 && !token.is_cancelled()
             {
+                app.diagnostics.error("run.failed", &error);
                 let message = clip(&error.to_string(), 2048);
                 let _ = settle(&app, |db| {
                     let run = Run::get(db, &id)?;
@@ -168,13 +171,35 @@ fn claim(app: &App) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn receive(app: &Service, db: &Connection, r: &Run) -> Result<()> {
+    let mut intake = uploads::Intake::default();
+    while !receive_ready(app, db, r, &mut intake)? {
+        intake = intake.read(&app.root, &CancellationToken::new())?;
+    }
+    Ok(())
+}
+
+/// Returning false requests an attachment read before any inbox mutation.
+pub(super) fn receive_ready(
+    app: &Service,
+    db: &Connection,
+    r: &Run,
+    intake: &mut uploads::Intake,
+) -> Result<bool> {
     let history = r.history(db, &app.root);
     let incoming = rows(
         db,
         "SELECT json_object('id',seq,'kind',kind,'source',source,'data',json(payload)) FROM inbox WHERE run=? AND consumed=0 ORDER BY seq",
         [&r.id],
     )?;
+    if incoming
+        .iter()
+        .any(|row| matches!(s(&row["kind"]), "steer" | "followup"))
+        && !intake.ready(db, &r.id)?
+    {
+        return Ok(false);
+    }
     let wake = if incoming.is_empty() {
         None
     } else {
@@ -184,7 +209,7 @@ pub(super) fn receive(app: &Service, db: &Connection, r: &Run) -> Result<()> {
         let key = format!("signal:{}", s(&row["source"]));
         match s(&row["kind"]) {
             "followup" => {
-                followups::include(app, db, r, &row)?;
+                followups::include(app, db, r, &row, intake)?;
                 continue;
             }
             "answer" | "approval" => {
@@ -194,6 +219,7 @@ pub(super) fn receive(app: &Service, db: &Connection, r: &Run) -> Result<()> {
                 let data = &row["data"];
                 let selected = data["context"].as_array().map(Vec::as_slice);
                 uploads::include(
+                    intake,
                     app,
                     db,
                     r,
@@ -218,7 +244,7 @@ pub(super) fn receive(app: &Service, db: &Connection, r: &Run) -> Result<()> {
         "UPDATE runs SET wait_for=NULL,wake_at=NULL WHERE id=? AND (wait_for IS NOT NULL OR wake_at IS NOT NULL)",
         [&r.id],
     )?;
-    Ok(())
+    Ok(true)
 }
 
 /// Consecutive turns that made the same calls and got the same results. Kept
@@ -382,6 +408,7 @@ impl Outage {
 }
 
 async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
+    uploads::prepare_legacy(app, id, cancel).await?;
     let mut repeats = Repeats::default();
     let mut outage = Outage::default();
     let mut prepared = false;
@@ -439,23 +466,26 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
             continue;
         }
         let turn = uuid();
-        let response = match inference::respond(app, &r, &turn, None, cancel).await {
+        let response = inference::respond(app, &r, &turn, None, cancel).await;
+        if outage.failures > 0 {
+            app.diagnostics.turns.retried_after_outage(&turn);
+        }
+        let response = match response {
             Ok(response) => response,
             Err(error) => {
                 if cancel.is_cancelled() {
                     return Ok(());
                 }
                 if let Some(kind) = helix_provider::rejected_media(&error)
-                    && app.transaction(|db| {
-                        r.check(db)?;
-                        let input = r.history(db, &app.root).input()?;
-                        media::Attachments::from_input(&input)
-                            .refused(db, &r, &app.root, &turn, kind)
-                    })?
+                    && sources::edit(app, &r, cancel, |db, memory| {
+                        let input = memory.replay_items()?;
+                        media::Attachments::from_input(&input).refused(db, &r, memory, &turn, kind)
+                    })
+                    .await?
                 {
                     continue;
                 }
-                if app.transaction(|db| fit::make_room(app, db, &r, &turn, &error))? {
+                if fit::make_room(app, &r, &turn, &error)? {
                     continue;
                 }
                 let Some(kind) = helix_provider::interruption(&error) else {
@@ -499,6 +529,10 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
                 )
             })?;
         }
+        let answer = prepare_answer(app, &r, &turn, &response).await?;
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
         app.transaction(|db| {
             let state = Run::get(db, &r.id)?;
             // The owner may have paused, or paused and resumed, meanwhile.
@@ -515,7 +549,9 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
                 "No usable output from ChatGPT"
             );
             inference::record(db, &r, &turn, &response, false)?;
-            keep_long_answer(db, &r, &app.root)?;
+            if let Some((key, file)) = answer {
+                file.finish(&r.history(db, &app.root), &key, "answer", false)?;
+            }
             db.execute(
                 "INSERT INTO turns VALUES(?,?,?,?)",
                 params![turn, id, r.revision, response["output"].to_string()],
@@ -589,6 +625,14 @@ async fn execute_turn(
         let (id, name) = (id.as_str(), name.as_str());
         let parsed: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
         drop(args);
+        let command = if revision == r.revision {
+            prepare_command(app, r, &parsed).await?
+        } else {
+            None
+        };
+        if cancel.is_cancelled() {
+            return Ok(false);
+        }
         let now_ms = chrono::Utc::now().timestamp_millis();
         let active = app.transaction(|db| {
             r.check(db)?;
@@ -606,12 +650,13 @@ async fn execute_turn(
                 "UPDATE calls SET status='executing',started=? WHERE id=?",
                 params![now_ms, id],
             )?;
-            tool_started(db, r, &app.root, id, name, &parsed)?;
+            tool_started(db, r, &app.root, id, name, &parsed, command)?;
             Ok(true)
         })?;
         if !active {
             continue;
         }
+        let tool_start = std::time::Instant::now();
         let details = if name == "help" {
             parsed.clone()
         } else {
@@ -648,6 +693,9 @@ async fn execute_turn(
                 json!({"error":clip(&e.to_string(),2048),"operation_id":id})
             }
         };
+        app.diagnostics
+            .turns
+            .tool(turn, tool_start.elapsed(), data.get("error").is_some());
         app.transaction(|db| {
             let status = if data.get("error").is_some() {
                 "error"
@@ -685,13 +733,34 @@ async fn execute_turn(
     if cancel.is_cancelled() {
         return Ok(false);
     }
+    // This run has a single driver. After its last tool has settled, only
+    // cancellation or a revision change can invalidate the completed pair.
+    let (slot, output, turn_data) = {
+        let db = app.db.lock();
+        r.check(&db)?;
+        let output = one(&db, "SELECT output FROM turns WHERE id=?", [turn])?;
+        (
+            r.history(&db, &app.root)
+                .reserve_file()?
+                .on_discard(crate::store::discard_copy),
+            output,
+            turn_results(&db, turn)?,
+        )
+    };
+    let (prepared, output, turn_data) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let file = slot.prepare_exchange(
+            output.as_array().context("Invalid output")?,
+            &turn_data.results,
+        )?;
+        Ok((file, output, turn_data))
+    })
+    .await??;
     app.transaction(|db| {
         r.check(db)?;
-        let output = one(db, "SELECT output FROM turns WHERE id=?", [turn])?;
-        let TurnResults { results, observed, wait_note } = turn_results(db, turn)?;
+        let TurnResults { results, observed, wait_note }=turn_data;
         let output = output.as_array().context("Invalid output")?;
-        r.history(db, &app.root).exchange(turn, output, &results)?;
-        db.execute("DELETE FROM turns WHERE id=?", [turn])?;
+        ensure!(db.execute("DELETE FROM turns WHERE id=? AND run=?",params![turn,r.id])? == 1,"Turn changed");
+        r.history(db, &app.root).commit_exchange(turn,output,&results,Some(prepared))?;
         // The versioned archive now owns the payload. Keep only call identity and outcome.
         db.execute("UPDATE calls SET result=NULL,args='{}' WHERE turn=?", [turn])?;
         let waiting = find(db, "SELECT wait_for FROM runs WHERE id=? AND wait_for IS NOT NULL", [&r.id])?.is_some();
@@ -743,17 +812,64 @@ async fn execute_turn(
     })
 }
 
-/// An agent's result carries the start of its last answer. Archive a longer one
-/// as a file, which its parent can read however the agent ends.
-fn keep_long_answer(db: &Connection, r: &Run, root: &Path) -> Result<()> {
-    if r.parent.is_some()
-        && let Some((answer, key)) = store::last_answer(db, &r.id)?
-        && answer.len() > store::SUMMARY
-    {
-        r.history(db, root)
-            .archive_bytes(&key, answer.as_bytes(), "answer", false)?;
+async fn prepare_text(app: &App, r: &Run, text: String) -> Result<PreparedFile> {
+    let slot = r
+        .history(&app.db.lock(), &app.root)
+        .reserve_file()?
+        .on_discard(crate::store::discard_copy);
+    tokio::task::spawn_blocking(move || slot.bytes(text.as_bytes(), false)).await?
+}
+
+/// The parent can read the latest answer even if its child stops after this
+/// turn. Match last_answer's event order: streamed messages keep their IDs,
+/// while any new messages will be inserted in output order.
+async fn prepare_answer(
+    app: &App,
+    r: &Run,
+    turn: &str,
+    response: &Value,
+) -> Result<Option<(String, PreparedFile)>> {
+    if r.parent.is_none() {
+        return Ok(None);
     }
-    Ok(())
+    let Some(output) = response["output"].as_array() else {
+        return Ok(None);
+    };
+    let mut messages = output
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, item)| item["type"] == "message" && item["phase"] != "commentary")
+        .map(|(i, item)| (format!("{turn}:{i}"), item));
+    let Some(mut last) = messages.next() else {
+        return Ok(None);
+    };
+    for other in messages {
+        let db = app.db.lock();
+        let mut statement = db.prepare_cached("SELECT id FROM events WHERE run=? AND source=?")?;
+        let mut id = |source: &str| {
+            statement
+                .query_row(params![r.id, source], |row| row.get::<_, i64>(0))
+                .optional()
+        };
+        let Some(current) = id(&last.0)? else { break };
+        if id(&other.0)?.is_none_or(|n| n > current) {
+            last = other;
+        }
+    }
+    let text: String = last.1["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(inference::fragment)
+        .collect();
+    if text.len() <= store::SUMMARY {
+        return Ok(None);
+    }
+    Ok(Some((
+        format!("answer:{}", last.0),
+        prepare_text(app, r, text).await?,
+    )))
 }
 
 struct TurnResults {
@@ -986,6 +1102,24 @@ fn card_details(value: &Value, input: bool) -> Value {
 }
 
 // Model calls and Code Mode callbacks share the same timeline records.
+fn command_text(parsed: &Value) -> Option<&str> {
+    parsed["command"]
+        .as_str()
+        .or(parsed["script"].as_str())
+        .or(parsed["patch"].as_str())
+}
+
+pub(crate) async fn prepare_command(
+    app: &App,
+    r: &Run,
+    parsed: &Value,
+) -> Result<Option<PreparedFile>> {
+    match command_text(parsed) {
+        Some(text) if text.len() > 16384 => Ok(Some(prepare_text(app, r, text.to_owned()).await?)),
+        _ => Ok(None),
+    }
+}
+
 pub(crate) fn tool_started(
     db: &Connection,
     r: &Run,
@@ -993,21 +1127,19 @@ pub(crate) fn tool_started(
     id: &str,
     name: &str,
     parsed: &Value,
+    prepared: Option<PreparedFile>,
 ) -> Result<()> {
-    let command = parsed["command"]
-        .as_str()
-        .or(parsed["script"].as_str())
-        .or(parsed["patch"].as_str());
-    let command_ref = if let Some(text) = command.filter(|text| text.len() > 16384) {
-        Some(r.history(db, root).archive_bytes(
-            &format!("command:{id}"),
-            text.as_bytes(),
-            "Command",
-            false,
-        )?)
-    } else {
-        None
-    };
+    let command = command_text(parsed);
+    let command_ref = prepared
+        .map(|file| {
+            file.finish(
+                &r.history(db, root),
+                &format!("command:{id}"),
+                "Command",
+                false,
+            )
+        })
+        .transpose()?;
     let summary = command.map(|v| clip(v, 16384));
     let mut data = json!({"tool":name,"command":summary,"command_source":command_ref,"operation_id":id,
         "title":tools::status(parsed),"op":parsed["op"],"activity":activity(name,parsed),"status":"running",
@@ -1126,8 +1258,9 @@ mod tests {
 
     async fn tool_card(name: &str, args: Value, result: Value) -> Result<(Value, Value)> {
         let (_tmp, app, r) = crate::tests::setup().await?;
+        let command = prepare_command(&app, &r, &args).await?;
         let db = app.db.lock();
-        tool_started(&db, &r, &app.root, "call", name, &args)?;
+        tool_started(&db, &r, &app.root, "call", name, &args, command)?;
         tool_finished(&db, &r, "call", (name, &args), &result, 6, false)?;
         let read = |kind: &str| {
             one(

@@ -19,7 +19,8 @@ struct HelixWindow: View {
     @State private var hoveringBrowserDivider = false
     @AppStorage("HelixSidebarWidth") private var savedSidebarWidth = 264.0
     @AppStorage("HelixPanelWidth") private var savedPanelWidth = 376.0
-    @State private var dragStart: CGFloat?
+    private enum DividerID { case sidebar, panel }
+    @State private var drag: (id: DividerID, start: CGFloat, width: CGFloat)?
     @State private var coveredBrowser = false
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -47,13 +48,13 @@ struct HelixWindow: View {
             let sidebarShown = session.sidebar || !compact && session.settingsOpen
             let docked = !compact && sidebarShown
             let limit = min(Self.sidebarRange.upperBound, max(Self.sidebarRange.lowerBound, proxy.size.width - 520))
-            let sidebarWidth = min(limit, max(Self.sidebarRange.lowerBound, CGFloat(savedSidebarWidth)))
+            let sidebarWidth = min(limit, max(Self.sidebarRange.lowerBound, proposed(.sidebar, CGFloat(savedSidebarWidth))))
             let column = docked ? sidebarWidth : 0
             let available = proxy.size.width - column
             let wide = available >= 800
             let panel = session.shownPanel
             let panelLimit = wide ? min(Self.panelRange.upperBound, available - Self.chatWidth) : available - 2 * Self.margin
-            let panelWidth = min(panelLimit, max(Self.panelRange.lowerBound, CGFloat(savedPanelWidth)))
+            let panelWidth = min(panelLimit, max(Self.panelRange.lowerBound, proposed(.panel, CGFloat(savedPanelWidth))))
             let expanded = browser.isPresented && session.browserExpanded
             // Open with 488 points for chat. A drag can give it the same minimum as the other panels.
             let initialLimit = available - 488
@@ -101,7 +102,7 @@ struct HelixWindow: View {
                         .modifier(HelixPane(line: .leading))
                         .overlay(alignment: .leading) {
                             if wide {
-                                resizer("Panel width", width: panelWidth, range: Self.panelRange.lowerBound...panelLimit, grows: -1,
+                                resizer(.panel, "Panel width", width: panelWidth, range: Self.panelRange.lowerBound...panelLimit, grows: -1,
                                         reset: { savedPanelWidth = 376 }) {
                                     savedPanelWidth = Double($0)
                                 }
@@ -119,7 +120,7 @@ struct HelixWindow: View {
                         sidebar(width: sidebarWidth, compact: compact)
                             .overlay(alignment: .trailing) {
                                 if !compact {
-                                    resizer("Sidebar width", width: sidebarWidth,
+                                    resizer(.sidebar, "Sidebar width", width: sidebarWidth,
                                             range: Self.sidebarRange.lowerBound...limit, grows: 1,
                                             reset: { savedSidebarWidth = 264 }) {
                                         savedSidebarWidth = Double($0)
@@ -192,7 +193,7 @@ struct HelixWindow: View {
                 }
             }
             .onChange(of: browser.isPresented) { _, open in
-                dragStart = nil
+                drag = nil
                 session.browserExpanded = false
                 if open {
                     session.coverPanel()
@@ -257,7 +258,12 @@ struct HelixWindow: View {
             .accessibilityAdjustableAction { resize(width + ($0 == .increment ? 32 : -32)) }
     }
 
-    private func resizer(_ label: String, width: CGFloat, range: ClosedRange<CGFloat>, grows: CGFloat,
+    private func proposed(_ id: DividerID, _ saved: CGFloat) -> CGFloat {
+        guard let drag, drag.id == id else { return saved }
+        return drag.width
+    }
+
+    private func resizer(_ id: DividerID, _ label: String, width: CGFloat, range: ClosedRange<CGFloat>, grows: CGFloat,
                          reset: (() -> Void)? = nil, set: @escaping (CGFloat) -> Void) -> some View {
         func clamped(_ value: CGFloat) -> CGFloat { min(range.upperBound, max(range.lowerBound, value.rounded())) }
         return Color.clear
@@ -267,10 +273,15 @@ struct HelixWindow: View {
             .onTapGesture(count: 2) { reset?() }
             .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
                 .onChanged { value in
-                    if dragStart == nil { dragStart = width }
-                    set(clamped((dragStart ?? width) + value.translation.width * grows))
+                    let start = drag?.id == id ? drag?.start ?? width : width
+                    drag = (id, start, clamped(start + value.translation.width * grows))
                 }
-                .onEnded { _ in dragStart = nil })
+                .onEnded { value in
+                    guard let current = drag, current.id == id else { return }
+                    drag = nil
+                    set(clamped(current.start + value.translation.width * grows))
+                })
+            .onDisappear { if drag?.id == id { drag = nil } }
             .accessibilityLabel(label)
             .accessibilityValue("\(Int(width)) points")
             .accessibilityAdjustableAction { direction in

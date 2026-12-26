@@ -122,8 +122,10 @@ def theme_editor(home):
 
 def question_escape(home):
     """Esc folds a question that Answer question has opened."""
-    *_, folded, opened, last = interface(home, {"cmd": "show", "thread": asking(home)}, WIDE,
-                                         click(1103, 577), click(504, 688), keys("escape"))
+    # Use the live button centers. Font metrics and the title can shift both targets.
+    *_, folded, _, opened, last = interface(home, {"cmd": "show", "thread": asking(home)}, WIDE,
+                                            {"cmd": "pressQuestion", "control": "collapse"}, LOOK,
+                                            {"cmd": "pressQuestion", "control": "expand"}, LOOK, keys("escape"))
     expect(folded, folded=1)
     expect(opened, folded=0)
     expect(last, folded=1)

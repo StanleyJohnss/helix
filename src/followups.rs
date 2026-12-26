@@ -176,7 +176,13 @@ pub fn close(db: &Connection, run: &str, status: &str) -> Result<()> {
 
 /// Called inside the transaction building the next private model request.
 /// A request assembly failure rolls back both intake and the timeline event.
-pub fn include(app: &Service, db: &Connection, r: &Run, row: &Value) -> Result<()> {
+pub fn include(
+    app: &Service,
+    db: &Connection,
+    r: &Run,
+    row: &Value,
+    intake: &mut uploads::Intake,
+) -> Result<()> {
     let message = &row["data"];
     let id = required(message, "id")?;
     let source = format!("followup:{id}");
@@ -193,7 +199,7 @@ pub fn include(app: &Service, db: &Connection, r: &Run, row: &Value) -> Result<(
         return undelivered(db, &r.id, message, "superseded");
     }
     let text = s(&message["text"]);
-    let source_id = uploads::include(app, db, r, &source, text, selected(message))?;
+    let source_id = uploads::include(intake, app, db, r, &source, text, selected(message))?;
     settle(db, &r.id, id, "included")?;
     let files = filenames(message);
     // The event is stamped on delivery. The chat shows when the message was sent.
@@ -366,6 +372,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn intake_rechecks_withdrawn_and_new_attachments_after_preparation() -> Result<()> {
+        let (_tmp, app, r) = start().await?;
+        let path = r.cwd.join("same.txt");
+        let mut a = args(&r, "Check this");
+        a["files"] = json!([path]);
+        std::fs::write(&path, "withdrawn contents")?;
+        let queued = commands::handle(&app, "followup.queue", &a, &uuid()).await?;
+        let receive = |files: &mut uploads::Intake| {
+            app.transaction(|db| runtime::receive_ready(&app, db, &r, files))
+        };
+        let mut files = uploads::Intake::default();
+        assert!(!receive(&mut files)?);
+
+        // Withdrawal can delete the first file before the read runs. Only
+        // the replacement, with a new archive ID, may reach the next request.
+        let mut retract = a.clone();
+        retract["id"] = queued["id"].clone();
+        commands::handle(&app, "followup.retract", &retract, &uuid()).await?;
+        std::fs::write(&path, "replacement contents")?;
+        commands::handle(&app, "followup.queue", &a, &uuid()).await?;
+        let mut files = files.read(&app.root, &CancellationToken::new())?;
+        assert!(!receive(&mut files)?);
+        let mut files = files.read(&app.root, &CancellationToken::new())?;
+        assert!(receive(&mut files)?);
+        let input = inference::request(&r, &app.db.lock(), &app)?["input"].to_string();
+        assert!(!input.contains("withdrawn contents"));
+        assert_eq!(input.matches("replacement contents").count(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn queued_attachments_wait_on_disk_and_are_taken_without_another_copy() -> Result<()> {
         let (tmp, app, r) = start().await?;
         let file = r.cwd.join("clip.mp4");
@@ -382,7 +419,9 @@ mod tests {
                 |row| row.get::<_, i64>(0),
             )
         };
-        // The task's first message is already a file there.
+        // Service::open alone does not run the post-commit archive worker.
+        // Materialize the first message before measuring the queued copy.
+        helix_memory::RecordSync::recover(&app.db.lock(), &app.root)?;
         let before = count(&app, "evidence")?;
         let mut a = args(&r, "Watch this");
         a["files"] = json!([file]);
@@ -445,7 +484,9 @@ mod tests {
             assert!(find(db, "SELECT path FROM pending_uploads", [])?.is_none());
             Ok(())
         })?;
-        // The attachment was not copied again. The message itself was recorded.
+        // Intake adopts the same file. Only materializing the message adds a copy.
+        assert_eq!(count(&app, "evidence")?, before + 1);
+        helix_memory::RecordSync::recover(&app.db.lock(), &app.root)?;
         assert_eq!(count(&app, "evidence")?, before + 2);
         // Cancelling a task frees what was still waiting for it.
         std::fs::write(&file, &body)?;

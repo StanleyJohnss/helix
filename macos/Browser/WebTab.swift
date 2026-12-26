@@ -34,7 +34,21 @@ struct BrowserDownloadFile: Sendable {
 final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, Identifiable {
     let id = UUID().uuidString.lowercased()
     let owner: String?
-    let web: WKWebView
+    private let store: WKWebsiteDataStore
+    private let script: String?
+    private var live: WKWebView?
+    private var observers: Set<AnyCancellable> = []
+    private var savedPage: (state: Any, url: URL)?
+    private var staysLive = false
+    private var showing = true
+    private(set) var lastUse = ContinuousClock.now
+    var loaded: () -> Void = {}
+    var resident: Bool { live != nil }
+
+    var web: WKWebView {
+        if let live { return live }
+        return makePage()
+    }
     weak var pointer: HelixAgentPointer?
     let marks = HelixWebMarks()
     private let hasAdapter: Bool
@@ -59,6 +73,9 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     }
     private var captured: Viewport?
     private var comparison: HelixSnapshotComparison<Viewport>?
+    // Revoking authorization queues an abort. Keep WebKit active until
+    // every outstanding call has actually returned.
+    private var inFlightScripts = 0
     private var picker: NSSavePanel?
     private var activeDownload: (task: WKDownload, file: BrowserDownloadFile)?
     @Published private(set) var transfer = ""
@@ -84,7 +101,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     @Published private(set) var back = false
     @Published private(set) var forward = false
 
-    var origin: String? { HelixBrowserSafety.origin(web.url) }
+    var origin: String? { HelixBrowserSafety.origin(live?.url ?? savedPage?.url) }
 
     // WebKit resends unhandled keys to NSApp. Swallow only our own exact
     // events so a page shortcut cannot edit the draft or operate a Helix menu.
@@ -98,6 +115,14 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     init(store: WKWebsiteDataStore, owner: String?, script: String?, popup: WKWebViewConfiguration? = nil) {
         self.owner = owner
         hasAdapter = script != nil && owner != nil
+        self.script = script
+        self.store = store
+        staysLive = popup != nil
+        super.init()
+        _ = makePage(popup)
+    }
+
+    private func makePage(_ popup: WKWebViewConfiguration? = nil) -> WKWebView {
         let config = popup ?? WKWebViewConfiguration()
         if popup == nil {
             config.websiteDataStore = store
@@ -136,20 +161,72 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             config.userContentController.addUserScript(WKUserScript(source: gestures, injectionTime: .atDocumentStart,
                                                                      forMainFrameOnly: true, in: world))
         }
-        web = WKWebView(frame: CGRect(x: 0, y: 0, width: 900, height: 620), configuration: config)
-        super.init()
+        let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 900, height: 620), configuration: config)
+        live = web
+        web.configuration.preferences.inactiveSchedulingPolicy = owner == nil ? .suspend : .none
         marks.attach(web)
         web.navigationDelegate = self
         web.uiDelegate = self
         web.allowsBackForwardNavigationGestures = true
         web.publisher(for: \.title).map { value in
             value?.isEmpty == false ? String(value!.prefix(150)) : "New Tab"
-        }.removeDuplicates().assign(to: &$title)
+        }.removeDuplicates().sink { [weak self] in self?.title = $0 }.store(in: &observers)
         web.publisher(for: \.url).map { $0?.absoluteString ?? "" }
-            .removeDuplicates().assign(to: &$address)
-        web.publisher(for: \.isLoading).removeDuplicates().assign(to: &$loading)
-        web.publisher(for: \.canGoBack).removeDuplicates().assign(to: &$back)
-        web.publisher(for: \.canGoForward).removeDuplicates().assign(to: &$forward)
+            .removeDuplicates().sink { [weak self] in self?.address = $0 }.store(in: &observers)
+        web.publisher(for: \.isLoading).removeDuplicates().sink { [weak self] in self?.loading = $0 }.store(in: &observers)
+        web.publisher(for: \.canGoBack).removeDuplicates().sink { [weak self] in self?.back = $0 }.store(in: &observers)
+        web.publisher(for: \.canGoForward).removeDuplicates().sink { [weak self] in self?.forward = $0 }.store(in: &observers)
+        if let page = savedPage {
+            savedPage = nil
+            web.interactionState = page.state
+            if let item = web.backForwardList.currentItem, !web.isLoading {
+                web.go(to: item)
+            } else if !web.isLoading {
+                web.load(URLRequest(url: page.url))
+            }
+        }
+        return web
+    }
+
+    func display(_ visible: Bool) {
+        guard showing != visible else { return }
+        showing = visible
+        if visible {
+            lastUse = ContinuousClock.now
+            web.configuration.preferences.inactiveSchedulingPolicy = owner == nil ? .suspend : .none
+            web.setAllMediaPlaybackSuspended(false, completionHandler: nil)
+        } else if let live {
+            live.pauseAllMediaPlayback(completionHandler: nil)
+            live.setAllMediaPlaybackSuspended(true, completionHandler: nil)
+            // A script can open a popup and lose selection. Its response
+            // and cancellation signal must still be able to reach WebKit.
+            if inFlightScripts == 0 { live.configuration.preferences.inactiveSchedulingPolicy = .suspend }
+        }
+    }
+
+    /// WebKit can restore history and scroll position, but cannot reconstruct
+    /// a running script, login popup or a user's unsaved editor.
+    func park() -> Bool {
+        guard owner == nil, !showing, !staysLive, let live, live.window == nil, !live.isLoading,
+              picker == nil, activeDownload == nil, inFlightScripts == 0, transfer.isEmpty,
+              marks.selection == nil, !marks.edited, failure == nil, !downloaded,
+              !pdf else { return false }
+        if let url = live.url {
+            guard HelixBrowserSafety.origin(url) != nil, let state = live.interactionState else { return false }
+            savedPage = (state, url)
+        } else if !address.isEmpty {
+            return false
+        }
+        observers.removeAll()
+        live.navigationDelegate = nil
+        live.uiDelegate = nil
+        marks.detach()
+        self.live = nil
+        return true
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if !showing { loaded() }
     }
 
     /// The address to show and to reload.
@@ -178,7 +255,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             transfer = "Download cancelled"
             download.cancel { _ in file.discard() }
         }
-        web.stopLoading()
+        live?.stopLoading()
     }
 
     private func mayNavigate(_ url: URL?) -> Bool {
@@ -222,6 +299,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
             decisionHandler(action.sourceFrame.isMainFrame ? .download : .cancel)
             return
         }
+        if action.targetFrame?.isMainFrame == true, action.request.httpMethod != "GET" { staysLive = true }
         decisionHandler(.allow)
     }
 
@@ -231,7 +309,9 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         guard navigationAction.targetFrame == nil, mayNavigate(navigationAction.request.url),
               configuration.websiteDataStore === webView.configuration.websiteDataStore,
               isSelected() else { return nil }
-        return newPage?(configuration)
+        let popup = newPage?(configuration)
+        if popup != nil { staysLive = true }
+        return popup
     }
 
     func webViewDidClose(_ webView: WKWebView) { closePopup?() }
@@ -309,6 +389,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     func openAsDocument() {
         guard pdf, activeDownload == nil, picker == nil, let url = web.url, HelixBrowserSafety.origin(url) != nil else { return }
         saved = nil
+        staysLive = true
         web.startDownload(using: URLRequest(url: url)) { [weak self] download in
             guard let self else { return }
             self.opening = download
@@ -448,7 +529,12 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         bindings = UUID()
         let id = UUID().uuidString
         pendingScript = id
-        defer { if pendingScript == id { pendingScript = nil } }
+        inFlightScripts += 1
+        defer {
+            inFlightScripts -= 1
+            if pendingScript == id { pendingScript = nil }
+            if !showing, inFlightScripts == 0 { live?.configuration.preferences.inactiveSchedulingPolicy = .suspend }
+        }
         let source = """
         if (location.origin !== expectedOrigin) throw new Error("The selected page changed.");
         // JSON.stringify escapes half of a character, and Foundation refuses that escape.

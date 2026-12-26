@@ -852,6 +852,7 @@ async fn consume(
     limits: &PlanLimits,
     credentials: &Credentials,
     model: &str,
+    attempts: &Attempts,
 ) -> Result<Terminal> {
     limits.headers(response.headers(), Some(model));
     let id = request_id(&response);
@@ -864,7 +865,18 @@ async fn consume(
             usage,
         });
     }
-    let mut stream = response.bytes_stream().eventsource();
+    // A chunk may carry only part of an event. Time the first bytes before
+    // SSE decoding, without taking the usage lock for subsequent chunks.
+    let mut first = true;
+    let mut stream = response
+        .bytes_stream()
+        .inspect(|chunk| {
+            if first && chunk.as_ref().is_ok_and(|bytes| !bytes.is_empty()) {
+                first = false;
+                attempts.first_byte();
+            }
+        })
+        .eventsource();
     let mut completed = std::collections::BTreeMap::new();
     while let Some(frame) = stream.next().await {
         let data = frame
@@ -1036,7 +1048,8 @@ impl Provider {
                 if error.code == EXCEEDED {
                     self.0
                         .state
-                        .update(account, |a| a.pause_usage(error.reset))?;
+                        .update(account, |a| a.pause_usage(error.reset))
+                        .await?;
                 }
                 return Err(error.into());
             }
@@ -1049,54 +1062,57 @@ impl Provider {
             if refresh == Catalog::LimitsOnly {
                 return Ok(reported);
             }
-            self.0.state.update(account, |a| {
-                if a.display_name.is_none() {
-                    a.display_name = credentials.saved_display_name(a);
-                }
-                for model in &mut visible {
-                    let Some(previous) = a.models.iter().find(|m| m.slug == model.slug) else {
-                        continue;
-                    };
-                    model.capabilities = previous.capabilities.clone();
-                    model.persistent_reason = previous.persistent_reason.clone();
-                    if refresh == Catalog::IfStale {
-                        for tier in &mut model.speed_tiers {
-                            tier.refused = previous
-                                .speed_tiers
-                                .iter()
-                                .any(|t| t.id == tier.id && t.refused);
+            self.0
+                .state
+                .update(account, |a| {
+                    if a.display_name.is_none() {
+                        a.display_name = credentials.saved_display_name(a);
+                    }
+                    for model in &mut visible {
+                        let Some(previous) = a.models.iter().find(|m| m.slug == model.slug) else {
+                            continue;
+                        };
+                        model.capabilities = previous.capabilities.clone();
+                        model.persistent_reason = previous.persistent_reason.clone();
+                        if refresh == Catalog::IfStale {
+                            for tier in &mut model.speed_tiers {
+                                tier.refused = previous
+                                    .speed_tiers
+                                    .iter()
+                                    .any(|t| t.id == tier.id && t.refused);
+                            }
+                            continue;
                         }
-                        continue;
+                        // A catalog refresh allows a fresh attempt. Only an
+                        // actual response can verify support for these features.
+                        if matches!(model.capabilities.persistent, Availability::Unavailable) {
+                            model.capabilities.persistent = Availability::NotTested;
+                            model.persistent_reason = None;
+                        }
+                        if matches!(model.capabilities.web_search, Availability::Unavailable) {
+                            model.capabilities.web_search = Availability::NotTested;
+                        }
+                        if matches!(model.capabilities.search_sources, Availability::Unavailable) {
+                            model.capabilities.search_sources = Availability::NotTested;
+                        }
+                        if matches!(
+                            model.capabilities.reasoning_summary,
+                            Availability::Unavailable
+                        ) {
+                            model.capabilities.reasoning_summary = Availability::NotTested;
+                        }
                     }
-                    // A catalog refresh allows a fresh attempt. Only an
-                    // actual response can verify support for these features.
-                    if matches!(model.capabilities.persistent, Availability::Unavailable) {
-                        model.capabilities.persistent = Availability::NotTested;
-                        model.persistent_reason = None;
+                    a.models = visible;
+                    if refresh == Catalog::CheckAgain {
+                        a.resume_usage();
                     }
-                    if matches!(model.capabilities.web_search, Availability::Unavailable) {
-                        model.capabilities.web_search = Availability::NotTested;
+                    if a.model().is_none() {
+                        a.notice = Some(NO_ASTRA.into());
+                    } else if !a.usage_limited {
+                        a.notice = None;
                     }
-                    if matches!(model.capabilities.search_sources, Availability::Unavailable) {
-                        model.capabilities.search_sources = Availability::NotTested;
-                    }
-                    if matches!(
-                        model.capabilities.reasoning_summary,
-                        Availability::Unavailable
-                    ) {
-                        model.capabilities.reasoning_summary = Availability::NotTested;
-                    }
-                }
-                a.models = visible;
-                if refresh == Catalog::CheckAgain {
-                    a.resume_usage();
-                }
-                if a.model().is_none() {
-                    a.notice = Some(NO_ASTRA.into());
-                } else if !a.usage_limited {
-                    a.notice = None;
-                }
-            })?;
+                })
+                .await?;
             *last = Some(Instant::now());
             return Ok(reported);
         }
@@ -1179,7 +1195,13 @@ impl Provider {
             );
             self.0
                 .state
-                .start_attempt(account, slug, &body["reasoning"])?;
+                .start_attempt(account, slug, &body["reasoning"])
+                .await?;
+            self.current(account)?.check_inference()?;
+            ensure!(
+                prior.is_none_or(|end| end > Utc::now()),
+                "The native Persistent deadline has expired. Start a new run."
+            );
             attempts.begin();
             let response = request
                 .send()
@@ -1197,6 +1219,7 @@ impl Provider {
                 &account.session.limits,
                 &credentials,
                 slug,
+                attempts,
             )
             .await?;
             let response = &terminal.event["response"];
@@ -1209,71 +1232,75 @@ impl Provider {
                 .failure
                 .as_ref()
                 .and_then(|error| error.optional_refusal(&body));
-            self.0.state.update(account, |a| {
-                a.usage.settle(&terminal.usage);
-                if !a.connected {
-                    return;
-                }
-                if let Some(error) = &terminal.failure
-                    && error.code == EXCEEDED
-                {
-                    a.pause_usage(error.reset);
-                    return;
-                }
-                let Some(model) = a.models.iter_mut().find(|m| m.slug == slug) else {
-                    return;
-                };
-                if let Some(error) = mode_error {
-                    if let ModeError::Unavailable(reason) = error {
-                        model.capabilities.persistent = Availability::Unavailable;
-                        model.persistent_reason = Some(reason.into());
+            self.0
+                .state
+                .update(account, |a| {
+                    a.usage.settle(&terminal.usage);
+                    if !a.connected {
+                        return;
                     }
-                } else if terminal.failure.is_some() {
-                    match rejected {
-                        Some(OptionalFeature::Search) => {
-                            model.capabilities.web_search = Availability::Unavailable
+                    if let Some(error) = &terminal.failure
+                        && error.code == EXCEEDED
+                    {
+                        a.pause_usage(error.reset);
+                        return;
+                    }
+                    let Some(model) = a.models.iter_mut().find(|m| m.slug == slug) else {
+                        return;
+                    };
+                    if let Some(error) = mode_error {
+                        if let ModeError::Unavailable(reason) = error {
+                            model.capabilities.persistent = Availability::Unavailable;
+                            model.persistent_reason = Some(reason.into());
                         }
-                        Some(OptionalFeature::Summary) => {
-                            model.capabilities.reasoning_summary = Availability::Unavailable
-                        }
-                        Some(OptionalFeature::Sources) => {
-                            model.capabilities.search_sources = Availability::Unavailable
-                        }
-                        Some(OptionalFeature::Speed) => {
-                            for tier in &mut model.speed_tiers {
-                                tier.refused |= body["service_tier"] == tier.id.as_str();
+                    } else if terminal.failure.is_some() {
+                        match rejected {
+                            Some(OptionalFeature::Search) => {
+                                model.capabilities.web_search = Availability::Unavailable
                             }
+                            Some(OptionalFeature::Summary) => {
+                                model.capabilities.reasoning_summary = Availability::Unavailable
+                            }
+                            Some(OptionalFeature::Sources) => {
+                                model.capabilities.search_sources = Availability::Unavailable
+                            }
+                            Some(OptionalFeature::Speed) => {
+                                for tier in &mut model.speed_tiers {
+                                    tier.refused |= body["service_tier"] == tier.id.as_str();
+                                }
+                            }
+                            None => {}
                         }
-                        None => {}
-                    }
-                } else {
-                    if persistent {
-                        model.capabilities.persistent = Availability::Verified;
-                        model.persistent_reason = None;
-                    }
-                    if has_text(response) {
-                        model.capabilities.chat = Availability::Verified;
-                    }
-                    if has_tool(&body, "web_search") && cited_search(response) {
-                        model.capabilities.web_search = Availability::Verified;
-                    }
-                    if output(response).iter().any(|item| {
-                        item["type"] == "web_search_call" && item["action"]["sources"].is_array()
-                    }) {
-                        model.capabilities.search_sources = Availability::Verified;
-                    }
-                    if output(response).iter().any(|item| {
-                        item["type"] == "reasoning"
-                            && item["summary"].as_array().is_some_and(|a| {
-                                a.iter().any(|part| {
-                                    part["type"] == "summary_text" && part["text"].is_string()
+                    } else {
+                        if persistent {
+                            model.capabilities.persistent = Availability::Verified;
+                            model.persistent_reason = None;
+                        }
+                        if has_text(response) {
+                            model.capabilities.chat = Availability::Verified;
+                        }
+                        if has_tool(&body, "web_search") && cited_search(response) {
+                            model.capabilities.web_search = Availability::Verified;
+                        }
+                        if output(response).iter().any(|item| {
+                            item["type"] == "web_search_call"
+                                && item["action"]["sources"].is_array()
+                        }) {
+                            model.capabilities.search_sources = Availability::Verified;
+                        }
+                        if output(response).iter().any(|item| {
+                            item["type"] == "reasoning"
+                                && item["summary"].as_array().is_some_and(|a| {
+                                    a.iter().any(|part| {
+                                        part["type"] == "summary_text" && part["text"].is_string()
+                                    })
                                 })
-                            })
-                    }) {
-                        model.capabilities.reasoning_summary = Availability::Verified;
+                        }) {
+                            model.capabilities.reasoning_summary = Availability::Verified;
+                        }
                     }
-                }
-            })?;
+                })
+                .await?;
             if let Some(ModeError::Unavailable(reason) | ModeError::InvalidReply(reason)) =
                 mode_error
             {
