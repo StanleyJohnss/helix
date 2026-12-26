@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 @MainActor
 struct AppearancePanel: View {
@@ -32,6 +33,7 @@ struct AppearancePanel: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+            CustomThemeFiles(appearance: appearance)
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 128), spacing: 12)], spacing: 14) {
                 ForEach(HelixStyle.all) { choice in
                     StyleChoice(style: choice, selected: style.id == choice.id) {
@@ -129,6 +131,105 @@ struct AppearancePanel: View {
             ForEach(HelixStyle.all.filter { $0.modes != .light }) { Text($0.name).tag($0.id) }
         }
         .accessibilityLabel("Dark theme")
+    }
+}
+
+/// All file operations are explicit. Importing or duplicating never changes
+/// the active theme or switches off a saved day/night pair.
+@MainActor private struct CustomThemeFiles: View {
+    @ObservedObject var appearance: HelixAppearance
+    @State private var message = ""
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) { actions }
+                VStack(alignment: .leading, spacing: 8) { actions }
+            }
+            if !message.isEmpty {
+                Text(message).font(.callout).foregroundStyle(Color.helixOutput)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let first = appearance.themeNotes.first {
+                DisclosureGroup(isExpanded: $expanded) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ForEach(appearance.themeNotes) { note in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Button(note.url.lastPathComponent) {
+                                    NSWorkspace.shared.activateFileViewerSelecting([note.url])
+                                }
+                                .buttonStyle(.link).help("Show in Finder")
+                                Text(note.message).fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                    .font(.callout).foregroundStyle(Color.helixOutput)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                } label: {
+                    Label(appearance.themeNotes.count == 1 ? "Check \(first.url.lastPathComponent)" :
+                          "Check \(appearance.themeNotes.count) theme files", systemImage: "exclamationmark.triangle")
+                        .font(.callout).foregroundStyle(Color.helixAmber).lineLimit(1).truncationMode(.middle)
+                }
+            }
+        }
+        .onAppear { appearance.reloadThemes() }
+    }
+
+    @ViewBuilder private var actions: some View {
+        Button("Duplicate as Custom Theme…") {
+            perform {
+                let file = try appearance.duplicateTheme()
+                NSWorkspace.shared.activateFileViewerSelecting([file])
+                return "Choose the copy below to see your edits as you save."
+            }
+        }
+        Button("Open Themes Folder") {
+            perform {
+                guard NSWorkspace.shared.open(try appearance.themesDirectory()) else {
+                    throw HelixThemeFile.Problem("Finder couldn’t open the themes folder.")
+                }
+                return ""
+            }
+        }
+        Menu {
+            Button("Import Theme…", action: importFile)
+            Button("Export Theme…", action: exportFile)
+        } label: {
+            Label("Import or export a theme", systemImage: "ellipsis")
+                .labelStyle(.iconOnly)
+        }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden)
+        .fixedSize().help("Import or export a theme")
+    }
+
+    private func perform(_ operation: () throws -> String) {
+        do { message = try operation() }
+        catch { message = error.localizedDescription }
+    }
+
+    private func importFile() {
+        let panel = NSOpenPanel()
+        panel.title = "Import Theme"
+        panel.allowedContentTypes = [.json]
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let file = panel.url else { return }
+        perform {
+            try appearance.importTheme(from: file)
+            return "Theme imported. Choose it below to use it."
+        }
+    }
+
+    private func exportFile() {
+        let panel = NSSavePanel()
+        panel.title = "Export Theme"
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = appearance.style.id + ".json"
+        guard panel.runModal() == .OK, let file = panel.url else { return }
+        perform {
+            try appearance.exportedTheme().write(to: file, options: .atomic)
+            return "Saved \(file.lastPathComponent)."
+        }
     }
 }
 
