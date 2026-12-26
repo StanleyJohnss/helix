@@ -1,6 +1,17 @@
 import AppKit
 import SwiftUI
 
+/// Custom themes color system secondary text too. The default leaves it to AppKit.
+struct HelixInks: ViewModifier {
+    func body(content: Content) -> some View {
+        if HelixStyle.current.inks {
+            content.foregroundStyle(Color.helixConversation, Color.helixOutput, Color.helixMuted).tint(.helixMint)
+        } else {
+            content
+        }
+    }
+}
+
 /// Every rounded surface in the app. The theme decides how its corners are
 /// drawn; with the default this is a plain `RoundedRectangle`.
 struct HelixShape: InsettableShape {

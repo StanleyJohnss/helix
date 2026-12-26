@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import SwiftUI
 
 /// Readability and persistence of the themes. The default keeps its established
@@ -34,7 +35,27 @@ struct ThemeCheck {
         if !condition { failures.append(message) }
     }
 
+    static func checkFace(_ face: String, in style: HelixStyle) {
+        let font = CTFontCreateWithName(face as CFString, 14, nil)
+        // A nonexistent family silently resolves to a different font.
+        expect(CTFontCopyFamilyName(font) as String == face, "\(style.id): missing font family \(face)")
+        let letters = Array("АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдеёжзийклмнопрстуфхцчшщъыьэюя".utf16)
+        var glyphs = [CGGlyph](repeating: 0, count: letters.count)
+        expect(CTFontGetGlyphsForCharacters(font, letters, &glyphs, letters.count),
+               "\(style.id): \(face) is missing Cyrillic glyphs")
+    }
+
     @MainActor static func main() {
+        for style in HelixStyle.all {
+            for face in [style.textFace, style.headFace, style.monoFace].compactMap({ $0 }) {
+                checkFace(face, in: style)
+            }
+        }
+        let type = HelixTypography().themed(.ledger)
+        var snippet = AttributedString("let ёж = 1")
+        snippet.inlinePresentationIntent = .code
+        expect(type.styled(snippet, at: 14).font == type.code(14 * 0.9), "inline code lost the theme's mono face")
+
         var checked = 0
         for style in HelixStyle.all where style.id != HelixStyle.instrument.id {
             let names: [NSAppearance.Name] = switch style.modes {
@@ -82,7 +103,7 @@ struct ThemeCheck {
             }
         }
 
-        let suite = "HelixThemeCheck"
+        let suite = "HelixThemeCheck.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defaults.removePersistentDomain(forName: suite)
         let fresh = HelixAppearance()
@@ -110,6 +131,6 @@ struct ThemeCheck {
             print(failures.joined(separator: "\n"))
             exit(1)
         }
-        print("themes: \(checked) contrast pairs and persistence passed")
+        print("themes: \(checked) contrast pairs, Cyrillic glyphs and persistence passed")
     }
 }

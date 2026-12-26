@@ -179,13 +179,14 @@ struct HelixQuickEntryView: View {
     @State private var focused = false
     @State private var hoveringFiles = false
 
-    private var type: HelixTypography { session.typography }
+    private var type: HelixTypography { session.typography.themed(.current) }
     private var project: HelixObject? { session.projects.first { $0.recordID == state.project } }
     private var blocker: String? { session.quickEntryBlocker }
     private var canSend: Bool { blocker == nil && !state.isEmpty && draft.pendingPaste == 0 && !draft.sending }
 
     var body: some View {
         let border = HelixShape(20, .continuous)
+        let lift = HelixStyle.current.lift
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
                 if !draft.files.isEmpty || draft.pendingPaste > 0 {
@@ -212,12 +213,20 @@ struct HelixQuickEntryView: View {
             }
             .disabled(draft.sending)
             .padding(.horizontal, 10).padding(.top, 14).padding(.bottom, 9)
-            .background { border.fill(Color.helixComposer).shadow(color: .black.opacity(0.22), radius: 14, y: 6) }
+            .background {
+                // Leave the space outside the card transparent. Only the backing
+                // shape casts a shadow, keeping the AppKit editor on its own layer.
+                border.fill(Color.helixCanvas)
+                    .shadow(color: lift?.color ?? Color(nsColor: HelixTone.srgb(0, alpha: 0.22)),
+                            radius: lift == nil ? 14 : 0, x: lift?.x ?? 0, y: lift?.y ?? 6)
+                HelixBackdrop(color: .helixComposer).clipShape(border)
+            }
             .overlay {
                 border.strokeBorder(hoveringFiles ? Color.helixMint : .helixComposerLine,
                                     lineWidth: hoveringFiles ? 2 : max(1, HelixStyle.current.frame))
                     .allowsHitTesting(false)
             }
+            .overlay { HelixFrameMark() }
             .dropDestination(for: URL.self) { urls, _ in
                 guard !draft.sending, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
                 attach(urls)
@@ -228,6 +237,9 @@ struct HelixQuickEntryView: View {
         .padding(24)
         .frame(width: Self.size.width, height: Self.size.height)
         .environment(\.helixType, type)
+        .helixStandardSurface()
+        .modifier(HelixInks())
+        .id(HelixStyle.current.id)
         .onChange(of: draft.text) { state.error = nil }
     }
 

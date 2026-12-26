@@ -65,21 +65,31 @@ final class HelixMediaScheme: NSObject, WKURLSchemeHandler {
     func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {}
 }
 
-/// The app's colors as the page's CSS.
+/// Colors and font families for the viewer's CSS.
 @MainActor enum HelixViewerTheme {
-    static func values(dark: Bool, contrast: Bool, reduceMotion: Bool, size: CGFloat) -> [String: Any] {
+    static func values(dark: Bool, contrast: Bool, reduceMotion: Bool, size: CGFloat,
+                       style: HelixStyle = .current) -> [String: Any] {
         let name: NSAppearance.Name = dark ? (contrast ? .accessibilityHighContrastDarkAqua : .darkAqua)
             : (contrast ? .accessibilityHighContrastAqua : .aqua)
         var result: [String: Any] = ["dark": dark, "contrast": contrast, "reduceMotion": reduceMotion, "size": Double(size)]
-        let colors = HelixStyle.current.colors
+        // Setting the empty string clears an old family on a reused web view.
+        func family(_ face: String?) -> String {
+            guard let face else { return "" }
+            let escaped = face.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+            return "\"\(escaped)\""
+        }
+        result["textFace"] = family(style.textFace)
+        result["monoFace"] = family(style.monoFace)
+        let colors = style.colors
         let table: [(String, Color)] = [
             ("canvas", colors.canvas), ("sidebar", colors.sidebar), ("surface", colors.surface), ("ink", colors.ink),
+            ("well", colors.well), ("frame", colors.frame),
             ("output", colors.output), ("muted", colors.muted), ("faint", colors.faint), ("line", colors.line),
             ("hover", colors.hover), ("selection", colors.selection), ("tint", colors.tint), ("mint", colors.mint),
             ("azure", colors.azure), ("rose", colors.rose), ("moss", colors.moss), ("amber", colors.amber),
             ("bad", colors.bad), ("iris", colors.iris), ("accentText", colors.accentText),
             ("syntaxString", colors.syntaxString), ("syntaxLiteral", colors.syntaxLiteral),
-            ("syntaxKeyword", colors.syntaxKeyword), ("syntaxName", colors.syntaxName)
+            ("syntaxKeyword", colors.syntaxKeyword), ("syntaxName", colors.syntaxName), ("syntaxRemoved", colors.syntaxRemoved)
         ]
         NSAppearance(named: name)?.performAsCurrentDrawingAppearance {
             for (key, color) in table {

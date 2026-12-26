@@ -563,6 +563,20 @@ private struct Failure: LocalizedError {
         try require(fetched == "blocked", "fetch was reachable")
         let ink = try await run(web, "return getComputedStyle(document.documentElement).getPropertyValue('--ink')") as? String
         try require(ink?.hasPrefix("rgba(") == true, "theme colors")
+        // An existing editor follows the theme and clears both faces when switching back.
+        let ledger = HelixViewerTheme.values(dark: false, contrast: false, reduceMotion: true, size: 14, style: .ledger)
+        let themed = try await web.callAsyncJavaScript("""
+            const before = V.theme, field = document.querySelector('textarea');
+            workspace.theme(ledger);
+            const font = node => getComputedStyle(node).fontFamily;
+            const ok = font(document.body).includes('Iowan Old Style') && font(field).includes('PT Mono') &&
+                font(field) === font(document.querySelector('.code-sheet')) &&
+                ['well', 'frame', 'syntaxRemoved'].every(key => ledger[key] &&
+                    document.documentElement.style.getPropertyValue('--' + key) === ledger[key]);
+            workspace.theme(before);
+            return ok && !font(field).includes('PT Mono') && !font(document.body).includes('Iowan Old Style');
+            """, arguments: ["ledger": ledger], contentWorld: .page)
+        try require(themed as? Bool == true, "theme fonts or code colors did not follow a switch")
         // One web view per tab: it survives its view, with the scroll in place.
         let held = web
         window.contentView = NSView()

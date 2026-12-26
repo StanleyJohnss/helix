@@ -6,8 +6,10 @@
   --mint: #00846a; --azure: #1f6fd6; --rose: #bf3a82; --moss: #527d12; --amber: #b97800; --bad: #c23a32; --iris: #6552dc; --accentText: #006b56;
   --syntaxString: #527d12; --syntaxLiteral: #b97800; --syntaxKeyword: #6552dc; --syntaxName: #1f6fd6;
   --size: 14px; --pt: 1.3333px;
-  --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
-  --mono: ui-monospace, "SF Mono", Menlo, monospace;
+  --well: #eef0f3; --frame: var(--line); --syntaxRemoved: #aa2b38;
+  --system-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+  --font: var(--textFace, -apple-system), var(--system-font);
+  --mono: var(--monoFace, ui-monospace), "SF Mono", Menlo, monospace;
 }
 * { box-sizing: border-box }
 html, body { height: 100%; margin: 0; overflow: hidden }
@@ -26,7 +28,7 @@ img { max-width: 100% }
 ::highlight(place) { background-color: color-mix(in srgb, var(--mint) 32%, transparent) }
 ::highlight(comment) { background-color: color-mix(in srgb, var(--amber) 22%, transparent) }
 ::highlight(found) { background-color: color-mix(in srgb, var(--amber) 34%, transparent) }
-::highlight(current) { background-color: var(--amber); color: #17191d }
+::highlight(current) { background-color: var(--amber); color: var(--canvas) }
 @keyframes here { from { background-color: color-mix(in srgb, var(--mint) 36%, transparent) } to { background-color: color-mix(in srgb, var(--mint) 14%, transparent) } }
 .here { background-color: color-mix(in srgb, var(--mint) 14%, transparent); box-shadow: 0 0 0 4px color-mix(in srgb, var(--mint) 14%, transparent); border-radius: 2px; animation: here .7s ease-out }
 .still .here { animation: none }
@@ -35,7 +37,7 @@ img { max-width: 100% }
 #marks { position: absolute; top: 0; left: 0; width: 0; height: 0; z-index: 5 }
 .pin {
   position: absolute; z-index: 6; min-width: 20px; height: 20px; padding: 0 5px; border-radius: 10px 10px 10px 3px; font-size: 11px; line-height: 20px; font-weight: 600;
-  background: var(--amber); color: #17191d; box-shadow: 0 0 0 1.5px var(--canvas), 0 1px 4px rgb(0 0 0 / .2); cursor: pointer
+  background: var(--amber); color: var(--canvas); box-shadow: 0 0 0 1.5px var(--canvas), 0 1px 4px rgb(0 0 0 / .2); cursor: pointer
 }
 .pin:empty::before { content: ""; position: absolute; left: 6px; right: 6px; top: 7px; height: 6px; border: solid currentColor; border-width: 1.4px 0 }
 .pin.sent { background: var(--mint); color: var(--canvas) }
@@ -48,12 +50,15 @@ img { max-width: 100% }
 /* Editing */
 .editing { outline: 2px solid var(--mint); outline-offset: 3px; border-radius: 2px; white-space: pre-wrap; cursor: text; min-width: 1em }
 
+/* Keep the original font metrics on fixed-layout Office pages. */
+.paper:not(.flow), .slide .canvas, .cells { --font: var(--system-font); font-family: var(--font) }
+
 /* Word */
 .paper {
   position: relative; margin: 24px auto; min-height: calc(100% - 48px); background: var(--surface); color: var(--ink); box-shadow: 0 0 0 1px var(--line), 0 8px 28px -20px rgb(0 0 0 / .5);
   font-size: calc(11 * var(--pt)); line-height: 1.38; overflow-wrap: anywhere
 }
-html:not(.dark) .paper { background: #fff; color: #17191d }
+html:not(.dark) .paper:not(.flow) { background: #fff; color: #17191d }
 .paper.flow { margin: 0; box-shadow: none; padding: 20px 34px 40px 22px; font-size: var(--size); --pt: 1.27px !important }
 .paper p, .paper h1, .paper h2, .paper h3, .paper h4, .paper h5, .paper h6 { margin: 0 0 .55em; font-size: 1em; font-weight: inherit; position: relative }
 .paper h1, .paper h2, .paper h3, .paper h4, .paper h5, .paper h6 { font-weight: 650; line-height: 1.25; margin: 1em 0 .4em }
@@ -147,9 +152,10 @@ html:not(.dark) .paper { background: #fff; color: #17191d }
 
 /* Text and code */
 #stage[data-kind=text] { background: var(--canvas) }
+#stage[data-kind=text]:has(.code-sheet) { background: var(--well) }
 .modes { position: sticky; top: 8px; float: right; z-index: 7; margin: 8px 12px 0 0; display: flex; padding: 2px; border-radius: 8px; background: var(--sidebar); box-shadow: 0 0 0 1px var(--line); font-size: 12px }
 .modes button { padding: 2px 9px; border-radius: 6px; color: var(--muted); cursor: default }
-.modes button[aria-checked=true] { background: var(--surface); color: var(--ink); box-shadow: 0 0 0 1px var(--line) }
+.modes button[aria-checked=true] { background: var(--surface); color: var(--ink); box-shadow: 0 0 0 1px var(--frame) }
 .code { position: relative; min-width: max-content; padding: 12px 0 60px }
 .code:has(.wraps) { min-width: 0 }
 .code-sheet { --gutter: calc(var(--digits) * 1ch + 30px) }
@@ -164,7 +170,7 @@ html:not(.dark) .paper { background: #fff; color: #17191d }
 .code:has(.wraps) textarea { white-space: pre-wrap; overflow-wrap: anywhere }
 .k-comment { color: var(--muted); font-style: italic } .k-string { color: var(--syntaxString) } .k-literal { color: var(--syntaxLiteral) }
 .k-keyword { color: var(--syntaxKeyword) } .k-name { color: var(--syntaxName) } .k-heading { font-weight: 650 }
-.k-plus { color: var(--moss) } .k-minus { color: var(--bad) }
+.k-plus { color: var(--syntaxString) } .k-minus { color: var(--syntaxRemoved) }
 .contrast [class^=k-] { color: inherit }
 
 /* Markdown */
@@ -187,7 +193,7 @@ html:not(.dark) .paper { background: #fff; color: #17191d }
 .note.tip { --hue: var(--mint) } .note.important { --hue: var(--iris) } .note.warning { --hue: var(--amber) } .note.caution { --hue: var(--bad) }
 .markdown .note-title { margin-bottom: .3em; font-weight: 650; color: var(--hue) }
 .markdown code { font: .9em var(--mono); background: var(--tint); border-radius: 4px; padding: .12em .35em }
-.fence { font: calc(var(--size) - 1.5px)/1.55 var(--mono); padding: 12px 14px; border-radius: 10px; background: var(--sidebar); box-shadow: 0 0 0 1px var(--line); overflow-x: auto; white-space: pre; overflow-wrap: normal }
+.fence { font: calc(var(--size) - 1.5px)/1.55 var(--mono); padding: 12px 14px; border-radius: 10px; background: var(--well); box-shadow: 0 0 0 1px var(--frame); overflow-x: auto; white-space: pre; overflow-wrap: normal }
 .front { color: var(--muted) }
 .markdown .table { overflow-x: auto }
 .markdown table { border-collapse: collapse; min-width: 50%; font-size: .94em }

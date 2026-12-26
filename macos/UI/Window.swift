@@ -441,17 +441,6 @@ private struct HelixPane: ViewModifier {
     }
 }
 
-/// Custom themes color system secondary text too. The default leaves it to AppKit.
-private struct HelixInks: ViewModifier {
-    func body(content: Content) -> some View {
-        if HelixStyle.current.inks {
-            content.foregroundStyle(Color.helixConversation, Color.helixOutput, Color.helixMuted).tint(.helixMint)
-        } else {
-            content
-        }
-    }
-}
-
 /// AppKit invalidates cursor rectangles when a pane goes away during a drag.
 private struct HelixResizeCursor: NSViewRepresentable {
     final class Handle: NSView {
