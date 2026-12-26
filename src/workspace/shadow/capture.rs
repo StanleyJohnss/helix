@@ -288,6 +288,15 @@ impl Shadow {
     }
 
     fn scan(&self, root: &Path, omissions: bool, partial: bool) -> Result<Scan> {
+        // An empty directory cannot contain ignore rules or an unreadable
+        // entry. Every scan checks again, including after a tool returns.
+        if fs::read_dir(root).is_ok_and(|mut entries| entries.next().is_none()) {
+            return Ok(Scan {
+                files: Vec::new(),
+                ignored: Vec::new(),
+                gaps: Gaps::new(),
+            });
+        }
         let fold = ignore_case(root)?;
         let mut files = Vec::new();
         let mut hidden = Vec::new();
@@ -487,6 +496,10 @@ impl Shadow {
         mut gaps: Option<&mut Gaps>,
     ) -> Result<(Stage, Vec<String>)> {
         let stage = Stage::new(&self.dir)?;
+        if paths.is_empty() {
+            // write-tree accepts a missing (new) index as the empty tree.
+            return Ok((stage, Vec::new()));
+        }
         let mut skipped = Vec::new();
         let mut repositories = HashMap::new();
         let mut pending: Vec<&PathBuf> = paths.iter().collect();
