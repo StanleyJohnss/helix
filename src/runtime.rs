@@ -1273,8 +1273,58 @@ pub(crate) fn tool_finished(
     event(db, &r.id, "result", label, receipt)
 }
 
-// This label is presentation metadata only.
-// Avoid assigning a single file operation to a pipeline or a shell program.
+// Presentation only. Use the first recognizable program in a pipeline or
+// chain, ignoring separators in quoted arguments and escaped characters.
+fn shell_activity(command: &str) -> &'static str {
+    let mut quote = None;
+    let mut escaped = false;
+    let parts = command.split(|ch| {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+        } else if quote == Some(ch) {
+            quote = None;
+        } else if quote.is_none() {
+            if matches!(ch, '\'' | '"' | '`') {
+                quote = Some(ch);
+            } else {
+                return matches!(ch, '|' | ';' | '&' | '\n' | '\r');
+            }
+        }
+        false
+    });
+    let mut fallback = None;
+    for part in parts {
+        let mut words = part.split_ascii_whitespace();
+        let Some(path) = words.find(|word| !word.contains('=')) else {
+            continue;
+        };
+        let program = path.rsplit('/').next().unwrap_or_default();
+        let kind = match program {
+            "cd" => continue,
+            "git" => return "git",
+            "cargo" => return "cargo",
+            "rg" | "grep" | "egrep" | "fgrep" | "find" | "fd" => return "search",
+            // Only describe a single, simple file read as such.
+            "cat" | "head" | "tail"
+                if fallback.is_none()
+                    && !part.contains(['<', '>', '`', '$', '(', ')'])
+                    && words.any(|w| !w.starts_with('-')) =>
+            {
+                "read"
+            }
+            _ => "command",
+        };
+        fallback = Some(kind);
+        // A heredoc can contain arbitrary data that looks like commands.
+        if part.contains("<<") {
+            break;
+        }
+    }
+    fallback.unwrap_or("command")
+}
+
 fn activity(tool: &str, args: &Value) -> &'static str {
     if tool != "workspace" {
         return "";
@@ -1283,25 +1333,8 @@ fn activity(tool: &str, args: &Value) -> &'static str {
         "image" => "image",
         "patch" => "edit",
         "wait_file" => "wait",
-        "bash" => {
-            let command = s(&args["command"]);
-            if command.contains(['|', ';', '<', '>', '&', '\n', '\r', '\x60', '$', '(', ')']) {
-                return "command";
-            }
-            let mut words = command.split_ascii_whitespace();
-            let Some(program) = words
-                .next()
-                .and_then(|p| Path::new(p).file_name())
-                .and_then(|n| n.to_str())
-            else {
-                return "command";
-            };
-            match program {
-                "cat" | "head" | "tail" if words.any(|w| !w.starts_with('-')) => "read",
-                "rg" | "grep" | "egrep" | "fgrep" | "find" | "fd" => "search",
-                _ => "command",
-            }
-        }
+        "code" => "code",
+        "bash" => shell_activity(s(&args["command"])),
         _ => "command",
     }
 }
@@ -1309,6 +1342,24 @@ fn activity(tool: &str, args: &Value) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_labels_compound_commands_by_the_work_they_do() {
+        for (command, expected) in [
+            ("cd 'a && b' && /usr/bin/git diff | head", "git"),
+            ("cd src; cargo fmt && cargo test", "cargo"),
+            ("cd src && cat main.rs", "read"),
+            ("rg 'a|b' src | sort", "search"),
+            ("cat log | grep error", "search"),
+            ("pwd\nfind . -name '*.rs'", "search"),
+            ("echo 'ok; git status' | head", "command"),
+            ("cat <<EOF\ngit status\nEOF", "command"),
+        ] {
+            let args = json!({"op":"bash","command":command});
+            assert_eq!(activity("workspace", &args), expected, "{command}");
+        }
+        assert_eq!(activity("workspace", &json!({"op":"code"})), "code");
+    }
 
     async fn tool_card(name: &str, args: Value, result: Value) -> Result<(Value, Value)> {
         let (_tmp, app, r) = crate::tests::setup().await?;
