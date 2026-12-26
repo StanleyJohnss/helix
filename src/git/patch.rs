@@ -71,7 +71,7 @@ struct Patch {
 
 impl Repo<'_> {
     pub(super) async fn diff(&self, a: &Value) -> Result<Value> {
-        let path = required(a, "path")?;
+        let path = s(&a["path"]);
         let staged = a["staged"]
             .as_bool()
             .context("Choose staged or unstaged changes")?;
@@ -107,15 +107,22 @@ impl Repo<'_> {
                 reason: Some("Stage this folder to review its files individually."),
             });
         }
+        let dash = status == "untracked" && path == "-";
         let mut args = diff_args("diff");
         if status == "untracked" {
-            args.extend(["--no-index", "--", "/dev/null", path]);
+            // Even after --, no-index interprets a bare dash as stdin.
+            args.extend([
+                "--no-index",
+                "--",
+                "/dev/null",
+                if dash { "./-" } else { path },
+            ]);
         } else {
             if staged {
                 args.push("--cached");
             }
             args.extend(["--", path]);
-            if let Some(old) = &from {
+            if let Some(old) = from.as_ref().filter(|_| status == "renamed") {
                 args.push(old);
             }
         }
@@ -123,12 +130,13 @@ impl Repo<'_> {
         // Keep the binary and missing-newline markers stable for the parser.
         command.env("LC_ALL", "C");
         let result = run(command, None, READ, &self.tools.stop).await?;
-        // --no-index always exits 1 when the two sides differ.
+        // A successful comparison can write a line-ending warning to stderr.
+        // Exit 1 means different. A fatal Git error must never yield a patch.
         ensure!(
             result.ok
                 || (status == "untracked"
-                    && result.out.starts_with(b"diff --git ")
-                    && result.err.is_empty()),
+                    && result.code == Some(1)
+                    && result.out.starts_with(b"diff --git ")),
             "{}",
             result.failure()
         );
@@ -174,8 +182,15 @@ impl Repo<'_> {
         } else {
             None
         };
+        let mut text = text.into_owned();
+        // Undo the explicit current directory in the generated paths, never
+        // in the owner's text. git apply rejects a ./ component.
+        if dash && let Some(start) = text.find("\n@@ ") {
+            let header = text[..start].replace("/./-", "/-");
+            text.replace_range(..start, &header);
+        }
         Ok(Patch {
-            text: text.into_owned(),
+            text,
             from,
             revision,
             binary,
@@ -186,7 +201,7 @@ impl Repo<'_> {
     pub(super) async fn edit(&self, op: &str, a: &Value) -> Result<()> {
         let staged = matches!(op, "unstage_hunk" | "unstage_lines");
         let discard = op == "discard_hunk";
-        let patch = self.patch(required(a, "path")?, staged).await?;
+        let patch = self.patch(s(&a["path"]), staged).await?;
         ensure!(
             patch.revision == required(a, "revision")?,
             "This change no longer matches your selection. Review it again"

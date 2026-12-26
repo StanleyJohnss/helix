@@ -142,7 +142,7 @@ import SwiftUI
     func stage(_ add: Bool, _ files: [HelixObject]?) async {
         let args: HelixObject
         if let files {
-            args = ["paths": files.flatMap { [$0.string("path"), $0.string("from")] }.filter { !$0.isEmpty }]
+            args = ["paths": HelixPatchEdit.filePaths(files)]
         } else {
             args = ["all": true]
         }
@@ -200,6 +200,20 @@ import SwiftUI
         }
     }
 
+    /// Changes may have been opened from another project's sidebar menu.
+    /// Keep the quote in the reviewed project, in an unsent draft.
+    private func addToDraft(_ place: HelixContext) async {
+        if session.threadID == nil || session.project?.recordID != project {
+            session.newChat(in: project)
+        }
+        guard session.project?.recordID == project, session.threadID != nil, session.current,
+              !session.otherAccount else {
+            error = "Open a chat in this project with the connected account to add this quote."
+            return
+        }
+        await session.ask(place, image: nil)
+    }
+
     /// Other people's words go as a quote, never as the owner's comment.
     func send(comment: HelixObject) async {
         let author = comment.string("author", "Someone")
@@ -214,13 +228,13 @@ import SwiftUI
             ? HelixContext(url: link(comment), title: "Pull request #\(pull?.number("number") ?? 0)", at: "", quote: quote)
             : HelixContext(path: (root as NSString).appendingPathComponent(path), title: (path as NSString).lastPathComponent,
                            at: line > 0 ? "line=\(line)" : "", quote: quote)
-        await session.ask(place, image: nil)
+        await addToDraft(place)
     }
 
     func send(check: HelixObject) async {
         let name = check.string("name")
-        await session.ask(HelixContext(url: link(check), title: "Check \(name)", at: "",
-            quote: "The check \(name) failed on pull request #\(pull?.number("number") ?? 0), branch \(branch)."), image: nil)
+        await addToDraft(HelixContext(url: link(check), title: "Check \(name)", at: "",
+            quote: "The check \(name) failed on pull request #\(pull?.number("number") ?? 0), branch \(branch)."))
     }
 
     private func link(_ item: HelixObject) -> String {
