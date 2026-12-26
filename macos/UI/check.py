@@ -11,12 +11,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from load import BUNDLE, call, launch, wait_for
 
 
-def interface(home, steps, *, accessibility=False):
+def interface(home, steps, *, accessibility=False, timeout=45):
     script = home / "smoke.json"
     script.write_text(json.dumps(steps + [{"cmd": "quit"}]))
     ui = launch(home, "Helix", HELIX_UI_SMOKE=str(script), HELIX_UI_CHECK_AX="1" if accessibility else "0")
     try:
-        status = ui.wait(timeout=45)
+        status = ui.wait(timeout=timeout)
     finally:
         if ui.poll() is None:
             ui.terminate()
@@ -297,7 +297,8 @@ def scenario(home):
     assert restored["healthy"] and not (home / "ui-restart.json").exists()
     assert restored["thread"] == before["thread"] and restored["question"] == before["question"]
     assert "Anything to highlight?" in restored["labels"]
-    assert restored["earlier"] and restored["events"] == 500 and restored["artifacts"] == 0
+    # The turn's views come with any page of it, however old they are.
+    assert restored["earlier"] and restored["events"] == 500 and restored["artifacts"] == 4
     assert not older["earlier"] and older["events"] == older["unique"] == 501 + first[10]["events"]
     assert older["artifacts"] == 4 and older["question"] == restored["question"]
     # The live clock follows the latest step. Loading a page must preserve
@@ -326,6 +327,7 @@ def scenario(home):
     stop_during_question(home)
     tool_history(home, first[0])
     turn_line(home, first[0])
+    long_turn(home, first[0])
     job_history(home, first[0])
     agent_history(home, first[0])
 
@@ -385,20 +387,24 @@ def turn_line(home, project):
     def command(text, **more):
         return {"name": "workspace", "args": dict(op="bash", command=text, timeout_secs=60, **more)}
 
+    def until(name):
+        return f"while test ! -f {name}; do sleep 0.1; done"
+
     # The first command leaves one running in the background while the model
-    # thinks. The second ends it.
+    # thinks. The second ends it. Each stage lasts until the check has seen it.
     script = [
-        [thought("Reading the sample"),
-         command("while test ! -f release; do sleep 0.1; done", background=True), command("sleep 2")],
-        [thought("Comparing the runs"), command("touch release; sleep 2")],
+        [thought("Reading the sample"), command(until("release"), background=True), command(until("first"))],
+        [thought("Comparing the runs"), command("touch release; " + until("second"))],
         ["The median of the sample is 659 ms. " * 40],
     ]
 
     def status(label):
         return {"cmd": "turnStatus", "label": label}
 
+    folder = Path(project["path"])
     for opened in [False, True]:
-        (Path(project["path"]) / "release").unlink(missing_ok=True)
+        for name in ["release", "first", "second"]:
+            (folder / name).unlink(missing_ok=True)
         thread = call(home, "thread.create", project=project["id"], title=f"Turn line {opened}")["id"]
         view = {"cmd": "inspect"}
         steps = [{"cmd": "show", "thread": thread}, {"cmd": "compose", "text": "fixture:" + json.dumps(script)},
@@ -407,16 +413,16 @@ def turn_line(home, project):
             steps.append({"cmd": "history", "level": "turn", "align": False})
         # Reading further up while it works must not open its steps.
         steps += [view, {"cmd": "scrollTranscript", "distance": 300}, {"cmd": "inspect"},
-                  {"cmd": "scrollTranscript", "distance": 0},
-                  status("Thinking"), view, status("Working"), view, status("Writing a reply"), view,
-                  status("header"), view]
+                  {"cmd": "scrollTranscript", "distance": 0}, {"cmd": "touch", "path": str(folder / "first")},
+                  status("Thinking"), view, status("Working"), view, {"cmd": "touch", "path": str(folder / "second")},
+                  status("Writing a reply"), view, status("header"), view]
         report = interface(home, steps)
         views = [row for row in report if "row_kinds" in row]
         away = next(row for row in report if "gap" in row)
         assert away["gap"] > 60 and not away["pinned"], away
         thinking, working, scrolled, again, _, writing, done = views
         assert thinking["row_kinds"][:2] == ["user", "tail"], thinking["row_kinds"]
-        assert again["background"], "A command should still run behind the second thought"
+        assert again["running"], "A command should still run behind the second thought"
         for seen in views:
             kinds = seen["row_kinds"]
             assert kinds[:2] in (["user", "tail"], ["user", "header"]), kinds
@@ -425,6 +431,58 @@ def turn_line(home, project):
         assert "answer" in writing["row_kinds"] and "answer" in done["row_kinds"]
         assert done["run_status"] == ["header"]
     print("Passed Thinking, Working, Writing a reply and Worked for on one line, with steps kept closed or open")
+
+
+def long_turn(home, project):
+    """A turn of more steps than a page keeps its messages, and opening it stays in place."""
+    def command(text):
+        return {"name": "workspace", "args": dict(op="bash", command=text, timeout_secs=60)}
+
+    notes = {"type": "message", "role": "assistant", "phase": "commentary", "repeat": 400,
+             "content": [{"type": "output_text", "text": "Sample.", "annotations": []}]}
+    wait = {"name": "wait", "args": {"seconds": 3600, "for": "timer"}}
+    script = [[command("while test ! -f steer; do sleep 0.1; done")],
+              [notes, command("true")], [notes, command("true")], [notes, wait]]
+    go = Path(project["path"]) / "steer"
+    go.unlink(missing_ok=True)
+    thread = call(home, "thread.create", project=project["id"], title="Long turn")["id"]
+    call(home, "send", thread=thread, text="fixture:" + json.dumps([["Earlier answer. " * 40]]))
+    wait_for(lambda: call(home, "snapshot", thread=thread)["runs"][-1]["status"] == "completed",
+             "The first turn did not finish")
+
+    view, click = {"cmd": "inspect"}, {"cmd": "clickTurn"}
+    steer = "Also check the slowest run."
+    # The messages arrive while the chat follows the end, so old steps are paged out.
+    followed = interface(home, [
+        {"cmd": "show", "thread": thread}, {"cmd": "compose", "text": "fixture:" + json.dumps(script)},
+        {"cmd": "turnStatus", "label": "Working"}, {"cmd": "compose", "text": steer}, view,
+        {"cmd": "touch", "path": str(go), "after": 2}, {"cmd": "wait", "status": "waiting", "timeout": 120}, view],
+        timeout=150)
+    queued, trimmed = [row for row in followed if "lines" in row]
+    events = call(home, "snapshot", thread=thread)["events"]
+    delivered = next(e for e in events if e["kind"] == "user" and e["text"] == steer)
+    assert queued["followups"] == 1 and delivered["at"] >= delivered["data"]["sent_at"] + 2, delivered
+    reloaded = interface(home, [{"cmd": "show", "thread": thread}, view, click, view, click, view,
+                                {"cmd": "earlier"}, view])
+    closed, opened, again, older = [row for row in reloaded if "lines" in row]
+    for seen in [trimmed, closed]:
+        assert seen["earlier"] and seen["events"] < 1000 and seen["kept"], seen["row_kinds"]
+        first, sent = [line for line in seen["lines"] if line["at"]][-2:]
+        assert first["rewind"] and first["copy"] and first["at"] <= delivered["data"]["sent_at"], first
+        assert sent == {"text": steer, "at": delivered["data"]["sent_at"], "rewind": False, "copy": True}
+        assert seen["row_kinds"] == ["user", "tail", "user"], seen["row_kinds"]
+    assert closed["events"] == 500
+    # Both clicks leave the turn's line where it was, though the chat followed its end.
+    before, after = [row for row in reloaded if "clicked" in row]
+    assert abs(before["before"] - before["after"]) < 2 and not before["clicked"], before
+    assert abs(after["before"] - after["after"]) < 2, after
+    assert opened["row_kinds"].count("note") > 100 and again["pinned"], (again["row_kinds"], again["pinned"])
+    # A closed turn gains nothing from a page of its steps, so paging goes on to the turn before it.
+    assert not older["earlier"] and older["events"] == older["unique"] == len(events), older["events"]
+    assert older["row_kinds"] == ["user", "header", "answer", "user", "tail", "user"] \
+        or older["row_kinds"] == ["user", "answer", "user", "tail", "user"], older["row_kinds"]
+    call(home, "cancel", run=call(home, "snapshot", thread=thread)["runs"][-1]["id"])
+    print("Passed messages and paging in a turn longer than a page, and steady lines on a click")
 
 
 def agent_history(home, project):

@@ -161,7 +161,10 @@ struct HelixRow: Identifiable {
         // still needs normal receipt matching to find its first visible row.
         var assigned = Set<String>()
         var events: [String: [HelixObject]] = [:]
-        for event in session.shownEvents {
+        // A view from before the window goes with the turn's other views, below
+        // its steps. A lazy stack cannot scroll over tall views above many rows
+        // that it has not measured.
+        for event in session.keptEvents.filter({ $0.string("kind") != "artifact" }) + session.shownEvents {
             let run = event.string("run")
             if assigned.contains(run) {
                 switch event.string("kind") {
@@ -267,7 +270,8 @@ struct HelixRow: Identifiable {
                     if first?.number("id") != event.number("id") { add(visible ? .said : .user, key, event) }
                 case "answer" where isRoot: add(visible ? .said : .user, key, event)
                 case "assistant" where isRoot: add(.answer, key, event)
-                case "error": add(.error, key, event, detail: !isRoot)
+                // An agent's error is news while the turn works, and a step after it.
+                case "error": add(.error, key, event, detail: !isRoot && !run.isActive)
                 case "ask":
                     let question = data.string("question", data.string("question_id"))
                     if let match = answers.first(where: { $0.recordID == question }) {
@@ -421,6 +425,10 @@ struct HelixRowSpot {
         if monitor.bounds.height - reading.maxY <= 1, frame.minY > reading.minY + 1 { draft.pinned = true }
     }
 
+    func follow(in draft: HelixDraft) {
+        if let monitor, monitor.bounds.height - monitor.reading.maxY <= 1 { draft.pinned = true }
+    }
+
     /// The reader jumped to rows that a lazy stack has yet to lay out.
     private(set) var waiting = false
 
@@ -434,6 +442,14 @@ struct HelixRowSpot {
         draft.visibleSpot = spot
     }
 }
+
+#if HELIX_UI_TESTING
+extension Notification.Name { static let helixClickTurn = Notification.Name("helixClickTurn") }
+@MainActor final class HelixTurnClick {
+    var before: CGFloat?
+    var place: () -> CGFloat? = { nil }
+}
+#endif
 
 @MainActor struct HelixChat: View {
     @Environment(\.helixType) private var type
@@ -607,6 +623,20 @@ struct HelixRowSpot {
                     draft.shelves.opened(by: places)
                 }
                 .onDisappear { draft.shelves.close(by: places) }
+                #if HELIX_UI_TESTING
+                // A click on a turn's line, for checks that cannot use the mouse.
+                .onReceive(NotificationCenter.default.publisher(for: .helixClickTurn)) { note in
+                    guard let click = note.object as? HelixTurnClick,
+                          let row = rows.last(where: { $0.id.hasPrefix("run-") }) else { return }
+                    let place = { [places] () -> CGFloat? in
+                        guard let frame = places.frames[row.id], let reading = places.monitor?.reading else { return nil }
+                        return frame.minY - reading.minY
+                    }
+                    click.before = place()
+                    click.place = place
+                    toggle(row)
+                }
+                #endif
                 .onChange(of: session.locating) { _, row in
                     if let row {
                         locate(row, in: rows, lazy: lazy, with: proxy)
@@ -786,7 +816,30 @@ struct HelixRowSpot {
 
     private func toggle(_ row: HelixRow) {
         unfolded = .now
+        keep(row)
         row.toggle(session: session, draft: draft)
+    }
+
+    /// The line the user clicked stays where it is. A chat that follows its end
+    /// would otherwise scroll there and take the line off the screen.
+    private func keep(_ row: HelixRow) {
+        guard let frame = places.frames[row.id], let reading = places.monitor?.reading else { return }
+        let spot = HelixRowSpot(offset: reading.minY - frame.minY, row: frame.size, viewport: reading.height)
+        draft.pinned = false
+        draft.visibleRow = row.id
+        draft.visibleSpot = spot
+        places.hold(spot, in: row.id)
+        session.locating = row.id
+        // It follows the end again if that is where the new height leaves it.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak draft, weak session, places] in
+            if let draft, session?.reading == nil { places.follow(in: draft) }
+        }
+    }
+
+    /// A queued message is recorded on delivery, but was sent earlier.
+    static func sentAt(_ item: HelixObject) -> Int64 {
+        let at = item.object("data").number("sent_at")
+        return at > 0 ? at : item.number("at")
     }
 
     private static func sent(_ item: HelixObject) -> [HelixSentFile] {
@@ -799,7 +852,7 @@ struct HelixRowSpot {
         switch row.kind {
         case .user:
             HelixUserMessage(text: item.string("text"), files: Self.sent(item),
-                             places: HelixSession.places(item), at: item.number("at"),
+                             places: HelixSession.places(item), at: Self.sentAt(item),
                              rewind: HelixRewindAction.handler(session: session, row: row))
         case .header(let disclosure):
             if disclosure {
@@ -824,7 +877,7 @@ struct HelixRowSpot {
         case .said:
             VStack(alignment: .leading, spacing: 6) {
                 HelixStepLine(icon: .goal, title: item.string("kind") == "answer" ? "Your answer" : "Your message joined this run",
-                              ink: .helixConversation, at: item.number("at"))
+                              ink: .helixConversation, at: Self.sentAt(item))
                 HelixSaid(text: item.string("text"), files: Self.sent(item),
                           places: HelixSession.places(item))
             }
@@ -862,11 +915,13 @@ struct HelixRowSpot {
             }
         case .command(let operation):
             HelixCommandRow(session: session, operation: operation, open: expanded[row.id] == true) {
+                keep(row)
                 row.toggle(session: session, draft: draft)
             }
         case .step:
             HelixToolRow(session: session, event: item, title: prefix(child, item) + stepTitle(item),
                          expanded: expanded[row.id] == true) {
+                keep(row)
                 row.toggle(session: session, draft: draft)
             }
         case .summary:

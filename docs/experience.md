@@ -91,11 +91,11 @@ In **Settings → Appearance**, choose Instrument (the default), Gouache, Cyberp
 
 ## A single turn
 
-Approval requests, the open question and the wake control appear above the composer. **Sleeping** shows hours and minutes remaining, then minutes and seconds below one hour, then seconds alone in the final minute. When a task waits for a command or agent, the indicator shows the reason and a countdown if there is a deadline. Steps stay expanded. If the model left a note about its next action, it appears at the end of the conversation.
+Approval requests, the open question and the wake control appear above the composer. **Sleeping** shows hours and minutes remaining, then minutes and seconds below one hour, then seconds alone in the final minute. When a task waits for a command or agent, the indicator shows the reason and a countdown if there is a deadline. Waiting does not open or close the turn’s steps. A note the model left about its next action is one of those steps, so it shows when they are open.
 
 Click the indicator for details and **Wake**. **Wake & Send** resumes the same task with a new message. Background commands keep running. The wake reason stays in the history.
 
-A single status line at the start of the turn shows elapsed time and stays there until the turn ends. **Thinking** covers request preparation, waiting for the model and its reasoning, also while something runs in the background. **Working** covers a tool call, search, command or subagent. **Writing a reply** and **Writing an update** cover streaming text. The turn’s steps start closed under the line. Click it to open them. Before there are any steps, a click shows the task status; afterwards, use the line’s shortcut menu. Reduce Motion stops the rotating strand and pulsing icons.
+A single status line at the start of the turn shows elapsed time and stays there until the turn ends. **Thinking** covers request preparation, waiting for the model and its reasoning, also while something runs in the background. **Working** covers a tool call, search, command or subagent. **Writing a reply** and **Writing an update** cover streaming text. The turn’s steps start closed under the line. Click it to open them; the line stays where you clicked it. A turn too long to load at once still shows your messages, its replies, errors and views; **Show earlier activity** loads the rest. Before there are any steps, a click shows the task status; afterwards, use the line’s shortcut menu. Reduce Motion stops the rotating strand and pulsing icons.
 
 Progress updates use a softer text color than the final reply. If the provider returns a public reasoning summary, it appears as it arrives. Click the heading to read it. Private reasoning never reaches the interface.
 

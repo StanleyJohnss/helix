@@ -542,6 +542,18 @@ import WebKit
                         throw Failure("Expected the status \(step.string("label")). Last was \(seen).")
                     }
                     outcome = ["turn_status": seen]
+                case "clickTurn":
+                    let click = HelixTurnClick()
+                    NotificationCenter.default.post(name: .helixClickTurn, object: click)
+                    try await Task.sleep(for: .milliseconds(900))
+                    guard let before = click.before, let after = click.place(), let id = session.threadID else {
+                        throw Failure("No turn line to click.")
+                    }
+                    outcome = ["before": before, "after": after, "clicked": session.draft(id).pinned]
+                case "touch":
+                    // Lets a fixture command that waits for this file go on.
+                    try await Task.sleep(for: .seconds(step.number("after")))
+                    try Data().write(to: URL(fileURLWithPath: step.string("path")))
                 case "earlier":
                     guard session.hasEarlier else { throw Failure("Expected an earlier page.") }
                     await session.prependActivity()
@@ -937,6 +949,15 @@ import WebKit
             }
         }
         report["row_kinds"] = rows.map(kind)
+        report["kept"] = session.keptEvents.count
+        report["running"] = HelixWorkingStatus.background(in: session)
+        // The line under each sent message, by the rules the view draws it with.
+        report["lines"] = rows.compactMap { row -> HelixObject? in
+            guard case .user = row.kind else { return nil }
+            return ["text": row.record.string("text"), "at": HelixChat.sentAt(row.record),
+                    "rewind": HelixRewindAction.handler(session: session, row: row) != nil,
+                    "copy": !row.record.string("text").isEmpty]
+        }
         report["inline_details"] = rows.compactMap { row -> String? in
             guard case .step = row.kind, draft?.expanded[row.id] == true else { return nil }
             return row.id
