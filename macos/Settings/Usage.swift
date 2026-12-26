@@ -446,19 +446,24 @@ private struct MeterButton<Icon: View>: View {
     @ViewBuilder let icon: () -> Icon
     @State private var hovering = false
 
+    private func reading(_ text: String) -> some View {
+        HStack(spacing: 6) {
+            icon()
+            Text(text)
+        }
+        .fixedSize()
+        .padding(.horizontal, 8)
+    }
+
     var body: some View {
         Button { open.toggle() } label: {
-            HStack(spacing: 6) {
-                icon()
-                ViewThatFits(in: .horizontal) {
-                    Text([title, value].compactMap { $0 }.joined(separator: " ")).fixedSize()
-                    if let value { Text(value).fixedSize() }
-                    Color.clear.frame(width: 0, height: 1)
-                }
+            ViewThatFits(in: .horizontal) {
+                reading([title, value].compactMap { $0 }.joined(separator: " "))
+                if let value { reading(value) }
+                icon().frame(width: 28)
             }
             .font(.system(size: 12)).monospacedDigit()
             .foregroundStyle(warning ? Color.helixAmber : (open || hovering ? .helixConversation : .helixMuted))
-            .padding(.horizontal, 8)
             .frame(minHeight: 30)
             .background(open ? Color.helixSelection : hovering ? .helixHover : .clear,
                         in: HelixShape(8, .continuous))
