@@ -375,6 +375,7 @@ fn uploads(db: &Connection, id: &str, parts: &mut [Value], slots: &mut Slots) ->
     )?;
     let mut rows = q.query([id])?;
     let mut pos = 1;
+    let mut screen = 0;
     while let Some(row) = rows.next()? {
         let Some(text) = parts.get(pos).and_then(|p| p["text"].as_str()) else {
             break;
@@ -413,11 +414,21 @@ fn uploads(db: &Connection, id: &str, parts: &mut [Value], slots: &mut Slots) ->
         } else if let Some(kind) = parts
             .get(pos + 1)
             .and_then(|p| super::media::part_label(p, &source))
-            && text
-                .strip_prefix(kind)
-                .and_then(|s| s.strip_prefix(' '))
-                .and_then(|s| s.strip_suffix(&format!(", source {source}")))
-                .is_some_and(matches_label)
+            && {
+                // Older images have the same label without a screen number.
+                let label = if kind == "Image" {
+                    screen += 1;
+                    text.strip_prefix(&format!("[Screen {screen}] "))
+                        .unwrap_or(text)
+                } else {
+                    text
+                };
+                label
+                    .strip_prefix(kind)
+                    .and_then(|s| s.strip_prefix(' '))
+                    .and_then(|s| s.strip_suffix(&format!(", source {source}")))
+                    .is_some_and(matches_label)
+            }
         {
             pos += 1;
             media = Some(kind.to_owned());

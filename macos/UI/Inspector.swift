@@ -105,7 +105,7 @@ import SwiftUI
     @ViewBuilder private var detailHeader: some View {
         Button { session.showActivity() } label: {
             HStack(spacing: 4) {
-                HelixGlyph(.chevl, size: 14)
+                if selected?.kind != .subagent { HelixGlyph(.chevl, size: 14) }
                 Text("Activity").font(.system(size: 13, weight: .medium))
             }
             .padding(.leading, 6).padding(.trailing, 10).frame(height: 28)
@@ -116,8 +116,10 @@ import SwiftUI
         .help("Back to activity (Esc)")
         .accessibilityLabel("Back to activity")
         Spacer(minLength: 0)
-        HelixIconButton("chevron.up", "Previous task (⌥↑)", size: 26) { step(-1) }
-        HelixIconButton("chevron.down", "Next task (⌥↓)", size: 26) { step(1) }
+        if selected?.kind != .subagent {
+            HelixIconButton("chevron.up", "Previous task (⌥↑)", size: 26) { step(-1) }
+            HelixIconButton("chevron.down", "Next task (⌥↓)", size: 26) { step(1) }
+        }
     }
 
     private func step(_ offset: Int) {
@@ -542,7 +544,7 @@ private struct HelixFigure: LabeledContentStyle {
             HelixLogButton(kind: HelixStepKind.of(event), title: label,
                            open: expanded, failed: status == "failed", active: running,
                            succeeded: status == "success",
-                           time: status == "cancelled" ? "stopped" : "", toggle: toggle)
+                           time: status == "cancelled" ? "stopped" : "", showsChevron: !readOnly, toggle: toggle)
             if expanded {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {

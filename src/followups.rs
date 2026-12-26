@@ -361,11 +361,12 @@ pub fn include(
         return undelivered(db, &r.id, message, "superseded");
     }
     let text = s(&message["text"]);
-    let source_id = uploads::include(intake, app, db, r, &source, text, selected(message))?;
+    let (source_id, screens) =
+        uploads::include(intake, app, db, r, &source, text, selected(message))?;
     settle(db, &r.id, id, "included")?;
     let files = filenames(message);
     // The event is stamped on delivery. The chat shows when the message was sent.
-    let mut data = json!({"followup_id":id,"status":"included","source_id":source_id,"files":files,"paths":message["files"],"sent_at":message["at"]});
+    let mut data = json!({"followup_id":id,"status":"included","source_id":source_id,"screens":screens,"files":files,"paths":message["files"],"sent_at":message["at"]});
     with_context(&mut data, selected(message));
     event_once(db, &r.id, "user", text, data, Some(&source))
 }
@@ -664,6 +665,52 @@ mod tests {
             assert!(uploads.iter().all(|id| rebuilt.contains(s(id))));
             Ok(())
         })
+    }
+
+    #[tokio::test]
+    async fn sent_images_keep_their_order_and_bytes_after_the_originals_are_removed() -> Result<()>
+    {
+        let (_tmp, app, r) = start().await?;
+        let first = r.cwd.join("first.bin");
+        let note = r.cwd.join("note.png");
+        let second = r.cwd.join("second.gif");
+        let png = b"\x89PNG\r\n\x1a\nfirst";
+        let gif = b"GIF89asecond";
+        std::fs::write(&first, png)?;
+        std::fs::write(&note, "Compare these")?;
+        std::fs::write(&second, gif)?;
+        let mut message = args(&r, "Check [Screen 2]");
+        message["files"] = json!([first, note, second]);
+        commands::handle(&app, "followup.queue", &message, &uuid()).await?;
+        std::fs::remove_file(first)?;
+        std::fs::remove_file(second)?;
+        let (event, sent, compact) = app.transaction(|db| {
+            let sent = request(&app, db, &r)?["input"].to_string();
+            let event: i64 = db.query_row(
+                "SELECT max(id) FROM events WHERE run=? AND kind='user'",
+                [&r.id],
+                |row| row.get(0),
+            )?;
+            let data = one(db, "SELECT data FROM events WHERE id=?", [event])?;
+            assert_eq!(data["screens"], json!([0, 2]));
+            let history = r.history(db, &app.root);
+            history.command(json!({"op":"compact"}))?;
+            Ok((event, sent, json!(history.input()?).to_string()))
+        })?;
+        for (index, bytes) in [(0, png.as_slice()), (2, gif.as_slice())] {
+            let args = json!({"run":r.id,"event":event,"index":index});
+            let response = commands::handle(&app, "attachment.image", &args, &uuid()).await?;
+            assert_eq!(response["data"], STANDARD.encode(bytes));
+        }
+        assert!(sent.contains("[Screen 1] Image first.bin, source "));
+        assert!(sent.contains("[Screen 2] Image second.gif, source "));
+        assert_eq!(
+            compact
+                .matches("[Image omitted from working context.]")
+                .count(),
+            2
+        );
+        Ok(())
     }
 
     #[tokio::test]

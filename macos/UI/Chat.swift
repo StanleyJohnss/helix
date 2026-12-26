@@ -482,17 +482,12 @@ struct HelixRow: Identifiable {
         return item.string("text", item.string("kind").capitalized)
     }
 
-    private static func sent(_ item: HelixObject) -> [HelixSentFile] {
-        HelixSentFile.list(item.object("data").strings("files"), paths: item.object("data").strings("paths"))
-    }
-
     var body: some View {
         let item = row.record
         let child = item.string("run") != row.owner
         switch row.kind {
         case .user:
-            HelixUserMessage(text: item.string("text"), files: Self.sent(item),
-                             places: HelixSession.places(item), at: HelixChat.sentAt(item),
+            HelixUserMessage(item: item, transport: session.transport, at: HelixChat.sentAt(item),
                              rewind: HelixRewindAction.handler(session: session, row: row))
         case .header(let disclosure):
             if disclosure {
@@ -514,8 +509,7 @@ struct HelixRow: Identifiable {
             HelixStepLine(icon: .stop, title: "Run stopped",
                           detail: cut == 0 ? "" : cut == 1 ? "1 agent stopped with it" : "\(cut) agents stopped with it")
         case .said:
-            HelixUserMessage(text: item.string("text"), files: Self.sent(item),
-                             places: HelixSession.places(item), at: HelixChat.sentAt(item), joined: true)
+            HelixUserMessage(item: item, transport: session.transport, at: HelixChat.sentAt(item), joined: true)
         case .returned(let agent):
             HelixReturnRow(agent: agent, result: item.object("data")) {
                 draft.expanded[row.owner] = true
@@ -624,34 +618,6 @@ struct HelixStepLine: View {
         .font(type.regular(13))
         .frame(minHeight: 22)
         .accessibilityElement(children: .combine)
-    }
-}
-
-/// The places and files of a sent message. Each opens in the panel.
-private struct HelixSentItems: View {
-    let places: [HelixContext]
-    let files: [HelixSentFile]
-
-    var body: some View {
-        ForEach(places) { place in
-            HelixContextChip(item: place) { HelixBrowserBroker.shared.openPlace(place) }
-        }
-        ForEach(files.indices, id: \.self) { index in
-            let file = files[index]
-            var folder: ObjCBool = false
-            let there = file.path.map { FileManager.default.fileExists(atPath: $0, isDirectory: &folder) } == true
-            Button {
-                guard let path = file.path else { return }
-                if folder.boolValue { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
-                else { HelixBrowserBroker.shared.openDocument(HelixDocumentAddress(path: path)) }
-            } label: {
-                Label(file.name, systemImage: folder.boolValue ? "folder" : "paperclip")
-                    .font(.callout.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-            }
-            .buttonStyle(.plain)
-            .disabled(!there)
-            .help(file.path ?? file.name)
-        }
     }
 }
 
@@ -840,9 +806,9 @@ private struct HelixNewsRow: View {
 
 private struct HelixUserMessage: View {
     @Environment(\.helixType) private var type
-    let text: String
-    let files: [HelixSentFile]
-    let places: [HelixContext]
+    let item: HelixObject
+    let transport: Transport
+    private var text: String { item.string("text") }
     let at: Int64
     var joined = false
     var rewind: (() -> Void)?
@@ -850,22 +816,13 @@ private struct HelixUserMessage: View {
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 3) {
-            VStack(alignment: .leading, spacing: 7) {
-                HelixSentItems(places: places, files: files)
-                if !text.isEmpty {
-                    Text(verbatim: text)
-                        .font(type.body)
-                        .lineSpacing(type.leading)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
+            HelixSentContent(item: item, transport: transport)
+                .padding(.vertical, joined ? 7 : 9).padding(.horizontal, joined ? 12 : 14)
+                .background(Color.helixBubble, in: HelixShape(joined ? 14 : 18, .continuous))
+                .contextMenu {
+                    if !text.isEmpty { Button("Copy Message") { HelixFormat.copy(text) } }
+                    if let rewind { Button("Rewind…", action: rewind) }
                 }
-            }
-            .padding(.vertical, joined ? 7 : 9).padding(.horizontal, joined ? 12 : 14)
-            .background(Color.helixBubble, in: HelixShape(joined ? 14 : 18, .continuous))
-            .contextMenu {
-                if !text.isEmpty { Button("Copy Message") { HelixFormat.copy(text) } }
-                if let rewind { Button("Rewind…", action: rewind) }
-            }
             meta
         }
         .foregroundStyle(Color.helixConversation)
