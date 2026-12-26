@@ -15,8 +15,19 @@ use tokio::{
 };
 use tokio_rustls::{
     TlsAcceptor,
-    rustls::{ServerConfig, crypto::ring, pki_types::PrivatePkcs8KeyDer},
+    rustls::{ServerConfig, crypto::CryptoProvider, pki_types::PrivatePkcs8KeyDer},
 };
+
+// Use the same provider as the rest of the locked HTTP stack. This provider
+// does not support post-quantum key exchange.
+fn tls_provider() -> Arc<CryptoProvider> {
+    #[expect(
+        deprecated,
+        reason = "rustls 0.23 deprecates the configured ring provider"
+    )]
+    let provider = tokio_rustls::rustls::crypto::ring::default_provider();
+    Arc::new(provider)
+}
 
 #[derive(Serialize)]
 pub(super) struct Interface {
@@ -174,7 +185,7 @@ impl Identity {
     }
 
     fn acceptor(self) -> Result<TlsAcceptor> {
-        let config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        let config = ServerConfig::builder_with_provider(tls_provider())
             .with_safe_default_protocol_versions()?
             .with_no_client_auth()
             .with_single_cert(
@@ -383,7 +394,7 @@ async fn lan_identity_is_private_stable_and_valid_for_the_selected_ip() -> Resul
 
     let mut roots = RootCertStore::empty();
     roots.add(same.certificate.into())?;
-    let client = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+    let client = ClientConfig::builder_with_provider(tls_provider())
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
