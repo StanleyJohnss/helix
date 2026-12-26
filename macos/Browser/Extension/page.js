@@ -45,11 +45,21 @@ function helixPage(request) {
     const editor = el => el.hasAttribute("contenteditable") && el.isContentEditable;
     const disabled = el => !!el.disabled || el.matches(":disabled") || el.getAttribute("aria-disabled") === "true";
     const oversized = value => typeof value === "string" && value.length > 8192;
+    const choiceOf = option => {
+        const choice = {value: option.value};
+        if (option.label !== choice.value) choice.label = option.label;
+        const parent = option.parentElement;
+        if (parent?.localName === "optgroup" && parent.label) choice.group = parent.label;
+        if (option.matches(":disabled")) choice.disabled = true;
+        return choice;
+    };
+    const sameChoice = (a, b) => a.value === b.value && a.label === b.label && a.group === b.group;
     const signature = (el, name, value) => JSON.stringify([el.tagName, el.id, el.type, el.form?.action,
         el.form?.method, el.hasAttribute("formaction") ? el.formAction : null, el.getAttribute("formmethod"),
         el.name, el.closest("a[href]")?.href,
         el.getAttribute("role"), name, el.getAttribute("aria-checked"), el.disabled, el.readOnly, el.checked,
-        typeof value === "string" ? value : null]);
+        typeof value === "string" ? value : null,
+        el.localName === "select" ? Array.from(el.selectedOptions, choiceOf) : null]);
     const state = globalThis.__helixBindings;
     const action = request.action;
     const editableText = el => editor(el) || (el.matches("textarea,input") &&
@@ -127,9 +137,8 @@ function helixPage(request) {
             if (el.localName === "select") {
                 item.options = [];
                 for (const option of el.options) {
-                    const choice = {value: option.value};
-                    if (option.label !== choice.value) choice.label = option.label;
-                    if (option.matches(":disabled")) choice.disabled = true;
+                    const choice = choiceOf(option);
+                    if (el.multiple && option.selected) choice.selected = true;
                     const size = JSON.stringify(choice).length;
                     if (size > optionBudget) { item.options_truncated = true; break; }
                     optionBudget -= size;
@@ -155,7 +164,8 @@ function helixPage(request) {
             } else if (!item.disabled) {
                 const offset = handles.size * 32;
                 item.id = ids.slice(offset, offset + 32);
-                handles.set(item.id, {el, signature: signature(el, item.label, content ?? value)});
+                handles.set(item.id, {el, signature: signature(el, item.label, content ?? value),
+                    options: item.options, truncated: item.options_truncated});
             }
             elements.push(item);
         }
@@ -314,13 +324,22 @@ function helixPage(request) {
     if (action === "type" || action === "select") {
         const pick = action === "select";
         if (pick && !el.matches("select")) return fail("Select requires a dropdown. Use type for a text field.");
-        const text = pick ? request.value ?? request.text : request.text;
+        let text = pick ? request.value ?? request.text : request.text;
         if (pick && request.text != null && request.text !== text)
             return fail("Pass one option value.");
-        const field = el.matches("textarea,select,input") &&
-            /^(textarea|text|search|url|tel|email|number|date|select-one|select-multiple)$/.test(el.type);
-        if (typeof text !== "string" || text.length > 32000 || el.readOnly || (!field && !editor(el))) {
+        const formatted = el.localName === "input" && /^(number|date|time|datetime-local|month|week)$/.test(el.type);
+        if (typeof text !== "string" || text.length > 32000 || el.readOnly ||
+            (!formatted && !editableText(el) && !el.matches("select"))) {
             return fail("Choose an editable text field or a selection.");
+        }
+        if (formatted && text && !atCursor) {
+            // Invalid assignments silently clear these controls. Check the
+            // browser's own conversion before touching an autosaving form.
+            const candidate = document.createElement("input");
+            candidate.type = el.type;
+            candidate.value = text;
+            if (!candidate.value) return fail("Invalid " + el.type + " value. The field was not changed.");
+            text = candidate.value;
         }
         if (!focus()) return fail("Focus changed. Read the tab again.");
         if (atCursor) {
@@ -340,17 +359,26 @@ function helixPage(request) {
             const typed = el.innerText;
             return success({matches: el.isConnected && (typed === text || typed === text + "\n")});
         }
+        let chosen;
         if (el.matches("select")) {
             // Setting .value picks the first match, even in a disabled group.
-            const option = Array.from(el.options).find(item => item.value === text);
+            const option = Array.prototype.find.call(el.options, item => item.value === text);
             if (!option || option.matches(":disabled") || (pick && request.label != null && option.label !== request.label))
                 return fail("This option is unavailable. Check the dropdown’s values.");
+            // Dependent menus can reuse a value for a different choice after
+            // a previous edit. Check the option the agent actually saw.
+            const prior = saved.options.find(item => item.value === text);
+            chosen = choiceOf(option);
+            if (prior ? prior.disabled || !sameChoice(prior, chosen) : !saved.truncated)
+                return fail("This option changed. Read the dropdown again before choosing.");
         }
         el.value = text;
         el.dispatchEvent(new Event("input", {bubbles:true, composed:true}));
         if (el.isConnected && state.href === location.href)
             el.dispatchEvent(new Event("change", {bubbles:true}));
-        return success({matches: el.isConnected && el.value === text});
+        const matches = el.isConnected && el.value === text && (!chosen ||
+            (el.selectedOptions.length === 1 && sameChoice(chosen, choiceOf(el.selectedOptions[0]))));
+        return success({matches});
     }
     return fail("Unsupported action for this control.");
 

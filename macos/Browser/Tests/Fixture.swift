@@ -330,6 +330,34 @@ struct BrowserChecks {
         try require(openedCard as? String == "yes", "The visible card did not receive the click")
         let wrapped = try await action("click", extra: ["element": handle("Wrapped")])
         try require(wrapped["ok"] as? Bool == true, "Missed a link wrapping across two lines")
+        _ = try await tab.web.evaluateJavaScript("""
+            const shift = document.createElement('select');
+            shift.ariaLabel = 'Shift';
+            shift.innerHTML = '<option>Choose</option><option value="1">Morning</option>';
+            document.body.append(shift);
+            """)
+        let oldChoice = try await handle("Shift")
+        _ = try await tab.web.evaluateJavaScript("shift.options[1].text = 'Evening'")
+        let changedChoice = try await action("type", extra: ["element": oldChoice, "text": "1"])
+        let untouched = try await tab.web.evaluateJavaScript("shift.selectedIndex")
+        try require(changedChoice["ok"] as? Bool == false && untouched as? Int == 0,
+                    "Selected a different shift under a reused option value")
+        let newChoice = try await action("select", extra: ["element": handle("Shift"), "value": "1"])
+        try require(newChoice["matches"] as? Bool == true, "A fresh ID did not select the new shift")
+        _ = try await tab.web.evaluateJavaScript("shift.remove()")
+        _ = try await tab.web.evaluateJavaScript("""
+            const day = document.createElement('input');
+            day.type = 'date';
+            day.ariaLabel = 'Date';
+            day.value = '2027-01-02';
+            day.oninput = () => day.dataset.changed = 'yes';
+            document.body.append(day);
+            """)
+        let invalidDate = try await action("type", extra: ["element": handle("Date"), "text": "Tomorrow"])
+        let originalDate = try await tab.web.evaluateJavaScript("day.value === '2027-01-02' && !day.dataset.changed")
+        try require(invalidDate["ok"] as? Bool == false && originalDate as? Bool == true,
+                    "Invalid input cleared an autosaving date field")
+        _ = try await tab.web.evaluateJavaScript("day.remove()")
         let details = try await handle("Details")
         _ = try await tab.web.evaluateJavaScript("document.querySelector('#details').value += 'y'; void 0")
         let expanded = try await action("type", extra: ["element": details, "text": "Wrong replacement"])
