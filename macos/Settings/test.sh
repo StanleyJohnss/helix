@@ -17,3 +17,6 @@ xcrun swiftc -parse-as-library -swift-version 5 -warnings-as-errors \
 xcrun swiftc -parse-as-library -swift-version 5 -warnings-as-errors \
     -target "$(uname -m)-apple-macosx14.4" Notices.swift Tests/NoticesTests.swift -o "$stage/NoticesTests"
 "$stage/NoticesTests"
+xcrun swiftc -parse-as-library -swift-version 5 -warnings-as-errors \
+    -target "$(uname -m)-apple-macosx14.4" Tests/RemoteWebTests.swift -o "$stage/RemoteWebTests"
+"$stage/RemoteWebTests"

@@ -50,6 +50,7 @@ mod policy;
 #[path = "../macos/System/power.rs"]
 mod power;
 mod prompts;
+mod remote;
 mod research;
 mod rewind;
 #[cfg(test)]
@@ -113,6 +114,7 @@ struct Service {
     login: Mutex<HashMap<String, CancellationToken>>,
     worker: helix_worker::Worker,
     workspaces: workspace::Workspaces,
+    remote: remote::Remote,
     /// Chats being rewound. New work waits until the move is done.
     rewinding: Mutex<std::collections::HashSet<String>>,
     /// Cursor of the last rewind. Older clients reload the whole window.
@@ -203,6 +205,7 @@ impl Service {
             login: Mutex::default(),
             worker,
             workspaces: workspace::Workspaces::default(),
+            remote: remote::Remote::default(),
             rewinding: Default::default(),
             rewound: AtomicI64::new(0),
             extensions: Mutex::default(),
@@ -250,6 +253,7 @@ impl Service {
                 }
             });
         }
+        remote::restore(&app).await;
         Ok(app)
     }
     fn changed(&self) {

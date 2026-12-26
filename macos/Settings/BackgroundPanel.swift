@@ -167,6 +167,7 @@ struct BackgroundPanel: View {
         VStack(alignment: .leading, spacing: onStop == nil ? 14 : 24) {
             if let onStop {
                 SettingsGroup("Helix service") { sessionStatus(onStop) }
+                if running == true && !service.stopped { RemotePanel(transport: transport, check: check) }
                 SettingsGroup("Scheduled tasks") { services }
                 #if !HELIX_UI_TESTING
                 SettingsGroup("Terminal") { CommandLineRow() }
