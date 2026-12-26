@@ -64,7 +64,25 @@ enum HelixDialog: Identifiable {
     }
     /// The selection in the editor being replaced by a theme change.
     var themeSelection: NSRange?
-    @Published var files: [String] = []
+    /// Reserve the position before encoding a pasted image. Later pastes can
+    /// finish first, and the original editor need not still be mounted.
+    struct Attachment: Identifiable {
+        let id = UUID()
+        var path: String?
+        var isScreen: Bool { path.map(Self.isImage) ?? true }
+
+        static func isImage(_ path: String) -> Bool {
+            ["png", "jpg", "jpeg", "gif", "webp"].contains((path as NSString).pathExtension.lowercased())
+        }
+    }
+    @Published private(set) var attachments: [Attachment] = []
+    var files: [String] {
+        get { attachments.compactMap(\.path) }
+        set { attachments = newValue.map { Attachment(path: $0) } }
+    }
+    weak var messageEditor: NSTextView?
+    var screens: [Attachment] { attachments.filter(\.isScreen) }
+
     /// Places the message points at.
     @Published var context: [HelixContext] = []
     @Published var pendingPaste = 0
@@ -95,9 +113,32 @@ enum HelixDialog: Identifiable {
     var place: TranscriptPlace?
     var pinned = true
 
-    func attach(_ urls: [URL]) {
-        for url in urls where url.isFileURL && !files.contains(url.path) {
-            files.append(url.path)
+    func attach(_ urls: [URL], referencing: Bool = false) {
+        let first = screens.count + 1
+        for url in urls where url.isFileURL && !attachments.contains(where: { $0.path == url.path }) {
+            attachments.append(Attachment(path: url.path))
+        }
+        if referencing { insertScreens(first..<(screens.count + 1)) }
+    }
+
+    func reservePaste() -> UUID {
+        let item = Attachment(path: nil)
+        attachments.append(item)
+        let number = screens.count
+        insertScreens(number..<(number + 1))
+        return item.id
+    }
+
+    func finishPaste(_ id: UUID, url: URL) {
+        guard let index = attachments.firstIndex(where: { $0.id == id }) else { return }
+        attachments[index].path = url.path
+    }
+
+    func removeAttachment(_ id: UUID) {
+        let before = screens
+        attachments.removeAll { $0.id == id }
+        if let index = before.firstIndex(where: { $0.id == id }) {
+            removeScreen(index + 1, count: before.count)
         }
     }
 }
@@ -1514,16 +1555,19 @@ extension Transport: HelixDocumentService {}
         let failed = failed ?? { self.failure = $0 }
         guard !draft.sending, !restarting else { return }
         draft.pendingPaste += 1
+        let id = draft.reservePaste()
         Task {
             defer { draft.pendingPaste -= 1 }
             do {
                 let url = try await pastes.save(data)
-                draft.attach([url])
+                draft.finishPaste(id, url: url)
+                return
             } catch let error as CocoaError where error.code == .fileReadTooLarge {
                 failed("Paste an image up to 12 MB.")
             } catch {
                 failed("Couldn’t paste the image. " + error.localizedDescription)
             }
+            draft.removeAttachment(id)
         }
     }
 
@@ -1534,8 +1578,8 @@ extension Transport: HelixDocumentService {}
     }
 
     func removeAttachment(_ path: String, from draft: HelixDraft) {
-        guard !draft.sending else { return }
-        draft.files.removeAll { $0 == path }
+        guard !draft.sending, let file = draft.attachments.first(where: { $0.path == path }) else { return }
+        draft.removeAttachment(file.id)
         reload()
     }
 
@@ -1545,15 +1589,17 @@ extension Transport: HelixDocumentService {}
                                 "account": run.string("account")]
         request("followup.retract", args, key: item.recordID) { reply in
             let draft = self.draft(id)
-            if !draft.text.isEmpty && !item.string("text").isEmpty { draft.text += "\n" }
-            draft.text += item.string("text")
+            let paths = item.strings("files")
+            draft.attach(paths.map { URL(fileURLWithPath: $0) })
+            let text = draft.retractedText(item.string("text"), from: paths)
+            if !draft.text.isEmpty && !text.isEmpty { draft.text += "\n" }
+            draft.text += text
             let returned = Self.places(reply as? HelixObject ?? [:])
             for place in returned.isEmpty ? Self.places(item) : returned {
                 draft.context = HelixContext.adding(place, to: draft.context) ?? draft.context
             }
             // Comments named by the message are drafts again.
             HelixBrowserBroker.shared.workspace.refreshComments()
-            draft.attach(item.strings("files").map { URL(fileURLWithPath: $0) })
             draft.focus += 1
         }
     }

@@ -151,7 +151,7 @@ import SwiftUI
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.choosing = false
-                if response == .OK, !self.session.quick.draft.sending { self.session.quick.draft.attach(open.urls) }
+                if response == .OK, !self.session.quick.draft.sending { self.session.quick.draft.attach(open.urls, referencing: true) }
                 self.panel?.makeKeyAndOrderFront(nil)
             }
         }
@@ -225,7 +225,7 @@ struct HelixQuickEntryView: View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
                 if !draft.files.isEmpty || draft.pendingPaste > 0 {
-                    HelixDraftFiles(draft: draft, height: draft.showsImages ? 68 : 28) { path in
+                    HelixDraftFiles(draft: draft) { path in
                         session.removeAttachment(path, from: draft)
                     }
                 }
@@ -355,6 +355,6 @@ struct HelixQuickEntryView: View {
     private func attach(_ urls: [URL]) {
         guard !draft.sending else { return }
         state.error = nil
-        draft.attach(urls)
+        draft.attach(urls, referencing: true)
     }
 }
