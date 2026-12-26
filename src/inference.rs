@@ -162,10 +162,52 @@ pub fn context_state(db: &Connection, r: &Run, root: &Path) -> Result<Value> {
     Ok(stats)
 }
 
+/// Load disk-backed inputs after admission. The transaction below still owns
+/// inbox consumption, revision validation and authorization of archive reads.
+struct RequestFiles {
+    guidance: Option<Value>,
+    settings: Result<config::Config>,
+    linked_git: bool,
+    tools: Vec<Value>,
+}
+
+impl RequestFiles {
+    fn read(app: &Service, r: &Run, path: Option<String>) -> Result<Self> {
+        let mut tools = tools::definitions(r);
+        agents::offer(app, r, path.as_deref(), &mut tools);
+        Ok(Self {
+            guidance: guidance::message(&app.home, &r.cwd, &r.instructions)?,
+            settings: config::load(&app.root),
+            linked_git: r.protected && r.cwd.join(".git").is_file(),
+            tools,
+        })
+    }
+
+    async fn load(app: &App, r: &Run) -> Result<Self> {
+        let path = if r.parent.is_none() {
+            agents::project(&app.db.lock(), r)?
+        } else {
+            None
+        };
+        let (app, run) = (app.clone(), r.clone());
+        tokio::task::spawn_blocking(move || Self::read(&app, &run, path)).await?
+    }
+}
+
+#[cfg(test)]
 pub fn request(r: &Run, db: &Connection, app: &Service) -> Result<Value> {
+    assemble(
+        r,
+        db,
+        app,
+        RequestFiles::read(app, r, agents::project(db, r)?)?,
+    )
+}
+
+fn assemble(r: &Run, db: &Connection, app: &Service, files: RequestFiles) -> Result<Value> {
     let mut input = r.context(db, &app.root)?.input()?;
     folders::context(db, r, &mut input)?;
-    if let Some(message) = guidance::message(&app.home, &r.cwd, &r.instructions)? {
+    if let Some(message) = files.guidance {
         input.insert(0, message);
     }
     // A deadline is specific to one run. Old deadlines cannot renew or bind a new run.
@@ -187,7 +229,7 @@ pub fn request(r: &Run, db: &Connection, app: &Service) -> Result<Value> {
     instructions.push_str("\n## Environment and tools\n\n");
     if r.protected {
         instructions.push_str("Protected Mode: commands run offline (even localhost) with private HOME and TMPDIR, no login secrets. Write only in the workspace, scratch and temp. Web, extensions, Gmail, browser/Mac control and scheduling require disabling Protected Mode in Settings. For blocked commands show the owner what to run.");
-        instructions.push_str(if r.cwd.join(".git").is_file() {
+        instructions.push_str(if files.linked_git {
             " Git unavailable in this linked worktree or submodule."
         } else {
             " Project Git is read-only."
@@ -225,14 +267,13 @@ pub fn request(r: &Run, db: &Connection, app: &Service) -> Result<Value> {
              Prefer web_search when available. Cite verified links beside claims, cite documents with their returned link, and open a result with document show when it matters.",
         );
     }
-    let settings = config::load(&app.root);
+    let settings = files.settings;
     let (window, source) = window_size(r.model.as_deref(), r.context_window, &settings);
     instructions.push_str(&format!(
         "\nOn long tasks, manage working context within {window} tokens with memory. Use plan to select old outputs and edit to hide them in batches to preserve the cache. Read originals by ID instead of guessing."
     ));
     reminders(db, r, &mut input, window, source, settings.err())?;
-    let mut tools = tools::definitions(r);
-    agents::offer(app, db, r, &mut tools)?;
+    let mut tools = files.tools;
     if media::Attachments::from_input(&input).has_video() {
         tools.push(json!({"type":"video_read","execution":"client"}));
     }
@@ -444,14 +485,29 @@ impl Stream {
     }
 }
 
-/// Build the input and authorize any missing excerpts in the same transaction.
+#[cfg(test)]
 pub(super) fn prepare_request(
     db: &Connection,
     r: &Run,
     app: &Service,
 ) -> Result<(Value, Option<helix_memory::ReadPlan>)> {
+    intake(
+        db,
+        r,
+        app,
+        RequestFiles::read(app, r, agents::project(db, r)?)?,
+    )
+}
+
+/// Build the input and authorize any missing excerpts in the same transaction.
+fn intake(
+    db: &Connection,
+    r: &Run,
+    app: &Service,
+    files: RequestFiles,
+) -> Result<(Value, Option<helix_memory::ReadPlan>)> {
     runtime::receive(app, db, r)?;
-    let body = request(r, db, app)?;
+    let body = assemble(r, db, app, files)?;
     let input = body["input"].as_array().context("Missing replay")?;
     let recall = r.history(db, &app.root).prepare_auto_recall(input)?;
     Ok((body, recall))
@@ -475,13 +531,18 @@ pub async fn respond(
         p = app.models.acquire() => p?,
     };
     timing.admitted = Some(Instant::now());
+    let files = if public {
+        None
+    } else {
+        Some(RequestFiles::load(app, r).await?)
+    };
     // Waiting agents retain neither replay data nor an early copy of the inbox.
     // Intake and registration commit together after the run is revalidated.
     let (mut request, recall, base, started) = app.transaction(|db| {
         r.check(db)?;
         let (body, recall) = match research {
             Some(query) => (query, None),
-            None => prepare_request(db, r, app)?,
+            None => intake(db, r, app, files.context("Missing request inputs")?)?,
         };
         let base = r.history(db, &app.root).revision()?;
         ensure!(!cancel.is_cancelled(), "Cancelled");

@@ -354,7 +354,7 @@ pub async fn execute_with_preview(
             "agent" => {
                 let mut help = json!({"task":"Give the subagent a concrete assignment, including the user’s constraints.","files":"Optional array of relevant file paths. They guide the subagent in the shared workspace.","budget":"Optional positive number of model decisions, taken from your remaining budget. Defaults to half of what you can share; you keep one request to read results. Unused requests return to you when the agent ends.","workspace":"shared (default) edits the caller’s directory directly. Use fork or {mode:'fork',from?:snapshotOrForkId} for an independent APFS copy. Omitting from copies the current directory.",
                        "results":"Wait for child:ID. A fork receipt gives fork, path and base_snapshot. The child event adds result_snapshot and changes. Inspect workspace fork diff, then apply selected files or discard when idle."});
-                agents::help(app, &app.db.lock(), r, &mut help)?;
+                agents::help(app, r, &mut help).await?;
                 help
             }
             _ => json!(definitions(r)),
@@ -586,7 +586,7 @@ async fn spawn_child(
         .map(Vec::as_slice)
         .unwrap_or_default();
     let config = &args["workspace"];
-    let kind = agents::chosen(app, &app.db.lock(), parent, args)?;
+    let kind = agents::chosen(app, parent, args).await?;
     // Check before cloning, then check again in the transaction that
     // reserves the budget. Concurrent Code Mode calls can fill the last slot.
     fn available(db: &Connection, root: &Path, parent: &Run) -> Result<i64> {
