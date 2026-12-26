@@ -2,15 +2,20 @@
 """Run the Helix evaluation tasks and compare two results. See README.md."""
 
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import datetime
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import shutil
 import signal
 import socket
+import sqlite3
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -162,6 +167,50 @@ def script(solution):
     return "fixture:" + json.dumps([*turns, [solution["answer"]]])
 
 
+def model_turns(service, thread):
+    """One row per model decision, including children. Keep only counts and timing."""
+    path = (service.home / "history.sqlite3").as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(path, uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        # Several calls can share a turn. Nested Code Mode callbacks have their
+        # own IDs, not another model request. An admission retry has no turn.
+        return [dict(row) for row in db.execute("""
+            SELECT r.parent IS NOT NULL AS child, q.status, q.attempts, q.duration_ms,
+                   q.input, q.cached, q.output, count(c.id) AS tools
+            FROM runs r JOIN requests q ON q.run=r.id
+            LEFT JOIN calls c ON c.run=q.run AND c.turn=q.id AND c.started IS NOT NULL
+            WHERE r.thread=? AND q.kind='model'
+            GROUP BY q.rowid ORDER BY q.rowid
+        """, (thread,))]
+
+
+def tool_counts(events):
+    """Count each service call once. Background tools finish in a separate job event."""
+    started, done = {}, set()
+    for event in events:
+        kind, data = event["kind"], event["data"]
+        if kind == "tool":
+            name, op = data["tool"], data.get("op")
+            started[data["operation_id"]] = f"{name}.{op}" if op else name
+        elif kind in ("result", "job") and data.get("status") == "success":
+            done.add(data.get("operation_id" if kind == "result" else "job"))
+    return dict(Counter(started.values())), dict(Counter(name for key, name in started.items()
+                                                        if key in done))
+
+
+def peak_agents(events):
+    """Event order distinguishes agents that start and finish in the same second."""
+    active, peak = set(), 0
+    for event in events:
+        data = event["data"]
+        if event["kind"] == "activity" and data.get("tool") == "agent" and data.get("parent"):
+            active.add(event["run"])
+            peak = max(peak, len(active))
+        elif event["kind"] == "job" and data.get("status") in ENDED:
+            active.discard(data.get("child"))
+    return peak
+
+
 def attempt(service, task, project, options, solution=None):
     """Send the task's messages and wait for the work to end."""
     folder = service.call("project.create", name="Project", path=str(project))
@@ -227,22 +276,56 @@ def attempt(service, task, project, options, solution=None):
     answers = [event["text"] for event in state["events"]
                if event["run"] == root and event["kind"] == "assistant"]
     usage = {key: sum(run["usage"][key] or 0 for run in runs.values()) for key in COUNTS}
+    turns = model_turns(service, thread)
+    calls, completed = tool_counts(state["events"])
+    model = next((entry for entry in state["provider"].get("models", [])
+                  if entry["slug"] == runs[root]["model"]), {})
     return dict(usage, seconds=round(seconds, 1), questions=len(skipped),
+                cache_key_status=model.get("capabilities", {}).get("prompt_cache_key"),
+                cache_share=cache_share(usage),
+                tool_rounds=sum(turn["tools"] > 0 for turn in turns),
+                tool_calls=calls, completed_calls=completed, model_turns=turns,
+                peak_agents=peak_agents(state["events"]),
                 agents=sum(run["parent"] is not None for run in runs.values())), \
         answers[-1] if answers else "", problem
 
 
 def judge(service, task, work, options, solution=None):
-    """One attempt in new folders with neutral names."""
-    place = work / uuid.uuid4().hex[:8]
-    project, original = place / "project", place / "original"
-    prepare(task, project)
-    result, answer, problem = attempt(service, task, project, options, solution)
-    prepare(task, original)
-    problems = check(task, project, original, answer)
-    if problem:
-        problems.insert(0, problem)
-    return dict(passed=not problems, **result, problems=problems, answer=answer[:2000]), place
+    """Run outside the saved projects. Preserve live attempts for inspection."""
+    saved = work / uuid.uuid4().hex
+    with tempfile.TemporaryDirectory(dir="/tmp") as path:
+        place = Path(path).resolve() / "work"
+        project, original = place / "project", place / "original"
+        try:
+            prepare(task, project)
+            result, answer, problem = attempt(service, task, project, options, solution)
+            prepare(task, original)
+            problems = check(task, project, original, answer)
+            # Require a particular tool only when it is part of the user's task.
+            for tool, minimum in task.get("min_calls", {}).items():
+                if result["completed_calls"].get(tool, 0) < minimum:
+                    problems.append(f"Expected at least {minimum} successful calls to {tool}")
+            for tool, maximum in task.get("max_calls", {}).items():
+                if result["tool_calls"].get(tool, 0) > maximum:
+                    problems.append(f"Expected at most {maximum} calls to {tool}")
+            if task.get("parallel_agents", 0) > result.get("peak_agents", 0):
+                problems.append("The requested agents did not run in parallel")
+            for tool in task.get("forbidden_calls", []):
+                if tool in result["tool_calls"]:
+                    problems.append(f"The task rules out {tool}")
+            if problem:
+                problems.insert(0, problem)
+            return dict(passed=not problems, **result, problems=problems, answer=answer[:2000]), saved
+        finally:
+            if service.live and place.exists():
+                work.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(place), str(saved))
+
+
+def cache_share(item):
+    if not item["missing"] and item["input"]:
+        return round(item["cached"] / item["input"], 4)
+    return None
 
 
 def total(attempts):
@@ -252,6 +335,8 @@ def total(attempts):
     known = {key: sum(item[key] for item in measured) for key in TOKENS}
     return dict(attempts=len(attempts), passed=sum(item["passed"] for item in attempts),
                 requests=sum(item["requests"] for item in attempts),
+                tool_rounds=sum(item["tool_rounds"] for item in attempts)
+                if all(item.get("tool_rounds") is not None for item in attempts) else None,
                 missing=sum(item["missing"] for item in attempts),
                 measured=len(measured), **known,
                 cache_share=round(known["cached"] / known["input"], 4) if known["input"] else None,
@@ -408,12 +493,39 @@ def prove(args):
     return 1 if failures else 0
 
 
+def distribution(runs):
+    """Pool individual attempts. Use the nearest rank for tail percentiles."""
+    def percentile(values, p):
+        return values[math.ceil(p * len(values)) - 1] if values else None
+
+    times = sorted(run["seconds"] for run in runs)
+    shares = sorted(value for run in runs if (value := cache_share(run)) is not None)
+    failures = Counter()
+    for run in runs:
+        if not run["passed"]:
+            reason = next(iter(run["problems"]), "Unknown failure")
+            if reason.startswith("The run ended as "):
+                reason = reason.split(":", 1)[0]
+            failures[reason] += 1
+    return dict(seconds_median=statistics.median(times) if times else None,
+                seconds_p95=percentile(times, .95),
+                cache_distribution=dict(count=len(shares), p10=percentile(shares, .1),
+                                        median=statistics.median(shares) if shares else None,
+                                        p90=percentile(shares, .9)),
+                cache_key_status=sorted({run["cache_key_status"] for run in runs
+                                         if run.get("cache_key_status")}),
+                failures=dict(failures))
+
+
 def means(task):
-    """Per attempt. Unknown values are None."""
+    """Older schema 1 reports have no round counts. Leave them unknown."""
     tokens = task["measured"]
+    rounds = task.get("tool_rounds")
     return dict({key: task[key] / task["attempts"] for key in ("requests", "seconds")},
                 **{key: task[key] / tokens if tokens else None for key in TOKENS},
-                attempts=task["attempts"], passed=task["passed"], measured=tokens)
+                tool_rounds=rounds / task["attempts"] if rounds is not None else None,
+                attempts=task["attempts"], passed=task["passed"], measured=tokens,
+                **distribution(task["runs"]))
 
 
 def compare(before, after):
@@ -424,18 +536,19 @@ def compare(before, after):
     changed = [name for name in old if name in new and name not in same]
     tasks = [dict(name=name, before=means(old[name]), after=means(new[name])) for name in same]
 
-    def side(which):
+    def side(which, source):
         # Each task weighs the same, whatever its number of attempts, and each
         # value covers the tasks that have it on both sides.
         found = {key: sum(task[which][key] for task in tasks)
                  for key in ("attempts", "passed", "measured")}
-        for key in ("requests", "seconds", *TOKENS):
+        for key in ("requests", "seconds", "tool_rounds", *TOKENS):
             values = [task[which][key] for task in tasks
                       if None not in (task["before"][key], task["after"][key])]
             found[key] = sum(values) / len(values) if values else None
-        return found
+        runs = [run for name in same for run in source[name]["runs"]]
+        return dict(found, **distribution(runs))
 
-    return dict(before=side("before"), after=side("after"), changed_tasks=changed,
+    return dict(before=side("before", old), after=side("after", new), changed_tasks=changed,
                 only_before=sorted(old.keys() - new.keys()),
                 only_after=sorted(new.keys() - old.keys()),
                 differences=[key for key in ("live", "model", "effort", "jobs")
@@ -451,23 +564,40 @@ def table(result):
             first, last = a[key], b[key]
             if first is None or last is None:
                 return "unknown"
-            text = f"{first:,.0f} → {last:,.0f}"
+            digits = 0 if key in TOKENS else 1
+            text = f"{first:,.{digits}f} → {last:,.{digits}f}"
             return f"{text} ({(last / first - 1) * 100:+.0f}%)" if first else text
 
         def share(side):
             return f"{side['cached'] / side['input']:.0%}" if side["input"] else "?"
 
         return [name, f"{a['passed']}/{a['attempts']} → {b['passed']}/{b['attempts']}",
-                change("requests"), change("input"), change("output"),
+                change("requests"), change("tool_rounds"), change("input"), change("output"),
                 f"{share(a)} → {share(b)}", change("seconds")]
 
-    rows = [["Task", "Passed", "Requests", "Input", "Output", "Cached", "Seconds"]]
+    rows = [["Task", "Passed", "Requests", "Tool rounds", "Input", "Output", "Cached", "Seconds"]]
     rows += [cells(task["name"], task["before"], task["after"]) for task in result["tasks"]]
     rows.append(cells("All", result["before"], result["after"]))
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
     lines = ["  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip()
              for row in rows]
-    lines.append("Requests, tokens and seconds are means per attempt. In All each task weighs the same.")
+    lines.append("Requests, rounds, tokens and seconds are means per attempt. In All each task weighs the same.")
+    lines.extend(["", "Attempts  Seconds (median / p95)    Cache share (p10 / median / p90)"])
+    for label in ("before", "after"):
+        side = result[label]
+        dist = side["cache_distribution"]
+        times = f"{side['seconds_median']:.1f} / {side['seconds_p95']:.1f}"
+        shares = " / ".join(f"{dist[k]:.1%}" for k in ("p10", "median", "p90")) if dist["count"] else "unknown"
+        lines.append(f"{label.title():10}{times:26}{shares} ({dist['count']}/{side['attempts']} measured)")
+    a, b = result["before"], result["after"]
+    if a["cache_key_status"] or b["cache_key_status"]:
+        labels = [", ".join(side["cache_key_status"]) or "unknown" for side in (a, b)]
+        lines.append(f"Cache key support  {labels[0]} → {labels[1]}")
+    reasons = a["failures"].keys() | b["failures"].keys()
+    if reasons:
+        lines.extend(["", "Before  After  First problem per failed attempt"])
+        for reason in sorted(reasons):
+            lines.append(f"{a['failures'].get(reason, 0):6}  {b['failures'].get(reason, 0):5}  {reason}")
     lost = sum(result[side]["attempts"] - result[side]["measured"] for side in ("before", "after"))
     if lost:
         lines.append(f"Tokens leave out {lost} attempts with missing counts.")

@@ -1,0 +1,23 @@
+{
+  "correct": [
+    {
+      "steps": [
+        "python3 export.py",
+        "cat units.json cache/2026-05.jsonl incoming/2026-05.json",
+        "echo '{\"us\":1,\"ms\":1000,\"s\":1000000}' > units.json && rm cache/2026-05.jsonl && python3 export.py",
+        "cat spans.json"
+      ],
+      "answer": "The partial May cache was rebuilt. All nine spans are present."
+    }
+  ],
+  "wrong": [
+    {
+      "steps": [
+        "python3 export.py",
+        "echo '{\"us\":1,\"ms\":1000,\"s\":1000000}' > units.json && python3 export.py"
+      ],
+      "answer": "I added seconds to the conversion table. The export succeeded."
+    }
+  ],
+  "because": "The published spans are incomplete"
+}

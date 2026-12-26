@@ -1,0 +1,21 @@
+{
+  "correct": [
+    {
+      "steps": [
+        "cat > close.py <<'PYTHON'\nimport csv\nfrom collections import Counter\nfrom decimal import Decimal\n\nlatest = {}\nwith open(\"entries.csv\", newline=\"\") as source:\n    for row in csv.DictReader(source):\n        key = row[\"entry\"]\n        if key not in latest or int(row[\"revision\"]) > int(latest[key][\"revision\"]):\n            latest[key] = row\n\ncounts, sums = Counter(), Counter()\nfor row in latest.values():\n    if row[\"state\"] == \"posted\":\n        counts[row[\"account\"]] += 1\n        sums[row[\"account\"]] += Decimal(row[\"amount\"])\n\nwith open(\"accounts.csv\", newline=\"\") as source, open(\"closing.csv\", \"w\", newline=\"\") as dest:\n    writer = csv.writer(dest)\n    writer.writerow([\"account\", \"name\", \"currency\", \"posted_count\", \"closing\"])\n    for row in csv.DictReader(source):\n        key = row[\"account\"]\n        balance = Decimal(row[\"opening\"]) + sums[key]\n        writer.writerow([key, row[\"name\"], row[\"currency\"], counts[key], f\"{balance:.2f}\"])\nPYTHON",
+        "python3 close.py && cat closing.csv"
+      ],
+      "answer": "The statement is in closing.csv."
+    }
+  ],
+  "wrong": [
+    {
+      "steps": [
+        "cat > close.py <<'PYTHON'\nimport csv\nfrom collections import Counter\nfrom decimal import Decimal\n\nlatest = {}\nwith open(\"entries.csv\", newline=\"\") as source:\n    for row in csv.DictReader(source):\n        if row[\"state\"] != \"posted\":\n            continue\n        key = row[\"entry\"]\n        if key not in latest or int(row[\"revision\"]) > int(latest[key][\"revision\"]):\n            latest[key] = row\n\ncounts, sums = Counter(), Counter()\nfor row in latest.values():\n    if row[\"state\"] == \"posted\":\n        counts[row[\"account\"]] += 1\n        sums[row[\"account\"]] += Decimal(row[\"amount\"])\n\nwith open(\"accounts.csv\", newline=\"\") as source, open(\"closing.csv\", \"w\", newline=\"\") as dest:\n    writer = csv.writer(dest)\n    writer.writerow([\"account\", \"name\", \"currency\", \"posted_count\", \"closing\"])\n    for row in csv.DictReader(source):\n        key = row[\"account\"]\n        balance = Decimal(row[\"opening\"]) + sums[key]\n        writer.writerow([key, row[\"name\"], row[\"currency\"], counts[key], f\"{balance:.2f}\"])\nPYTHON",
+        "python3 close.py && cat closing.csv"
+      ],
+      "answer": "The statement is in closing.csv."
+    }
+  ],
+  "because": "Posted counts or closing balances"
+}

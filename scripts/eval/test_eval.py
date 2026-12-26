@@ -7,6 +7,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import eval as runner
@@ -57,6 +58,51 @@ class Numbers(unittest.TestCase):
         self.assertIn("unknown", runner.table(found))
         self.assertIn("Not in the tokens of All: a", runner.table(found))
 
+    def test_distributions_only_use_measured_shares_and_keep_past_results_readable(self):
+        old = [outcome(seconds=2), outcome(seconds=8, missing=1)]
+        new = [outcome(seconds=3, cached=0, tool_rounds=1),
+               outcome(seconds=8, cached=800, tool_rounds=3),
+               outcome(seconds=9, input=0, cached=0, tool_rounds=2)]
+        found = runner.compare(result(a=old), result(a=new))
+        first, last = found["before"], found["after"]
+        self.assertEqual((first["seconds_median"], first["seconds_p95"]), (5, 8))
+        self.assertEqual(first["cache_distribution"]["count"], 1)
+        self.assertEqual(last["cache_distribution"],
+                         dict(count=2, p10=0, median=0.4, p90=0.8))
+        self.assertIsNone(first["tool_rounds"])
+        self.assertEqual(found["tasks"][0]["after"]["tool_rounds"], 2)
+        self.assertIn("unknown", runner.table(found))
+
+    def test_each_failed_attempt_has_one_primary_reason(self):
+        runs = [outcome(False, problems=["Out of time", "missing file"]),
+                outcome(False, problems=["missing file"]),
+                outcome(False, problems=["The run ended as failed: unavailable"])]
+        found = runner.compare(result(a=runs), result(a=[outcome()]))
+        self.assertEqual(found["before"]["failures"],
+                         {"Out of time": 1, "missing file": 1, "The run ended as failed": 1})
+        self.assertEqual(found["after"]["failures"], {})
+        self.assertIn("missing file", runner.table(found))
+
+    def test_serial_children_do_not_count_as_parallel(self):
+        def start(child):
+            return dict(kind="activity", run=child, data=dict(tool="agent", parent="root"))
+
+        end = dict(kind="job", data=dict(child="a", status="completed"))
+        self.assertEqual(runner.peak_agents([start("a"), end, start("b")]), 1)
+        self.assertEqual(runner.peak_agents([start("a"), start("b"), end]), 2)
+
+    def test_a_failed_call_cannot_satisfy_an_explicit_tool_requirement(self):
+        events = [
+            dict(kind="tool", data=dict(operation_id="a", tool="memory", op="recall")),
+            dict(kind="result", data=dict(operation_id="a", status="failed")),
+            dict(kind="tool", data=dict(operation_id="b", tool="workspace", op="code")),
+            dict(kind="result", data=dict(operation_id="b", status="running")),
+            dict(kind="job", data=dict(job="b", status="success")),
+        ]
+        calls, completed = runner.tool_counts(events)
+        self.assertEqual(calls, {"memory.recall": 1, "workspace.code": 1})
+        self.assertEqual(completed, {"workspace.code": 1})
+
     def test_only_what_affects_the_outcome_changes_the_version(self):
         with tempfile.TemporaryDirectory() as path:
             task = dict(folder=Path(path))
@@ -66,6 +112,28 @@ class Numbers(unittest.TestCase):
             self.assertEqual(runner.version(task), first)
             (task["folder"] / "check.py").write_text("two")
             self.assertNotEqual(runner.version(task), first)
+
+
+class Isolation(unittest.TestCase):
+    def test_completed_projects_leave_the_attempt_tree_but_remain_available_for_review(self):
+        with tempfile.TemporaryDirectory() as path:
+            work = Path(path).resolve() / "work"
+            task = dict(folder=Path(path))
+            service = argparse.Namespace(live=True)
+            projects = []
+
+            def finish(service, task, project, options, solution):
+                projects.append(project)
+                self.assertFalse(any(project.glob("../../*/project/previous")))
+                (project / "previous").write_text("saved")
+                return {}, "", None
+
+            with patch.object(runner, "attempt", finish), patch.object(runner, "check", return_value=[]):
+                for _ in range(2):
+                    _, place = runner.judge(service, task, work, {})
+                    self.assertEqual((place / "project/previous").read_text(), "saved")
+            self.assertEqual(len(list(work.glob("*/project/previous"))), 2)
+            self.assertFalse(any(project.exists() for project in projects))
 
 
 class Runs(unittest.TestCase):
@@ -102,6 +170,15 @@ class Runs(unittest.TestCase):
         self.assertEqual((found["requests"], found["agents"]), (5, 1))
         self.assertEqual((found["input"], found["cached"], found["output"]), (500, 200, 110))
         self.assertEqual(found["answer"], "Finished.")
+        self.assertEqual(found["tool_rounds"], 3)
+        self.assertEqual(found["tool_calls"], {"workspace.bash": 1, "agent": 1, "wait": 1})
+
+    def test_code_callbacks_are_calls_in_the_same_tool_round(self):
+        code = "tool('jobs', {}); return tool('workspace', {op:'bash', command:'touch done'})"
+        found = self.play([dict(name="workspace", args=dict(op="code", script=code))])
+        self.assertTrue(found["passed"], found)
+        self.assertEqual(found["tool_rounds"], 1)
+        self.assertEqual(found["tool_calls"], {"workspace.code": 1, "workspace.bash": 1, "jobs": 1})
 
     def test_a_question_is_skipped(self):
         ask = dict(name="ask", args=dict(questions=[dict(id="a", title="Which one?")]))
