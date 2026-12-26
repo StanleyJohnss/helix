@@ -114,7 +114,8 @@ pub fn check_user_build(private: &Path, app: &Path) -> Result<String> {
             "The application must contain only user-owned, unlinked files and directories."
         );
     }
-    architecture(app)?;
+    // Existing installations can predate the separate command-line client.
+    architecture(app, app.join("Contents/MacOS/helix-cli").try_exists()?)?;
     signed_by(app, &info)
 }
 
@@ -298,7 +299,7 @@ fn signing_requirement(info: &Info, details: &str) -> Result<(String, String)> {
     }
 }
 
-fn architecture(app: &Path) -> Result<()> {
+fn architecture(app: &Path, require_cli: bool) -> Result<()> {
     let cpu = match std::env::consts::ARCH {
         "aarch64" => 0x0100_000c_u32,
         "x86_64" => 0x0100_0007_u32,
@@ -306,6 +307,7 @@ fn architecture(app: &Path) -> Result<()> {
     };
     for bin in [
         "Helix",
+        "helix-cli",
         "helix-service",
         "helix-update",
         "helix-worker",
@@ -314,6 +316,9 @@ fn architecture(app: &Path) -> Result<()> {
         "helix-tab",
         "rg",
     ] {
+        if bin == "helix-cli" && !require_cli {
+            continue;
+        }
         let mut f = manifest::file(&app.join("Contents/MacOS").join(bin), LIMIT)?;
         ensure!(
             f.metadata()?.mode() & 0o100 != 0,
@@ -350,7 +355,7 @@ pub(crate) fn verify(live: &Path, info: &Info, next: &Path, release: &Release) -
         digest(next)? == release.bundle_sha256,
         "Update contents changed after signing."
     );
-    architecture(next)?;
+    architecture(next, true)?;
     ensure!(
         signed_by(live, info)? == signed_by(next, &update)?,
         "Unexpected signing type or developer team."
@@ -417,7 +422,7 @@ pub fn stage(private: &Path, app: &Path, feed: &Path) -> Result<()> {
     );
     let app = app.canonicalize()?;
     let info = Info::load(&app)?;
-    architecture(&app)?;
+    architecture(&app, true)?;
     signed_by(&app, &info)?;
     fs::create_dir_all(feed)?;
     ensure!(
