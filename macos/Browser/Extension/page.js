@@ -46,11 +46,11 @@ function helixPage(request) {
     };
     const controlStyle = el => el.isConnected && !el.closest(hidden) && visibleStyle(el);
     const toggle = el => el.localName === "input" && (el.type === "checkbox" || el.type === "radio");
-    const targetStyle = el => {
+    const targetStyle = (el, labelsFor = field => field.labels) => {
         const style = controlStyle(el);
         if (style || !toggle(el)) return style;
         // Styled checkboxes and radios often expose only their label.
-        for (const owner of el.labels) {
+        for (const owner of labelsFor(el)) {
             const visible = controlStyle(owner);
             if (visible) return visible;
         }
@@ -173,28 +173,33 @@ function helixPage(request) {
             return r.width >= 1 && r.height >= 1 && r.right > 0 && r.bottom > 0 &&
                 r.left < innerWidth && r.top < innerHeight;
         };
-        // Looking up .labels on every checkbox scans the whole document
-        // repeatedly in WebKit. Resolve only labels inside the viewport.
-        let labeled;
-        const labelInView = el => {
-            if (!labeled) {
-                labeled = new Set();
+        // Looking up .labels on every hidden checkbox scans the whole
+        // document repeatedly in WebKit. Build one index for a long form.
+        let labelsByControl;
+        const toggleLabels = el => {
+            if (candidates.length <= limit) return Array.from(el.labels);
+            if (!labelsByControl) {
+                labelsByControl = new Map();
                 for (const owner of document.querySelectorAll("label")) {
-                    if (inView(owner) && owner.control) labeled.add(owner.control);
+                    const field = owner.control;
+                    if (!field || !toggle(field)) continue;
+                    if (!labelsByControl.has(field)) labelsByControl.set(field, []);
+                    labelsByControl.get(field).push(owner);
                 }
             }
-            return labeled.has(el);
+            return labelsByControl.get(el) ?? [];
         };
         let truncated = false;
         for (let i = 0; i < candidates.length; i++) {
             if (controls.length === limit) { truncated = true; break; }
             const el = candidates[i];
-            const visible = candidates.length <= limit || inView(el) || (!blanks && toggle(el) && labelInView(el));
+            if (blanks && (!editableText(el) || el.value || el.readOnly || disabled(el))) continue;
+            const visible = candidates.length <= limit || inView(el) || (toggle(el) && toggleLabels(el).some(inView));
             if (!visible && (blanks || offscreen.length === limit)) { truncated = true; continue; }
-            const style = targetStyle(el);
+            const style = targetStyle(el, toggleLabels);
             if (!style) continue;
             if (blanks) {
-                if (!editableText(el) || el.value || el.readOnly || disabled(el) || sensitive(el, style)) continue;
+                if (sensitive(el, style)) continue;
                 const box = el.getBoundingClientRect();
                 const x = (Math.max(0, box.left) + Math.min(innerWidth, box.right)) / 2;
                 const y = (Math.max(0, box.top) + Math.min(innerHeight, box.bottom)) / 2;
