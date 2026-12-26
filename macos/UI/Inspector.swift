@@ -115,8 +115,8 @@ import SwiftUI
         .foregroundStyle(Color.helixOutput)
         .help("Back to activity (Esc)")
         .accessibilityLabel("Back to activity")
+        Spacer(minLength: 0)
         if selected?.kind != .subagent {
-            Spacer(minLength: 0)
             HelixIconButton("chevron.up", "Previous task (⌥↑)", size: 26) { step(-1) }
             HelixIconButton("chevron.down", "Next task (⌥↓)", size: 26) { step(1) }
         }
