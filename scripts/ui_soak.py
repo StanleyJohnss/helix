@@ -118,7 +118,6 @@ def samples(files):
     (files / "main.py").write_text("".join(f"def f{n}(x):\n    return x + {n}\n\n\n" for n in range(200)))
     (files / "page.html").write_text("<h1>Page</h1>" + "<p>Some text on a page.</p>" * 100)
     pdf(files / "agreement.pdf")
-    shutil.copyfile(ROOT / "crates/cad/examples/models/gearbox.hcad", files / "gearbox.hcad")
 
 
 def processes():
@@ -324,7 +323,11 @@ def main():
         home = Path(directory).resolve() / "home"
         files = home.parent / "files"
         home.mkdir(mode=0o700)
-        samples(files)
+        if "documents" in options.only:
+            samples(files)
+        if "solid" in options.only:
+            files.mkdir(exist_ok=True)
+            shutil.copyfile(ROOT / "crates/cad/examples/models/gearbox.hcad", files / "gearbox.hcad")
         rows = []
         try:
             run(home, files, options, rows)

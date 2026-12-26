@@ -308,8 +308,12 @@ struct HelixReview: Equatable {
     private func apply(_ reply: [String: Any]) {
         if let value = reply["document"] as? [String: Any] { info = value }
         if let value = reply["model"] as? [String: Any] {
-            model = value
-            media = reply["media"] as? String
+            // The native 3D viewer reads its meshes and parameters from
+            // document.solid. Only the version is needed here for edits.
+            if kind != .solid {
+                model = value
+                media = reply["media"] as? String
+            }
             shown = version
         }
         if reply["comments"] != nil { comments = reply.rows("comments").map(HelixComment.init) }

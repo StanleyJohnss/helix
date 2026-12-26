@@ -101,6 +101,8 @@ private struct Failure: LocalizedError {
         let file = folder.appendingPathComponent("enclosure.hcad")
         let stage = try await Stage(service, file)
         let model = stage.model, tab = stage.tab
+        try require(tab.model == nil && !tab.version.isEmpty && tab.shown == tab.version,
+                    "A native CAD tab retained a web page or lost the base for parameter edits")
         try require(model.scene.parts.map(\.id) == ["case", "lid"], "parts \(model.scene.parts.map(\.id))")
         try require(model.scene.parts.allSatisfy { ($0.mesh?.triangles ?? 0) > 100 }, "empty meshes")
 
