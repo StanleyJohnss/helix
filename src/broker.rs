@@ -32,6 +32,10 @@ pub struct Broker {
     last_connection: Mutex<Option<std::time::Instant>>,
     /// Interfaces holding a poll open right now.
     polls: std::sync::atomic::AtomicUsize,
+    /// Registrations since the last drain. A cancelled wait can leave a
+    /// positive hint, but no reconnect may miss an outstanding wait.
+    waiting: std::sync::atomic::AtomicUsize,
+    pub connected: Notify,
     ready: Notify,
     input: tokio::sync::Mutex<()>,
 }
@@ -44,6 +48,28 @@ impl Drop for Poll<'_> {
 }
 
 impl Broker {
+    pub fn restore(db: &Connection) -> Result<Self> {
+        let waiting: usize =
+            db.query_row("SELECT count(*) FROM interface_waits", [], |r| r.get(0))?;
+        Ok(Self {
+            waiting: waiting.into(),
+            ..Self::default()
+        })
+    }
+
+    /// Called under the writer lock. Publish the registration before an
+    /// arrival can update last_connection and decide to skip the database.
+    pub fn arm_wait(&self) -> bool {
+        let last = self.last_connection.lock();
+        if self.polls.load(Ordering::Acquire) > 0
+            || last.is_some_and(|t| t.elapsed() < Duration::from_secs(4))
+        {
+            return false;
+        }
+        self.waiting.fetch_add(1, Ordering::Release);
+        true
+    }
+
     pub fn available(&self) -> bool {
         self.polls.load(Ordering::Acquire) > 0
             || self
@@ -53,6 +79,11 @@ impl Broker {
     }
     pub fn arrived(&self, app: &App) -> Result<()> {
         *self.last_connection.lock() = Some(std::time::Instant::now());
+        self.connected.notify_waiters();
+        let waiting = self.waiting.swap(0, Ordering::AcqRel);
+        if waiting == 0 {
+            return Ok(());
+        }
         let resumed = app.transaction(|db| {
             let rows = rows(
                 db,
@@ -67,6 +98,8 @@ impl Broker {
                 db.execute("DELETE FROM interface_waits", [])?;
             }
             Ok(!rows.is_empty())
+        }).inspect_err(|_| {
+            self.waiting.fetch_add(waiting, Ordering::Release);
         })?;
         if resumed {
             app.dispatch.notify_one();
@@ -76,14 +109,17 @@ impl Broker {
     /// Hold the poll until there is work. The connection reports an interface
     /// that quits meanwhile, so a longer hold than the default is safe.
     pub async fn next(&self, app: &App, hold_ms: Option<u64>) -> Value {
-        let hold = Duration::from_millis(hold_ms.unwrap_or(2250).clamp(100, 15_000));
+        let hold = Duration::from_millis(hold_ms.unwrap_or(2250).clamp(100, 3_600_000));
         self.polls.fetch_add(1, Ordering::AcqRel);
         let _poll = Poll(self);
         // Subscribe before checking the queue. notify_waiters wakes this poll
         // without leaving a permit for the next one when work is already queued.
         let ready = self.ready.notified();
         if self.queue.lock().messages.is_empty() {
-            let idle = tokio::time::timeout(hold, ready).await.is_err();
+            let idle = tokio::select! {
+                _ = app.shutdown.cancelled() => return json!({}),
+                result = tokio::time::timeout(hold, ready) => result.is_err(),
+            };
             // The interface needs a moment to connect again.
             *self.last_connection.lock() = Some(std::time::Instant::now());
             if idle {
@@ -236,4 +272,40 @@ impl Broker {
         }
         result
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_restored_interface_wait_survives_a_failed_arrival_and_resumes_once() -> Result<()> {
+    let (_tmp, app, run) = crate::tests::setup().await?;
+    let operation = uuid();
+    app.transaction(|db| {
+        assert!(app.broker.arm_wait());
+        db.execute(
+            "INSERT INTO interface_waits VALUES(?,?,?)",
+            params![run.id, run.revision, operation],
+        )?;
+        Ok(())
+    })?;
+    let broker = Broker::restore(&app.db.lock())?;
+    app.db.lock().execute_batch(
+        "CREATE TEMP TRIGGER refuse BEFORE DELETE ON interface_waits
+         BEGIN SELECT raise(ABORT,'disk full'); END;",
+    )?;
+    assert!(broker.arrived(&app).is_err());
+    app.db.lock().execute_batch("DROP TRIGGER refuse")?;
+    broker.arrived(&app)?;
+    assert_eq!(
+        app.db.lock().query_row(
+            "SELECT count(*) FROM inbox WHERE run=? AND source=?",
+            params![run.id, format!("interface:{operation}")],
+            |row| row.get::<_, usize>(0)
+        )?,
+        1
+    );
+    // A nested transaction would fail here if an empty arrival opened one.
+    app.db.lock().execute_batch("BEGIN")?;
+    broker.arrived(&app)?;
+    app.db.lock().execute_batch("ROLLBACK")?;
+    Ok(())
 }

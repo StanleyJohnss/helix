@@ -838,6 +838,17 @@ async fn work(
     selected: Option<&mut String>,
 ) -> Result<Value> {
     let args = auth.into_args();
+    // A restored approval can enqueue a job before runtime dispatch starts.
+    if background
+        && let Some(ready) = app.worker_start.get()
+        && !ready.is_cancelled()
+    {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("Cancelled"),
+            _ = ready.cancelled() => {}
+        }
+    }
     let mut job = code::Job::start(app, r, id, background, args["op"] == "code", cancel).await?;
     let notes = app.transaction(|db| {
         if background {
@@ -1149,7 +1160,7 @@ async fn screen(
     if !app.broker.available()
         && app.transaction(|db| {
             r.check_effect(db)?;
-            if app.broker.available() {
+            if !app.broker.arm_wait() {
                 return Ok(false);
             }
             if r.job.is_some() {

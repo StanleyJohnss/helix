@@ -129,9 +129,18 @@ pub fn authorized(socket: &UnixStream, fixture: bool) -> bool {
     if cfg!(feature = "eval") || cfg!(feature = "fixture") && fixture {
         return true;
     }
-    let Ok(exe) = std::env::current_exe().and_then(|p| p.with_file_name("Helix").canonicalize())
-    else {
-        return false;
+    // Only the expected path is stable. Verify each peer's audit token.
+    static UI: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let exe = match UI.get() {
+        Some(exe) => exe,
+        None => {
+            let Ok(path) =
+                std::env::current_exe().and_then(|p| p.with_file_name("Helix").canonicalize())
+            else {
+                return false;
+            };
+            UI.get_or_init(|| path)
+        }
     };
     let mut token = [0u32; 8];
     let mut len = std::mem::size_of_val(&token) as u32;

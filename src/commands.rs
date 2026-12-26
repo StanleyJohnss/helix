@@ -970,7 +970,15 @@ async fn wait_for_change(app: &App, a: &Value) -> Result<Value> {
         .map(|at| at.saturating_sub(now()).max(2) as u64)
         .min()
         .unwrap_or(u64::MAX);
-    let timeout = tokio::time::sleep(Duration::from_secs(due.min(25)));
+    let hold = a["hold_ms"]
+        .as_u64()
+        .unwrap_or(25_000)
+        .clamp(100, 3_600_000);
+    let mut delay = Duration::from_millis(hold);
+    if due != u64::MAX {
+        delay = delay.min(Duration::from_secs(due.min(25)));
+    }
+    let timeout = tokio::time::sleep(delay);
     tokio::pin!(timeout);
     loop {
         // Register before the check, or a change in between is missed.

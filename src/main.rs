@@ -121,6 +121,7 @@ struct Service {
     profiles: Mutex<Value>,
     login: Mutex<HashMap<String, CancellationToken>>,
     worker: helix_worker::Worker,
+    worker_start: std::sync::OnceLock<CancellationToken>,
     workspaces: workspace::Workspaces,
     /// Chats being rewound. New work waits until the move is done.
     rewinding: Mutex<std::collections::HashSet<String>>,
@@ -199,7 +200,7 @@ impl Service {
         #[cfg(not(any(feature = "fixture", test)))]
         let sign_ins = helix_extensions::SignIns::new(&root);
         let worker = helix_worker::Worker::with_private_root(&root)?;
-        worker.stop_orphans();
+        let broker = broker::Broker::restore(&db)?;
         let instance = chrono::Utc::now().timestamp_micros();
         let app = Arc::new(Self {
             root,
@@ -216,6 +217,7 @@ impl Service {
             profiles: Mutex::new(profiles),
             login: Mutex::default(),
             worker,
+            worker_start: Default::default(),
             workspaces: workspace::Workspaces::default(),
             rewinding: Default::default(),
             rewound: AtomicI64::new(0),
@@ -223,7 +225,7 @@ impl Service {
             sign_ins,
             power,
             wake: Mutex::new(json!({"ok":false,"status":"unavailable"})),
-            broker: broker::Broker::default(),
+            broker,
             active: Mutex::default(),
             jobs: Mutex::default(),
             unconfined: Mutex::default(),
@@ -366,7 +368,7 @@ const STOP_WINDOW: Duration = Duration::from_secs(7);
 /// finishing work.
 async fn serve() -> Result<Option<std::time::Instant>> {
     let (root, fixture) = ipc::storage()?;
-    let Some((listener, _lease)) = ipc::listen(&root)? else {
+    let Some((listener, lease)) = ipc::listen(&root)? else {
         return Ok(None);
     };
     let app = Service::open(root.clone(), fixture)
@@ -380,7 +382,27 @@ async fn serve() -> Result<Option<std::time::Instant>> {
     tokio::spawn(scratch::monitor(app.clone()));
     tokio::spawn(hooks::monitor(app.clone()));
     tokio::spawn(availability::monitor(app.clone()));
-    let runtime = tokio::spawn(runtime::dispatch(app.clone()));
+    // Accept IPC during cleanup. Keep the lease even if accept fails or
+    // shutdown runs out of time before the blocking scan has finished.
+    let lease = Arc::new(lease);
+    let scanning = lease.clone();
+    let service = app.clone();
+    let ready = app.worker_start.get_or_init(CancellationToken::new).clone();
+    let runtime = tokio::spawn(async move {
+        let worker = service.worker.clone();
+        if tokio::task::spawn_blocking(move || {
+            let _lease = scanning;
+            worker.stop_orphans();
+        })
+        .await
+        .is_err()
+        {
+            service.shutdown.cancel();
+            return;
+        }
+        ready.cancel();
+        runtime::dispatch(service).await;
+    });
     let slots = Arc::new(Semaphore::new(64));
     loop {
         tokio::select! {
