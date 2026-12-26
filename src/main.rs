@@ -406,7 +406,9 @@ async fn serve() -> Result<Option<std::time::Instant>> {
                 let app = app.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let _ = ipc::serve(app, stream).await;
+                    if let Err(error) = ipc::serve(app.clone(), stream).await {
+                        app.diagnostics.transport(&error);
+                    }
                 });
             }
         }

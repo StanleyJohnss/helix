@@ -80,7 +80,9 @@ impl Turns {
 
     /// Charge the new call once, even on the third or fourth retry.
     pub(crate) fn retried_after_outage(&self, turn: &str) {
-        self.update(turn, |row| row.retries += 1);
+        self.update(turn, |row| {
+            row.retries += u64::from(row.provider_ms.is_some())
+        });
     }
 
     pub(crate) fn tool(&self, turn: &str, elapsed: Duration, error: bool) {

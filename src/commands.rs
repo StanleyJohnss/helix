@@ -253,11 +253,11 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
     // A transaction that failed may have left an archive copy that no row owns.
     // Copies still being written keep their tickets locked, and nothing else
     // is inside a transaction while the database is locked here.
-    if attached
-        && committed.is_err()
-        && let Err(e) = helix_memory::collect(&app.db.lock(), &app.root)
-    {
-        app.diagnostics.error("uploads.unsent", &e);
+    if attached && committed.is_err() {
+        let result = helix_memory::collect(&app.db.lock(), &app.root);
+        if let Err(e) = result {
+            app.diagnostics.error("uploads.unsent", &e);
+        }
     }
     let value = committed?;
     for run in cancel {
@@ -310,7 +310,9 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
         let db = app.db.lock();
         if find(&db, "SELECT id FROM memory_unlink LIMIT 1", [])?.is_some() {
             // The command is committed. Startup cleans up what remains.
-            if let Err(e) = helix_memory::collect(&db, &app.root) {
+            let result = helix_memory::collect(&db, &app.root);
+            drop(db);
+            if let Err(e) = result {
                 app.diagnostics.error("uploads.withdrawn", &e);
             }
         }

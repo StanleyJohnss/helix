@@ -184,6 +184,21 @@ impl Diagnostics {
         }
     }
 
+    // A closed window can drop a poll or leave a reply unread.
+    pub fn transport(&self, error: &anyhow::Error) {
+        if error.downcast_ref::<io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::UnexpectedEof
+            )
+        }) {
+            return;
+        }
+        push(&mut self.recent.lock(), failure("socket.request", error));
+    }
+
     pub fn ipc(&self, cmd: &str, elapsed: Duration, result: &Result<Value>) {
         // Long polls intentionally wait for work. An error is still useful.
         let poll = matches!(cmd, "snapshot.wait" | "broker.next");
