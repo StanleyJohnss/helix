@@ -667,6 +667,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sent_images_keep_their_order_and_bytes_after_the_originals_are_removed() -> Result<()>
+    {
+        let (_tmp, app, r) = start().await?;
+        let first = r.cwd.join("first.png");
+        let note = r.cwd.join("note.txt");
+        let second = r.cwd.join("second.gif");
+        let png = b"\x89PNG\r\n\x1a\nfirst";
+        let gif = b"GIF89asecond";
+        std::fs::write(&first, png)?;
+        std::fs::write(&note, "Compare these")?;
+        std::fs::write(&second, gif)?;
+        let mut message = args(&r, "Check [Screen 2]");
+        message["files"] = json!([first, note, second]);
+        commands::handle(&app, "followup.queue", &message, &uuid()).await?;
+        std::fs::remove_file(first)?;
+        std::fs::remove_file(second)?;
+        let (event, sent, compact) = app.transaction(|db| {
+            let sent = request(&app, db, &r)?["input"].to_string();
+            let event: i64 = db.query_row(
+                "SELECT max(id) FROM events WHERE run=? AND kind='user'",
+                [&r.id],
+                |row| row.get(0),
+            )?;
+            let history = r.history(db, &app.root);
+            history.command(json!({"op":"compact"}))?;
+            Ok((event, sent, json!(history.input()?).to_string()))
+        })?;
+        for (index, bytes) in [(0, png.as_slice()), (2, gif.as_slice())] {
+            let args = json!({"run":r.id,"event":event,"index":index});
+            let response = commands::handle(&app, "attachment.image", &args, &uuid()).await?;
+            assert_eq!(response["data"], STANDARD.encode(bytes));
+        }
+        assert!(sent.contains("[Screen 1] Image first.png, source "));
+        assert!(sent.contains("[Screen 2] Image second.gif, source "));
+        assert_eq!(
+            compact
+                .matches("[Image omitted from working context.]")
+                .count(),
+            2
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn intake_rechecks_withdrawn_and_new_attachments_after_preparation() -> Result<()> {
         let (_tmp, app, r) = start().await?;
         let path = r.cwd.join("same.txt");

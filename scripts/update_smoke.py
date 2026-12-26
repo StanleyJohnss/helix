@@ -56,6 +56,7 @@ def scenario(folder, busy, draft_only=False):
     ]
     if draft_only:
         before.insert(-3, {"cmd": "pasteImage"})
+        draft += "[Screen 1]"
     if busy:
         # A deliberate dependency holds the installer until we observe a deferred state.
         job = {"name": "workspace", "args": {"op": "bash", "background": True,

@@ -1,5 +1,6 @@
 import AppKit
 import ImageIO
+import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -425,7 +426,7 @@ struct HelixComposer: View {
     private func attach(_ urls: [URL]) {
         guard !draft.sending, !urls.isEmpty else { return }
         writingMessage = true
-        draft.attach(urls)
+        draft.attach(urls, referencing: true)
     }
 
     private func controls(answering: Bool) -> some View {
@@ -612,7 +613,7 @@ struct HelixComposer: View {
     }
 
     private var fileBar: some View {
-        HelixDraftFiles(draft: draft, height: draft.showsImages ? (availableHeight < 520 ? 44 : 68) : 28) { path in
+        HelixDraftFiles(draft: draft) { path in
             session.removeAttachment(path, from: draft)
         }
     }
@@ -627,21 +628,77 @@ struct HelixComposer: View {
     }
 }
 
+/// Keep the editable string plain. Only references to an attached image are tags.
+enum HelixScreenTags {
+    static let pattern = try! NSRegularExpression(pattern: #"\[Screen ([1-9][0-9]*)\]"#)
+
+    static func matches(in text: String, count: Int) -> [(range: NSRange, number: Int)] {
+        guard count > 0, text.contains("[Screen ") else { return [] }
+        let source = text as NSString
+        return pattern.matches(in: text, range: NSRange(location: 0, length: source.length)).compactMap { match in
+            guard let number = Int(source.substring(with: match.range(at: 1))), number <= count else { return nil }
+            return (match.range, number)
+        }
+    }
+
+    static func remap(_ text: String, count: Int, to newNumber: (Int) -> Int?) -> String {
+        let result = NSMutableString(string: text)
+        for (range, number) in matches(in: text, count: count).reversed() {
+            let next = newNumber(number)
+            if next != number { result.replaceCharacters(in: range, with: next.map { "[Screen \($0)]" } ?? "") }
+        }
+        return result as String
+    }
+}
+
 extension HelixDraft {
-    var showsImages: Bool { pendingPaste > 0 || files.contains(where: HelixDraftAttachment.isImage) }
+    func insertScreens(_ numbers: Range<Int>) {
+        guard !numbers.isEmpty else { return }
+        let tags = numbers.map { "[Screen \($0)]" }.joined(separator: " ")
+        guard let editor = messageEditor, editor.string == text, editor.isEditable, !editor.hasMarkedText() else {
+            text += tags
+            return
+        }
+        // Attaching a file must never overwrite the selected part of a draft.
+        let insertion = NSRange(location: NSMaxRange(editor.selectedRange()), length: 0)
+        editor.breakUndoCoalescing()
+        editor.insertText(tags, replacementRange: insertion)
+        editor.breakUndoCoalescing()
+    }
+
+    func removeScreen(_ removed: Int, count: Int) {
+        let updated = HelixScreenTags.remap(text, count: count) { number in
+            if number == removed { return nil }
+            return number > removed ? number - 1 : number
+        }
+        if text != updated { text = updated }
+    }
+
+    /// A queued follow-up can come back to a draft with its own attachments.
+    func retractedText(_ text: String, from paths: [String]) -> String {
+        let images = paths.filter(Attachment.isImage)
+        let current = screens
+        return HelixScreenTags.remap(text, count: images.count) { number in
+            current.firstIndex { $0.path == images[number - 1] }.map { $0 + 1 }
+        }
+    }
 }
 
 /// The files of an unsent message, in one row.
 struct HelixDraftFiles: View {
     @ObservedObject var draft: HelixDraft
-    let height: CGFloat
     let remove: (String) -> Void
+    @State private var preview: URL?
 
     var body: some View {
+        let screens = draft.screens
         ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(spacing: 7) {
-                ForEach(draft.files, id: \.self) { path in
-                    HelixDraftAttachment(path: path, height: height) { remove(path) }
+                ForEach(draft.attachments) { item in
+                    if let path = item.path {
+                        let number = screens.firstIndex { $0.id == item.id }.map { $0 + 1 }
+                        HelixDraftAttachment(path: path, number: number, preview: $preview) { remove(path) }
+                    }
                 }
                 if draft.pendingPaste > 0 {
                     ProgressView().controlSize(.small).accessibilityLabel("Attaching image")
@@ -649,53 +706,50 @@ struct HelixDraftFiles: View {
             }
             .padding(.horizontal, 4)
         }
-        .frame(height: height)
+        .frame(height: screens.isEmpty ? 28 : 40)
+        .quickLookPreview($preview)
     }
 }
 
 private struct HelixDraftAttachment: View {
     let path: String
-    let height: CGFloat
+    let number: Int?
+    @Binding var preview: URL?
     let remove: () -> Void
     @State private var thumbnail: CGImage?
     @State private var folder = false
-    @State private var loading = true
 
     private var name: String { (path as NSString).lastPathComponent }
-    nonisolated static func isImage(_ path: String) -> Bool {
-        ["png", "jpg", "jpeg", "gif", "webp"].contains((path as NSString).pathExtension.lowercased())
-    }
 
     var body: some View {
         Group {
-            if thumbnail != nil || (loading && Self.isImage(path)) {
-                Button { HelixBrowserBroker.shared.openDocument(HelixDocumentAddress(path: path)) } label: {
-                    Group {
-                        if let thumbnail {
-                            Image(thumbnail, scale: 1, label: Text(verbatim: name)).resizable().scaledToFit()
-                        } else {
-                            Image(systemName: "photo").foregroundStyle(Color.helixControl)
+            if let number, !folder {
+                let label = "Screen \(number)"
+                HStack(spacing: 3) {
+                    Button { preview = URL(fileURLWithPath: path) } label: {
+                        HStack(spacing: 7) {
+                            Group {
+                                if let thumbnail {
+                                    Image(decorative: thumbnail, scale: 1).resizable().scaledToFill()
+                                } else {
+                                    Image(systemName: "photo").foregroundStyle(Color.helixControl)
+                                }
+                            }
+                            .frame(width: 42, height: 32)
+                            .clipShape(HelixShape(6))
+                            Text(verbatim: label).font(.callout.weight(.medium)).foregroundStyle(Color.helixConversation)
                         }
-                    }
-                    .frame(width: (height * 1.4).rounded(), height: height)
-                    .background(Color.helixTint)
-                    .clipShape(HelixShape(8))
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Open " + name)
-                .overlay(alignment: .topTrailing) {
-                    Button(action: remove) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 17, height: 17)
-                            .background(.black.opacity(0.65), in: Circle())
-                            .padding(3).contentShape(Rectangle())
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Remove " + name)
+                    .accessibilityLabel("Preview " + label)
+                    .contextMenu {
+                        Button("Open in Helix") { HelixBrowserBroker.shared.openDocument(HelixDocumentAddress(path: path)) }
+                    }
+                    HelixIconButton("xmark", "Remove " + label, size: 24, action: remove)
                 }
+                .padding(4)
+                .background(Color.helixTint, in: HelixShape(10))
             } else {
                 HStack(spacing: 6) {
                     Button {
@@ -724,7 +778,6 @@ private struct HelixDraftAttachment: View {
             guard !Task.isCancelled else { return }
             folder = result.folder
             thumbnail = result.thumbnail
-            loading = false
         }
     }
 
@@ -734,7 +787,7 @@ private struct HelixDraftAttachment: View {
         let url = URL(filePath: path, directoryHint: .inferFromPath)
         let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
         if values?.isDirectory == true { return (true, nil) }
-        guard values?.isRegularFile == true, isImage(path),
+        guard values?.isRegularFile == true, HelixDraft.Attachment.isImage(path),
               let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
         else { return (false, nil) }
         let options: [CFString: Any] = [
@@ -804,6 +857,8 @@ struct HelixMessageEditor: NSViewRepresentable {
         }
         text.setAccessibilityLabel("Message Helix")
         text.delegate = context.coordinator
+        draft.messageEditor = text
+        context.coordinator.highlightScreens(in: text)
         slash.edit(text, of: draft)
         return scroll
     }
@@ -829,6 +884,7 @@ struct HelixMessageEditor: NSViewRepresentable {
             let slash = slash
             DispatchQueue.main.async { slash.update(text) }
         }
+        coordinator.highlightScreens(in: text)
         DispatchQueue.main.async {
             coordinator.updateFocus(text)
             coordinator.measure(text)
@@ -874,6 +930,22 @@ struct HelixMessageEditor: NSViewRepresentable {
             // Text set from the draft reports itself after the view update.
             guard !updating, let text = notification.object as? NSTextView, text.string == parent.draft.text else { return }
             parent.slash.update(text)
+        }
+        private var highlighted: (text: String, count: Int)?
+        func highlightScreens(in text: NSTextView) {
+            guard !text.hasMarkedText(), let layout = text.layoutManager else { return }
+            let count = parent.draft.screens.count
+            guard highlighted?.count != count || highlighted?.text != text.string else { return }
+            defer { highlighted = (text.string, count) }
+            guard count > 0 || (highlighted?.count ?? 0) > 0 else { return }
+            let all = NSRange(location: 0, length: text.string.utf16.count)
+            layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: all)
+            layout.removeTemporaryAttribute(.foregroundColor, forCharacterRange: all)
+            for tag in HelixScreenTags.matches(in: text.string, count: count) {
+                layout.addTemporaryAttributes([.backgroundColor: NSColor(Color.helixMint.opacity(0.18)),
+                                               .foregroundColor: NSColor(Color.helixAccentText)],
+                                              forCharacterRange: tag.range)
+            }
         }
         private var measured: (width: CGFloat, height: CGFloat)?
         func invalidateMeasurement() { measured = nil }

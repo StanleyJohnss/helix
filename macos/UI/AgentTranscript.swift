@@ -155,7 +155,7 @@ struct HelixAgentHistory {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     head
                     if history.loaded {
-                        Text("Transcript").font(.system(size: 12, weight: .semibold)).accessibilityAddTraits(.isHeader)
+                        Color.helixLine.frame(height: 1).accessibilityHidden(true)
                         if history.hasEarlier {
                             Button(before == nil ? "Show earlier messages" : "Loading earlier messages…") {
                                 following = false

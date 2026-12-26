@@ -94,6 +94,7 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
         "workflow.set" => return workflow::set(app, a),
         "workflow.later" => return workflow::later(app, a).await,
         "chat.export" => return export::chat(app, a).await,
+        "attachment.image" => return sources::attachment_image(app, a).await,
         "memory.history" => return sources::memory_history(app, a),
         "activity.transcript" => return activity::transcript(&app.db.lock(), a),
         "job.control" => {
