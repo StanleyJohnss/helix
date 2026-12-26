@@ -126,13 +126,18 @@ private struct HelixCountdown: View {
     }
 }
 
-/// The live row in the transcript, or a compact wake control by the editor.
+/// The live line at the start of a turn, or a compact wake control by the editor.
 @MainActor struct HelixWorkingStatus: View {
     @Environment(\.helixType) private var type
     @ObservedObject var session: HelixSession
+    @ObservedObject private var stream = HelixStream.shared
     let run: HelixObject
     var compactWait = false
+    /// Whether the turn's steps are open, when it has any.
+    var open: Bool?
+    var toggle: () -> Void = {}
     @State private var details = false
+    @State private var hover = false
 
     private var persistent: Bool { run.string("mode") == "persistent" }
     private var waiting: Bool { run.string("status") == "waiting" }
@@ -193,7 +198,7 @@ private struct HelixCountdown: View {
 
     private func statusLine(_ status: HelixRunStatus) -> some View {
         HStack(spacing: 8) {
-            Button { details.toggle() } label: {
+            Button { if open == nil { details.toggle() } else { toggle() } } label: {
                 HStack(spacing: 9) {
                     HelixStrand(state: status.state)
                     Text(verbatim: status.progress.label).lineLimit(1).foregroundStyle(Color.helixOutput)
@@ -202,12 +207,26 @@ private struct HelixCountdown: View {
                         else { HelixElapsed(started: run.number("started")) }
                     }
                     .font(type.regular(12)).foregroundStyle(Color.helixMuted)
+                    if let open {
+                        HelixGlyph(.chevr, size: 12)
+                            .foregroundStyle(hover ? Color.helixConversation : .helixMuted)
+                            .rotationEffect(.degrees(open ? 90 : 0))
+                            .helixMotion(HelixMotion.quick, value: open)
+                            .padding(.leading, -4)
+                            .accessibilityHidden(true)
+                    }
                 }
                 .frame(minHeight: 26)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(status.progress.detail.isEmpty ? "Show task status" : status.progress.detail)
+            .onHover { hover = $0 }
+            .help(status.progress.detail.isEmpty ? open == nil ? "Show task status" : open == true ? "Hide activity" : "Show activity"
+                  : status.progress.detail)
+            .accessibilityHint(open == nil ? "Show task status" : open == true ? "Hide activity" : "Show activity")
+            // A click opens the steps, so the status keeps another way in.
+            .accessibilityAction(named: "Show Task Status") { details = true }
+            .contextMenu { if open != nil { Button("Show Task Status") { details = true } } }
             .popover(isPresented: $details, arrowEdge: .top) { summary(status.wait, progress: status.progress) }
             if session.connected && (paused || (waiting && status.wait.canWake)) {
                 wakeButton

@@ -7,16 +7,16 @@ while nobody watches. The interface has one shape for all of that work: a strand
 
 | State | Shape | Moves |
 |---|---|---|
-| Working | two strands turning around each other | yes, the only state that loops |
+| Working | a rotating arc | yes, the only state that loops |
 | Waiting | the strand lies flat with an open end, no model requests | no |
 | Done | folds into a check | once |
 | Failed | the strand is broken, red only for commands | once |
 | Stopped | ends in a square, keeps its hue | once |
 | Needs an answer | a question mark | no |
-| Command | a straight dashed line with no hue | ticks while it runs |
+| Command | a neutral arc with three short dashes | rotates while it runs |
 
-Astra is mint. Agents take azure, iris, rose, moss in order and keep that hue on
-every surface. Commands stay neutral.
+Astra uses sky blue. Agents take cobalt, iris, rose and moss in order and keep
+that hue on every surface. Commands stay neutral. The toolbar and Reduce Motion keep the arc still.
 
 ## Files
 
@@ -55,8 +55,8 @@ evidence with the time and file version, chat timers that never wake the Mac.
 
 ## Logo
 
-Coil: one glossy tube wound into a helix. The color runs through the app's own
-hues, mint for Astra, then azure, iris and rose for the agents. `logo.html` shows
+Coil: one glossy tube wound into a helix. Its gradient runs from mint
+through azure and iris to rose. `logo.html` shows
 sizes and themes. `sh logo/build.sh` renders the images and packs
 `logo/Helix.icns`. The menu bar mark is `coilMark` in `kit.js`. Earlier options
 are in `logo-styles.html` and `creature.html`.

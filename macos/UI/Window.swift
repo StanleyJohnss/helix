@@ -16,6 +16,7 @@ struct HelixWindow: View {
     @ObservedObject private var quickOpen = HelixQuickOpenState.shared
     @ObservedObject private var layout = HelixLayout.shared
     @State private var preferredBrowserWidth: CGFloat?
+    @State private var hoveringBrowserDivider = false
     @AppStorage("HelixSidebarWidth") private var savedSidebarWidth = 264.0
     @AppStorage("HelixPanelWidth") private var savedPanelWidth = 376.0
     @State private var dragStart: CGFloat?
@@ -36,6 +37,7 @@ struct HelixWindow: View {
     private static let panelRange: ClosedRange<CGFloat> = 320...560
     /// What the chat keeps beside the panel, its margin included.
     private static let chatWidth: CGFloat = 424
+    private static let minimumBrowserWidth: CGFloat = 336
     static let compactWidth: CGFloat = 760
 
     var body: some View {
@@ -52,10 +54,13 @@ struct HelixWindow: View {
             let panel = session.shownPanel
             let panelLimit = wide ? min(Self.panelRange.upperBound, available - Self.chatWidth) : available - 2 * Self.margin
             let panelWidth = min(panelLimit, max(Self.panelRange.lowerBound, CGFloat(savedPanelWidth)))
-            let maxBrowser = available - 488
-            let splitBrowser = maxBrowser >= 336
-            let preferred = preferredBrowserWidth ?? min(560, max(380, (available * 0.42).rounded()))
-            let browserWidth = splitBrowser ? min(maxBrowser, max(336, preferred)) : min(560, available - (docked ? 30 : 88))
+            let expanded = browser.isPresented && session.browserExpanded
+            // Open with 488 points for chat. A drag can give it the same minimum as the other panels.
+            let initialLimit = available - 488
+            let splitBrowser = initialLimit >= Self.minimumBrowserWidth
+            let maxBrowser = splitBrowser ? available - Self.chatWidth : available - (docked ? 30 : 88)
+            let automatic = splitBrowser ? min(initialLimit, 560, max(380, (available * 0.42).rounded())) : 560
+            let browserWidth = min(maxBrowser, max(Self.minimumBrowserWidth, preferredBrowserWidth ?? automatic))
             ZStack(alignment: .trailing) {
                 VStack(spacing: 0) {
                     titlebar(docked)
@@ -64,29 +69,28 @@ struct HelixWindow: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(HelixBackdrop(color: .helixCanvas))
+                .allowsHitTesting(!expanded)
+                .accessibilityHidden(expanded)
+                .padding(.leading, expanded ? column : 0)
                 .padding(.trailing, browser.isPresented ? (splitBrowser ? browserWidth : 0)
                          : (wide && panel != nil ? panelWidth + Self.margin : 0))
                 if browser.isPresented {
-                    if !splitBrowser { dim { browser.hideBrowser() } }
+                    if !expanded && !splitBrowser { dim { browser.hideBrowser() } }
                     VStack(spacing: 0) {
-                        HelixBrowserPanel(broker: browser)
-                        if let panel, panel.isActivity {
+                        HelixBrowserPanel(broker: browser, expanded: $session.browserExpanded, controlsInset: session.controlsInset)
+                        if !expanded, let panel, panel.isActivity {
                             Divider()
                             HelixSidePanel(session: session, inspector: panel, compact: true)
                                 .frame(height: max(0, min(proxy.size.height - 241, proxy.size.height * 0.40)))
                                 .background(Color.helixSidebar)
                         }
                     }
-                        .frame(width: browserWidth)
-                        .overlay(alignment: .leading) {
-                            Color.helixLine.frame(width: 1)
-                            if splitBrowser {
-                                resizer("Browser width", width: browserWidth, range: 336...maxBrowser, grows: -1) {
-                                    preferredBrowserWidth = $0
-                                }
-                                .offset(x: -3)
-                            }
+                    .frame(width: expanded ? proxy.size.width : browserWidth)
+                    .overlay(alignment: .leading) {
+                        if !expanded {
+                            browserDivider(width: browserWidth, limit: maxBrowser)
                         }
+                    }
                 } else if let inspector = panel {
                     if !wide {
                         dim { session.closePanel() }
@@ -107,7 +111,7 @@ struct HelixWindow: View {
                         .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
             }
-            .padding(.leading, column)
+            .padding(.leading, expanded ? 0 : column)
             .overlay(alignment: .leading) {
                 ZStack(alignment: .leading) {
                     if compact && sidebarShown { dim { session.sidebar = false } }
@@ -126,10 +130,13 @@ struct HelixWindow: View {
                             .transition(.move(edge: .leading))
                     }
                 }
+                .opacity(expanded ? 0 : 1)
+                .allowsHitTesting(!expanded)
+                .accessibilityHidden(expanded)
             }
             .overlay(alignment: .top) {
                 // The list has its own place for this, when it is on screen.
-                if !session.settingsOpen, !sidebarShown || layout.editing {
+                if !expanded, !session.settingsOpen, !sidebarShown || layout.editing {
                     HelixArchivedNote(session: session).frame(width: 300).padding(.top, 58)
                 }
             }
@@ -161,14 +168,18 @@ struct HelixWindow: View {
                 if compact { session.sidebar = false }
             }
             // Choosing the chat that is already open also uncovers it.
-            .onChange(of: session.visits) { if compact { session.sidebar = false } }
+            .onChange(of: session.visits) {
+                session.browserExpanded = false
+                if compact { session.sidebar = false }
+            }
             .onChange(of: session.settingsOpen) { _, open in
                 quickOpen.close()
+                session.browserExpanded = false
                 if open {
                     if compact { session.sidebar = false }
-                    // A browser over the page would hide it. Beside it, it can
-                    // stay, and hiding one in use would interrupt the task.
-                    coveredBrowser = browser.isPresented && !splitBrowser && !browser.hasControl
+                    // Only the user's panel can cover Settings. Astra's task
+                    // window stays mounted independently while we hide it.
+                    coveredBrowser = browser.isPresented && !splitBrowser
                     if coveredBrowser { browser.hideBrowser() }
                 } else {
                     if coveredBrowser, session.inspector == nil, !session.sidebar || !compact { browser.showBrowser() }
@@ -182,6 +193,7 @@ struct HelixWindow: View {
             }
             .onChange(of: browser.isPresented) { _, open in
                 dragStart = nil
+                session.browserExpanded = false
                 if open {
                     session.coverPanel()
                     if compact { session.sidebar = false }
@@ -197,9 +209,12 @@ struct HelixWindow: View {
                 if old[0] == new[0] { session.leftProject(old[1]) }
             }
             .onChange(of: session.sidebar) { _, open in
+                if !compact || open { session.browserExpanded = false }
                 if !open { HelixLayout.shared.editing = false }
                 if compact && open { browser.hideBrowser() }
             }
+            .onChange(of: session.sidebarRequest) { if session.sidebarRequest != nil { session.browserExpanded = false } }
+            .onChange(of: expanded) { if !expanded { session.markViewed() } }
         }
         .font(typography.regular(13))
         .environment(\.helixType, typography)
@@ -209,6 +224,7 @@ struct HelixWindow: View {
         .modifier(HelixInks())
         // A new theme redraws everything, AppKit text and layers included.
         .id(HelixStyle.current.id)
+        .onAppear { browser.observeAppearance(session.appearance) }
         .sheet(item: $session.dialog) { HelixProjectDialog(session: session, dialog: $0) }
         .environment(\.openURL, OpenURLAction { url in
             if let address = HelixDocumentAddress(url: url) {
@@ -218,6 +234,23 @@ struct HelixWindow: View {
             guard let checked = HelixFormat.webURL(url.absoluteString) else { return .discarded }
             return .systemAction(checked)
         })
+    }
+
+    private func browserDivider(width: CGFloat, limit: CGFloat) -> some View {
+        func resize(_ value: CGFloat) { preferredBrowserWidth = min(limit, max(Self.minimumBrowserWidth, value.rounded())) }
+        return HelixBrowserDivider(width: width, resize: resize, reset: { preferredBrowserWidth = nil })
+            .frame(width: 13)
+            .background {
+                (hoveringBrowserDivider ? Color.helixMint : Color.helixLine)
+                    .frame(width: hoveringBrowserDivider ? 3 : 1)
+            }
+            .onHover { hoveringBrowserDivider = $0 }
+            .onDisappear { hoveringBrowserDivider = false }
+            .offset(x: -6)
+            .accessibilityElement()
+            .accessibilityLabel("Browser width")
+            .accessibilityValue("\(Int(width)) points")
+            .accessibilityAdjustableAction { resize(width + ($0 == .increment ? 32 : -32)) }
     }
 
     private func resizer(_ label: String, width: CGFloat, range: ClosedRange<CGFloat>, grows: CGFloat,
@@ -280,7 +313,12 @@ struct HelixWindow: View {
                 }
             }
             Spacer(minLength: 0)
-            if browser.hasControl {
+            if browser.agentTab != nil {
+                HelixIconButton("eye", "Watch Browser", action: browser.watchBrowser)
+            }
+            if browser.paused {
+                Button("Resume Control", action: browser.resume).buttonStyle(.helixSoft)
+            } else if browser.hasControl {
                 Button("Take Control") { browser.handoff() }
                     .buttonStyle(.helixPrimary)
                     .help("Stop automated input and take control of the window")
@@ -381,11 +419,9 @@ struct HelixWindow: View {
             case .home:
                 HelixWelcome(session: session)
             case .chat(let id):
-                if session.current {
-                    HelixChat(session: session, threadID: id, draft: session.draft(id)).id(id)
-                } else {
-                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
+                // One view for every chat. Building the page and the composer again
+                // costs more than showing another chat in them.
+                HelixChat(session: session, threadID: id, draft: session.draft(id))
             case .scheduled:
                 ScheduledTasksView(
                     state: session.scheduleState, transport: session.transport, service: session.settings.service,
@@ -410,7 +446,7 @@ struct HelixEscapeKey: NSViewRepresentable {
             let front = window?.isKeyWindow == true
             #endif
             guard event.type == .keyDown, event.keyCode == 53, let action, let window, front,
-                  window.attachedSheet == nil, !(window.firstResponder is NSTextView),
+                  window.attachedSheet == nil, (window.firstResponder as? NSTextView)?.isEditable != true,
                   !HelixBrowserBroker.shared.hasBrowserFocus(in: window),
                   !HelixBrowserBroker.shared.workspace.hasFocus(in: window),
                   // Escape closes an open popover first.

@@ -16,35 +16,33 @@ struct HelixRewindReport {
 }
 
 /// "Rewind…" on a message that started a turn.
-struct HelixRewindAction: ViewModifier {
-    @Environment(\.helixType) private var type
-    let session: HelixSession
-    let row: HelixRow
-    @State private var hover = false
-
-    func body(content: Content) -> some View {
-        // Only the first message of a root turn can be rewound to.
-        if row.id.hasPrefix("prompt-"), !session.runs.contains(where: { $0.flag("scheduled") }) {
-            content
-                .contentShape(Rectangle())
-                .overlay(alignment: .bottomTrailing) {
-                    Button("Rewind…", action: open)
-                        .buttonStyle(.plain)
-                        .font(type.regular(11)).foregroundStyle(Color.helixMuted)
-                        .opacity(hover ? 1 : 0)
-                        .help("Return the chat to before this message")
-                        .offset(y: 3)
-                }
-                .onHover { hover = $0 }
-                .accessibilityAction(named: "Rewind…", open)
-        } else {
-            content
+@MainActor enum HelixRewindAction {
+    /// Only the first message of a root turn can be rewound to.
+    static func handler(session: HelixSession, row: HelixRow) -> (() -> Void)? {
+        guard row.id.hasPrefix("prompt-"), !session.runs.contains(where: { $0.flag("scheduled") }) else { return nil }
+        let event = row.record.number("id")
+        return { [weak session] in
+            guard let session, let thread = session.threadID, session.connected else { return }
+            session.rewindTarget = HelixRewindTarget(thread: thread, event: event)
         }
     }
+}
 
-    private func open() {
-        guard let thread = session.threadID, session.connected else { return }
-        session.rewindTarget = HelixRewindTarget(thread: thread, event: row.record.number("id"))
+/// Shown on hover. Keyboard focus and VoiceOver reach it while hidden.
+struct HelixRewindButton: View {
+    @Environment(\.helixType) private var type
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    let visible: Bool
+    let action: () -> Void
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        Button("Rewind…", action: action)
+            .buttonStyle(.plain)
+            .font(type.regular(11.5)).foregroundStyle(Color.helixMuted)
+            .focused($focused)
+            .opacity(visible || focused || voiceOver ? 1 : 0)
+            .help("Return the chat to before this message")
     }
 }
 

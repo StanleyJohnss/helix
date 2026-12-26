@@ -369,7 +369,9 @@ pub async fn response(
                 s(&item["type"]),
                 "message" | "reasoning" | "web_search_call"
             ) {
-                output.push(item.clone());
+                // One entry stands for many, so a long turn needs no long prompt.
+                let times = item["repeat"].as_u64().unwrap_or(1) as usize;
+                output.extend(std::iter::repeat_n(item.clone(), times));
             } else {
                 output.push(call(required(item, "name")?, item["args"].clone()));
             }

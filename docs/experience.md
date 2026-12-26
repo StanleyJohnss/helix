@@ -2,11 +2,11 @@
 
 [Instrument](design/instrument/CONCEPT.md) sets the visual direction. The interface is in English and conversations follow the user’s language. Keep interactions familiar, use space efficiently and make the hierarchy easy to scan. Helix has its own code, name and logo. The logo, Coil, is a four-color spiral.
 
-Color identifies who is working. Astra uses mint. Agents get azure, iris, rose and moss in launch order and keep their color throughout the app. Commands use neutral colors. The strand’s shape shows the state.
+Color identifies who is working. In the default theme, Astra uses sky blue. Agents get cobalt, iris, rose and moss in launch order and keep their color throughout the app. Commands use neutral colors. The strand’s shape shows the state.
 
 | Shape | State |
 |---|---|
-| Two rotating strands, or a moving dashed line for a command | Running |
+| Rotating arc, with short neutral dashes for a command | Running |
 | Flat strand with an open ring | Waiting or paused |
 | Checkmark | Done in the activity panel |
 | Broken strand | Failed or interrupted. Only commands turn red. |
@@ -48,7 +48,7 @@ Hover over a chat to reveal **…**. Use the shortcut menu to pin, unpin or rena
 
 Each group, section and project folder collapses independently. Search matches chat, section and project names and temporarily expands matches. A chat shown outside its project folder carries the project name.
 
-The indicator to the left of the chat title shows a strand and dots for active agents, or a wake time for a waiting chat. An amber dot marks a question or approval request. A mint dot marks an unread result and disappears when you open the chat. Helix counts a chat in the foreground as read immediately.
+The indicator to the left of the chat title shows a strand and dots for active agents, or a wake time for a waiting chat. An amber dot marks a question or approval request. A dot in the accent color marks an unread result and disappears when you open the chat. Helix counts a chat in the foreground as read immediately.
 
 ### Inspect activity
 
@@ -91,11 +91,11 @@ In **Settings → Appearance**, choose Instrument (the default), Gouache, Cyberp
 
 ## A single turn
 
-Approval requests, the open question and the wake control appear above the composer. **Sleeping** shows hours and minutes remaining, then minutes and seconds below one hour, then seconds alone in the final minute. When a task waits for a command or agent, the indicator shows the reason and a countdown if there is a deadline. Steps stay expanded. If the model left a note about its next action, it appears at the end of the conversation.
+Approval requests, the open question and the wake control appear above the composer. **Sleeping** shows hours and minutes remaining, then minutes and seconds below one hour, then seconds alone in the final minute. When a task waits for a command or agent, the indicator shows the reason and a countdown if there is a deadline. Waiting does not open or close the turn’s steps. A note the model left about its next action is one of those steps, so it shows when they are open.
 
 Click the indicator for details and **Wake**. **Wake & Send** resumes the same task with a new message. Background commands keep running. The wake reason stays in the history.
 
-A single status line at the end of the conversation shows elapsed time. **Thinking** covers request preparation and waiting for the model. **Working** covers a tool call, search, command or subagent. Click the status to see details and open a background task. The line disappears while text streams in. Reduce Motion stops the rotating strand and pulsing icons.
+A single status line at the start of the turn shows elapsed time and stays there until the turn ends. **Thinking** covers request preparation, waiting for the model and its reasoning, also while something runs in the background. **Working** covers a tool call, search, command or subagent. **Writing a reply** and **Writing an update** cover streaming text. The turn’s steps start closed under the line. Click it to open them; the line stays where you clicked it. A turn too long to load at once still shows your messages, its replies, errors and views; **Show earlier activity** loads the rest. Before there are any steps, a click shows the task status; afterwards, use the line’s shortcut menu. Reduce Motion stops the rotating strand and pulsing icons.
 
 Progress updates use a softer text color than the final reply. If the provider returns a public reasoning summary, it appears as it arrives. Click the heading to read it. Private reasoning never reaches the interface.
 
@@ -103,7 +103,7 @@ Body text defaults to 14-point Inter. Choose the system font in **Settings → A
 
 Main and child conversations render Markdown headings, lists, tables, quotes, links and code blocks. Wide tables scroll independently. Code supports highlighting and line wrapping. A documentation lookup appears as one line with a file icon and topic name. Click it to read the saved text.
 
-After a task finishes, expand a row such as **Worked for 2m 14s** above the final reply to inspect the steps. If you are already reading a step, the view keeps your position. A simple reply with no actions appears directly. The timestamp below a completed reply uses your Mac’s time zone. Hover for the date and seconds. Elapsed time measures wall-clock time, so overlapping steps count only once.
+When the task finishes, the same line reads **Worked for 2m 14s**, and your choice to show or hide the steps stays. A reply with no actions shows the time without anything to expand. The timestamp below a completed reply uses your Mac’s time zone. Hover for the date and seconds. Elapsed time measures wall-clock time, so overlapping steps count only once.
 
 Show a result as soon as it is ready, even when monitoring continues. Keep pending requests, errors and ongoing work visible. Unread notifications open the relevant chat. Hide email details on the lock screen by default.
 

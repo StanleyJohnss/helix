@@ -63,14 +63,29 @@ fi
 
 # Keep a standalone rg. Some Homebrew builds link PCRE2 from a path on the build host.
 tools="$target/helix-tools/$arch-$MACOSX_DEPLOYMENT_TARGET"
+rg_version=15.2.0
+rg_notices="$tools/ripgrep-$rg_version-notices.txt"
 # One built with other flags may still hold the builder's home folder.
-if ! [[ -x "$tools/bin/rg" && -e "$tools/ripgrep-15.2.0-notices.txt" &&
-        ! scripts/notices.py -nt "$tools/ripgrep-15.2.0-notices.txt" &&
-        "$(cat "$tools/flags" 2>/dev/null)" == "$remap" ]]; then
-    CARGO_ENCODED_RUSTFLAGS="$remap" cargo install --locked --force ripgrep --version 15.2.0 --root "$tools" --target-dir "$target/helix-tools/build"
-    sources=("${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/ripgrep-15.2.0/Cargo.toml)
-    /usr/bin/python3 -I -B scripts/notices.py "${sources[0]}" "$tools/ripgrep-15.2.0-notices.txt"
+rg_ready=false
+if [[ -x "$tools/bin/rg" && -e "$rg_notices" && "$(cat "$tools/flags" 2>/dev/null)" == "$remap" ]]; then
+    rg_ready=true
+fi
+if ! $rg_ready || [[ scripts/notices.py -nt "$rg_notices" ]]; then
+    # A change to the license collector only needs the existing crate sources.
+    registry="${CARGO_HOME:-$HOME/.cargo}/registry/src"
+    sources=("$registry"/*/"ripgrep-$rg_version/Cargo.toml")
+    if ! $rg_ready || [[ ! -f "${sources[0]}" ]]; then
+        CARGO_ENCODED_RUSTFLAGS="$remap" cargo install --locked --force ripgrep --version "$rg_version" \
+            --root "$tools" --target-dir "$target/helix-tools/build"
+        sources=("$registry"/*/"ripgrep-$rg_version/Cargo.toml")
+    fi
+    /usr/bin/python3 -I -B scripts/notices.py "${sources[0]}" "$rg_notices"
     printf '%s' "$remap" > "$tools/flags"
+fi
+# Keep function names in Cargo's output for matching crash reports. The packager
+# strips the app copies just before signing, including for incremental builds.
+if [[ "$profile" == release ]]; then
+    cargo_args+=(--config 'profile.release.strip="debuginfo"')
 fi
 cargo build "${cargo_args[@]}" --target-dir "$build_target"
 /usr/bin/python3 -I -B scripts/notices.py Cargo.toml "$tools/THIRD-PARTY-NOTICES.txt"

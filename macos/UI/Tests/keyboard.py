@@ -138,8 +138,19 @@ def narrow_sidebar(home):
     expect(last, sidebar=False, page=f'chat("{thread}")')
 
 
+def browser_resize(home):
+    """Drag the browser edge, fill the window and return to the same split."""
+    view = {"cmd": "inspect"}
+    expand = click(1280 - 57, 26)
+    rows = interface(home, {"cmd": "newChat"}, dict(WIDE, sidebar=False), {"cmd": "toggleBrowser"}, view,
+                     dict(click(743, 400), dragX=-110), view, expand, view, expand, view)
+    before, wider, full, restored = [row["browser_width"] for row in rows if "browser_width" in row]
+    assert wider == before + 110, (before, wider)
+    assert full == 1280 and restored == wider, (full, restored)
+
+
 CHECKS = {item.__name__: item for item in (quick_open, prompt_fields, prompt_text, prompt_sent, prompt_edit, schedule_sheet,
-                                          question_escape, question_search, question_write, narrow_sidebar)}
+                                          question_escape, question_search, question_write, narrow_sidebar, browser_resize)}
 
 
 def main():

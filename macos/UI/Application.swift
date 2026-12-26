@@ -342,8 +342,7 @@ enum HelixRestartError: LocalizedError {
 
     func windowWillClose(_ notification: Notification) {
         if let window = notification.object as? NSWindow, window === main {
-            HelixBrowserBroker.shared.suspendInput()
-            HelixBrowserBroker.shared.hideBrowser()
+            HelixBrowserBroker.shared.mainWindowClosed()
         }
     }
 
@@ -441,6 +440,7 @@ enum HelixRestartError: LocalizedError {
         view.addItem(withTitle: "Archived Chats", action: #selector(archivedChats), keyEquivalent: "4").target = self
         view.addItem(withTitle: "Toggle Browser", action: #selector(browser), keyEquivalent: "b")
             .keyEquivalentModifierMask = [.command, .shift]
+        view.addItem(withTitle: "Watch Browser", action: #selector(watchBrowser), keyEquivalent: "").target = self
         view.addItem(withTitle: "Usage Details…", action: #selector(showUsage), keyEquivalent: "u")
             .keyEquivalentModifierMask = [.command, .shift]
         view.addItem(withTitle: "Working Memory", action: #selector(showMemory), keyEquivalent: "").target = self
@@ -499,12 +499,16 @@ enum HelixRestartError: LocalizedError {
             statusSignature = []
         }
         let icon = status.button?.image
+        let titles = status.menu?.items.map(\.title) ?? []
+        session.pretendStopped()
+        let stopped = status.menu?.items.map(\.title) ?? []
+        session.start()
         return [
             "visible": status.isVisible,
             "template": icon?.isTemplate ?? false,
             "pixels": icon?.representations.map(\.pixelsWide) ?? [],
             "label": status.button?.accessibilityLabel() ?? "",
-            "titles": status.menu?.items.map(\.title) ?? []
+            "titles": titles, "stopped": stopped, "started": status.menu?.items.map(\.title) ?? []
         ]
     }
     #endif
@@ -577,6 +581,7 @@ enum HelixRestartError: LocalizedError {
     @objc private func scheduled() { session.show(.scheduled) }
     @objc private func nextPendingChat() { session.showNextPendingChat() }
     @objc private func browser() { HelixBrowserBroker.shared.toggle() }
+    @objc private func watchBrowser() { HelixBrowserBroker.shared.watchBrowser() }
     @objc private func showUsage() {
         guard session.current else { return }
         showMain()
@@ -605,6 +610,7 @@ enum HelixRestartError: LocalizedError {
         case #selector(nextPendingChat): return main.attachedSheet == nil && session.connected && !session.pendingThreadIDs.isEmpty
         case #selector(stopTask): return session.connected && session.active != nil
         case #selector(takeControl): return HelixBrowserBroker.shared.hasControl
+        case #selector(watchBrowser): return !HelixBrowserBroker.shared.clearing
         case #selector(toggleDailyCard):
             item.state = HelixDaily.shared.shown ? .on : .off
             return true

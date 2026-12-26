@@ -38,7 +38,8 @@ const chrome = {
     }}
 };
 
-runInNewContext(read("worker.js"), {chrome, importScripts() {}, helixPage() {}, URL, crypto: {randomUUID}});
+const helixPage = runInNewContext(read("page.js") + "\nhelixPage");
+runInNewContext(read("worker.js"), {chrome, importScripts() {}, helixPage, URL, crypto: {randomUUID}});
 function attach() {
     chrome.action.onClicked.send(tab);
     const hello = channel.sent[0];
@@ -55,6 +56,15 @@ assert.equal(calls.length, 1);
 assert.equal(calls[0].target.tabId, 1);
 assert.equal(calls[0].world, "ISOLATED");
 assert.equal(channel.sent[1].result.text, "Fixture");
+// Switching to another window leaves the selected tab attached.
+chrome.tabs.onActivated.send({windowId: 4, tabId: 2});
+// Don't queue a click to run later when Chrome unfreezes the page.
+tab.frozen = true;
+channel.onMessage.send({...request, action: "click"});
+await complete();
+assert(!channel.closed && !channel.sent.at(-1).result.ok);
+assert.equal(calls.length, 1);
+delete tab.frozen;
 chrome.tabs.onRemoved.send(2);
 assert(!channel.closed);
 chrome.tabs.onActivated.send({windowId: 3, tabId: 2});
@@ -102,7 +112,32 @@ await complete();
 assert.equal(calls.length, 3);
 assert.equal(calls[2].args[0].origin, "https://next.invalid");
 assert.notEqual(calls[1].args[0].lease, calls[2].args[0].lease);
+// Serialize the real adapter into a hidden page. If that document disappears
+// during a command, the worker must not replay the scroll in its replacement.
+const window = {scrollY: 0, scrollBy: ({top}) => { window.scrollY += top; }};
+window.top = window;
+const hidden = () => ({window, document: {hidden: true, visibilityState: "hidden"}, location: new URL(tab.url)});
+let frame = hidden();
+chrome.scripting.executeScript = async ({func, args}) => {
+    frame.request = args[0];
+    return [{frameId: 0, result: runInNewContext(`(${func})(request)`, frame)}];
+};
+chrome.tabs.onUpdated.send(1, {status: "loading"}, tab);
+const scroll = {...shared, action: "scroll", dy: 22};
+channel.onMessage.send(scroll);
+await complete();
+channel.onMessage.send(scroll);
+await complete();
+assert.equal(window.scrollY, 44);
+frame = hidden();
+channel.onMessage.send(scroll);
+await complete();
+assert(channel.sent.at(-1).result.outcome_unknown);
+assert.equal(window.scrollY, 44);
+channel.onMessage.send({...scroll, dy: 1});
+await complete();
+assert.equal(window.scrollY, 45);
 chrome.permissions.onRemoved.send();
 assert(channel.closed);
 assert.deepEqual(manifest.host_permissions.sort(), ["http://*/*", "https://*/*"]);
-console.log("Verified locally — simulated Chrome tab selection, cross-site navigation and revocation");
+console.log("Verified locally — simulated Chrome tab selection, hidden and frozen pages, cross-site navigation and revocation");

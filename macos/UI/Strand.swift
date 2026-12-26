@@ -1,8 +1,8 @@
 import AppKit
 import SwiftUI
 
-/// Who is working. Astra is mint, each agent takes the next hue in start
-/// order and keeps it on every surface. Commands stay neutral.
+/// Who is working. Astra uses the accent. Agents take their hues in start
+/// order and keep them on every surface. Commands stay neutral.
 enum HelixHue: Int {
     case azure, iris, rose, moss, mint, machine
 
@@ -61,7 +61,7 @@ extension EnvironmentValues {
     }
 }
 
-/// Two strands turn on an 18 × 12 grid. The compositor drives the animation.
+/// The running ring and the static marks share an 18 × 12 layout slot.
 struct HelixStrand: View {
     let state: HelixState
     var hue = HelixHue.mint
@@ -78,14 +78,13 @@ struct HelixStrand: View {
     }
 
     var body: some View {
-        // Only a change of state animates: the strand flattens, then the new
-        // shape is drawn over it. A row that scrolls in shows its final shape.
+        // Only state changes animate. A row that scrolls in shows its final shape.
         ZStack {
             if state == .run {
                 HelixVisibleMotion { visible in
                     HelixTurning(hue: hue, tone: onSelection, moving: animateRunning && visible && !reduceMotion)
                 }
-                .transition(.modifier(active: HelixFlat(amount: 0), identity: HelixFlat(amount: 1)))
+                .transition(.scale(scale: 0.78).combined(with: .opacity))
             } else if state == .ask {
                 Circle().fill(color).frame(width: 7, height: 7)
                     .transition(.scale(scale: 0.6).combined(with: .opacity))
@@ -109,11 +108,6 @@ struct HelixStrand: View {
         .frame(width: large ? 36 : 18, height: large ? 24 : 12)
         .accessibilityHidden(true)
     }
-}
-
-private struct HelixFlat: ViewModifier {
-    let amount: CGFloat
-    func body(content: Content) -> some View { content.scaleEffect(x: 1, y: max(0.02, amount)).opacity(amount) }
 }
 
 /// Uncovers a mark from its leading edge, like a pen stroke.
@@ -159,15 +153,12 @@ private struct HelixTurning: NSViewRepresentable {
     func makeNSView(context: Context) -> StrandView { StrandView() }
     func updateNSView(_ view: StrandView, context: Context) { view.configure(hue: hue, tone: tone, moving: moving) }
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: StrandView, context: Context) -> CGSize? {
-        CGSize(width: 18, height: 12)
+        nsView.intrinsicContentSize
     }
 
     final class StrandView: NSView {
-        private let flow = CALayer()
-        private let front = CAShapeLayer()
-        private let back = CAShapeLayer()
-        private let tick = CAShapeLayer()
-        private let fade = CAGradientLayer()
+        private let track = CAShapeLayer()
+        private let arc = CAShapeLayer()
         private var hue: HelixHue?
         private var tone: Color?
         private let style = HelixStyle.current
@@ -176,48 +167,29 @@ private struct HelixTurning: NSViewRepresentable {
         override init(frame: NSRect) {
             super.init(frame: frame)
             wantsLayer = true
-            // Start one wavelength early. Moving by that wavelength loops without a seam.
-            for (strand, phase) in [(back, Double.pi), (front, 0)] {
-                let path = CGMutablePath()
-                for step in 0...58 {
-                    let x = -13 + Double(step) * 0.75
-                    let point = CGPoint(x: x, y: 6 + 4 * sin(x / 12 * 2 * .pi + phase))
-                    if step == 0 { path.move(to: point) } else { path.addLine(to: point) }
-                }
-                strand.path = path
-                flow.addSublayer(strand)
+            clipsToBounds = false
+            let ring = CGRect(origin: .zero, size: intrinsicContentSize)
+            let path = CGPath(ellipseIn: ring.insetBy(dx: 1.2, dy: 1.2), transform: nil)
+            for shape in [track, arc] {
+                shape.frame = ring
+                shape.path = path
+                shape.fillColor = nil
+                shape.lineWidth = min(2, max(1.4, style.strand))
+                layer?.addSublayer(shape)
             }
-            back.opacity = 0.34
-            let line = CGMutablePath()
-            line.move(to: CGPoint(x: 2.5, y: 6))
-            line.addLine(to: CGPoint(x: 15.5, y: 6))
-            tick.path = line
-            tick.lineDashPattern = [4, 2.5]
-            for strand in [front, back, tick] {
-                strand.fillColor = nil
-                strand.lineWidth = style.strand
-                strand.lineCap = strand === tick || !style.strandDash.isEmpty ? .butt : .round
-                if strand !== tick && !style.strandDash.isEmpty {
-                    strand.lineDashPattern = style.strandDash.map { NSNumber(value: $0) }
-                }
-                if style.glow {
-                    strand.shadowOpacity = 0.9
-                    strand.shadowRadius = 2.5
-                    strand.shadowOffset = .zero
-                }
+            arc.strokeStart = 0
+            arc.strokeEnd = 0.31
+            arc.lineCap = .round
+            if style.glow {
+                arc.shadowOpacity = 0.8
+                arc.shadowRadius = 2
+                arc.shadowOffset = .zero
             }
-            fade.frame = CGRect(x: 0, y: -2, width: 18, height: 16)
-            fade.startPoint = CGPoint(x: 0, y: 0.5)
-            fade.endPoint = CGPoint(x: 1, y: 0.5)
-            fade.colors = [NSColor.clear, .black, .black, .clear].map(\.cgColor)
-            fade.locations = [0, 0.18, 0.82, 1]
-            layer?.addSublayer(flow)
-            layer?.addSublayer(tick)
         }
 
         required init?(coder: NSCoder) { nil }
 
-        override var intrinsicContentSize: NSSize { NSSize(width: 18, height: 12) }
+        override var intrinsicContentSize: NSSize { NSSize(width: 13, height: 13) }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -228,7 +200,7 @@ private struct HelixTurning: NSViewRepresentable {
         override func viewDidChangeBackingProperties() {
             super.viewDidChangeBackingProperties()
             let scale = window?.backingScaleFactor ?? 2
-            for strand in [front, back, tick] { strand.contentsScale = scale }
+            for shape in [track, arc] { shape.contentsScale = scale }
         }
 
         override func viewDidChangeEffectiveAppearance() {
@@ -241,14 +213,6 @@ private struct HelixTurning: NSViewRepresentable {
             self.hue = hue
             self.tone = tone
             self.moving = moving
-            let machine = hue == .machine
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            flow.isHidden = machine
-            tick.isHidden = !machine
-            // The mask clips the moving strands, so it belongs to their fixed parent.
-            layer?.mask = machine ? nil : fade
-            CATransaction.commit()
             paint()
             animate()
         }
@@ -257,28 +221,31 @@ private struct HelixTurning: NSViewRepresentable {
             guard let hue else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
+            track.opacity = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.30 : 0.18
+            let dash = hue == .machine ? [1.3, 3.2] : style.strandDash
+            arc.lineDashPattern = dash.isEmpty ? nil : dash.map { NSNumber(value: $0) }
             effectiveAppearance.performAsCurrentDrawingAppearance {
                 let color = NSColor(tone ?? hue.color).cgColor
-                for strand in [front, back, tick] {
-                    strand.strokeColor = color
-                    strand.shadowColor = color
-                }
+                track.strokeColor = color
+                arc.strokeColor = color
+                arc.shadowColor = color
             }
             CATransaction.commit()
         }
 
         private func animate() {
-            flow.removeAnimation(forKey: "turn")
-            tick.removeAnimation(forKey: "tick")
-            guard moving, window != nil else { return }
-            let machine = hue == .machine
-            let turn = CABasicAnimation(keyPath: machine ? "lineDashPhase" : "transform.translation.x")
+            guard moving, window != nil else {
+                arc.removeAnimation(forKey: "turn")
+                return
+            }
+            guard arc.animation(forKey: "turn") == nil else { return }
+            let turn = CABasicAnimation(keyPath: "transform.rotation.z")
             turn.fromValue = 0
-            turn.toValue = machine ? -13 : -12
-            turn.duration = machine ? 0.9 : style.turn
+            turn.toValue = -2 * Double.pi
+            turn.duration = max(0.85, style.turn * 0.5)
+            turn.timingFunction = CAMediaTimingFunction(name: .linear)
             turn.repeatCount = .infinity
-            turn.isRemovedOnCompletion = false
-            (machine ? tick : flow).add(turn, forKey: machine ? "tick" : "turn")
+            arc.add(turn, forKey: "turn")
         }
     }
 }

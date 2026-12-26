@@ -196,11 +196,16 @@ pub async fn serve(app: App, mut socket: UnixStream) -> Result<()> {
     } else if cmd != "snapshot" && !app.updates.wait_for_window(&app.shutdown).await {
         bail!("Helix stopped during startup");
     } else if matches!(cmd, "broker.next" | "snapshot.wait") {
-        // Nothing is lost by dropping a poll whose interface has quit.
+        // A browser poll also carries cancellations for ongoing actions.
         tokio::select! {
             biased;
             result = commands::dispatch(&app, cmd, args, id) => result,
-            _ = closed(&socket) => return Ok(()),
+            _ = closed(&socket) => {
+                if cmd == "broker.next" {
+                    app.broker.disconnected(id);
+                }
+                return Ok(());
+            },
         }
     } else {
         commands::dispatch(&app, cmd, args, id).await
@@ -221,6 +226,9 @@ pub async fn serve(app: App, mut socket: UnixStream) -> Result<()> {
     let mut wire = serde_json::to_vec(&response)?;
     wire.push(b'\n');
     let written = tokio::time::timeout(Duration::from_secs(10), socket.write_all(&wire)).await;
+    if cmd == "broker.next" && !matches!(written, Ok(Ok(()))) {
+        app.broker.disconnected(id);
+    }
     if stop {
         app.shutdown.cancel();
     }

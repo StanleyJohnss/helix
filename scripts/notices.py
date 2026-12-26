@@ -7,6 +7,7 @@ crates that publish none. A crate without any text fails the build. The Rust
 standard library is not in the graph. `build.sh` copies its own notice.
 """
 import json
+import os
 from pathlib import Path
 import platform
 import subprocess
@@ -44,12 +45,27 @@ def linked(manifest):
     return [p for p in graph["packages"] if p["id"] in found]
 
 
+def notice_files(folder):
+    def on_error(error):
+        # As with Path.rglob on the Mac, skip inaccessible directories but surface I/O errors.
+        if not isinstance(error, PermissionError):
+            raise error
+
+    if not folder.is_dir():
+        return
+    # Prune skipped subtrees early. Only create and sort paths for potential notices.
+    for root, directories, names in os.walk(folder, onerror=on_error):
+        directories[:] = [name for name in directories if name not in SKIPPED]
+        inherited = os.path.basename(root).lower().lstrip(".").startswith("licen")
+        for name in names:
+            if name not in SKIPPED and (inherited or name.lower().startswith(NAMES)):
+                path = Path(root) / name
+                if path.suffix.lower() not in CODE and path.is_file():
+                    yield path
+
+
 def texts(package):
-    folder = Path(package["manifest_path"]).parent
-    files = [p for p in sorted(folder.rglob("*"))
-             if (p.name.lower().startswith(NAMES) or p.parent.name.lower().lstrip(".").startswith("licen"))
-             and p.suffix.lower() not in CODE
-             and p.is_file() and not SKIPPED & set(p.relative_to(folder).parts)]
+    files = sorted(notice_files(Path(package["manifest_path"]).parent))
     files += [ROOT / "assets/licenses" / name for name, crates in UPSTREAM.items() if package["name"] in crates]
     return [p.read_text(errors="replace").strip() for p in files]
 

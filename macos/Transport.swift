@@ -178,6 +178,28 @@ final class Transport {
         }
     }
 
+    /// The answer to a request that changes nothing, if it comes at once. The
+    /// caller blocks the main thread for no longer than `limit` and asks again
+    /// with `send` when there is no answer.
+    func sendNow(_ cmd: String, _ args: [String: Any], within limit: DispatchTimeInterval) -> Any? {
+        #if HELIX_UI_TESTING
+        guard Self.validFixture else { return nil }
+        #endif
+        guard !stopped, case .success = lease else { return nil }
+        final class Reply: @unchecked Sendable { var value: Any? }
+        let wire = LocalWire(root: Self.root, executable: service), reply = Reply()
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInteractive).async {
+            reply.value = try? wire.request(cmd, args, id: UUID().uuidString.lowercased())
+            done.signal()
+        }
+        guard done.wait(timeout: .now() + limit) == .success else {
+            wire.cancel()
+            return nil
+        }
+        return reply.value
+    }
+
     /// Preserve the user's toolchain and proxy settings across a service start
     /// or interface restart. Only the updater can request a pending migration.
     static var launchEnvironment: [String: String] {
@@ -259,15 +281,17 @@ final class Transport {
             defer { self.pending[id] = nil }
             do {
                 _ = try await self.exchange("broker.reply", ["id": id, "result": result])
-            } catch LinkError.invalid, LinkError.size {
-                // Without an answer the service would wait two minutes and
-                // hold back every other browser and Mac action.
+            } catch LinkError.invalid, LinkError.size, LinkError.disconnected {
+                // A dropped reply can leave a live service waiting two minutes.
+                // Report uncertainty once. The service accepts only the first
+                // reply for this ID, and we never repeat the action.
+                guard !Task.isCancelled else { return }
                 _ = try? await self.exchange("broker.reply", ["id": id, "result": [
                     "ok": false, "outcome_unknown": true,
                     "error": "Helix could not return the result of this action. Check the page or app before retrying."
                 ]])
             } catch {
-                // The service is gone, and so is the action that waited.
+                // There is no verified service waiting for this result.
             }
         }
         pending[id] = (owner, task)

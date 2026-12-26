@@ -196,7 +196,8 @@ pub fn include(app: &Service, db: &Connection, r: &Run, row: &Value) -> Result<(
     let source_id = uploads::include(app, db, r, &source, text, selected(message))?;
     settle(db, &r.id, id, "included")?;
     let files = filenames(message);
-    let mut data = json!({"followup_id":id,"status":"included","source_id":source_id,"files":files,"paths":message["files"]});
+    // The event is stamped on delivery. The chat shows when the message was sent.
+    let mut data = json!({"followup_id":id,"status":"included","source_id":source_id,"files":files,"paths":message["files"],"sent_at":message["at"]});
     with_context(&mut data, selected(message));
     event_once(db, &r.id, "user", text, data, Some(&source))
 }
@@ -302,6 +303,13 @@ mod tests {
                 db, "SELECT json_quote(text) FROM events WHERE kind='user' AND json_extract(data,'$.followup_id')=?", [&id],
             )?;
             assert_eq!(events, [message["text"].clone()]);
+            let sent: (i64, i64) = db.query_row(
+                "SELECT json_extract(data,'$.sent_at'),json_extract(i.payload,'$.at') FROM events e
+                 JOIN inbox i ON i.run=e.run AND i.source=e.source
+                 WHERE json_extract(data,'$.followup_id')=?",
+                [&id], |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(sent.0, sent.1);
             assert!(list(db, Some(&r.thread))?.is_empty());
             Ok(())
         })?;

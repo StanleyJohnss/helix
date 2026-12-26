@@ -41,7 +41,7 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
     };
     match cmd {
         "broker.next" => {
-            app.broker.arrived(app)?;
+            app.broker.arrived(app, id)?;
             return Ok(app.broker.next(app, a["hold_ms"].as_u64()).await);
         }
         "broker.reply" => return app.broker.reply(args),
@@ -58,6 +58,10 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
         "history.after" => return find::after(&app.db.lock(), a),
         "history.before" => return history::before(&app.db.lock(), a),
         "usage.breakdown" => return usage::breakdown(app).await,
+        "usage.workflow_summary" => return workflow::summary(app, a).await,
+        "workflow.get" => return workflow::status(app).await,
+        "workflow.set" => return workflow::set(app, a),
+        "workflow.later" => return workflow::later(app, a).await,
         "prompt.list" | "prompt.save" | "prompt.delete" => return prompts::command(app, cmd, a),
         "chat.export" => return export::chat(app, a).await,
         "memory.history" => return sources::memory_history(app, a),
@@ -73,6 +77,10 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
             return copies::command(app, cmd, a).await;
         }
         "rewind.preview" | "rewind.apply" | "rewind.undo" => {
+            // A rewind moves runs out of their chat, so note review runs first.
+            if cmd == "rewind.apply" {
+                workflow::settle(app);
+            }
             return rewind::command(app, cmd, a).await;
         }
         "thread.result" => return chats::result(&app.db.lock(), required(a, "thread")?),
@@ -110,6 +118,10 @@ pub async fn dispatch(app: &App, cmd: &str, args: Value, id: &str) -> Result<Val
     };
     let mut cancel = vec![];
     let mut retired = vec![];
+    // A finished review must count before its chat goes away.
+    if matches!(cmd, "thread.delete" | "project.delete") {
+        workflow::settle(app);
+    }
     let files = if matches!(cmd, "send" | "chat.start" | "steer" | "followup.queue") {
         uploads::prepare(app, a).await
     } else {
@@ -1100,6 +1112,7 @@ fn snapshot(app: &App, a: &Value) -> Result<Value> {
     reply["threads"] = Value::Array(threads);
     reply["runs"] = Value::Array(runs);
     reply["events"] = Value::Array(page.events);
+    reply["kept"] = Value::Array(page.kept);
     reply["context_state"] = context;
     reply["subagents"] = Value::Array(subagents);
     reply["background_commands"] = Value::Array(background_commands);

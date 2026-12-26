@@ -74,6 +74,7 @@ private struct HelixQuickItem: Identifiable {
 
 @MainActor struct HelixQuickOpen: View {
     @ObservedObject var session: HelixSession
+    @ObservedObject private var stream = HelixStream.shared
     let size: CGSize
     @State private var query = ""
     @State private var index = 0

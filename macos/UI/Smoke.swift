@@ -433,9 +433,32 @@ import WebKit
                     // A point in the front window, measured from its top left corner.
                     let target = front(window)
                     guard let content = target.contentView else { throw Failure("Nothing to click.") }
-                    let point = NSPoint(x: Double(step.number("x")), y: content.bounds.height - Double(step.number("y")))
+                    var point = NSPoint(x: Double(step.number("x")), y: content.bounds.height - Double(step.number("y")))
+                    if step["row"] != nil {
+                        guard let place = transcript(window)?.point(in: step) else { throw Failure("No row to click.") }
+                        point = place
+                    }
+                    if let text = content.hitTest(point), text is MarkdownTextView || text is MarkdownGridPage || text is NSButton && text.isDescendant(of: transcript(window) ?? content) {
+                        // These follow the pointer until the button is up.
+                        let events = [NSEvent.EventType.leftMouseDown, .leftMouseUp].compactMap {
+                            NSEvent.mouseEvent(with: $0, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                               windowNumber: target.windowNumber, context: nil, eventNumber: 1,
+                                               clickCount: Int(max(1, step.number("times"))), pressure: 1)
+                        }
+                        if text is MarkdownTextView { target.makeFirstResponder(text) }
+                        NSApp.postEvent(events[1], atStart: false)
+                        text.mouseDown(with: events[0])
+                        try await Task.sleep(for: .milliseconds(300))
+                        break
+                    }
+                    let start = point
+                    let dx = CGFloat(step.number("dragX"))
+                    var events: [(NSEvent.EventType, CGFloat)] = [(.leftMouseDown, 0)]
+                    if dx != 0 { events += [(.leftMouseDragged, dx / 2), (.leftMouseDragged, dx)] }
+                    events.append((.leftMouseUp, dx))
                     for _ in 0..<max(1, step.number("times")) {
-                        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                        for (type, offset) in events {
+                            let point = NSPoint(x: start.x + offset, y: start.y)
                             guard let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
                                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: target.windowNumber,
                                 context: nil, eventNumber: 1, clickCount: 1, pressure: 1) else { throw Failure("No click event.") }
@@ -444,6 +467,53 @@ import WebKit
                     }
                     try await Task.sleep(for: .milliseconds(max(350, step.number("pause_ms"))))
                     outcome = focus(session, window)
+                case "pointAt":
+                    // The pointer over a row, and then perhaps another chat. The real pointer
+                    // is elsewhere, and the next change of the page finds that out.
+                    guard let list = transcript(window), let point = list.point(in: step),
+                          let event = NSEvent.mouseEvent(with: .mouseMoved, location: point, modifierFlags: [],
+                            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                            context: nil, eventNumber: 1, clickCount: 0, pressure: 0) else { throw Failure("No row to point at.") }
+                    if let page = window.contentView?.hitTest(point) as? MarkdownGridPage { page.mouseMoved(with: event) }
+                    list.documentView?.mouseMoved(with: event)
+                    if let other = step["thread"] as? String {
+                        session.show(.chat(other))
+                        window.contentView?.layoutSubtreeIfNeeded()
+                    }
+                    outcome = ["list": list.report]
+                case "compare":
+                    // While a reply grows, the list is what making it anew gives. The text is
+                    // read aside, so a moment without it is no difference.
+                    guard let list = transcript(window) else { throw Failure("No list.") }
+                    let end = ContinuousClock.now.advanced(by: .seconds(max(1, step.number("seconds"))))
+                    var rows: [String] = [], looks = 0, behind = 0, longest = 0, last = ""
+                    let before = list.streamed?() ?? 0
+                    session.start()
+                    while ContinuousClock.now < end {
+                        guard let found = list.compare?() else { throw Failure("Nothing to compare.") }
+                        if !found.rows.isEmpty { rows.append(found.rows) }
+                        behind = found.parts.isEmpty ? 0 : behind + 1
+                        if behind > longest { (longest, last) = (behind, found.parts) }
+                        looks += 1
+                        try await Task.sleep(for: .milliseconds(20))
+                    }
+                    outcome = ["compared": ["rows": rows, "looks": looks, "longest": longest, "last": last, "streamed": (list.streamed?() ?? 0) - before]]
+                case "bars":
+                    // As when a mouse is connected or taken away.
+                    MarkdownSideways.shows = step.flag("visible")
+                    NotificationCenter.default.post(name: NSScroller.preferredScrollerStyleDidChangeNotification, object: nil)
+                    try await Task.sleep(for: .milliseconds(300))
+                case "leave":
+                    // An answer grows, and another chat opens before the new text is read.
+                    guard let last = session.events.last(where: { $0.string("kind") == "assistant" }) else { throw Failure("No answer.") }
+                    var short = last
+                    short["text"] = String(last.string("text").prefix(40))
+                    session.replace(short)
+                    try await Task.sleep(for: .milliseconds(500))
+                    session.replace(last)
+                    session.show(.chat(step.string("thread")))
+                    window.contentView?.layoutSubtreeIfNeeded()
+                    try await Task.sleep(for: .milliseconds(500))
                 case "pasteImage":
                     guard let id = session.threadID, let view = window.contentView,
                           let editor = views(view).compactMap({ $0 as? NSTextView }).first(where: { $0.editsHelixDraft(session.draft(id)) }),
@@ -519,6 +589,55 @@ import WebKit
                     outcome = try await HelixSmokeProbe(session, window).run(step)
                 case "history":
                     outcome = try history(session, step)
+                case "turnStatus":
+                    // Wait for the live line of the latest turn to say this. Stages can be short.
+                    let finish = ContinuousClock.now.advanced(by: .seconds(20))
+                    var seen = ""
+                    repeat {
+                        try await Task.sleep(for: .milliseconds(40))
+                        await session.refresh()
+                        let draft = session.threadID.map { session.draft($0) }
+                        let rows = HelixRow.make(session, expanded: draft?.expanded ?? [:])
+                        let line = rows.last { row in
+                            switch row.kind {
+                            case .header, .tail: true
+                            default: false
+                            }
+                        }
+                        if let line, case .tail = line.kind { seen = HelixRunStatus(line.record, in: session).progress.label }
+                        else { seen = line == nil ? "" : "header" }
+                        if seen == step.string("label") { break }
+                    } while ContinuousClock.now < finish
+                    guard seen == step.string("label") else {
+                        throw Failure("Expected the status \(step.string("label")). Last was \(seen).")
+                    }
+                    outcome = ["turn_status": seen]
+                case "clickTurn":
+                    let click = HelixTurnClick()
+                    NotificationCenter.default.post(name: .helixClickTurn, object: click)
+                    // New output while the clicked line is still held. The fixture's
+                    // own replies take too uneven a time to arrive within that.
+                    if step["grow"] as? Bool == true, let last = session.events.last {
+                        try await Task.sleep(for: .milliseconds(150))
+                        var output = last
+                        output["id"] = last.number("id") + 1
+                        output["kind"] = "user"
+                        output["text"] = String(repeating: "One more line.\n\n", count: 10)
+                        output["data"] = HelixObject()
+                        session.append(output)
+                    }
+                    try await Task.sleep(for: .milliseconds(900))
+                    guard let before = click.before, let after = click.place(), let id = session.threadID else {
+                        throw Failure("No turn line to click.")
+                    }
+                    outcome = ["before": before, "after": after, "open": click.open, "clicked": session.draft(id).pinned]
+                case "touch":
+                    // Lets a fixture command that waits for this file go on.
+                    try await Task.sleep(for: .seconds(step.number("after")))
+                    try Data().write(to: URL(fileURLWithPath: step.string("path")))
+                case "openMessage":
+                    guard let id = session.threadID else { throw Failure("Select a chat first.") }
+                    await session.openMessage(step.number("event"), in: id)
                 case "earlier":
                     guard session.hasEarlier else { throw Failure("Expected an earlier page.") }
                     await session.prependActivity()
@@ -658,7 +777,7 @@ import WebKit
                 default:
                     throw Failure("Unknown fixture command.")
                 }
-                if command != "stop" && !["measure", "capture", "probe"].contains(command) {
+                if command != "stop" && !["measure", "capture", "probe", "turnStatus"].contains(command) {
                     await settle(session)
                 }
                 report.append(outcome)
@@ -684,7 +803,7 @@ import WebKit
         let level = step.string("level", "turn")
         let rows = HelixRow.make(session, expanded: draft.expanded).filter { row in
             switch (level, row.kind) {
-            case ("turn", .header), ("group", .group), ("command", .command), ("step", .step), ("note", .note): return true
+            case ("turn", .header), ("turn", .tail(disclosure: true)), ("group", .group), ("command", .command), ("step", .step), ("note", .note): return true
             default: return false
             }
         }
@@ -709,6 +828,11 @@ import WebKit
         default: break
         }
         return response
+    }
+
+    private static func kind(_ row: HelixRow) -> String {
+        let name = String(describing: row.kind)
+        return String(name.prefix { $0 != "(" })
     }
 
     private static func views(_ view: NSView) -> [NSView] {
@@ -771,6 +895,10 @@ import WebKit
     }
 
     /// The window a key would reach: a sheet or a popover over the main one.
+    private static func transcript(_ window: NSWindow) -> TranscriptView? {
+        window.contentView.flatMap { views($0).lazy.compactMap { $0 as? TranscriptView }.first }
+    }
+
     private static func front(_ window: NSWindow) -> NSWindow {
         if let sheet = window.attachedSheet { return front(sheet) }
         return window.childWindows?.last { $0.isVisible && $0.canBecomeKey }.map(front) ?? window
@@ -780,7 +908,8 @@ import WebKit
     private static func send(_ name: String, to window: NSWindow) throws {
         let special: [String: (String, UInt16)] = [
             "tab": ("\t", 48), "return": ("\r", 36), "escape": ("\u{1b}", 53), "space": (" ", 49),
-            "down": ("\u{F701}", 125), "up": ("\u{F700}", 126), "delete": ("\u{7f}", 51)
+            "down": ("\u{F701}", 125), "up": ("\u{F700}", 126), "home": ("\u{F729}", 115), "end": ("\u{F72B}", 119),
+            "pageup": ("\u{F72C}", 116), "pagedown": ("\u{F72D}", 121), "delete": ("\u{7f}", 51)
         ]
         let parts = name.split(separator: "+").map(String.init)
         var flags: NSEvent.ModifierFlags = []
@@ -790,7 +919,7 @@ import WebKit
         guard let last = parts.last else { throw Failure("No key.") }
         var (text, code) = special[last] ?? (last, 0)
         if last == "tab", flags.contains(.shift) { text = "\u{19}" }
-        if ["up", "down"].contains(last) { flags.formUnion([.numericPad, .function]) }
+        if ["up", "down", "home", "end", "pageup", "pagedown"].contains(last) { flags.formUnion([.numericPad, .function]) }
         code = code == 0 ? ["n": 45, "k": 40, "s": 1, "1": 18, "2": 19][last] ?? 0 : code
         let target = front(window)
         guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
@@ -807,7 +936,9 @@ import WebKit
     /// Where the keyboard is, and what it has changed.
     private static func focus(_ session: HelixSession, _ window: NSWindow) -> HelixObject {
         let target = front(window), draft = session.threadID.map(session.draft)
-        return ["window": target === window ? "main" : target === window.attachedSheet ? "sheet" : "popover",
+        // The usage meter's panel is in the window itself.
+        let meters = window.contentView.map { views($0).contains { String(reflecting: type(of: $0)).contains("MeterDismissal") } } == true ? 1 : 0
+        return ["popovers": window.childWindows?.filter(\.isVisible).count ?? 0, "meters": meters, "window": target === window ? "main" : target === window.attachedSheet ? "sheet" : "popover",
                 "responder": target.firstResponder.map { String(describing: type(of: $0)) } ?? "",
                 "text": (target.firstResponder as? NSTextView)?.string ?? "",
                 "page": String(describing: session.page), "sidebar": session.sidebar, "failure": session.failure ?? "",
@@ -817,10 +948,13 @@ import WebKit
 
     /// Asks for the labels as a screen reader does. SwiftUI builds them for such
     /// a client only, and an app may ask about itself without a permission.
-    /// The main thread answers, so ask from another one.
+    /// macOS 27 can answer in-process on the calling thread. SwiftUI needs
+    /// the main queue there, while earlier systems dispatch to it themselves.
     private nonisolated static func labels(in title: String) async -> [String] {
         await withCheckedContinuation { done in
-            DispatchQueue.global().async {
+            let queue: DispatchQueue
+            if #available(macOS 27, *) { queue = .main } else { queue = .global() }
+            queue.async {
                 func read(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
                     var value: CFTypeRef?
                     return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
@@ -908,6 +1042,16 @@ import WebKit
             default: return nil
             }
         }
+        report["row_kinds"] = rows.map(kind)
+        report["kept"] = session.keptEvents.count
+        report["running"] = HelixWorkingStatus.background(in: session)
+        // The line under each sent message, by the rules the view draws it with.
+        report["lines"] = rows.compactMap { row -> HelixObject? in
+            guard case .user = row.kind else { return nil }
+            return ["text": row.record.string("text"), "at": HelixChat.sentAt(row.record),
+                    "rewind": HelixRewindAction.handler(session: session, row: row) != nil,
+                    "copy": !row.record.string("text").isEmpty]
+        }
         report["inline_details"] = rows.compactMap { row -> String? in
             guard case .step = row.kind, draft?.expanded[row.id] == true else { return nil }
             return row.id
@@ -915,7 +1059,9 @@ import WebKit
         if case let .activity(item) = session.activityPanel { report["activity_id"] = item.id }
         report["browser"] = broker.isPresented
         report["browser_attached"] = broker.current?.web.window === window
+        report["browser_width"] = broker.current?.web.bounds.width
         report["tabs"] = broker.tabs.count
+        if let list = transcript(window) { report["list"] = list.report }
         report["scrolls"] = views(view).compactMap { $0 as? NSScrollView }
             .filter { $0.frame.height > 80 }.map { [$0.frame.width, $0.frame.height, $0.documentVisibleRect.origin.y] }
         if let label = editor?.accessibilityLabel() { report["editor_label"] = label }

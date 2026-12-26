@@ -82,11 +82,9 @@ struct HelixOperation: Identifiable {
     var time: String {
         // A queued command's first receipt measures launch, not completion.
         if status == "running" { return "" }
-        if status == "failed", let code = data["exit_code"] as? NSNumber { return "exit " + code.stringValue }
+        if status == "failed", data.number("exit_code") != 0 { return "exit " + String(data.number("exit_code")) }
         if status == "cancelled" { return "stopped" }
-        guard let ms = (data["duration_ms"] as? NSNumber)?.int64Value else { return "" }
-        if ms < 1000 { return "\(ms) ms" }
-        return ms < 10_000 ? String(format: "%.1fs", Double(ms) / 1000) : HelixFormat.elapsed(ms / 1000)
+        return HelixStep.duration(data.number("duration_ms"))
     }
 
     var kind: HelixStepKind {
@@ -265,6 +263,7 @@ struct HelixLogButton: View {
 @MainActor struct HelixCommandRow: View {
     @Environment(\.helixType) private var type
     @ObservedObject var session: HelixSession
+    @ObservedObject private var stream = HelixStream.shared
     let operation: HelixOperation
     let open: Bool
     var readOnly = false
@@ -299,6 +298,7 @@ struct HelixLogButton: View {
 @MainActor private struct HelixShell: View {
     @Environment(\.helixType) private var type
     @ObservedObject var session: HelixSession
+    @ObservedObject private var stream = HelixStream.shared
     let operation: HelixOperation
     let readOnly: Bool
     @State private var completeCommand: String?
@@ -316,8 +316,7 @@ struct HelixLogButton: View {
         return ""
     }
     private var elapsed: String {
-        let ms = data.number("duration_ms")
-        return ms < 1000 ? "\(ms) ms" : HelixFormat.elapsed(ms / 1000)
+        HelixStep.duration(data.number("duration_ms"))
     }
 
     @State private var more = false
@@ -379,7 +378,7 @@ struct HelixLogButton: View {
                     .padding(.top, command.isEmpty ? 0 : 3)
             }
             HStack(spacing: 6) {
-                if data["duration_ms"] is NSNumber {
+                if !elapsed.isEmpty {
                     Text(elapsed).font(.system(size: 12, design: .monospaced))
                         .opacity(showActions ? 1 : 0)
                 }

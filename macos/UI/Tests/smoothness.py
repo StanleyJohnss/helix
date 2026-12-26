@@ -150,6 +150,13 @@ def returning(home):
                             {"cmd": "show", "thread": other}, {"cmd": "show", "thread": thread}, look])
 
 
+def scrolling(home):
+    """Up through a long mixed chat and back, 60 points a frame."""
+    thread = chat(home, "Scrolling", 6, turns=4)
+    return interface(home, [{"cmd": "show", "thread": thread}, FRONT, {"cmd": "probe", "seconds": 2},
+                            {"cmd": "probe", "seconds": 15, "interval_ms": 8, "scroll": 60}])
+
+
 def waiting(home):
     """A timer counts down under a long history. Nothing else should redraw."""
     thread = chat(home, "Waiting", 8, turns=2)
@@ -159,7 +166,7 @@ def waiting(home):
                             {"cmd": "probe", "seconds": 10}])
 
 
-SCENARIOS = {item.__name__: item for item in (stream, reading, typing, agents, switching, opening, returning, waiting)}
+SCENARIOS = {item.__name__: item for item in (stream, reading, typing, agents, switching, opening, returning, scrolling, waiting)}
 
 
 def main():

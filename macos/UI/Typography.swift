@@ -1,5 +1,6 @@
 import AppKit
 import CoreText
+import os
 import SwiftUI
 
 /// Chat text size is independent of the layout of sidebars and controls.
@@ -46,6 +47,26 @@ struct HelixTypography: Hashable {
     /// In Retina dark mode, soften only emphasis. Keep prose and table cells
     /// at Inter Regular even at small sizes.
     private func readingFont(_ points: CGFloat, strong: Bool = false, italic: Bool = false) -> NSFont {
+        let key = FaceKey(type: self, points: points, strong: strong, italic: italic)
+        return Self.faces.withLockUnchecked { faces in
+            if let known = faces[key] { return known }
+            let font = makeReadingFont(points, strong: strong, italic: italic)
+            if faces.count > 256 { faces = [:] }
+            faces[key] = font
+            return font
+        }
+    }
+
+    private struct FaceKey: Hashable {
+        let type: HelixTypography
+        let points: CGFloat
+        let strong, italic: Bool
+    }
+
+    /// Building a variable face for every text costs more than measuring it.
+    private static let faces = OSAllocatedUnfairLock<[FaceKey: NSFont]>(uncheckedState: [:])
+
+    private func makeReadingFont(_ points: CGFloat, strong: Bool, italic: Bool) -> NSFont {
         if let themed, let font = familyFont(themed, points, strong: strong, italic: italic) { return font }
         let name = italic ? "InterVariableItalic" : "InterVariable"
         guard inter, let base = NSFont(name: name, size: points) else {
@@ -60,6 +81,20 @@ struct HelixTypography: Hashable {
             ]
         ])
         return NSFont(descriptor: descriptor, size: points) ?? base
+    }
+
+    /// The same faces for text that AppKit draws.
+    func native(_ points: CGFloat, strong: Bool = false, italic: Bool = false) -> NSFont {
+        readingFont(points, strong: strong, italic: italic)
+    }
+
+    func nativeHeading(_ points: CGFloat) -> NSFont {
+        if !system, let head, let font = familyFont(head, points * headScale, strong: true, italic: false) { return font }
+        return readingFont(points, strong: true)
+    }
+
+    func nativeCode(_ points: CGFloat) -> NSFont {
+        mono.flatMap { NSFont(name: $0, size: points) } ?? .monospacedSystemFont(ofSize: points, weight: .regular)
     }
 
     var editor: NSFont { readingFont(size) }

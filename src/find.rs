@@ -63,7 +63,8 @@ fn scan(db: &Connection, query: &str, cancelled: impl Fn() -> bool) -> Result<Va
     // Subagents have their own transcript, and text still being written may
     // turn out to be a progress message.
     let mut place = db.prepare(
-        "SELECT json_object('event',e.id,'thread',t.id,'title',t.title,'at',e.at,
+        "SELECT json_object('event',e.id,'thread',t.id,'title',t.title,
+           'at',coalesce(nullif(json_extract(e.data,'$.sent_at'),0),e.at),
            'role',iif(e.kind='assistant','assistant','user'))
          FROM events e JOIN runs r ON r.id=e.run JOIN threads t ON t.id=r.thread
          WHERE e.id=? AND r.parent IS NULL AND NOT coalesce(json_extract(e.data,'$.streaming'),0)",
@@ -145,7 +146,8 @@ pub fn around(db: &Connection, args: &Value) -> Result<Value> {
         )?,
         "This message is no longer in the chat."
     );
-    let mut page = history::before(db, &json!({"thread":thread,"before":event + 1}))?;
+    // The page ends with the event itself, so the reader holds no turn of it yet.
+    let mut page = history::around(db, thread, event)?;
     let later = later(db, thread, event, AFTER, AFTER_BYTES)?;
     for key in ["events", "artifacts"] {
         let list = page[key].as_array_mut().context("Missing page")?;

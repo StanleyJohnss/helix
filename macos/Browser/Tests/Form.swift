@@ -29,6 +29,8 @@ final class FixtureForm: NSObject, NSApplicationDelegate {
     private let keyboard = NSTextField(string: "Replace me")
     private let target = ScrollTarget(frame: NSRect(x: 18, y: 23, width: 264, height: 44))
     private let scratch = URL(fileURLWithPath: CommandLine.arguments[1])
+    private let receipt = NSTextField(labelWithString: "Waiting for preview")
+    private var previews = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let bar = NSMenu()
@@ -36,6 +38,19 @@ final class FixtureForm: NSObject, NSApplicationDelegate {
         items.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         bar.addItem(withTitle: "Edit", action: nil, keyEquivalent: "").submenu = items
         NSApp.mainMenu = bar
+        if CommandLine.arguments.contains("--live") {
+            name.setAccessibilityLabel("Exhibit")
+            main = makeWindow([name])
+            let button = NSButton(title: "Preview", target: self, action: #selector(preview))
+            button.frame = NSRect(x: 18, y: 80, width: 104, height: 36)
+            receipt.frame = NSRect(x: 18, y: 30, width: 264, height: 24)
+            main.contentView?.addSubview(button)
+            main.contentView?.addSubview(receipt)
+            main.orderBack(nil)
+            main.makeFirstResponder(name)
+            try? Data().write(to: scratch.appendingPathComponent("ready"))
+            return
+        }
         main = makeWindow([name, city, protected])
         checkbox.frame = NSRect(x: 18, y: 12, width: 264, height: 24)
         main.contentView?.addSubview(checkbox)
@@ -52,6 +67,13 @@ final class FixtureForm: NSObject, NSApplicationDelegate {
         try? Data().write(to: scratch.appendingPathComponent("ready"))
         DispatchQueue.main.asyncAfter(deadline: .now() + 20) { exit(1) }
         checkSwap()
+    }
+
+    @objc private func preview() {
+        previews += 1
+        let value = name.stringValue == "North Hall" ? "DEMO-\(Int.random(in: 100000...999999))" : "Invalid"
+        receipt.stringValue = value
+        try? "\(previews) \(value)".write(to: scratch.appendingPathComponent("preview"), atomically: true, encoding: .utf8)
     }
 
     private func makeWindow(_ fields: [NSTextField]) -> NSWindow {

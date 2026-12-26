@@ -21,6 +21,8 @@ extension Dictionary where Key == String, Value == Any {
 extension Notification.Name {
     /// The switch for the personal daily tip changed.
     static let helixDailyTip = Notification.Name("HelixDailyTip")
+    /// The switch for workflow suggestions changed.
+    static let helixWorkflow = Notification.Name("HelixWorkflow")
 }
 
 enum HelixFormat {

@@ -30,6 +30,13 @@ opt-level = 2
 [profile.dev.package.rapier3d-f64]
 opt-level = 2
 
+# Local updates use release builds. Reuse optimized Rust code between service
+# edits and when a Swift change relinks the desktop launcher.
+[profile.release.package.helix]
+incremental = true
+[profile.release.package.helix-desktop]
+incremental = true
+
 [package]
 name = "helix"
 version = "0.2.1"
@@ -74,3 +81,9 @@ eval = []
 [[bin]]
 name = "helix-service"
 path = "src/main.rs"
+
+# Without symbols the programs are much smaller, and backtraces and crash reports
+# name no functions; panic messages still give the file and line. Thin LTO is off:
+# it made rebuilds after a one-file change far slower for a few percent of speed.
+[profile.release]
+strip = "symbols"

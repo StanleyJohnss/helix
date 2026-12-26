@@ -13,6 +13,29 @@ Omit `--release` for a development build. After signature and UI load checks, th
 
 The script compiles the Rust service, worker and desktop launcher with the workspace lockfile. It builds pinned ripgrep 15.2.0 without PCRE2 under the Cargo target directory. This keeps project search independent of Homebrew and the installed apps. The first build needs access to crates.io. No global Cargo binary is installed. The Rust launcher links the Swift interface directly and calls it on the macOS main thread. Use the complete bundle to preserve the helpers, application identity and original icons.
 
+Release builds cache optimized Rust code for the service and desktop launcher. This speeds up rebuilds after Rust and Swift edits at the cost of extra disk space under the Cargo target directory. The first build with the new profile recompiles the interface. Set `CARGO_INCREMENTAL=0` for a build without the Rust incremental cache.
+
+## Keep symbols for a crash report
+
+`scripts/build.sh --release` leaves function names in the four Cargo executables and strips the copies inside the app before signing. The next build can replace the originals. To keep a particular build's names, run this from the checkout just after building. For a fixture, use `${CARGO_TARGET_DIR:-target}/fixture/release` instead.
+
+```sh
+build="${CARGO_TARGET_DIR:-target}/release"
+symbols=$(mktemp -d .helix-local/symbols.XXXXXX) &&
+for name in Helix helix-service helix-update helix-worker; do
+    xcrun dsymutil -q "$build/$name" -o "$symbols/$name.dSYM" || break
+    xcrun dwarfdump --uuid "$build/$name" "$symbols/$name.dSYM"
+done
+```
+
+Keep the resulting directory private. Each pair of UUIDs must match the corresponding image in the crash report. To recover a function name, set `symbols` to that directory, `name` to the crashed program and use the image load address and instruction address from the report.
+
+```sh
+xcrun atos -o "$symbols/$name.dSYM/Contents/Resources/DWARF/$name" -l "$load_address" "$instruction_address"
+```
+
+These dSYMs contain function names. Optimized builds omit full source locations and local variables.
+
 ## Install one copy for your user
 
 Use **Stop Helix Service** and **Quit Interface** before moving an existing build. Check **Settings → Background** first if you enabled system services. See the [system helper notes](../macos/System/README.md) before changing their paths. Keep `HELIX_UPDATE_FEED` unset for the local channel.
@@ -138,7 +161,7 @@ To uninstall, disable the services as above. For a user installation, run `scrip
 
 ## Isolated checks
 
-After a release build, `/usr/bin/python3 -B scripts/test_install.py` packages the release binaries with a fresh signing key and a temporary home. It checks rejected moves, the app signature, key mismatches, update discovery by the service and undo. It never launches the interface or installs an update. Add `--development` to exercise the signing migration, interrupted receipt recovery and automatic staging with a real Apple Development certificate and disposable app data.
+After `scripts/build.sh --release`, `/usr/bin/python3 -B scripts/test_install.py` packages the release binaries with a fresh signing key and a temporary home. It checks that the stripped programs match their local symbols, then tests rejected moves, the app signature, key mismatches, update discovery by the service and undo. It never launches the interface or installs an update. Add `--development` to exercise the signing migration, interrupted receipt recovery and automatic staging with a real Apple Development certificate and disposable app data.
 
 `scripts/build.sh --fixture` writes a separate ad hoc app under `dist/.fixture.noindex/Helix Fixture.app`. The first build renames the previous inactive test bundle in that directory so the filename distinguishes it from the installed app in System Settings. **Helix Fixture** has bundle ID `org.helix.desktop.fixture`, runs without a Dock icon and stays in a hidden directory excluded from Spotlight. Use the command below for an interactive test session. The build leaves existing copies in other locations untouched.
 

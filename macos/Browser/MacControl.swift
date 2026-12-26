@@ -1,6 +1,5 @@
 import AppKit
 import ApplicationServices
-import CryptoKit
 import ScreenCaptureKit
 
 struct HelixMacFocus<Element: Equatable>: Equatable {
@@ -74,44 +73,15 @@ final class HelixMacControl {
     private var selections: [String: HelixMacSelection<AXUIElement>] = [:]
     private var observed: Target?
     private var captured: ScreenWindow?
-    // Keep one comparison token per control session. No pixels or capture
-    // resources survive the request. A missing baseline always gives a PNG.
-    private struct Comparison: Equatable {
-        let window: ScreenWindow
-        let area: CGRect
-        let format: CGBitmapInfo
-        let space: CGColorSpace
-        let pixels: SHA256.Digest
-
-        @concurrent static func make(_ image: CGImage, window: ScreenWindow, area: CGRect) async -> Self? {
-            guard !Task.isCancelled, image.bitsPerPixel == 32, image.bitsPerComponent == 8,
-                  image.width == Int(area.width), image.height == Int(area.height),
-                  image.decode == nil, let space = image.colorSpace, space.model == .rgb,
-                  let bytes = image.dataProvider?.data, CFDataGetLength(bytes) >= image.height * image.bytesPerRow
-                else { return nil }
-            // ScreenCaptureKit pads both the rows and the end of an IOSurface.
-            // Only visible pixels should affect this comparison.
-            let width = image.width * 4
-            let data = Data(referencing: bytes as NSData)
-            var hash = SHA256()
-            if width == image.bytesPerRow {
-                hash.update(data: data.prefix(width * image.height))
-            } else {
-                for y in 0..<image.height {
-                    let offset = y * image.bytesPerRow
-                    hash.update(data: data[offset..<(offset + width)])
-                }
-            }
-            return Self(window: window, area: area, format: image.bitmapInfo, space: space, pixels: hash.finalize())
-        }
-    }
-    private var comparison: (id: String, frame: Comparison)?
+    private var pointer: HelixMacPointerPanel?
+    private var comparison: HelixSnapshotComparison<ScreenWindow>?
     /// Set when the app did not answer an Accessibility request in time.
     private var unanswered = false
     private let inactiveApp = HelixBrowserError("The requested app is not in front. Check status, then focus the intended app before reading it again.")
     private let focusError = HelixBrowserError("The app, window or field changed. Read the foreground window again.")
 
     func reset() {
+        pointer?.dismiss()
         selections.removeAll()
         observed = nil
         captured = nil
@@ -128,6 +98,7 @@ final class HelixMacControl {
     private static let focusKeys = [kAXFocusedWindowAttribute, kAXFocusedUIElementAttribute] as CFArray
     private static let valueChildrenKeys = [kAXValueAttribute, kAXChildrenAttribute] as CFArray
     private static let frameKeys = [kAXPositionAttribute, kAXSizeAttribute] as CFArray
+    private static let placementKeys = [kAXPositionAttribute, kAXSizeAttribute, kAXWindowAttribute] as CFArray
     private static let fieldKeys = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute,
                                     kAXDescriptionAttribute, kAXIdentifierAttribute, kAXEnabledAttribute]
     private static let controlKeys = fieldKeys as CFArray
@@ -336,11 +307,11 @@ final class HelixMacControl {
     }
 
     private func point(_ request: [String: Any], in frame: CGRect) throws -> CGPoint {
-        guard let x = request["x"] as? NSNumber, let y = request["y"] as? NSNumber,
-              x.doubleValue >= 0, y.doubleValue >= 0, x.doubleValue < frame.width, y.doubleValue < frame.height else {
+        let offset = try request.screenPoint()
+        guard CGRect(origin: .zero, size: frame.size).contains(offset) else {
             throw HelixBrowserError("Specify x and y in points from the top left of the window.")
         }
-        return CGPoint(x: frame.minX + x.doubleValue, y: frame.minY + y.doubleValue)
+        return CGPoint(x: frame.minX + offset.x, y: frame.minY + offset.y)
     }
 
     // Hit-test the intended process. A sheet or a panel in the same app
@@ -350,9 +321,28 @@ final class HelixMacControl {
         _ = AXUIElementSetMessagingTimeout(app, 0.25)
         var hit: AXUIElement?
         guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hit) == .success,
-              let hit, linked(attribute(hit, kAXWindowAttribute)) == focus.window,
-              try frame(of: hit).contains(point) else { throw focusError }
+              let hit else { throw focusError }
+        let position = placement(of: hit)
+        guard position.window == focus.window, position.frame?.contains(point) == true else { throw focusError }
         return hit
+    }
+
+    private func indicateClick(_ point: CGPoint, in focus: Target, window: Int? = nil) {
+        guard let primary = NSScreen.screens.first, point.x.isFinite, point.y.isFinite else { return }
+        let location = CGPoint(x: point.x, y: primary.frame.maxY - point.y)
+        let hit = NSWindow.windowNumber(at: location, belowWindowWithWindowNumber: 0)
+        if let window {
+            guard hit == window else { return }
+        } else {
+            // AXPress has no window number. Never mark a point now covered
+            // by another app, even if the pressed app is still active.
+            guard let id = CGWindowID(exactly: hit), id != kCGNullWindowID,
+                  let windows = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]],
+                  windows.first?[kCGWindowOwnerPID as String] as? pid_t == focus.pid else { return }
+        }
+        guard Self.foregroundPID(focus.bundle) == focus.pid else { return }
+        if pointer == nil { pointer = HelixMacPointerPanel() }
+        pointer?.show(at: location)
     }
 
     /// Whether neither element contains the other. False when the parents of
@@ -465,7 +455,8 @@ final class HelixMacControl {
             let bounds = try snapshot?.frame ?? frame(of: focus.window)
             let location = try point(request, in: bounds)
             if action == "click" {
-                try events.click(location, in: bounds, request: request)
+                let window = try events.click(location, in: bounds, request: request)
+                indicateClick(location, in: focus, window: window)
             } else {
                 try events.scroll(location, in: bounds, request: request)
             }
@@ -499,6 +490,10 @@ final class HelixMacControl {
     }
 
     func run(_ action: String, request: [String: Any], active: () -> Bool) async throws -> [String: Any] {
+        // A refused or unconfirmed click must not look like the previous one.
+        // Keep the panel in place if the next click can replace the marker.
+        let previous = action == "click" ? pointer?.revision : nil
+        defer { if let previous, pointer?.revision == previous { pointer?.dismiss() } }
         if action == "status" {
             var status = access.status()
             #if !HELIX_UI_TESTING
@@ -510,9 +505,8 @@ final class HelixMacControl {
         if action == "activate" || action == "focus" {
             return try await activate(bundle, launch: action == "activate", active: active)
         }
-        if action == "snapshot" {
-            selections.removeAll()
-            return try await snapshot(bundle, request: request, active: active)
+        if action == "snapshot" || action == "sample" {
+            return try await snapshot(bundle, request: request, sampling: action == "sample", active: active)
         }
         // A failed foreground check must also consume the previous one-use IDs.
         let selected = (request["element"] as? String).flatMap { selections[$0] }
@@ -528,9 +522,9 @@ final class HelixMacControl {
             guard try hit(point, in: focus) == selected.element,
                   try !protectedPath(selected.element, in: focus) else { throw focusError }
         }
-        guard let entry = field(selected.element), !entry.protected, entry.enabled,
-              selected.permits(action, in: focus, window: linked(attribute(selected.element, kAXWindowAttribute)),
-                               signature: entry.signature),
+        guard let entry = field(selected.element), !entry.protected, entry.enabled else { throw focusError }
+        let position = placement(of: selected.element)
+        guard selected.permits(action, in: focus, window: position.window, signature: entry.signature),
               active(), try target(bundle) == focus else { throw focusError }
         let element = selected.element
         let status: AXError
@@ -547,8 +541,13 @@ final class HelixMacControl {
                     throw HelixBrowserError("The control is covered or out of view. Scroll to it and read the window again, or click by x and y.")
                 }
                 guard active(), try target(bundle) == focus else { throw focusError }
-                try HelixMacEvents(pid: focus.pid, windowID: nil).click(center, in: bounds, request: request)
+                let window = try HelixMacEvents(pid: focus.pid, windowID: nil).click(center, in: bounds, request: request)
+                indicateClick(center, in: focus, window: window)
                 return ["ok": true, "posted": true]
+            }
+            let center = position.frame.flatMap { $0.isEmpty ? nil : CGPoint(x: $0.midX, y: $0.midY) }
+            if status == .success, let point = selected.inspectedPoint ?? center {
+                indicateClick(point, in: focus)
             }
         case "type":
             guard [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole].contains(entry.role),
@@ -557,8 +556,8 @@ final class HelixMacControl {
                   try target(bundle) == focus else { throw focusError }
             status = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, text as CFString)
         case "scroll":
-            guard let amount = request["dy"] as? NSNumber, amount.doubleValue.isFinite else { throw focusError }
-            let area = try frame(of: element)
+            guard let amount = request["dy"] as? NSNumber, amount.doubleValue.isFinite,
+                  let area = position.frame else { throw focusError }
             // Several items are parts of the content. Their heights do not
             // give the height of all of it.
             let contents = attribute(element, kAXContentsAttribute) as? [AXUIElement] ?? []
@@ -592,6 +591,13 @@ final class HelixMacControl {
         return ["ok": true]
     }
 
+    /// Get the window and bounds together, including for the two hit checks
+    /// in inspect. AXPress still works for controls without reported bounds.
+    private func placement(of element: AXUIElement) -> (window: AXUIElement?, frame: CGRect?) {
+        guard let fields = attributes(element, Self.placementKeys, allowSingleReads: true) else { return (nil, nil) }
+        return (linked(fields[2]), frame(fields[0], fields[1]))
+    }
+
     private func frame(of window: AXUIElement) throws -> CGRect {
         guard let fields = attributes(window, Self.frameKeys, allowSingleReads: true),
               let result = frame(fields[0], fields[1]) else { throw focusError }
@@ -606,13 +612,21 @@ final class HelixMacControl {
         return CGRect(origin: point, size: size)
     }
 
-    private func snapshot(_ bundle: String, request: [String: Any], active: () -> Bool) async throws -> [String: Any] {
+    private func snapshot(_ bundle: String, request: [String: Any], sampling: Bool,
+                          active: () -> Bool) async throws -> [String: Any] {
+        // A failed capture must expire the IDs. On success keep the one-use
+        // handles from the same AX read only while its focus still matches.
+        let previous = selections
+        selections = [:]
         guard active() else { throw CancellationError() }
         guard let target = frontWindow(bundle) else {
             if Self.foregroundPID(bundle) == nil { throw inactiveApp }
             throw HelixBrowserError("The app has no visible window to capture.")
         }
-        let rect = try HelixBrowserSafety.crop(for: request, bounds: CGRect(origin: .zero, size: target.frame.size))
+        let bounds = CGRect(origin: .zero, size: target.frame.size)
+        let sample = sampling ? try HelixColorSample(request, bounds: bounds) : nil
+        let format = try HelixSnapshotFormat(request)
+        let rect = try sample?.rect ?? HelixBrowserSafety.crop(for: request, bounds: bounds)
         func current() -> Bool { active() && frontWindow(bundle) == target }
         var shot = try await captureImage(target, rect, current)
         // WindowServer can list a new window before ScreenCaptureKit does.
@@ -626,21 +640,19 @@ final class HelixMacControl {
             throw HelixBrowserError("The foreground window is unavailable. Check status and request another snapshot.")
         }
         guard active() else { throw CancellationError() }
-        let token = request["compare"] as? String
-        let frame = token == nil ? nil : await Comparison.make(image, window: target, area: rect)
-        guard active() else { throw CancellationError() }
-        var result: [String: Any]
-        if let frame, let comparison, token == comparison.id, comparison.frame == frame {
-            result = ["ok": true, "unchanged": true, "snapshot_id": comparison.id]
-        } else {
-            result = try await HelixBrowserSafety.png(image, rect: rect)
-        }
+        let exact = image.width == Int(rect.width) && image.height == Int(rect.height)
+        let shotResult = try await HelixSnapshotComparison.capture(image, rect: rect, source: target,
+            token: exact ? request["compare"] as? String : nil, previous: comparison, format: format,
+            sample: sample, active: active)
+        let keepHandles = previous.values.first.map { selection in
+            let focus = selection.focus
+            return focus.bundle == bundle && focus.pid == target.pid && active()
+                && (try? self.target(bundle)) == focus && (try? frame(of: focus.window)) == target.frame
+        } ?? false
         guard current() else { throw focusError }
-        if let frame, result["snapshot_id"] == nil {
-            let id = UUID().uuidString
-            comparison = (id, frame)
-            result["snapshot_id"] = id
-        }
+        if keepHandles { selections = previous }
+        comparison = shotResult.comparison
+        var result = shotResult.result
         observed = nil
         captured = target
         result["window_width"] = target.frame.width

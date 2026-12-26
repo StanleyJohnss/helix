@@ -335,7 +335,7 @@ def sign(path, identity, role=None):
     run(*args, path)
 
 
-def build_bundle(app, info, binaries, resources, components, identity, actions):
+def build_bundle(app, info, binaries, resources, components, identity, build):
     contents = app / "Contents"
     with ThreadPoolExecutor(max_workers=2) as pool:
         for part in pool.map(lambda group: compile_helpers(group, identity), components.items()):
@@ -347,11 +347,16 @@ def build_bundle(app, info, binaries, resources, components, identity, actions):
     if VIEWER.is_dir():
         shutil.copytree(VIEWER, contents / "Resources/Viewer", dirs_exist_ok=True, copy_function=shutil.copy)
     # Shortcuts looks for the actions of an app here.
+    actions = build / ACTIONS
     if actions.is_dir():
         shutil.copytree(actions, contents / "Resources" / actions.name, copy_function=shutil.copy)
     for path in binaries:
         dest = contents / "MacOS" / path.name
-        shutil.copyfile(path, dest)
+        if build.name == "release":
+            # Keep matching originals. Even rg's symbol table can name local Rust archives.
+            run("xcrun", "strip", "-o", dest, path)
+        else:
+            shutil.copyfile(path, dest)
         dest.chmod(0o755)
         if path.name in ROLES:
             sign(dest, identity, ROLES[path.name])
@@ -470,7 +475,7 @@ def package(build, tools, out, private, keys, fixture, requested, installed_copy
     scratch_parent = build if installed_copy else out
     with tempfile.TemporaryDirectory(prefix=".build.", suffix=".noindex", dir=scratch_parent) as scratch:
         candidate = Path(scratch) / "Helix.app.noindex"
-        build_bundle(candidate, info, binaries, resources, components, signer, build / ACTIONS)
+        build_bundle(candidate, info, binaries, resources, components, signer, build)
         if app.is_symlink() or identity != (app.stat().st_ino if app.exists() else None):
             raise ValueError("Helix changed while building. Run the build again.")
         if update or (app.exists() and active(app)):

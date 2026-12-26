@@ -3,6 +3,7 @@ import SwiftUI
 
 @MainActor struct HelixSidePanel: View {
     @ObservedObject var session: HelixSession
+    @ObservedObject private var stream = HelixStream.shared
     let inspector: HelixInspector
     var compact = false
     @ObservedObject private var layout = HelixLayout.shared
@@ -159,6 +160,7 @@ import SwiftUI
 
 @MainActor struct HelixUsageDetails: View {
     @ObservedObject var session: HelixSession
+    @ObservedObject private var stream = HelixStream.shared
     var height: CGFloat = 320
 
     var body: some View {
@@ -203,7 +205,10 @@ import SwiftUI
                 .font(.callout).foregroundStyle(.secondary)
         }
         Divider()
-        HelixUsageBreakdown(transport: session.transport)
+        HelixUsageBreakdown(transport: session.transport) {
+            session.dialog = nil
+            HelixWorkflowModel.shared.start(session)
+        }
         Divider()
         LabeledContent("Local history", value: ByteCountFormatter.string(
             fromByteCount: session.snapshot.number("bytes"), countStyle: .file
@@ -259,9 +264,11 @@ private struct HelixFigure: LabeledContentStyle {
 
 @MainActor struct HelixStep: View {
     @ObservedObject var session: HelixSession
+    @ObservedObject private var stream = HelixStream.shared
     let event: HelixObject
     var readOnly = false
     var attachmentsOnly = false
+    var inToolRow = false
     /// The detail page has its own Interrupt and Terminate buttons.
     var signals = ["INT", "TERM", "KILL"]
     /// Keep the output of a running command at its latest lines.
@@ -288,18 +295,48 @@ private struct HelixFigure: LabeledContentStyle {
         if !data.string("source_id").isEmpty { archive }
     }
 
+    nonisolated static func duration(_ ms: Int64) -> String {
+        guard ms >= 1000 else { return "" }
+        if ms < 10_000 && ms % 1000 != 0 { return String(format: "%.1fs", Double(ms) / 1000) }
+        return HelixFormat.elapsed(ms / 1000)
+    }
+
+    static func exitLabel(_ data: HelixObject) -> String {
+        let code = data.number("exit_code")
+        return code == 0 ? "" : "Exit " + String(code)
+    }
+
+    // Pinned commands have a separate header outside the tool row.
+    private var commandDetails: String {
+        if inToolRow { return "" }
+        return [Self.duration(data.number("duration_ms")), Self.exitLabel(data)]
+            .filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    private func inputText(_ args: HelixObject) -> String {
+        func json(_ value: Any) -> String {
+            guard let bytes = try? JSONSerialization.data(withJSONObject: value,
+                options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes, .fragmentsAllowed]) else { return "" }
+            return String(decoding: bytes, as: UTF8.self)
+        }
+        if args.isEmpty || args.values.contains(where: { $0 is HelixObject || $0 is [Any] }) {
+            return json(args)
+        }
+        let fields = args.sorted { a, b in
+            if a.key == "op" || b.key == "op" { return b.key != "op" }
+            return a.key < b.key
+        }
+        return fields.map { key, value in
+            if let text = value as? String, !text.isEmpty, !text.contains(where: \.isNewline) {
+                return key + ": " + text
+            }
+            return key + ": " + json(value)
+        }.joined(separator: "\n")
+    }
+
     @ViewBuilder private var content: some View {
         let output = data.string("output").isEmpty ? data.string("preview") : data.string("output")
-        let literal = !data.string("command").isEmpty || ["workspace", "bash", "code"].contains(data.string("tool"))
-        if data["exit_code"] != nil || data["duration_ms"] != nil {
-            HStack {
-                if let duration = data["duration_ms"] as? NSNumber, duration.intValue > 0 {
-                    Text(duration.intValue < 1000 ? "\(duration.intValue) ms" : HelixFormat.elapsed(duration.int64Value / 1000))
-                }
-                if let code = data["exit_code"] as? NSNumber { Text("Exit " + code.stringValue) }
-            }
-            .font(.callout.monospacedDigit()).foregroundStyle(Color.helixOutput)
-        }
+        let args = data["args"] as? HelixObject
         if let url = HelixFormat.webURL(data.string("url")) {
             Link(data.string("title", url.absoluteString), destination: url)
                 .textSelection(.enabled).help(url.absoluteString)
@@ -308,8 +345,10 @@ private struct HelixFigure: LabeledContentStyle {
             if fullCommand == nil && !data.string("command_source").isEmpty {
                 commandPreview(command)
             } else {
-                HelixOutputBlock(label: "Command", text: command)
+                HelixOutputBlock(label: "Command", text: command, details: commandDetails)
             }
+        } else if let args {
+            HelixOutputBlock(label: "Input", text: inputText(args))
         } else if output.isEmpty && data.string("error").isEmpty {
             if !data.string("op").isEmpty {
                 Text(verbatim: data.string("op")).textSelection(.enabled)
@@ -318,7 +357,10 @@ private struct HelixFigure: LabeledContentStyle {
             }
         }
         if !output.isEmpty, output != data.string("error") {
-            HelixOutputBlock(label: data.string("tool") == "help" ? "Documentation" : "Output preview", text: output, literal: literal)
+            let tool = data.string("tool")
+            let label = tool == "help" ? "Documentation" : args == nil ? "Output preview" : "Result"
+            let literal = !data.string("command").isEmpty || ["workspace", "bash", "code"].contains(tool)
+            HelixOutputBlock(label: label, text: output, literal: literal || (args != nil && tool != "help"))
                 .defaultScrollAnchor(tail ? .bottom : .top)
         }
         if let error = data["error"] as? String { Text(verbatim: error).foregroundStyle(Color.helixBad).textSelection(.enabled) }
@@ -328,7 +370,11 @@ private struct HelixFigure: LabeledContentStyle {
     private func commandPreview(_ command: String) -> some View {
         let key = "command-" + run + "-" + data.string("command_source")
         return VStack(alignment: .leading, spacing: 8) {
-            Text("Command preview").font(.callout.weight(.medium)).foregroundStyle(.secondary)
+            HStack {
+                Text("Command preview")
+                if !commandDetails.isEmpty { Text(commandDetails).monospacedDigit() }
+            }
+            .font(.callout.weight(.medium)).foregroundStyle(.secondary)
             Text(verbatim: command).font(.body.monospaced()).lineLimit(4)
             Button("Show Full Command") {
                 session.request("command.full", ["run": run, "source_id": data.string("command_source")], key: key) { result in
@@ -430,6 +476,7 @@ private struct HelixFigure: LabeledContentStyle {
 /// A selecting drag inside a detail must never toggle the enclosing row.
 @MainActor struct HelixToolRow: View {
     @ObservedObject var session: HelixSession
+    @ObservedObject private var stream = HelixStream.shared
     let event: HelixObject
     let title: String
     let expanded: Bool
@@ -472,13 +519,16 @@ private struct HelixFigure: LabeledContentStyle {
             if expanded {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(spacing: 8) {
-                        Text(HelixFormat.date(event.number("at")))
+                        let duration = HelixStep.duration(data.number("duration_ms"))
+                        let date = HelixFormat.date(event.number("at"))
+                        Text(duration.isEmpty ? date : date + " · " + duration)
                         Spacer(minLength: 0)
-                        if !status.isEmpty { Text(status.capitalized) }
+                        let outcome = [status.capitalized, HelixStep.exitLabel(data)].filter { !$0.isEmpty }
+                        if !outcome.isEmpty { Text(outcome.joined(separator: " · ")) }
                     }
                     .font(.callout.monospacedDigit())
                     .foregroundStyle(Color.helixOutput)
-                    HelixStep(session: session, event: event, readOnly: readOnly)
+                    HelixStep(session: session, event: event, readOnly: readOnly, inToolRow: true)
                 }
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -495,14 +545,20 @@ private struct HelixOutputBlock: View {
     let label: String
     let text: String
     var literal = true
+    var details = ""
     @State private var copied = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
                 Text(label)
+                if !details.isEmpty { Text(details).monospacedDigit() }
                 Spacer()
-                let copyLabel = label == "Command" ? "Copy command" : "Copy output"
+                let copyLabel = switch label {
+                case "Command": "Copy command"
+                case "Input": "Copy input"
+                default: "Copy output"
+                }
                 HelixIconButton(copied ? "checkmark" : "doc.on.doc", copied ? "Copied" : copyLabel, size: 22) {
                     HelixFormat.copy(text)
                     copied = true

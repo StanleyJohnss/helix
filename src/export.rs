@@ -141,8 +141,11 @@ fn read(
     let mut messages = vec![];
     for event in &events {
         let (kind, data, run) = (s(&event["kind"]), &event["data"], s(&event["run"]));
-        let mut message =
-            json!({"at":time(event["at"].as_i64().unwrap_or_default()),"text":event["text"]});
+        let sent = data["sent_at"]
+            .as_i64()
+            .filter(|at| *at > 0)
+            .or_else(|| event["at"].as_i64());
+        let mut message = json!({"at":time(sent.unwrap_or_default()),"text":event["text"]});
         message["role"] = json!(match kind {
             "user" | "answer" => "user",
             "assistant" => "assistant",
@@ -362,6 +365,35 @@ mod tests {
             std::fs::read_to_string(path.join(s(&result["file"])))?,
             path,
         ))
+    }
+
+    #[tokio::test]
+    async fn queued_message_time_matches_in_search_and_export() -> Result<()> {
+        let (_tmp, app, run) = crate::tests::setup().await?;
+        let sent = 1_780_000_000;
+        app.transaction(|db| {
+            event(
+                db,
+                &run.id,
+                "user",
+                "Delayed words",
+                json!({"followup_id":"f","sent_at":sent}),
+            )
+        })?;
+        let (text, _) = export(&app, &run, "json").await?;
+        let chat: Value = serde_json::from_str(&text)?;
+        let hits = commands::handle(
+            &app,
+            "chat.search",
+            &json!({"query":"Delayed words"}),
+            &uuid(),
+        )
+        .await?;
+        assert_eq!(
+            (&hits["results"][0]["at"], &chat["messages"][1]["at"]),
+            (&json!(sent), &json!(time(sent)))
+        );
+        Ok(())
     }
 
     #[tokio::test]

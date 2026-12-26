@@ -22,17 +22,18 @@ struct HelixMarkdown: View {
 }
 
 /// Read by the actions alone, so hovering never lays out the answer again.
-@MainActor @Observable private final class MarkdownHover {
+@MainActor @Observable final class MarkdownHover {
     var inside = false
 }
 
 private struct MarkdownAnswer: View, Equatable {
     @State private var stream = MarkdownStream()
     @State private var flow = MarkdownFlow()
+    @State private var memo = MarkdownNativeMemo()
+    @Environment(\.helixNativeText) private var nativeText
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Environment(\.helixWindowVisible) private var visible
-    @Environment(\.helixShelf) private var shelf
     @State private var hover = MarkdownHover()
     let text: String
     let sources: [MarkdownSource]
@@ -49,19 +50,15 @@ private struct MarkdownAnswer: View, Equatable {
     }
 
     var body: some View {
-        let blocks = stream.blocks(text, sources: sources, streaming: streaming)
-        let groups = groups(blocks)
-        let after = shelf == nil ? [] : groups.reversed().reduce(into: [CGFloat(0)]) { $0.append($0.last! + $1.height) }
+        let parsed = streaming ? nil : MarkdownParsed.of(text, sources: sources)
+        let blocks = parsed?.blocks ?? HelixPerf.time("parse", bytes: text.utf8.count) {
+            stream.blocks(text, sources: sources, streaming: true)
+        }
+        let groups = groups(blocks, parsed: parsed)
         VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
-                if let shelf {
-                    let part = shelf.shelves.part(.init(row: shelf.row, part: group.id), content: group.content,
-                                                  estimate: group.height, after: after[groups.count - 1 - index])
-                    HelixShelfPart(shelves: shelf.shelves, part: part) {
-                        VStack(alignment: .leading, spacing: 0) {
-                            ForEach(group.sections.indices, id: \.self) { group.sections[$0].equatable() }
-                        }
-                    }
+            ForEach(groups) { group in
+                if let native = group.native {
+                    MarkdownSegmentText(segment: native)
                 } else if group.hosted {
                     MarkdownTextGroup(sections: group.sections)
                 } else {
@@ -85,22 +82,27 @@ private struct MarkdownAnswer: View, Equatable {
         let id: Int
         let hosted: Bool
         var sections: [MarkdownSection]
-
-        var height: CGFloat { sections.reduce(0) { $0 + $1.block.height } }
-        /// The same text in the same type takes the same room.
-        var content: Int {
-            var hasher = Hasher()
-            for section in sections { section.block.sum(into: &hasher) }
-            hasher.combine(sections.first?.type)
-            return hasher.finalize()
-        }
+        var native: MarkdownSegment?
     }
 
     // A long list can create hundreds of native text-selection responders.
     // Group the overflow so a pointer hit test need only visit the group
     // under the cursor. Keep the leading page and interactive blocks inline.
     // Only extend the last run so streaming preserves IDs and selections.
-    private func groups(_ blocks: [MarkdownBlock]) -> [SectionGroup] {
+    private func groups(_ blocks: [MarkdownBlock], parsed: MarkdownParsed?) -> [SectionGroup] {
+        // VoiceOver keeps the SwiftUI text, one element for each block.
+        if nativeText && !voiceOver {
+            let segments = parsed?.segments(type: type, commentary: commentary, memo: memo)
+                ?? memo.segments(blocks, type: type, commentary: commentary)
+            return segments.map { segment in
+                let index = segment.blocks.lowerBound
+                if segment.text != nil { return SectionGroup(id: index, hosted: false, sections: [], native: segment) }
+                let drawn = !streaming || index < blocks.count - 1
+                let section = MarkdownSection(block: blocks[index], previous: index > 0 ? blocks[index - 1] : nil,
+                                              type: type, commentary: commentary, drawn: drawn, reveals: [])
+                return SectionGroup(id: index, hosted: false, sections: [section])
+            }
+        }
         let animate = visible && !reduceMotion && !voiceOver
         let reveals = flow.update(blocks, streaming: streaming)
         var groups: [SectionGroup] = []
@@ -115,16 +117,133 @@ private struct MarkdownAnswer: View, Equatable {
             case .code, .table, .formula: hosted = false
             default: hosted = index >= 24
             }
-            if shelf != nil {
-                if let last = groups.indices.last, groups[last].sections.count < 6 { groups[last].sections.append(section) }
-                else { groups.append(SectionGroup(id: index, hosted: false, sections: [section])) }
-            } else if hosted, let last = groups.indices.last, groups[last].hosted, groups[last].sections.count < 48 {
+            if hosted, let last = groups.indices.last, groups[last].hosted, groups[last].sections.count < 48 {
                 groups[last].sections.append(section)
             } else {
                 groups.append(SectionGroup(id: index, hosted: hosted, sections: [section]))
             }
         }
         return groups
+    }
+}
+
+/// An answer as separate pieces for the chat's list, with what `MarkdownAnswer`
+/// keeps between two updates of a stream.
+@MainActor final class MarkdownPieces {
+    struct Piece {
+        enum Content {
+            case native(MarkdownSegment)
+            case code(MarkdownCode, gap: CGFloat, lead: CGFloat)
+            case table(MarkdownGrid, gap: CGFloat, lead: CGFloat)
+            case hosted(() -> AnyView)
+        }
+        let id: String
+        var gap: CGFloat = 0
+        /// The same content looks the same.
+        let content: Int
+        let height: CGFloat
+        let shown: Content
+    }
+
+    let hover = MarkdownHover()
+    /// Used on `queue` only.
+    private let stream = MarkdownStream()
+    private var memo = MarkdownNativeMemo()
+    /// The code blocks by their place. One that grows keeps its colors.
+    private var codes: [Int: MarkdownCode] = [:]
+    private var grids: [Int: MarkdownGrid] = [:]
+    private static let queue = DispatchQueue(label: "helix.markdown", qos: .userInteractive)
+
+    /// Reads a text into blocks away from the main thread, one update after the other.
+    private static func reader(_ stream: MarkdownStream, _ text: String, _ sources: [MarkdownSource], streaming: Bool) -> () -> [MarkdownBlock] {
+        { streaming ? stream.blocks(text, sources: sources, streaming: true) : HelixMarkdown.parse(text, sources: sources) }
+    }
+
+    func read(_ text: String, citations: [HelixObject], streaming: Bool, then done: @escaping @MainActor ([MarkdownBlock]) -> Void) {
+        let read = Self.reader(stream, text, citations.enumerated().compactMap(MarkdownSource.init), streaming: streaming)
+        Self.queue.async {
+            let blocks = read()
+            DispatchQueue.main.async { MainActor.assumeIsolated { done(blocks) } }
+        }
+    }
+
+    func make(_ text: String, citations: [HelixObject], commentary: Bool, streaming: Bool, answeredAt: Int64,
+              type: HelixTypography, highlighted: Bool = true, blocks known: [MarkdownBlock]? = nil) -> [Piece] {
+        let sources = citations.enumerated().compactMap(MarkdownSource.init)
+        let parsed = streaming ? nil : MarkdownParsed.of(text, sources: sources, blocks: known)
+        let blocks = parsed?.blocks ?? known ?? HelixPerf.time("parse", bytes: text.utf8.count) {
+            Self.queue.sync(execute: Self.reader(stream, text, sources, streaming: true))
+        }
+        let segments = parsed?.segments(type: type, commentary: commentary, memo: memo)
+            ?? memo.segments(blocks, type: type, commentary: commentary)
+        var kept: [Int: MarkdownCode] = [:], keptGrids: [Int: MarkdownGrid] = [:]
+        defer { (codes, grids) = (kept, keptGrids) }
+        var pieces = segments.map { segment -> Piece in
+            let index = segment.blocks.lowerBound
+            if segment.text != nil {
+                return Piece(id: "\(index)", content: segment.content, height: segment.height + segment.gap, shown: .native(segment))
+            }
+            // A diagram appears once its source is complete.
+            let drawn = !streaming || index < blocks.count - 1
+            let section = MarkdownSection(block: blocks[index], previous: index > 0 ? blocks[index - 1] : nil,
+                                          type: type, commentary: commentary, drawn: drawn, reveals: [])
+            var hasher = Hasher()
+            hasher.combine(segment.content)
+            let block = blocks[index], nesting = block.nesting
+            let bare = nesting.quoteIDs.isEmpty && nesting.callout == nil && nesting.marker ?? "" == ""
+            // The room a list gives its marker, as in `MarkdownSection`.
+            let lead = nesting.listDepth == 0 ? 0 : CGFloat(min(max(nesting.listDepth - 1, 0), 4)) * (type.size + 7)
+                + type.size * (0.35 + 0.66 * CGFloat(nesting.markerDigits)) + 7
+            if case .table(let table) = block.kind, bare {
+                let grid: MarkdownGrid
+                if let known = grids[index], known.fits(type) {
+                    grid = known
+                    grid.take(table)
+                } else {
+                    grid = MarkdownGrid(table, type: type)
+                }
+                keptGrids[index] = grid
+                return Piece(id: "\(index)", content: hasher.finalize(), height: segment.height, shown: .table(grid, gap: section.gap, lead: lead))
+            }
+            if case .code(let language) = block.kind {
+                let source = block.text
+                // Only a diagram looks different once it is complete.
+                let diagram = drawn && MarkdownFigure.diagram(language, source) != nil
+                hasher.combine(diagram)
+                if !diagram, MarkdownCodeView.draws, bare {
+                    let code: MarkdownCode
+                    if let known = codes[index], known.fits(language, type, highlighted) {
+                        code = known
+                        code.take(source)
+                    } else {
+                        code = MarkdownCode(source, language: language, type: type, highlighted: highlighted)
+                    }
+                    kept[index] = code
+                    return Piece(id: "\(index)", content: hasher.finalize(), height: segment.height,
+                                 shown: .code(code, gap: section.gap, lead: lead))
+                }
+            }
+            return Piece(id: "\(index)", content: hasher.finalize(), height: segment.height,
+                         shown: .hosted {
+                             HelixPerf.hosting(String(String(describing: section.block.kind).prefix { $0 != "(" }))
+                             return AnyView(section.equatable().textSelection(.enabled))
+                         })
+        }
+        let canCopy = !blocks.isEmpty && !commentary && !streaming
+        let time = streaming || commentary || blocks.isEmpty ? 0 : answeredAt
+        if canCopy || !sources.isEmpty || time > 0 {
+            var hasher = Hasher()
+            hasher.combine(canCopy ? text : nil)
+            hasher.combine(time)
+            for source in sources { hasher.combine(source.url); hasher.combine(source.title); hasher.combine(source.number) }
+            let actions = MarkdownActions(text: canCopy ? text : nil, sources: sources, hover: hover, answeredAt: time)
+            pieces.append(Piece(id: "actions", gap: 4, content: hasher.finalize(), height: 24,
+                                shown: .hosted {
+                                    HelixPerf.hosting("actions")
+                                    return AnyView(actions.textSelection(.enabled))
+                                }))
+        }
+        return pieces
     }
 }
 
@@ -167,13 +286,35 @@ private struct MarkdownTextGroup: NSViewControllerRepresentable {
     }
 }
 
+/// A native segment with the room above it, which its quote bars cross.
+private struct MarkdownSegmentText: View {
+    let segment: MarkdownSegment
+
+    var body: some View {
+        if let text = segment.text {
+            MarkdownNativeText(text: text)
+                .padding(.top, segment.gap)
+                .overlay(alignment: .topLeading) {
+                    if segment.continuedQuotes > 0 {
+                        HStack(spacing: 11) {
+                            ForEach(0..<segment.continuedQuotes, id: \.self) { _ in
+                                Rectangle().fill(Color.helixControl.opacity(0.55)).frame(width: 3, height: segment.gap)
+                            }
+                        }
+                        .accessibilityHidden(true)
+                    }
+                }
+        }
+    }
+}
+
 private struct MarkdownSection: View, Equatable {
     let block: MarkdownBlock
     let type: HelixTypography
     let commentary: Bool
     let drawn: Bool
     let reveals: [MarkdownReveal]
-    let gap: CGFloat
+    fileprivate let gap: CGFloat
     let continuedQuotes: Int
 
     init(block: MarkdownBlock, previous: MarkdownBlock?, type: HelixTypography, commentary: Bool, drawn: Bool,
@@ -183,15 +324,8 @@ private struct MarkdownSection: View, Equatable {
         self.type = type
         self.commentary = commentary
         self.drawn = drawn
-        guard let previous else { gap = 0; continuedQuotes = 0; return }
-        let quotes = zip(block.nesting.quoteIDs.reversed(), previous.nesting.quoteIDs.reversed())
-        continuedQuotes = quotes.prefix(while: { $0 == $1 }).count
-        if case .heading = block.kind { gap = (type.size * 1.4).rounded() }
-        else if case .heading = previous.kind { gap = type.leading + 2 }
-        else if block.nesting.listDepth > 0, previous.nesting.listDepth > 0 {
-            gap = type.leading + (block.nesting.listDepth < previous.nesting.listDepth ? 3 : 0)
-        } else if continuedQuotes > 0 { gap = type.leading + 2 }
-        else { gap = (type.size * 0.9).rounded() }
+        gap = block.gap(after: previous, type: type)
+        continuedQuotes = block.continuedQuotes(from: previous)
     }
 
     var body: some View {
@@ -341,28 +475,24 @@ private struct MarkdownActions: View {
 struct HelixCodeBlock: View {
     @Environment(\.helixType) private var type
     @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(\.helixShelfPart) private var part
+    @Environment(\.helixNativeText) private var nativeText
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @State private var wrap = false
     let language: String
     let source: String
     let reveals: [MarkdownReveal]
 
     var body: some View {
-        let highlighted = contrast == .increased ? AttributedString(source) :
-            MarkdownSyntax.highlight(source, language: language)
-        let code = MarkdownInk(content: highlighted, ink: .helixConversation, reveals: reveals)
-            .font(type.code(type.monoSize))
-            .foregroundStyle(Color.helixConversation)
-            .lineSpacing(4)
-            .textSelection(.enabled)
-            .padding(.horizontal, 14).padding(.top, 2).padding(.bottom, 14)
+        // Highlight once for both ways of fitting.
+        let code = CodeText(language: language, source: source, reveals: reveals, type: type,
+                            highlighted: contrast != .increased, native: nativeText && !voiceOver)
         ViewThatFits(in: .horizontal) {
-            panel(overflow: false) { code.fixedSize() }
+            panel(overflow: false) { code.view(wraps: false).fixedSize() }
             panel(overflow: true) {
                 if wrap {
-                    code.fixedSize(horizontal: false, vertical: true)
+                    code.view(wraps: true).fixedSize(horizontal: false, vertical: true)
                 } else {
-                    ScrollView(.horizontal) { code.fixedSize() }
+                    ScrollView(.horizontal) { code.view(wraps: false).fixedSize() }
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -370,6 +500,37 @@ struct HelixCodeBlock: View {
         .background(Color.helixPanel, in: HelixShape(12))
         .overlay(HelixShape(12).strokeBorder(Color.helixFrame, lineWidth: HelixStyle.current.frame / 2))
         .overlay { HelixFrameMark() }
+    }
+
+    @MainActor private struct CodeText {
+        private let attributed: NSAttributedString?
+        private let ink: AttributedString
+        private let reveals: [MarkdownReveal]
+        private let type: HelixTypography
+
+        init(language: String, source: String, reveals: [MarkdownReveal], type: HelixTypography, highlighted: Bool,
+             native: Bool) {
+            attributed = native ? MarkdownNative.code(source, language: language, type: type, highlighted: highlighted) : nil
+            ink = native ? AttributedString() : highlighted ? MarkdownSyntax.highlight(source, language: language)
+                : AttributedString(source)
+            self.reveals = reveals
+            self.type = type
+        }
+
+        @ViewBuilder func view(wraps: Bool) -> some View {
+            Group {
+                if let attributed {
+                    MarkdownNativeText(text: attributed, wraps: wraps)
+                } else {
+                    MarkdownInk(content: ink, ink: .helixConversation, reveals: reveals)
+                        .font(type.code(type.monoSize))
+                        .foregroundStyle(Color.helixConversation)
+                        .lineSpacing(4)
+                        .textSelection(.enabled)
+                }
+            }
+            .padding(.horizontal, 14).padding(.top, 2).padding(.bottom, 14)
+        }
     }
 
     private func panel(overflow: Bool, @ViewBuilder code: () -> some View) -> some View {
@@ -381,7 +542,6 @@ struct HelixCodeBlock: View {
                 if overflow {
                     HelixIconButton(wrap ? "arrow.left.and.right" : "return",
                                     wrap ? "Scroll long lines" : "Wrap long lines", size: 24) {
-                        part?.kept = true
                         wrap.toggle()
                     }
                 }
@@ -399,12 +559,13 @@ struct HelixCopyButton: View {
     let label: String
     /// Keyboard focus and VoiceOver reach a button that shows only on hover.
     var visible = true
+    var size: CGFloat = 24
     @FocusState private var focused: Bool
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @State private var copied = false
 
     var body: some View {
-        HelixIconButton(copied ? "checkmark" : "doc.on.doc", copied ? "Copied" : label, size: 24) {
+        HelixIconButton(copied ? "checkmark" : "doc.on.doc", copied ? "Copied" : label, size: size) {
             HelixFormat.copy(text)
             copied = true
         }

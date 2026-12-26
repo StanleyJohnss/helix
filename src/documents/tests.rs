@@ -658,7 +658,7 @@ async fn show_reaches_a_connected_interface_and_succeeds_without_one() -> Result
     assert_eq!(alone["shown"], false);
     assert_eq!(alone["path"], json!(path));
 
-    app.broker.arrived(&app)?;
+    app.broker.arrived(&app, &uuid())?;
     let interface = {
         let app = app.clone();
         tokio::spawn(async move {
@@ -687,7 +687,7 @@ async fn show_reaches_a_connected_interface_and_succeeds_without_one() -> Result
     assert_eq!(effects, 0);
 
     // A connected interface that never answers.
-    app.broker.arrived(&app)?;
+    app.broker.arrived(&app, &uuid())?;
     let started = std::time::Instant::now();
     let silent = ask(&app, &r, json!({"op":"show","url":"https://example.org"})).await?;
     assert_eq!(silent["shown"], false);

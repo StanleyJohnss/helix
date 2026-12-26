@@ -60,11 +60,12 @@ import Carbon.HIToolbox
     private static func code(for character: String, in layout: Data, holding modifiers: Int) -> CGKeyCode? {
         layout.withUnsafeBytes { bytes in
             guard let keys = bytes.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else { return nil }
+            let keyboard = UInt32(LMGetKbdType())
+            var text = [UniChar](repeating: 0, count: 4)
             return (0..<CGKeyCode(128)).first { code in
                 var dead: UInt32 = 0, length = 0
-                var text = [UniChar](repeating: 0, count: 4)
                 let status = UCKeyTranslate(keys, code, UInt16(kUCKeyActionDown), UInt32(modifiers >> 8),
-                                            UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysMask),
+                                            keyboard, OptionBits(kUCKeyTranslateNoDeadKeysMask),
                                             &dead, text.count, &length, &text)
                 return status == noErr && String(utf16CodeUnits: text, count: length) == character
             }
@@ -185,7 +186,7 @@ import Carbon.HIToolbox
         event.postToPid(pid)
     }
 
-    func click(_ point: CGPoint, in frame: CGRect, request: [String: Any]) throws {
+    func click(_ point: CGPoint, in frame: CGRect, request: [String: Any]) throws -> Int {
         let (id, location) = try pointer(point, in: frame)
         let flags = try Self.flags(request)
         let right: Bool
@@ -209,5 +210,64 @@ import Carbon.HIToolbox
             down.postToPid(pid)
             up.postToPid(pid)
         }
+        return id
+    }
+}
+
+/// Only native Mac clicks need a separate window. Keep it in the clicked
+/// Space, at normal window level, and out of mouse and keyboard routing.
+@MainActor
+final class HelixMacPointerPanel: NSPanel {
+    private let pointer = HelixAgentPointer(frame: NSRect(x: 0, y: 0, width: 56, height: 56))
+    private var expiry: Task<Void, Never>?
+    private(set) var revision: UInt = 0
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    init() {
+        super.init(contentRect: pointer.bounds, styleMask: [.borderless, .nonactivatingPanel],
+                   backing: .buffered, defer: false)
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = false
+        hidesOnDeactivate = false
+        ignoresMouseEvents = true
+        isExcludedFromWindowsMenu = true
+        level = .normal
+        animationBehavior = .none
+        collectionBehavior = [.moveToActiveSpace, .transient, .ignoresCycle, .fullScreenAuxiliary]
+        contentView = pointer
+        setAccessibilityElement(false)
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didDeactivateApplicationNotification, NSWorkspace.activeSpaceDidChangeNotification] {
+            center.addObserver(self, selector: #selector(workspaceChanged), name: name, object: nil)
+        }
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func show(at point: CGPoint) {
+        guard let display = NSScreen.screens.first(where: { $0.frame.contains(point) })?.frame else { return }
+        revision &+= 1
+        // At an edge, keep the marker on this display. The arrow turns inward.
+        let x = min(max(point.x - frame.width / 2, display.minX), display.maxX - frame.width)
+        let y = min(max(point.y - frame.height / 2, display.minY), display.maxY - frame.height)
+        setFrameOrigin(CGPoint(x: x, y: y))
+        pointer.show(at: CGPoint(x: point.x - frame.minX, y: frame.maxY - point.y))
+        orderFrontRegardless()
+        expiry?.cancel()
+        expiry = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(HelixAgentPointer.lifetime))
+            if !Task.isCancelled { self?.dismiss() }
+        }
+    }
+
+    @objc private func workspaceChanged(_ notification: Notification) { dismiss() }
+
+    func dismiss() {
+        expiry?.cancel()
+        expiry = nil
+        pointer.dismiss()
+        if isVisible { orderOut(nil) }
     }
 }

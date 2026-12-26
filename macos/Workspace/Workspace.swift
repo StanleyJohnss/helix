@@ -174,7 +174,7 @@ final class HelixCommentDraft {
         }
         // Refused text is written down at once.
         tab.watching.append(tab.$held.dropFirst().sink { [weak self] _ in Task { self?.save() } })
-        // A mint dot marks a background tab Astra changed.
+        // An accent dot marks a background tab Astra changed.
         tab.watching.append(tab.$review.dropFirst().sink { [weak self, weak tab] review in
             guard let self, let tab, review?.comparing == false, self.selected !== tab else { return }
             self.fresh.insert(tab.id)
@@ -426,7 +426,7 @@ final class HelixCommentDraft {
         if let view = window.firstResponder as? NSView {
             let frame = anchor.convert(view.bounds, from: view)
             if anchor.bounds.insetBy(dx: -1, dy: -1).contains(frame) { return true }
-            if view is NSText { return false }
+            if (view as? NSText)?.isEditable == true { return false }
         }
         return clickedInside
     }
