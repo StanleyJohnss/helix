@@ -90,7 +90,7 @@ Each stage has a 14-tooth pinion and a 36-tooth wheel. The output turns **360° 
 
 ## Build from source
 
-Helix 0.2.1 ships as source code. The app targets **macOS 14.4 or later** and has been tested on Apple silicon. You’ll need **Xcode 26+** with its command line tools, **Rust 1.98+** with Cargo and access to crates.io for the first build.
+Helix 0.3.0 ships as source code. The app targets **macOS 14.4 or later** and has been tested on Apple silicon. You’ll need **Xcode 26+** with its command line tools, **Rust 1.98+** with Cargo and access to crates.io for the first build.
 
 ```sh
 git clone https://github.com/StanleyJohnss/helix.git
