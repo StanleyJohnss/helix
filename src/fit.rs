@@ -13,7 +13,12 @@ pub fn init(db: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS context_fit(
            scope TEXT PRIMARY KEY, model TEXT, size INTEGER, input INTEGER, compacted TEXT);
          DELETE FROM context_fit WHERE scope NOT IN (SELECT id FROM threads)
-           AND scope NOT IN (SELECT id FROM runs);",
+           AND scope NOT IN (SELECT id FROM runs);
+         CREATE TEMP TRIGGER IF NOT EXISTS forget_context_fit BEFORE DELETE ON main.threads
+         BEGIN
+             DELETE FROM context_fit WHERE scope=old.id OR scope IN
+                 (SELECT id FROM runs WHERE thread=old.id AND parent IS NOT NULL);
+         END;",
     )?;
     Ok(())
 }
@@ -347,6 +352,48 @@ mod tests {
         assert!(!app.transaction(|db| make_room(&app, db, &r, "d", &other))?);
         std::fs::write(app.root.join("config.json"), r#"{"auto_compact":false}"#)?;
         assert!(!make("e", 4, Some("Too long"))?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deleting_a_chat_drops_request_sizes_for_the_lead_and_agents() -> Result<()> {
+        let (_tmp, app, lead) = crate::tests::setup().await?;
+        let agent = uuid();
+        tools::execute(
+            &app,
+            &lead,
+            &agent,
+            "agent",
+            json!({"task":"Check the sample."}),
+            &CancellationToken::new(),
+        )
+        .await?;
+        let kept = uuid();
+        app.transaction(|db| {
+            let child = Run::get(db, &agent)?;
+            for owner in [&lead, &child] {
+                answered(db, owner, 100, &Value::Null, Some(40))?;
+            }
+            chats::insert(db, &kept, &Value::Null, "Other chat")?;
+            db.execute("INSERT INTO context_fit(scope) VALUES(?)", [&kept])?;
+            Ok(())
+        })?;
+        commands::handle(&app, "cancel", &json!({"run":lead.id}), &uuid()).await?;
+        commands::handle(
+            &app,
+            "thread.delete",
+            &json!({"thread":lead.thread}),
+            &uuid(),
+        )
+        .await?;
+        assert_eq!(
+            rows(
+                &app.db.lock(),
+                "SELECT json_quote(scope) FROM context_fit",
+                []
+            )?,
+            vec![json!(kept)]
+        );
         Ok(())
     }
 

@@ -646,6 +646,18 @@ impl Workspace<'_> {
             };
             let result = write();
             if matches!(result, Ok(true)) {
+                // Let scripts/soak.py kill the fixture after the first write
+                // and before the transfer receipt, even on a fast volume.
+                #[cfg(feature = "fixture")]
+                if self.app.fixture
+                    && root == self.main()
+                    && changes.applied.is_empty()
+                    && let Some(socket) = std::env::var_os("HELIX_SOAK_TRANSFER")
+                {
+                    let mut gate = std::os::unix::net::UnixStream::connect(socket)?;
+                    gate.set_read_timeout(Some(Duration::from_secs(15)))?;
+                    gate.read_exact(&mut [0])?;
+                }
                 done.insert(name.clone());
                 // A merge can have other content than the target.
                 if let Some(new) = new
