@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 /// Click feedback in top-left view coordinates. No mouse movement, focus or
 /// page content is involved. Core Animation handles the fade between actions.
@@ -10,6 +11,7 @@ final class HelixAgentPointer: NSView {
     var keepPosition = false
     private let pointer = CALayer()
     private let ring = CAShapeLayer()
+    private let outlines = [CAShapeLayer(), CAShapeLayer()]
 
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -18,12 +20,11 @@ final class HelixAgentPointer: NSView {
         super.init(frame: frame)
         setAccessibilityElement(false)
         wantsLayer = true
-        let mint = NSColor(srgbRed: 86 / 255, green: 226 / 255, blue: 186 / 255, alpha: 1)
-        let ink = NSColor(srgbRed: 0.03, green: 0.13, blue: 0.14, alpha: 1)
+        // Both outlines stay visible against arbitrary page or application content.
+        let ink = HelixTone.srgb(0x082124)
         pointer.opacity = 0
         layer?.addSublayer(pointer)
         ring.path = CGPath(ellipseIn: CGRect(x: -15, y: -15, width: 30, height: 30), transform: nil)
-        ring.strokeColor = mint.cgColor
         ring.lineWidth = 2
         ring.fillColor = ink.withAlphaComponent(0.14).cgColor
         pointer.addSublayer(ring)
@@ -34,24 +35,39 @@ final class HelixAgentPointer: NSView {
             CGPoint(x: 16, y: 23), CGPoint(x: 11, y: 14), CGPoint(x: 19, y: 13)
         ])
         arrow.closeSubpath()
-        for (color, width) in [(NSColor.white, CGFloat(4)), (ink, 2)] {
-            let part = CAShapeLayer()
+        for (part, (color, width)) in zip(outlines, [(HelixTone.srgb(0xFFFFFF), CGFloat(4)), (ink, 2)]) {
             part.path = arrow
             part.lineJoin = .round
             part.strokeColor = color.cgColor
             part.lineWidth = width
-            part.fillColor = mint.cgColor
             pointer.addSublayer(part)
         }
     }
 
     required init?(coder: NSCoder) { nil }
 
+    private func tint() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let accent = NSColor(Color.helixMint).cgColor
+            ring.strokeColor = accent
+            for part in outlines { part.fillColor = accent }
+        }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        tint()
+        CATransaction.commit()
+    }
+
     func show(at point: CGPoint, click: Bool = true) {
         guard bounds.contains(point) else { dismiss(); return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
+        tint()
         pointer.position = point
         // Keep the arrow inside the viewport, with its tip at the actual hit.
         pointer.setAffineTransform(CGAffineTransform(scaleX: point.x + 21 > bounds.maxX ? -1 : 1,

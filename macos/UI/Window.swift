@@ -177,9 +177,9 @@ struct HelixWindow: View {
                 session.browserExpanded = false
                 if open {
                     if compact { session.sidebar = false }
-                    // A browser over the page would hide it. Beside it, it can
-                    // stay, and hiding one in use would interrupt the task.
-                    coveredBrowser = browser.isPresented && !splitBrowser && !browser.hasControl
+                    // Only the user's panel can cover Settings. Astra's task
+                    // window stays mounted independently while we hide it.
+                    coveredBrowser = browser.isPresented && !splitBrowser
                     if coveredBrowser { browser.hideBrowser() }
                 } else {
                     if coveredBrowser, session.inspector == nil, !session.sidebar || !compact { browser.showBrowser() }

@@ -22,7 +22,7 @@ Choose **View → Watch Browser** to open **Astra’s Browser** before or during
 
 The first task tab starts out of sight unless you opened that window. Helix can work while it is covered, minimized or hidden. Close the window or press ⌘W to hide it. The × on a tab closes just that page. Quitting the interface ends browser input.
 
-The mint pointer marks where Astra clicks or focuses a field. A ring marks a click. This overlay takes no input and stays out of browser snapshots. Your mouse stays free. Typing in chat, opening a document or using your own browser panel leaves Astra’s page alone. Interacting with the task page yourself pauses control. Use **Resume Control** when you’re done.
+A pointer in the theme’s accent color marks where Astra clicks or focuses a field. A ring marks a click. This overlay takes no input and stays out of browser snapshots. Your mouse stays free. Typing in chat, opening a document or using your own browser panel leaves Astra’s page alone. Interacting with the task page yourself pauses control. Use **Resume Control** when you’re done.
 
 ### Page actions
 
