@@ -135,7 +135,7 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
     };
     let mut cancel = vec![];
     let mut retired = vec![];
-    let mut cleanup = maintenance::Retired::default();
+    let mut cleanup = None;
     let files = if matches!(cmd, "send" | "chat.start" | "steer" | "followup.queue") {
         uploads::prepare(app, a).await
     } else {
@@ -146,6 +146,15 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
         Some(copies::lease(required(a, "project")?).await)
     } else {
         None
+    };
+    let retirement = match cmd {
+        "thread.delete" => {
+            Some(maintenance::Retired::reserve(app, required(a, "thread")?, false).await)
+        }
+        "project.delete" => {
+            Some(maintenance::Retired::reserve(app, required(a, "project")?, true).await)
+        }
+        _ => None,
     };
     // A repeated create must not allocate a second private workspace while
     // the first caller is waiting to publish its receipt.
@@ -203,7 +212,9 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
             "thread.rename" => chats::rename(db, a)?,
             "project.delete" | "thread.delete" => {
                 let project=cmd=="project.delete";
-                cleanup.capture(db,required(a,if project {"project"} else {"thread"})?,project)?;
+                let plan = retirement.context("Missing retirement plan")??;
+                plan.validate(db,required(a,if project {"project"} else {"thread"})?,project)?;
+                cleanup = Some(plan);
                 remove(app, db, a, project, &mut retired)?
             },
             "send" => send(app, db, a, files, false, prepared.as_ref())?,
@@ -340,7 +351,9 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
             closed.await;
         }
     }
-    cleanup.clean(app).await;
+    if let Some(cleanup) = cleanup {
+        cleanup.clean(app).await;
+    }
     // Withdrawn and cancelled messages leave their copies to remove.
     if matches!(cmd, "followup.retract" | "cancel" | "steer") {
         let pending = find(&app.db.lock(), "SELECT id FROM memory_unlink LIMIT 1", [])?;
