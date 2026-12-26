@@ -68,7 +68,7 @@ pub fn attrs(start: &BytesStart) -> Vec<(String, String)> {
         .map_while(|a| a.ok())
         .map(|a| {
             let value = a
-                .unescape_value()
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                 .map(|v| v.into_owned())
                 .unwrap_or_else(|_| String::from_utf8_lossy(&a.value).into_owned());
             (String::from_utf8_lossy(a.key.as_ref()).into_owned(), value)
@@ -82,7 +82,9 @@ pub fn attr(start: &BytesStart, name: &str) -> Option<String> {
         .with_checks(false)
         .map_while(|a| a.ok())
         .find(|a| a.key.as_ref() == name.as_bytes())?;
-    a.unescape_value().ok().map(|v| v.into_owned())
+    a.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+        .ok()
+        .map(|v| v.into_owned())
 }
 
 pub fn reference(entity: &BytesRef, out: &mut String) {
@@ -103,8 +105,8 @@ pub fn reference(entity: &BytesRef, out: &mut String) {
 /// Appends the character data of an event.
 pub fn text(event: &Event, out: &mut String) {
     match event {
-        Event::Text(t) => out.push_str(&t.xml_content().unwrap_or_default()),
-        Event::CData(t) => out.push_str(&t.xml_content().unwrap_or_default()),
+        Event::Text(t) => out.push_str(&t.xml11_content().unwrap_or_default()),
+        Event::CData(t) => out.push_str(&t.xml11_content().unwrap_or_default()),
         Event::GeneralRef(r) => reference(r, out),
         _ => {}
     }

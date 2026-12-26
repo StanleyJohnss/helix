@@ -162,7 +162,7 @@ impl Xml {
                         let attribute = attribute.context("A part has malformed XML.")?;
                         let key = String::from_utf8_lossy(attribute.key.as_ref()).into_owned();
                         let value = attribute
-                            .decode_and_unescape_value(reader.decoder())
+                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
                             .context("A part has malformed XML.")?
                             .into_owned();
                         if key == "xmlns" || key.starts_with("xmlns:") {
@@ -423,7 +423,7 @@ impl<'a> Package<'a> {
         let mut total = 0u64;
         for i in 0..zip.len() {
             let file = zip.by_index_raw(i)?;
-            let name = file.name().to_owned();
+            let name = file.name()?.into_owned();
             ensure!(
                 !name.starts_with('/')
                     && !name.contains('\\')
@@ -643,7 +643,7 @@ impl<'a> Package<'a> {
         let mut out = ZipWriter::new(Cursor::new(Vec::new()));
         for i in 0..zip.len() {
             let file = zip.by_index_raw(i)?;
-            let name = file.name().to_owned();
+            let name = file.name()?.into_owned();
             match self.changed.get(&name) {
                 None => out.raw_copy_file(file)?,
                 Some(Some(bytes)) => {
