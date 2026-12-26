@@ -186,6 +186,7 @@ enum HelixRestartError: LocalizedError {
             HelixNotices.shared.refresh()
         }
         HelixQuickKeys.shared.action = { [weak self] in self?.quickEntry.toggle() }
+        HelixQuickKeys.shared.dictate = { [weak self] in self?.quickEntry.dictate() }
         HelixQuickKeys.shared.restore()
         session.start()
         launched = true
@@ -283,6 +284,7 @@ enum HelixRestartError: LocalizedError {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        HelixVoiceInput.shared.cancel()
         HelixBrowserBroker.shared.suspendInput()
         HelixBrowserBroker.shared.workspace.flush()
         if let item { NSStatusBar.system.removeStatusItem(item) }

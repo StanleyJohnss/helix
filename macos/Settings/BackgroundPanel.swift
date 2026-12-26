@@ -178,6 +178,7 @@ struct BackgroundPanel: View {
             #if !HELIX_UI_TESTING
             Button("Open Login Items…") { HelixServices.openSettings() }
             #endif
+            if onStop != nil { HelixVoicePanel() }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .disabled(controls.pending != nil)

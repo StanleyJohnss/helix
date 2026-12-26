@@ -48,6 +48,7 @@ struct HelixComposer: View {
     /// Only a shelf that appears while the chat is open rises into place.
     @State private var settled = false
     @StateObject private var slash = HelixSlashController()
+    @ObservedObject private var voice = HelixVoiceInput.shared
     @StateObject private var prompts = HelixPrompts()
 
     private var active: HelixObject? { session.active }
@@ -87,7 +88,7 @@ struct HelixComposer: View {
         draft.hasMessage
     }
     private var canSend: Bool {
-        !draft.sending && draft.pendingPaste == 0 && hasMessage && canAccept
+        !draft.sending && draft.pendingPaste == 0 && hasMessage && canAccept && !voice.busy(draft)
     }
     private var canAccept: Bool {
         !session.assigningProject && session.connected && (active != nil || session.canStart)
@@ -141,7 +142,7 @@ struct HelixComposer: View {
     // Never displace a message being composed, including uncommitted IME
     // input. The user can explicitly open the question whenever ready.
     private func collapsed(_ id: String) -> Binding<Bool> {
-        Binding(get: { draft.foldedRequests.contains(id) || writingMessage || draft.step != nil }, set: { fold in
+        Binding(get: { draft.foldedRequests.contains(id) || writingMessage || draft.step != nil || voice.busy(draft) }, set: { fold in
             if fold {
                 draft.foldedRequests.insert(id)
             } else {
@@ -415,6 +416,10 @@ struct HelixComposer: View {
                 if panel.runModal() == .OK { attach(panel.urls) }
             }
 
+            if !answering, draft.step == nil {
+                HelixVoiceButton(session: session, draft: draft, slash: slash).id(ObjectIdentifier(draft))
+            }
+
             Spacer(minLength: 4)
 
             usage
@@ -540,6 +545,7 @@ struct HelixComposer: View {
     }
 
     private func submit(interrupting run: HelixObject? = nil) {
+        if voice.busy(draft) { voice.finish(for: draft); return }
         guard canSend else { return }
         Task {
             do { try await session.submit(threadID, interrupting: run) }
