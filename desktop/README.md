@@ -13,6 +13,10 @@ Omit `--release` for a development build. After signature and UI load checks, th
 
 The script compiles the Rust service, worker and desktop launcher with the workspace lockfile. It builds pinned ripgrep 15.2.0 without PCRE2 under the Cargo target directory. This keeps project search independent of Homebrew and the installed apps. The first build needs access to crates.io. No global Cargo binary is installed. The Rust launcher links the Swift interface directly and calls it on the macOS main thread. Use the complete bundle to preserve the helpers, application identity and original icons.
 
+Release builds cache optimized Rust code for the service and desktop launcher. This speeds up rebuilds after Rust and Swift edits at the cost of extra disk space under the Cargo target directory. The first build with the new profile recompiles the interface. Set `CARGO_INCREMENTAL=0` for a build without the Rust incremental cache.
+
+To reduce CPU use, run `CARGO_BUILD_JOBS=1 scripts/build.sh --release`. The Swift interface compiler follows Cargo’s job count up to four jobs. Fewer jobs can make a clean build take longer.
+
 ## Install one copy for your user
 
 Use **Stop Helix Service** and **Quit Interface** before moving an existing build. Check **Settings → Background** first if you enabled system services. See the [system helper notes](../macos/System/README.md) before changing their paths. Keep `HELIX_UPDATE_FEED` unset for the local channel.
