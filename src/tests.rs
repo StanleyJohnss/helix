@@ -1474,6 +1474,52 @@ async fn a_mac_edit_reads_its_own_app_without_replaying_the_input() -> Result<()
 }
 
 #[tokio::test]
+async fn browser_status_observes_only_the_already_selected_tab() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    app.broker.arrived(&app, &uuid())?;
+    let cancel = CancellationToken::new();
+    for selected in [true, false] {
+        let id = uuid();
+        let status = tools::execute(
+            &app,
+            &r,
+            &id,
+            "screen",
+            json!({"surface":"browser","action":"status","tab":"mine","observe":"snapshot","resolution":"points"}),
+            &cancel,
+        );
+        let interface = async {
+            let pass = app.broker.next(&app, Some(1000)).await;
+            assert_eq!(pass["request"]["action"], "status");
+            assert_eq!(pass["request"]["tab"], "mine");
+            app.broker.reply(json!({"id":pass["id"],"result":{
+                "ok":true,"media_paused":true,"selected":selected,"visible":false
+            }}))?;
+            if selected {
+                let capture = app.broker.next(&app, Some(1000)).await;
+                assert_eq!(
+                    capture["request"],
+                    json!({"owner":r.id,"surface":"browser","action":"snapshot","tab":"mine","resolution":"points"})
+                );
+                app.broker.reply(
+                    json!({"id":capture["id"],"result":{"ok":true,"image_base64":"AQID"}}),
+                )?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::try_join!(status, interface)
+        })
+        .await??;
+        assert_eq!(result["media_paused"], true);
+        assert_eq!(result["source_id"].is_string(), selected);
+        assert_eq!(result["observation_error"].is_string(), !selected);
+    }
+    assert!(find(&app.db.lock(), "SELECT status FROM effects", [])?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_failed_followup_read_preserves_the_confirmed_browser_click() -> Result<()> {
     check_failed_observation(
         json!({"action":"click","element":"submit","observe":"read","settle_ms":320}),

@@ -1221,13 +1221,13 @@ fn screen_observation(args: &Value) -> Result<Option<Value>> {
         ("browser" | "mac", "click" | "type" | "key" | "scroll")
             | (
                 "browser",
-                "open" | "navigate" | "reload" | "select" | "fill" | "move" | "drag"
+                "open" | "navigate" | "reload" | "select" | "status" | "fill" | "move" | "drag"
             )
             | ("mac", "focus" | "activate" | "fill")
     );
     ensure!(
         supported && matches!(s(observe), "read" | "snapshot"),
-        "Use observe:'read' or 'snapshot' with Helix browser navigation, Mac focus or input on either surface."
+        "Use observe:'read' or 'snapshot' with Helix browser navigation or status, Mac focus or input on either surface."
     );
     let mut request = json!({"surface":surface,"action":observe});
     if let Some(ms) = settle {
@@ -1389,6 +1389,7 @@ async fn screen(
     }
     let observation = screen_observation(&a)?;
     let may_submit = matches!(action, "click" | "key");
+    let tab_status = surface == "browser" && action == "status";
     if !app.broker.available()
         && app.transaction(|db| {
             r.check_effect(db)?;
@@ -1444,6 +1445,12 @@ async fn screen(
     };
     if let Some(mut request) = observation {
         if data["ok"] != true || data["loading"] == true || data["download"] == true {
+            return Ok(data);
+        }
+        // A passive status query can address an unselected tab. Never
+        // select it or dispatch a capture against the current tab instead.
+        if tab_status && data["selected"] != true {
+            data["observation_error"] = json!("Select this tab before requesting a view.");
             return Ok(data);
         }
         if request["surface"] == "browser" && request["tab"].is_null() {

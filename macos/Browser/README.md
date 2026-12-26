@@ -32,6 +32,8 @@ WebKit loads the DOM adapter once per document in an isolated world for agent ta
 
 Use `navigate` with a tab and URL to open another site in place. Use `reload` to refresh the selected page. Both return the destination origin and loading status, as `open` does. A reload may repeat a form submission.
 
+Use `status` for the loading state, selection, visibility and media pause. A status check alone is passive. With `observe`, a selected, loaded tab can also return a read or snapshot. Helix skips the view while loading. For an unselected loaded tab it returns the status and an `observation_error` without switching tabs.
+
 To see the page in the same tool response, add `"observe":"read"` or `"observe":"snapshot"` to `open`, `navigate`, `reload`, `select`, `click`, `type`, `fill`, `key`, `move`, `scroll` or `drag`. The result includes the usual read or snapshot fields. A snapshot can take `rect`, `format` and `compare`. A read replaces the previous set of element IDs. Omit `observe` while using the other IDs in a form.
 
 The service confirms the action before requesting the observation. It skips the observation on a failed action, a download or a page still loading. By default, when you request an observation with `click` or `key`, Helix waits 180 ms for short transitions or form responses without holding up other tabs. Slower requests can still be in progress. An `observation_error` means the follow-up failed. Check the tab before retrying any input.
