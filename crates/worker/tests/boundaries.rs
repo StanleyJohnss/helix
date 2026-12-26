@@ -322,7 +322,7 @@ async fn cancellation_drains_available_output_without_waiting_for_detached_write
     let token = CancellationToken::new();
     let log = f.dir.path().join("log");
     let args = json!({"op":"bash","command":r#"
-        /usr/bin/python3 -IS -c '
+        python3 -IS -c '
 import os, time
 os.setsid()
 os.write(1, b"available")
@@ -574,7 +574,7 @@ async fn bash_and_code_mode_share_the_assigned_scratch_folder() -> Result<()> {
             json!({"op":"bash","command":r#"
         test -n "$HELIX_SCRATCH"
         test -n "$TMPDIR"
-        /usr/bin/python3 -IS -c '
+        python3 -IS -c '
 import os, socket, tempfile
 with tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as directory:
     with socket.socket(socket.AF_UNIX) as listener:
