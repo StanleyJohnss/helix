@@ -249,8 +249,9 @@ private struct StyleChoice: View {
         let lift = style.lift
         return HStack(spacing: 4) {
             VStack(alignment: .leading, spacing: 5) {
-                Text("Helix").font(.system(size: 9, weight: .semibold)).foregroundStyle(colors.ink)
+                Text("Helix").foregroundStyle(colors.ink)
                     .modifier(HelixTitle(size: 9, style: style, scale: 0.5))
+                    .font(.system(size: 9, weight: .semibold))
                     .lineLimit(1).minimumScaleFactor(0.8)
                 row.fill(colors.rowSelection).frame(height: 10)
                 Capsule().fill(colors.muted).frame(width: 22, height: 3)
