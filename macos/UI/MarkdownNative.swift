@@ -230,7 +230,7 @@ struct MarkdownSegment {
             let italic = intent.contains(.emphasized)
             if heading { strong = true }
             var font = intent.contains(.code)
-                ? NSFont.monospacedSystemFont(ofSize: max(12, points * 0.9), weight: intent.contains(.stronglyEmphasized) ? .semibold : .regular)
+                ? type.nativeCode(max(12, points * 0.9), strong: intent.contains(.stronglyEmphasized))
                 : heading && !italic ? base : !strong && !italic ? plain ?? face(type, points) : face(type, points, strong: strong, italic: italic)
             var attributes: [NSAttributedString.Key: Any] = [.foregroundColor: text]
             if let offset = run.swiftUI.baselineOffset {
@@ -371,7 +371,7 @@ struct MarkdownSegment {
         var hasher = Hasher()
         hasher.combine(type)
         hasher.combine(commentary)
-        hasher.combine(HelixStyle.current.id)
+        hasher.combine(HelixStyle.current.renderID)
         let key = hasher.finalize()
         if let known = segments[key] { return known }
         let made = memo.segments(blocks, type: type, commentary: commentary)

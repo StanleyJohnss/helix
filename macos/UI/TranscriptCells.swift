@@ -184,7 +184,7 @@ private struct TranscriptHost: NSViewRepresentable {
         native = environment.helixNativeText
         highlighted = environment.colorSchemeContrast != .increased
         var hasher = Hasher()
-        hasher.combine(Look(type: type, style: HelixStyle.current.id, voiceOver: voiceOver, native: native, highlighted: highlighted,
+        hasher.combine(Look(type: type, style: HelixStyle.current.renderID, voiceOver: voiceOver, native: native, highlighted: highlighted,
                             bar: MarkdownSideways.bar))
         let look = hasher.finalize()
         let opened = thread != self.thread || draft !== self.draft
