@@ -1,8 +1,15 @@
 //! The shape of a command: program names, known subcommands and flag names.
-//! Everything that is not recognised becomes `…`. Quoted and substituted text,
+//! A program is named only if it is common or installed here, and everything
+//! else that is not recognised becomes `…`. Quoted and substituted text,
 //! groups, script bodies and whatever follows an unclosed quote or bracket are
 //! left out, so passwords, tokens and file contents never reach the summary.
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+
+/// Shell builtins and common programs, named even where they are not installed.
+const COMMON: &str = "[ [[ . : alias bg break builtin cd command continue declare dirs eval exec exit export fg getopts hash history jobs let local popd printf pushd pwd read readonly return set shift shopt source test trap type typeset ulimit umask unalias unset wait echo true false \
+ ansible apt awk aws az base64 basename bash bc brew bun bundle bzip2 cargo cat cc chmod chown clang cmake cmp codesign column comm convert cp curl cut date dd defaults deno df diff dig dirname docker du env expr ffmpeg ffprobe file find fmt fold gcc gcloud gem gh git go grep gunzip gzip head helm host hostname id ifconfig install join jq kill killall kubectl launchctl less ln ls lsof make man md5 mkdir mktemp more mv mysql nc netstat ninja nl node nohup npm npx od open openssl osascript paste patch perl ping pip pip3 pkill plutil pnpm podman ps psql python python3 readlink realpath rg rm rmdir rsync ruby rustc rustup scp security sed seq sh sha1sum sha256sum shasum sips sleep sort split sqlite3 ssh stat strings sudo swift swiftc sync systemctl tail tar tee terraform time timeout top touch tr traceroute tree uname uniq unzip uv wc wget which whoami xargs xcodebuild xcrun xxd yarn yes yq zip zsh";
 
 /// Programs with the subcommands that may appear: first word, then second.
 const VERBS: &[(&str, &str, &str)] = &[
@@ -120,6 +127,16 @@ const VALUE_FIRST: &[(&str, &[&str])] = &[
 ];
 /// Options ahead of the subcommand that stand alone.
 const QUIET: [&str; 5] = ["-q", "-v", "--locked", "--no-pager", "--offline"];
+/// Test harness flags, shown after the `--` of `cargo test`.
+const HARNESS: [&str; 7] = [
+    "--exact",
+    "--ignored",
+    "--include-ignored",
+    "--list",
+    "--nocapture",
+    "--show-output",
+    "--test-threads",
+];
 /// A wrapper, its options that take a value and those that stand alone.
 const WRAPPERS: &[(&str, &[&str], &str)] = &[
     ("command", &[], "pvV"),
@@ -181,6 +198,8 @@ enum Token {
     Join(&'static str),
     /// A script body, by its place in the order they appear.
     Heredoc(usize),
+    /// Input redirected from somewhere else.
+    Input,
 }
 
 /// One pass over a whole command, so quotes, brackets and script bodies that
@@ -244,15 +263,26 @@ impl Scan {
         while matches!(self.peek(0), Some(' ' | '\t')) {
             self.at += 1;
         }
+        let quote = self.peek(0).filter(|c| matches!(c, '\'' | '"'));
+        if quote.is_some() {
+            self.at += 1;
+        }
         let mut delimiter = String::new();
         while let Some(c) = self.peek(0) {
-            if c.is_whitespace() || ";|&<>()".contains(c) {
+            if !(c.is_ascii_alphanumeric() || "_-.".contains(c)) {
                 break;
             }
             self.at += 1;
-            if !matches!(c, '\'' | '"' | '\\') {
-                delimiter.push(c);
-            }
+            delimiter.push(c);
+        }
+        let closed = quote.is_none_or(|quote| self.next() == Some(quote));
+        let ended = self
+            .peek(0)
+            .is_none_or(|c| c.is_whitespace() || ";|&<>()".contains(c));
+        // Where any other delimiter ends the body is not certain.
+        if delimiter.is_empty() || !closed || !ended {
+            self.at = self.chars.len();
+            return;
         }
         self.pending.push((delimiter, strip));
     }
@@ -300,13 +330,14 @@ impl Scan {
                 '"' => return,
                 '\\' => self.at += 1,
                 '`' => self.backtick(),
+                '$' if self.peek(0) == Some('$') => self.at += 1,
                 '$' if self.peek(0) == Some('(') => {
                     self.at += 1;
                     self.parenthesis(0);
                 }
                 '$' if self.peek(0) == Some('{') => {
                     self.at += 1;
-                    self.group('}', 0, true);
+                    self.group('}', 0, true, false);
                 }
                 _ => {}
             }
@@ -354,13 +385,14 @@ impl Scan {
     /// What follows an opening `(`.
     fn parenthesis(&mut self, depth: usize) {
         if self.peek(0) != Some('(') || !self.arithmetic() {
-            self.group(')', depth, false);
+            self.group(')', depth, false, true);
         }
     }
 
     /// Skips to the bracket that closes a group, or to the end of the command.
-    /// `quoted` is for `${…}` inside double quotes.
-    fn group(&mut self, close: char, depth: usize, quoted: bool) {
+    /// `quoted` is for `${…}` inside double quotes. `commands` is off inside
+    /// `${…}`, where `#`, `(` and `<<` are plain characters.
+    fn group(&mut self, close: char, depth: usize, quoted: bool, commands: bool) {
         if depth > 32 {
             self.at = self.chars.len();
             return;
@@ -375,10 +407,19 @@ impl Scan {
                 self.at = self.chars.len();
                 return;
             }
+            let after = self.at.checked_sub(2).map(|at| self.chars[at]);
             match c {
                 c if c == close => return,
-                '(' => self.parenthesis(depth + 1),
-                '{' => self.group('}', depth + 1, quoted),
+                '$' if self.peek(0) == Some('$') => self.at += 1,
+                '$' if self.peek(0) == Some('\'') => {
+                    self.at += 1;
+                    self.single(true);
+                }
+                '(' if commands || after == Some('$') => self.parenthesis(depth + 1),
+                '{' => {
+                    let inner = commands && after != Some('$');
+                    self.group('}', depth + 1, quoted, inner);
+                }
                 // Bash may read this quote as a plain character, so where the
                 // string ends is not certain. Nothing after it is read.
                 '\'' if quoted => self.at = self.chars.len(),
@@ -386,22 +427,53 @@ impl Scan {
                 '"' => self.double(),
                 '`' => self.backtick(),
                 '\\' => self.at += 1,
+                '#' if commands
+                    && after.is_some_and(|c| c.is_whitespace() || ";&|(".contains(c)) =>
+                {
+                    self.comment()
+                }
+                '<' if commands && self.peek(0) == Some('<') && self.peek(1) != Some('<') => {
+                    self.at += 1;
+                    self.heredoc();
+                }
+                '<' if commands && self.peek(0) == Some('<') => self.at += 2,
+                '\n' => self.bodies(),
+                _ => {}
+            }
+        }
+    }
+
+    /// Skips the condition of `[[`, up to a `]]` standing on its own. Its
+    /// operators and patterns are not commands.
+    fn condition(&mut self) {
+        while let Some(c) = self.next() {
+            match c {
+                ']' if self.peek(0) == Some(']')
+                    && self.chars[self.at - 2].is_whitespace()
+                    && self
+                        .peek(1)
+                        .is_none_or(|c| c.is_whitespace() || ";&|)".contains(c)) =>
+                {
+                    self.at += 1;
+                    return;
+                }
+                '\'' => self.single(false),
+                '"' => self.double(),
+                '`' => self.backtick(),
+                '\\' => self.at += 1,
+                '$' if self.peek(0) == Some('$') => self.at += 1,
                 '$' if self.peek(0) == Some('\'') => {
                     self.at += 1;
                     self.single(true);
                 }
-                '#' if self.at >= 2
-                    && (self.chars[self.at - 2].is_whitespace()
-                        || ";&|(".contains(self.chars[self.at - 2])) =>
-                {
-                    self.comment()
-                }
-                '<' if self.peek(0) == Some('<') && self.peek(1) != Some('<') => {
+                '$' if self.peek(0) == Some('(') => {
                     self.at += 1;
-                    self.heredoc();
+                    self.parenthesis(0);
                 }
-                '<' if self.peek(0) == Some('<') => self.at += 2,
-                '\n' => self.bodies(),
+                '$' if self.peek(0) == Some('{') => {
+                    self.at += 1;
+                    self.group('}', 0, false, false);
+                }
                 _ => {}
             }
         }
@@ -411,7 +483,18 @@ impl Scan {
         // Where each open subshell began. Its commands are read like the rest.
         let mut shells: Vec<usize> = vec![];
         while let Some(c) = self.next() {
+            if self.word == "[[" && !self.hidden && " \t\r\n(".contains(c) {
+                self.end();
+                self.at -= 1;
+                self.condition();
+                self.tokens.push(Token::Text);
+                continue;
+            }
             match c {
+                '$' if self.peek(0) == Some('$') => {
+                    self.at += 1;
+                    self.word.push_str("$$");
+                }
                 '\n' => {
                     self.join(";");
                     self.bodies();
@@ -445,7 +528,7 @@ impl Scan {
                     if self.next() == Some('(') {
                         self.parenthesis(0);
                     } else {
-                        self.group('}', 0, false);
+                        self.group('}', 0, false, false);
                     }
                 }
                 '(' if self.peek(0) != Some('(') && self.starts_command() => {
@@ -461,7 +544,7 @@ impl Scan {
                 }
                 '{' => {
                     self.hidden = true;
-                    self.group('}', 0, false);
+                    self.group('}', 0, false, true);
                 }
                 // A bracket nothing opened: the rest cannot be read safely.
                 ')' | '}' => {
@@ -495,12 +578,23 @@ impl Scan {
                 ';' => self.join(";"),
                 '<' if self.peek(0) == Some('<') && self.peek(1) != Some('<') => {
                     self.at += 1;
+                    // With a number in front it need not be standard input.
+                    let numbered =
+                        !self.word.is_empty() && self.word.chars().all(|c| c.is_ascii_digit());
+                    if numbered {
+                        self.word.clear();
+                    }
                     self.end();
                     let body = self.bodies.len() + self.pending.len();
                     self.heredoc();
-                    self.tokens.push(Token::Heredoc(body));
+                    self.tokens
+                        .push(Token::Heredoc(if numbered { usize::MAX } else { body }));
                 }
-                '<' | '>' => self.redirect(),
+                '<' => {
+                    self.redirect();
+                    self.tokens.push(Token::Input);
+                }
+                '>' => self.redirect(),
                 _ => self.word.push(c),
             }
         }
@@ -632,172 +726,255 @@ impl From<String> for Part {
     }
 }
 
-/// The program and the parts of one simple command that describe it.
-fn segment(words: &[&Token]) -> Option<Part> {
-    let mut rest = words.iter().peekable();
-    let mut wrapper: Option<String> = None;
-    let program = loop {
-        let Some(token) = rest.next() else {
-            return wrapper.map(Part::from);
-        };
-        let Token::Word(word) = token else {
-            return Some(Part::from("…".to_owned()));
-        };
-        let assignment = word
-            .split_once('=')
-            .is_some_and(|(name, _)| plain(name.trim_end_matches('+'), "_", 64));
-        // What follows these words is a command of its own.
-        if assignment
-            || matches!(
-                word.as_str(),
-                "!" | "if" | "then" | "elif" | "else" | "while" | "until" | "do"
-            )
-        {
-            continue;
+/// The names of the executables in the usual places. Only the folders are
+/// listed; nothing is run.
+pub fn installed() -> HashSet<String> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut folders: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    folders.extend(
+        [
+            "/opt/homebrew/bin",
+            "/opt/homebrew/sbin",
+            "/usr/local/bin",
+            "/usr/local/sbin",
+        ]
+        .map(PathBuf::from),
+    );
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        folders.extend([".local/bin", ".cargo/bin", ".helix/bin"].map(|at| home.join(at)));
+    }
+    // A relative entry would list whatever folder the service happens to be in.
+    folders.retain(|folder| folder.is_absolute());
+    folders.sort();
+    folders.dedup();
+    folders
+        .iter()
+        .filter_map(|folder| std::fs::read_dir(folder).ok())
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            std::fs::metadata(entry.path())
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect()
+}
+
+/// Shapes the commands of one summary.
+pub struct Shapes {
+    installed: HashSet<String>,
+    /// Programs that may not be named, numbered so that they stay apart.
+    unknown: HashMap<String, usize>,
+}
+
+/// Whether a shape says nothing about which command ran, so that counting it
+/// would add up unrelated ones.
+pub fn anonymous(shape: &str) -> bool {
+    shape
+        .split_whitespace()
+        .all(|part| matches!(part, "…" | ";" | "|" | "&&" | "||"))
+}
+
+impl Shapes {
+    pub fn new(installed: HashSet<String>) -> Self {
+        Self {
+            installed,
+            unknown: HashMap::new(),
         }
-        if let Some(known) = WRAPPERS.iter().find(|w| w.0 == word) {
-            wrapper = Some(word.clone());
-            if unwrap(known, &mut rest).is_none() {
-                return Some(Part::from(format!("{word} …")));
+    }
+
+    fn known(&self, program: &str) -> bool {
+        self.installed.contains(program) || COMMON.split(' ').any(|name| name == program)
+    }
+
+    fn placeholder(&mut self, program: &str) -> String {
+        let next = self.unknown.len() + 1;
+        let number = *self.unknown.entry(program.to_owned()).or_insert(next);
+        format!("…{number}")
+    }
+
+    /// The program and the parts of one simple command that describe it.
+    fn segment(&mut self, words: &[&Token]) -> Option<Part> {
+        let mut rest = words.iter().peekable();
+        let mut wrapper: Option<String> = None;
+        let program = loop {
+            let Some(token) = rest.next() else {
+                return wrapper.map(Part::from);
+            };
+            let Token::Word(word) = token else {
+                return Some(Part::from("…".to_owned()));
+            };
+            let assignment = word
+                .split_once('=')
+                .is_some_and(|(name, _)| plain(name.trim_end_matches('+'), "_", 64));
+            // What follows these words is a command of its own.
+            if assignment
+                || matches!(
+                    word.as_str(),
+                    "!" | "if" | "then" | "elif" | "else" | "while" | "until" | "do"
+                )
+            {
+                continue;
             }
-            continue;
-        }
-        break word.rsplit('/').next().unwrap_or_default();
-    };
-    // Changing folders and printing markers say nothing about the work, and a
-    // loop header holds only values.
-    if matches!(
-        program,
-        "cd" | "export" | "set" | "echo" | "printf" | "true" | "for" | "done" | "fi" | "esac"
-    ) {
-        return None;
-    }
-    if program == "case" {
-        return Some(Part::from("case …".to_owned()));
-    }
-    if !plain(program, "._+-[", 32) {
-        return Some(Part::from("…".to_owned()));
-    }
-    let mut out = program.to_owned();
-    let mut verbs = VERBS.iter().find(|v| v.0 == program);
-    // How many subcommands were taken, and whether another may follow.
-    let (mut taken, mut open) = (0, verbs.is_some());
-    let interpreter = INTERPRETERS.iter().find(|i| i.0 == program);
-    let mut script = interpreter.is_some();
-    let python = matches!(program, "python" | "python3");
-    let mut stdin = python;
-    let (mut flags, mut more) = (0, false);
-    while let Some(token) = rest.next() {
-        let Token::Word(word) = token else {
-            (open, script, stdin, more) = (false, false, false, true);
-            continue;
-        };
-        if word == "--" {
-            (open, script) = (false, false);
-            continue;
-        }
-        if word == "-" && script {
-            // The code comes from standard input, and what follows is for it.
-            (script, more) = (false, true);
-            continue;
-        }
-        if word.starts_with('-') {
-            if script && python && word == "-m" {
-                stdin = false;
-                script = false;
-                let module = rest.peek().and_then(|next| match next {
-                    Token::Word(name) => MODULES.iter().find(|known| *known == name),
-                    _ => None,
-                });
-                out.push_str(" -m");
-                if let Some(module) = module {
-                    rest.next();
-                    out = out + " " + module;
-                    if *module == "pip" {
-                        verbs = VERBS.iter().find(|v| v.0 == "pip");
-                        (open, taken) = (true, 0);
-                    }
+            if let Some(known) = WRAPPERS.iter().find(|w| w.0 == word) {
+                wrapper = Some(word.clone());
+                if unwrap(known, &mut rest).is_none() {
+                    return Some(Part::from(format!("{word} …")));
                 }
                 continue;
             }
-            if open {
-                let key = if taken == 0 { program } else { &out };
-                let values = VALUE_FIRST
-                    .iter()
-                    .find(|v| v.0 == key)
-                    .map_or(&[][..], |v| v.1);
-                let name = word.split_once('=').map_or(word.as_str(), |(name, _)| name);
-                if values.contains(&name) {
-                    if name == word {
-                        rest.next();
-                    }
-                    continue;
-                }
-                if taken == 0 && QUIET.contains(&word.as_str()) {
-                    continue;
-                }
-                if program == "make"
-                    && word
-                        .strip_prefix("-j")
-                        .is_some_and(|jobs| jobs.chars().all(|c| c.is_ascii_digit()))
-                {
-                    let count = |token: &&&Token| match token {
-                        Token::Word(next) => next.chars().all(|c| c.is_ascii_digit()),
-                        _ => false,
-                    };
-                    if word == "-j" {
-                        rest.next_if(count);
-                    }
-                    continue;
-                }
+            break word.as_str();
+        };
+        let path = program.contains('/');
+        let program = program.rsplit('/').next().unwrap_or_default();
+        // Changing folders and printing markers say nothing about the work, and a
+        // loop header holds only values.
+        if matches!(
+            program,
+            "cd" | "export" | "set" | "echo" | "printf" | "true" | "for" | "done" | "fi" | "esac"
+        ) {
+            return None;
+        }
+        if program == "case" {
+            return Some(Part::from("case …".to_owned()));
+        }
+        // A script given by path keeps its file name, like one an interpreter runs.
+        let script_file = path && plain(program, "._-", 48) && is_script(program);
+        if !script_file && !(plain(program, "._+-[:", 32) && self.known(program)) {
+            return Some(Part::from(self.placeholder(program)));
+        }
+        let mut out = program.to_owned();
+        let mut verbs = VERBS.iter().find(|v| v.0 == program);
+        // How many subcommands were taken, and whether another may follow.
+        let (mut taken, mut open) = (0, verbs.is_some());
+        let interpreter = INTERPRETERS.iter().find(|i| i.0 == program);
+        let mut script = interpreter.is_some();
+        let python = matches!(program, "python" | "python3");
+        let mut stdin = python;
+        let (mut flags, mut more) = (0, false);
+        // Words after `--` are data. `cargo test` still takes flags there.
+        let mut positional = false;
+        while let Some(token) = rest.next() {
+            let Token::Word(word) = token else {
+                (open, script, stdin, more) = (false, false, false, true);
+                continue;
+            };
+            if word == "--" {
+                (open, script, positional) = (false, false, true);
+                continue;
             }
-            let boolean = script && interpreter.is_some_and(|known| alone(word, known));
-            // After any other option a word may be its value.
-            open = false;
-            if !boolean {
-                (script, stdin) = (false, stdin && !script);
-            }
-            match flag(word) {
-                Some(name) if flags < 4 => {
-                    flags += 1;
-                    out = out + " " + &name;
-                }
-                _ => more = true,
-            }
-            if !boolean && keeps_next(word) && rest.next().is_some() {
+            let harness = HARNESS.contains(&word.split('=').next().unwrap_or_default())
+                && (out.starts_with("cargo test") || out.starts_with("cargo nextest"));
+            if positional && !harness {
                 more = true;
+                continue;
             }
-            continue;
+            if word == "-" && script {
+                // The code comes from standard input, and what follows is for it.
+                (script, more) = (false, true);
+                continue;
+            }
+            if word.starts_with('-') {
+                if script && python && word == "-m" {
+                    stdin = false;
+                    script = false;
+                    let module = rest.peek().and_then(|next| match next {
+                        Token::Word(name) => MODULES.iter().find(|known| *known == name),
+                        _ => None,
+                    });
+                    out.push_str(" -m");
+                    if let Some(module) = module {
+                        rest.next();
+                        out = out + " " + module;
+                        if *module == "pip" {
+                            verbs = VERBS.iter().find(|v| v.0 == "pip");
+                            (open, taken) = (true, 0);
+                        }
+                    }
+                    continue;
+                }
+                if open {
+                    let key = if taken == 0 { program } else { &out };
+                    let values = VALUE_FIRST
+                        .iter()
+                        .find(|v| v.0 == key)
+                        .map_or(&[][..], |v| v.1);
+                    let name = word.split_once('=').map_or(word.as_str(), |(name, _)| name);
+                    if values.contains(&name) {
+                        if name == word {
+                            rest.next();
+                        }
+                        continue;
+                    }
+                    if taken == 0 && QUIET.contains(&word.as_str()) {
+                        continue;
+                    }
+                    if program == "make"
+                        && word
+                            .strip_prefix("-j")
+                            .is_some_and(|jobs| jobs.chars().all(|c| c.is_ascii_digit()))
+                    {
+                        let count = |token: &&&Token| match token {
+                            Token::Word(next) => next.chars().all(|c| c.is_ascii_digit()),
+                            _ => false,
+                        };
+                        if word == "-j" {
+                            rest.next_if(count);
+                        }
+                        continue;
+                    }
+                }
+                let boolean = script && interpreter.is_some_and(|known| alone(word, known));
+                // After any other option a word may be its value.
+                open = false;
+                if !boolean {
+                    (script, stdin) = (false, stdin && !script);
+                }
+                match flag(word) {
+                    Some(name) if flags < 4 => {
+                        flags += 1;
+                        out = out + " " + &name;
+                    }
+                    _ => more = true,
+                }
+                if !boolean && keeps_next(word) && rest.next().is_some() {
+                    more = true;
+                }
+                continue;
+            }
+            // The first plain word after `python` is its script.
+            stdin &= !script;
+            let known = verbs.is_some_and(|(_, first, second)| {
+                let list = if taken == 0 { first } else { second };
+                open && taken < 2 && list.split(' ').any(|verb| verb == word)
+            });
+            let file = word.rsplit('/').next().unwrap_or_default();
+            if known {
+                taken += 1;
+                out = out + " " + word;
+                // What `bun add` takes is a package, however it is spelt.
+                script &= word == "run";
+            } else if script && plain(file, "._-", 48) && is_script(file) {
+                out = out + " " + file;
+                (open, script) = (false, false);
+            } else {
+                (open, script, more) = (false, false, true);
+            }
         }
-        // The first plain word after `python` is its script.
-        stdin &= !script;
-        let known = verbs.is_some_and(|(_, first, second)| {
-            let list = if taken == 0 { first } else { second };
-            open && taken < 2 && list.split(' ').any(|verb| verb == word)
-        });
-        let file = word.rsplit('/').next().unwrap_or_default();
-        if known {
-            taken += 1;
-            out = out + " " + word;
-        } else if script
-            && plain(file, "._-", 48)
-            && [".py", ".sh", ".js", ".mjs", ".ts", ".rb"]
-                .iter()
-                .any(|end| file.ends_with(end))
-        {
-            out = out + " " + file;
-            (open, script) = (false, false);
-        } else {
-            (open, script, more) = (false, false, true);
+        if more {
+            out.push_str(" …");
         }
+        Some(Part {
+            text: out,
+            python: stdin,
+        })
     }
-    if more {
-        out.push_str(" …");
-    }
-    Some(Part {
-        text: out,
-        python: stdin,
-    })
+}
+
+fn is_script(file: &str) -> bool {
+    [".py", ".sh", ".js", ".mjs", ".ts", ".rb"]
+        .iter()
+        .any(|end| file.ends_with(end))
 }
 
 /// A dotted module name, as Python spells one.
@@ -867,83 +1044,90 @@ fn clipped(mut text: String) -> String {
     text
 }
 
-pub fn bash(command: &str) -> String {
-    let mut scan = Scan {
-        // A carriage return must not stop a backslash from continuing a line.
-        chars: command.replace("\r\n", "\n").chars().take(READ).collect(),
-        at: 0,
-        pending: vec![],
-        bodies: vec![],
-        tokens: vec![],
-        word: String::new(),
-        hidden: false,
-        drop_next: false,
-    };
-    scan.run();
-    let mut parts: Vec<(&str, String)> = vec![];
-    let (mut words, mut join, mut body) = (vec![], ";", None);
-    let (mut script, mut names) = (false, String::new());
-    for token in scan.tokens.iter().chain([&Token::Join(";")]) {
-        match token {
-            Token::Join(next) => {
-                if let Some(part) = segment(&words) {
-                    if part.python
-                        && names.is_empty()
-                        && let Some(text) = body.and_then(|at: usize| scan.bodies.get(at))
-                    {
-                        names = imports(text);
+impl Shapes {
+    pub fn bash(&mut self, command: &str) -> String {
+        let mut scan = Scan {
+            // A carriage return must not stop a backslash from continuing a line.
+            chars: command.replace("\r\n", "\n").chars().take(READ).collect(),
+            at: 0,
+            pending: vec![],
+            bodies: vec![],
+            tokens: vec![],
+            word: String::new(),
+            hidden: false,
+            drop_next: false,
+        };
+        scan.run();
+        let mut parts: Vec<(&str, String)> = vec![];
+        let (mut words, mut join, mut body) = (vec![], ";", None);
+        let (mut script, mut names) = (false, String::new());
+        for token in scan.tokens.iter().chain([&Token::Join(";")]) {
+            match token {
+                Token::Join(next) => {
+                    if let Some(part) = self.segment(&words) {
+                        if part.python
+                            && names.is_empty()
+                            && let Some(text) = body.and_then(|at: usize| scan.bodies.get(at))
+                        {
+                            names = imports(text);
+                        }
+                        parts.push((join, part.text));
+                        join = next;
+                    } else if *next != ";" {
+                        join = next;
                     }
-                    parts.push((join, part.text));
-                    join = next;
-                } else if *next != ";" {
-                    join = next;
+                    words.clear();
+                    body = None;
                 }
-                words.clear();
-                body = None;
+                Token::Heredoc(at) => (script, body) = (true, Some(*at)),
+                // A later redirection replaces the script body as input.
+                Token::Input => body = None,
+                other => words.push(other),
             }
-            Token::Heredoc(at) => (script, body) = (true, Some(*at)),
-            other => words.push(other),
         }
-    }
-    let more = parts.len() > SEGMENTS;
-    let mut out = String::new();
-    for (join, part) in parts.into_iter().take(SEGMENTS) {
-        if !out.is_empty() {
-            out = out + " " + join + " ";
+        let more = parts.len() > SEGMENTS;
+        let mut out = String::new();
+        for (join, part) in parts.into_iter().take(SEGMENTS) {
+            if !out.is_empty() {
+                out = out + " " + join + " ";
+            }
+            out.push_str(&part);
         }
-        out.push_str(&part);
-    }
-    if out.is_empty() {
-        out.push_str("shell");
-    }
-    if script {
-        out.push_str(" <<script");
-        if !names.is_empty() {
-            out = out + " (imports " + &names + ")";
+        if out.is_empty() {
+            out.push_str("shell");
         }
+        if script {
+            out.push_str(" <<script");
+            if !names.is_empty() {
+                out = out + " (imports " + &names + ")";
+            }
+        }
+        if more {
+            out.push_str(" …");
+        }
+        clipped(out)
     }
-    if more {
-        out.push_str(" …");
-    }
-    clipped(out)
 }
 
 /// The text of the JavaScript string that opens at `at`, and the place after it.
-/// Substitutions in a template are replaced. `None` when it never closes.
+/// Substitutions in a template are replaced. `None` when it never closes, or
+/// holds an escape that could spell a quote or a line break.
 fn literal(chars: &[char], at: usize) -> (Option<String>, usize) {
     let quote = chars[at];
     let mut text = String::new();
     let mut at = at + 1;
+    let mut spelt = false;
     while let Some(&c) = chars.get(at) {
         at += 1;
         if c == quote {
-            return (Some(text), at);
+            return ((!spelt).then_some(text), at);
         }
         if c == '\\' {
             match chars.get(at) {
                 Some('n') => text.push('\n'),
                 Some('t') => text.push('\t'),
                 Some('r' | '\n') => {}
+                Some('x' | 'u' | '0'..='9') => spelt = true,
                 Some(&other) => text.push(other),
                 None => {}
             }
@@ -973,73 +1157,76 @@ fn literal(chars: &[char], at: usize) -> (Option<String>, usize) {
     (None, at)
 }
 
-/// A Code Mode script by the helpers it calls and the commands it runs.
-pub fn code(script: &str) -> String {
-    let chars: Vec<char> = script.chars().take(READ).collect();
-    let mut found: Vec<String> = vec![];
-    let name_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
-    let skip_space = |mut at: usize| {
-        while chars.get(at).is_some_and(|c| c.is_whitespace()) {
-            at += 1;
-        }
-        at
-    };
-    let mut at = 0;
-    while let Some(&c) = chars.get(at) {
-        match c {
-            '\'' | '"' | '`' => at = literal(&chars, at).1,
-            '/' if chars.get(at + 1) == Some(&'/') => {
-                while chars.get(at).is_some_and(|&c| c != '\n') {
-                    at += 1;
-                }
+impl Shapes {
+    /// A Code Mode script by the helpers it calls and the commands it runs.
+    pub fn code(&mut self, script: &str) -> String {
+        let chars: Vec<char> = script.replace("\r\n", "\n").chars().take(READ).collect();
+        let mut found: Vec<String> = vec![];
+        let name_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
+        let skip_space = |mut at: usize| {
+            while chars.get(at).is_some_and(|c| c.is_whitespace()) {
+                at += 1;
             }
-            '/' if chars.get(at + 1) == Some(&'*') => {
-                at += 2;
-                while at < chars.len() && !(chars[at] == '*' && chars.get(at + 1) == Some(&'/')) {
-                    at += 1;
-                }
-                at += 2;
-            }
-            c if name_char(c) => {
-                let start = at;
-                while chars.get(at).is_some_and(|&c| name_char(c)) {
-                    at += 1;
-                }
-                let name: String = chars[start..at].iter().collect();
-                let open = skip_space(at);
-                if chars.get(open) != Some(&'(') {
-                    continue;
-                }
-                let argument = skip_space(open + 1);
-                let quoted = matches!(chars.get(argument), Some('\'' | '"' | '`'));
-                let part = match name.as_str() {
-                    "bash" => match quoted.then(|| literal(&chars, argument).0).flatten() {
-                        Some(body) => format!("bash({})", bash(&body)),
-                        None => "bash(…)".into(),
-                    },
-                    "patch" | "screen" | "fetch" | "image" => name,
-                    "tool" => {
-                        let inner: String = chars[argument..]
-                            .iter()
-                            .skip(usize::from(quoted))
-                            .take_while(|c| c.is_ascii_lowercase() || **c == '_')
-                            .take(24)
-                            .collect();
-                        format!("tool({inner})")
+            at
+        };
+        let mut at = 0;
+        while let Some(&c) = chars.get(at) {
+            match c {
+                '\'' | '"' | '`' => at = literal(&chars, at).1,
+                '/' if chars.get(at + 1) == Some(&'/') => {
+                    while chars.get(at).is_some_and(|&c| c != '\n') {
+                        at += 1;
                     }
-                    _ => continue,
-                };
-                if !found.contains(&part) && found.len() < SEGMENTS {
-                    found.push(part);
                 }
+                '/' if chars.get(at + 1) == Some(&'*') => {
+                    at += 2;
+                    while at < chars.len() && !(chars[at] == '*' && chars.get(at + 1) == Some(&'/'))
+                    {
+                        at += 1;
+                    }
+                    at += 2;
+                }
+                c if name_char(c) => {
+                    let start = at;
+                    while chars.get(at).is_some_and(|&c| name_char(c)) {
+                        at += 1;
+                    }
+                    let name: String = chars[start..at].iter().collect();
+                    let open = skip_space(at);
+                    if chars.get(open) != Some(&'(') {
+                        continue;
+                    }
+                    let argument = skip_space(open + 1);
+                    let quoted = matches!(chars.get(argument), Some('\'' | '"' | '`'));
+                    let part = match name.as_str() {
+                        "bash" => match quoted.then(|| literal(&chars, argument).0).flatten() {
+                            Some(body) => format!("bash({})", self.bash(&body)),
+                            None => "bash(…)".into(),
+                        },
+                        "patch" | "screen" | "fetch" | "image" => name,
+                        "tool" => {
+                            let inner: String = chars[argument..]
+                                .iter()
+                                .skip(usize::from(quoted))
+                                .take_while(|c| c.is_ascii_lowercase() || **c == '_')
+                                .take(24)
+                                .collect();
+                            format!("tool({inner})")
+                        }
+                        _ => continue,
+                    };
+                    if !found.contains(&part) && found.len() < SEGMENTS {
+                        found.push(part);
+                    }
+                }
+                _ => at += 1,
             }
-            _ => at += 1,
         }
+        if found.is_empty() {
+            return "code: script".into();
+        }
+        clipped(format!("code: {}", found.join(", ")))
     }
-    if found.is_empty() {
-        return "code: script".into();
-    }
-    clipped(format!("code: {}", found.join(", ")))
 }
 
 #[cfg(test)]
@@ -1104,7 +1291,7 @@ mod tests {
     const MARKER: &str = "zzmarker";
 
     /// Where a value can sit. `M` stands for it.
-    const PLACES: [&str; 80] = [
+    const PLACES: [&str; 95] = [
         "{p} M",
         "{p} a b M",
         "{p} -x M",
@@ -1185,6 +1372,21 @@ mod tests {
         "make -j M build",
         "then {p} M",
         "python3 <<EOF\nx = '''\nimport M\n'''\nEOF\n{p}",
+        "[[ $h =~ prod|M ]] && {p}",
+        "[[ -n $a && (M == $a) ]]; {p}",
+        "{p} ${T// #/} \"{\n}\nM\"",
+        "{p} \"${X:-(don't)}\" 'b ) }\" \nM x'",
+        "{p} <<\\\nEOF\nM\nEOF",
+        "{p} <<'E'\"\nE\nM",
+        "{p} $$'a\\' \"\nM\"",
+        "bun add M.js; {p}",
+        "python3 - 3<<EOF\nimport M\nEOF\n{p}",
+        "python3 <<EOF < d\nimport M\nEOF\n{p}",
+        "{p} -- M",
+        "{p} -- --M",
+        "M {p}",
+        "./M {p}",
+        "{p}; M --x",
     ];
 
     const PROGRAMS: [&str; 24] = [
@@ -1400,6 +1602,81 @@ mod tests {
         ] {
             assert_eq!(bash(command), shape, "{command}");
         }
+    }
+
+    /// With the marker installed, only the parsing keeps it out.
+    #[test]
+    fn parsing_alone_keeps_the_value() {
+        for command in [
+            "[[ $host =~ prod|zzmarker ]] && ls",
+            "[[ -n $a && (zzmarker == $a) ]]",
+            "[[ $a == \"]]\" || zzmarker ]]",
+            "[[ x\nzzmarker",
+            "curl -H ${T// #/} -d \"{\n  \\\"a\\\": 1\n}\nzzmarker tail\"",
+            "git commit -m \"${M:-(don't)}\" -m 'b ) }\" \nzzmarker x'",
+            "echo ${M:-(x} \"\nzzmarker\"",
+            "cat <<\\\nEOF\nzzmarker\nEOF",
+            "echo <<'E'\"\nE\nzzmarker",
+            "cat <<\"\"\nx\n\nzzmarker",
+            "cat <<E$X\nE$X\nzzmarker",
+            "echo $$'a\\' \"\nzzmarker\"",
+            "x=$(echo $$'a\\'); echo \"\nzzmarker\"",
+            "bun add zzmarker.js",
+            "bun install zzmarker.js",
+            "bun remove zzmarker.js",
+            "python3 - 3<<EOF\nimport zzmarker\nEOF",
+            "python3 <<EOF < d\nimport zzmarker\nEOF",
+            "python3 <<EOF <<<x\nimport zzmarker\nEOF",
+            "grep -- zzmarker f",
+            "mytool -- --zzmarker",
+            "npm run x -- --zzmarker",
+            "python3 -- zzmarker.py",
+            "cargo test -- zzmarker",
+        ] {
+            let shape = bash(command);
+            assert!(!shape.contains("zzmarker"), "{command:?} => {shape}");
+        }
+        for script in [
+            "bash('echo \\x27a\\nzzmarker b\\x27')",
+            "bash('echo \\u0027a\\nzzmarker b\\u0027')",
+            "bash('echo \\47a\\nzzmarker b\\47')",
+            "bash(`docker login \\\r\n-p \\\r\nzzmarker`)",
+        ] {
+            let shape = code(script);
+            assert!(!shape.contains("zzmarker"), "{script:?} => {shape}");
+        }
+        assert_eq!(bash("bun run build.js"), "bun run build.js");
+        assert_eq!(
+            bash("cargo test -- --nocapture x"),
+            "cargo test --nocapture …"
+        );
+        assert_eq!(bash("[[ -f x ]] && cargo test"), "[[ … && cargo test");
+    }
+
+    #[test]
+    fn only_known_or_installed_programs_are_named() {
+        let mut shapes = Shapes::new(["mytool".to_owned()].into());
+        assert_eq!(shapes.bash("mytool --fast x"), "mytool --fast …");
+        assert_eq!(
+            shapes.bash("cargo test && zzmarker --token x"),
+            "cargo test && …1"
+        );
+        assert_eq!(shapes.bash("./bin/zzmarker a"), "…1");
+        assert_eq!(shapes.bash("zzother"), "…2");
+        assert_eq!(shapes.bash("./scripts/zzmarker.sh a"), "zzmarker.sh …");
+        assert_eq!(shapes.bash("/usr/bin/grep x"), "grep …");
+        assert_eq!(shapes.code("bash('zzother -x')"), "code: bash(…2)");
+        assert!(anonymous("… | …"));
+        assert!(!anonymous("…1 | …"));
+    }
+
+    /// Nothing installed: only the common programs are named.
+    fn bash(command: &str) -> String {
+        Shapes::new(HashSet::new()).bash(command)
+    }
+
+    fn code(script: &str) -> String {
+        Shapes::new(HashSet::new()).code(script)
     }
 
     #[test]

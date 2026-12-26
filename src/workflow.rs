@@ -325,7 +325,12 @@ struct History {
 
 /// Saved tool calls since `since`, without what is skipped. Subagents count
 /// for the chat that started them.
-fn history(db: &Connection, since: i64, skip: &Skip, shapes: bool) -> Result<History> {
+fn history(
+    db: &Connection,
+    since: i64,
+    skip: &Skip,
+    mut shapes: Option<&mut shape::Shapes>,
+) -> Result<History> {
     let mut found = History::default();
     // Walk back from the newest block and stop once the rows are clearly older,
     // so the cost follows the window rather than the size of the archive.
@@ -391,11 +396,11 @@ fn history(db: &Connection, since: i64, skip: &Skip, shapes: bool) -> Result<His
             };
             found.total.add(bytes);
             found.chats.entry(chat.clone()).or_default().add(bytes);
-            if shapes {
+            if let Some(shapes) = shapes.as_deref_mut() {
                 let shape = if args["op"] == "code" {
-                    shape::code(s(script))
+                    shapes.code(s(script))
                 } else {
-                    shape::bash(s(script))
+                    shapes.bash(s(script))
                 };
                 found.commands.push(Command {
                     chat: chat.clone(),
@@ -463,7 +468,7 @@ pub async fn status(app: &App) -> Result<Value> {
         let db = reader(&path)?;
         window.skip_other_accounts(&db)?;
         let chats = finished(&db, window.since, &window.skip, &origins)?;
-        let found = history(&db, window.since, &window.skip, false)?;
+        let found = history(&db, window.since, &window.skip, None)?;
         let mut reply = counts(chats, &found, &window);
         reply["enabled"] = json!(window.enabled);
         reply["due"] = json!(
@@ -514,7 +519,8 @@ pub async fn summary(app: &App, a: &Value) -> Result<Value> {
         let db = reader(&path)?;
         window.skip_other_accounts(&db)?;
         let chats = finished(&db, window.since, &window.skip, &origins)?;
-        let found = history(&db, window.since, &window.skip, true)?;
+        let mut shapes = shape::Shapes::new(shape::installed());
+        let found = history(&db, window.since, &window.skip, Some(&mut shapes))?;
         let mut reply = counts(chats, &found, &window);
         reply["summary"] = json!(describe(&db, &path, chats, &found, &window)?);
         Ok(reply)
@@ -685,8 +691,13 @@ fn describe(
             command.shape,
         ));
     }
-    lines.push("\nRepeated command shapes (arguments removed), by total output:".into());
-    let repeated = patterns.into_iter().filter(|(_, p)| p.sum.calls >= 3);
+    lines.push(
+        "\nRepeated command shapes, by total output. Arguments are removed, and …1, …2 stand for programs not installed here:"
+            .into(),
+    );
+    let repeated = patterns
+        .into_iter()
+        .filter(|(shape, p)| p.sum.calls >= 3 && !shape::anonymous(shape));
     for (shape, pattern) in largest(repeated, |p| p.1.sum.bytes, 12) {
         let ran = largest(pattern.chats.iter(), |c| *c.1, 3);
         let ran: Vec<_> = ran
