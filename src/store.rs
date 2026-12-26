@@ -22,12 +22,15 @@ impl Startup {
         if let Err(error) = helix_memory::collect(db, root) {
             diagnostics::startup_error(root, "archive.collect", &error);
         }
+        // Recovery scans cold archive pages. Use SQLite's small default cache
+        // until those scans finish, then give interactive work room to grow.
+        db.execute_batch("PRAGMA shrink_memory; PRAGMA cache_size=-32000")?;
         Ok(())
     }
 }
 
 pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
-    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-32000; PRAGMA secure_delete=ON; PRAGMA busy_timeout=4000;")?;
+    db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY; PRAGMA secure_delete=ON; PRAGMA busy_timeout=4000;")?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(version <= 10, "This database needs a newer Helix version");
     let mut tx = db.transaction()?;
