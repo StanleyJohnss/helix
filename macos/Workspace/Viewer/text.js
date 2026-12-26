@@ -173,7 +173,7 @@ V.views.text = {
     }
     // The innermost blocks that touch these lines.
     const nodes = [...this.blocks()].filter(node => {
-      const [from, to] = node.dataset.line.split('-').map(Number)
+      const [from, to = from] = node.dataset.line.split('-').map(Number)
       return from <= b && to >= a
     })
     return nodes
