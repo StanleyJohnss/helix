@@ -86,10 +86,12 @@ struct HelixPatch: Sendable {
         var removals = 0
         var digits = 2
 
-        func rows(split: Bool, folded: Bool) -> [Row] {
+        func rows(split: Bool, folded: Bool, headers: Bool = true) -> ArraySlice<Row> {
             let rows = split ? columns : unified
-            guard folded else { return rows }
-            return rows.filter { lines[$0.id].kind != .unchanged }
+            let start = headers ? 0 : hunks.first?.header ?? 0
+            let visible = rows.dropFirst(start)
+            guard folded else { return visible }
+            return visible.filter { lines[$0.id].kind != .unchanged }[...]
         }
 
         /// Called once, off the main thread. Retain raw patch offsets even
