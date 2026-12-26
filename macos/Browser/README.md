@@ -32,13 +32,13 @@ WebKit loads the DOM adapter once per document in an isolated world for agent ta
 
 Use `navigate` with a tab and URL to open another site in place. Use `reload` to refresh the selected page. Both return the destination origin and loading status, as `open` does. A reload may repeat a form submission.
 
-To see the page in the same tool response, add `"observe":"read"` or `"observe":"snapshot"` to `open`, `navigate`, `reload`, `select`, `click`, `type`, `fill`, `key`, `scroll` or `drag`. The result includes the usual read or snapshot fields. A snapshot can take `rect`, `format` and `compare`. A read replaces the previous set of element IDs. Omit `observe` while using the other IDs in a form.
+To see the page in the same tool response, add `"observe":"read"` or `"observe":"snapshot"` to `open`, `navigate`, `reload`, `select`, `click`, `type`, `fill`, `key`, `move`, `scroll` or `drag`. The result includes the usual read or snapshot fields. A snapshot can take `rect`, `format` and `compare`. A read replaces the previous set of element IDs. Omit `observe` while using the other IDs in a form.
 
 The service confirms the action before requesting the observation. It skips the observation on a failed action, a download or a page still loading. By default, when you request an observation with `click` or `key`, Helix waits 180 ms for short transitions or form responses without holding up other tabs. Slower requests can still be in progress. An `observation_error` means the follow-up failed. Check the tab before retrying any input.
 
 Pass a fresh `elements[].id` as `element`. Helix also accepts `id` for element actions and rejects conflicting handles. A matching `type` replaces the field’s value and consumes its ID. Other unchanged fields and buttons from the same read remain usable once each. Helix rechecks the original element, its value and the destination before acting. After a click, scroll or navigation, use fresh IDs. Immediately after clicking an editable field, `type` with just `text` inserts at the caret if the same field still has focus.
 
-With `observe:"snapshot"`, a full image after `open`, `navigate`, `reload`, `click` or `drag` can include fresh IDs for visible, empty text fields in `elements`. This lets Astra answer a visual question in the next call. Crops, comparisons and clicks that bind the caret skip this step. Use `read` for the full set of controls.
+With `observe:"snapshot"`, a full image after `open`, `navigate`, `reload`, `click`, `move` or `drag` can include fresh IDs for visible, empty text fields in `elements`. This lets Astra answer a visual question in the next call. Crops, comparisons and clicks that bind the caret skip this step. Use `read` for the full set of controls.
 
 If a long form is truncated, scroll to the section you need and read it again. Helix prioritizes controls in the viewport when it cannot include all of them.
 
@@ -46,10 +46,13 @@ For a dropdown, `read` includes `options` with each value, its label when differ
 
 Use `fill` for several fields from the same read. Pass `fields` in order, with one `{element, text}` pair per field. The service records each `type` separately. It stops at the first rejection or mismatch, leaving earlier edits in place. The `filled` count covers the values matched at input time. Use `observe:"read"` to check the result, then submit separately. On failure read again before continuing. A site can save changes as you type. Helix checks that the browser accepts a number, date or time before replacing an existing value. It rejects an invalid entry that would clear the field.
 
+For a tooltip or hover menu use `move` (also accepted as `hover`) with `x` and `y` in viewport points. It moves the page pointer without a click or a change to the Mac pointer. Add `observe` for a fresh view and `settle_ms` for a delayed effect. Moving can change the controls on the page, so get fresh IDs before acting.
+
 For a canvas or a control without an ID, use `click` with `x` and `y` or `drag` with two or more points. Both send a single left-button gesture directly to the selected WebKit view. Helix supplies the held-button state on matching events in the main document. Verify the result before repeating posted input.
 
 ```js
 const page = {surface: "browser", tab};
+print(screen({...page, action: "move", x: 60, y: 90, observe: "snapshot"}));
 screen({...page, action: "click", x: 60, y: 90});
 screen({...page, action: "drag", path: [{x: 80, y: 110}, {x: 160, y: 240}]});
 return screen({...page, action: "read"});
@@ -147,6 +150,8 @@ return screen({surface: "browser", action: "sample", tab, points}).rgb;
 
 The result contains one `[red, green, blue]` triple per point in the same order. Components are sRGB integers from 0 to 255. Helix captures the bounding rectangle and returns only the colors. It skips image encoding and leaves the comparison ID intact. In a polling loop, use `sleep(ms)` between checks when the target stays the same. Use a fresh snapshot to locate the points again after a layout change.
 
+Astra can [omit older screenshot groups](../../crates/memory/README.md) from the current run with a single memory edit. The newest groups it selects stay visible. Helix retains every original image, action and receipt.
+
 To watch a known area, add `"compare":"start"` to a Mac or built-in browser snapshot. Send the returned `snapshot_id` as `compare` on the next snapshot of that area. Helix still captures each frame. If the target, area, requested format and original bitmap match, the response contains `unchanged: true` and the same ID. Otherwise it contains a new image. Switching between PNG and JPEG also returns a new image. Use the most recent ID or omit `compare` to always receive the image. If the source bitmap cannot be compared, Helix sends the image. Helix retains a digest and geometry for the most recent comparison on each task tab and one for the Mac. A handoff invalidates the baseline. Comparisons save encoding and transfer work on static screens and add a pixel scan on changing ones.
 
 ## Checks
@@ -157,7 +162,7 @@ Run from the repository root. The window and Mac form checks need an unlocked de
 | --- | --- |
 | `python3 macos/Browser/Tests/check.py --access` | Simulated passive checks and ScreenCaptureKit responses. Covers a missing window on the first lookup, one-pixel changes and comparison reset, screen-only access, changed windows, late updates, mismatched results, refusal, revocation and Helix-only windows. Add `--preview` to render the panel with synthetic permissions. |
 | `python3 macos/Browser/Tests/check.py` | Real WebKit login across two processes, editable content, disabled fieldsets, stale handles after text or form destination changes, a snapshot with a password field and iframe, JavaScript links, cross-site navigation and redirects on loopback. A test handler receives explicit mail and phone clicks. A hidden AppKit window checks address and page focus. Local fixtures verify search encoding without sending a query, idle handoff and file replacement with simulated transfers. Peer identity and framed native messaging use a local signed test peer. The temporary data store is removed. |
-| `python3 macos/Browser/Tests/check.py --window` | Uses a temporary window behind other windows on loopback content. Checks background clicks and drags, native keys, one-pixel changes, stale coordinates, scripts, cancellation, a popup, tab ownership, hidden downloads, draft focus, Esc, ⌘., manual handoff and clearing an ephemeral profile. A test delegate rejects the real WebKit file picker request before choosing any file. |
+| `python3 macos/Browser/Tests/check.py --window` | Uses a temporary window behind other windows on loopback content. Checks hover without pressing, background clicks and drags, native keys, one-pixel changes, stale coordinates, scripts, cancellation, a popup, tab ownership, hidden downloads, draft focus, Esc, ⌘., manual handoff and clearing an ephemeral profile. A test delegate rejects the real WebKit file picker request before choosing any file. |
 | `python3 macos/Browser/Tests/check.py --window --load` | Builds an optimized window fixture and measures three batches of 300 reads on the same local page after 12 warmup reads. Reports broker change notifications, client CPU time and elapsed time. Four batches of 30 snapshots compare static and moving frames with and without pixel comparison. Client CPU excludes WebKit subprocesses. Notifications indicate SwiftUI invalidations. GPU time and actual frame counts are unmeasured. |
 | `python3 macos/Browser/Tests/check.py --mac` | Briefly opens a disposable AppKit form. With existing Accessibility access the adapter recovers from a simulated AppKit refusal by bringing the form forward through Accessibility, checks both app identifiers after a failed focus, changes a value, rejects stale input after an inactive app check, checkbox change or window change, targets a wheel event, clicks the intended field, selects its contents with ⌘A, types Unicode and stops on handoff. Without access the check reports the block. Add `--capture-fixture` where Screen Recording is already allowed to test an edit after a JPEG capture and verify the position of the scroll target in a 200 × 60 crop from a window with over 320 controls. |
 | `node macos/Browser/Tests/extension.mjs` | Runs the extension worker against simulated Chrome events. Checks the selected tab, a different origin, disconnect and revocation. |

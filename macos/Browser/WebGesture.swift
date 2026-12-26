@@ -6,6 +6,7 @@ import WebKit
 @MainActor
 struct HelixWebGesture {
     private let path: [CGPoint]
+    private let moving: Bool
     private let duration: Duration
     private let bounds: CGRect
     private let window: NSWindow
@@ -18,6 +19,12 @@ struct HelixWebGesture {
         self.web = web
         bounds = web.bounds
         zoom = web.pageZoom
+        moving = request["action"] as? String == "move"
+        if moving, ["element", "id", "button", "count", "path", "duration_ms"].contains(where: {
+            request.screenOption($0) != nil
+        }) {
+            throw HelixBrowserError("Use x and y for a pointer move. To wait for a hover effect, use observe with settle_ms.")
+        }
         duration = try HelixWebFrames.duration(request)
         let button = request.screenOption("button") ?? "left"
         let modifiers = request.screenOption("modifiers") ?? [String]()
@@ -44,7 +51,7 @@ struct HelixWebGesture {
     private func event(_ type: NSEvent.EventType, _ point: CGPoint) throws -> NSEvent {
         guard let event = NSEvent.mouseEvent(with: type, location: web.convert(point, to: nil), modifierFlags: [],
             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-            context: nil, eventNumber: 1, clickCount: 1, pressure: type == .leftMouseUp ? 0 : 1) else {
+            context: nil, eventNumber: 1, clickCount: moving ? 0 : 1, pressure: moving || type == .leftMouseUp ? 0 : 1) else {
             throw HelixBrowserError("The browser couldn’t create the pointer event.")
         }
         return event
@@ -54,6 +61,17 @@ struct HelixWebGesture {
               current: () -> Bool) async throws -> [String: Any] {
         func ready() -> Bool {
             current() && web.window === window && web.bounds == bounds && web.pageZoom == zoom
+        }
+        if moving {
+            guard ready() else { throw HelixBrowserError("The page changed. Check the selected tab.") }
+            // An inactive WebKit view drops mouseMoved. Its tracking path
+            // delivers pointermove and :hover without a mouseDown. Leave the
+            // pressure and click count at zero and skip the drag button shim.
+            let move = try event(.leftMouseDragged, path[0])
+            pointer?.show(at: path[0], click: false)
+            web.mouseDragged(with: move)
+            _ = try? await web.evaluateJavaScript("0", in: nil, contentWorld: .defaultClient)
+            return ["ok": true, "posted": true]
         }
         let finished = UUID().uuidString
         defer {

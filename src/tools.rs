@@ -169,6 +169,7 @@ fn screen_title(surface: &str, action: &str) -> &'static str {
         ("browser", "navigate") => "Navigate to a page",
         ("browser", "reload") => "Reload a page",
         (_, "click") => "Click in a page",
+        ("browser", "move" | "hover") => "Move the pointer on a page",
         ("browser", "drag") => "Drag on a page",
         ("browser", "fill") => "Fill in a form",
         (_, "type") => "Type in a page",
@@ -261,6 +262,9 @@ pub async fn execute_with_preview(
             "Conflicting element and id. Use one ID from the latest read."
         );
         fields.insert("element".into(), target);
+    }
+    if name == "screen" && a["surface"] == "browser" && a["action"] == "hover" {
+        a["action"] = json!("move");
     }
     // A Mac field replacement must never fall back to typing at the cursor.
     // Canonicalize before authorization and the persistent input journal.
@@ -1217,7 +1221,7 @@ fn screen_observation(args: &Value) -> Result<Option<Value>> {
         ("browser" | "mac", "click" | "type" | "key" | "scroll")
             | (
                 "browser",
-                "open" | "navigate" | "reload" | "select" | "fill" | "drag"
+                "open" | "navigate" | "reload" | "select" | "fill" | "move" | "drag"
             )
             | ("mac", "focus" | "activate" | "fill")
     );
@@ -1236,7 +1240,10 @@ fn screen_observation(args: &Value) -> Result<Option<Value>> {
     }
     if observe == "snapshot" {
         if surface == "browser"
-            && matches!(action, "open" | "navigate" | "reload" | "click" | "drag")
+            && matches!(
+                action,
+                "open" | "navigate" | "reload" | "click" | "move" | "drag"
+            )
             && args["rect"].is_null()
             && args["compare"].is_null()
         {
@@ -1406,6 +1413,7 @@ async fn screen(
         action,
         "type"
             | "click"
+            | "move"
             | "drag"
             | "upload"
             | "close"

@@ -810,6 +810,8 @@ struct BrowserChecks {
             window.touches = [];
             for (const type of ["pointerdown", "pointermove", "pointerup", "click"]) {
                 board.addEventListener(type, e => {
+                    if (type === "pointermove" && e.isTrusted && !e.buttons && !e.pressure)
+                        touches.push(["move", e.clientX, e.clientY].join(":"));
                     const held = type === "pointerdown" || type === "pointermove";
                     if (e.isTrusted && e.buttons === (held ? 1 : 0)) touches.push([type, e.clientX, e.clientY].join(":"));
                 });
@@ -829,6 +831,13 @@ struct BrowserChecks {
         guard let token = before["snapshot_id"] as? String, before["image_base64"] is HelixSnapshotPayload else {
             throw HelixBrowserError("Could not start watching the canvas")
         }
+        let moved = await run("move", ["tab": target["tab"]!, "x": 81, "y": 103])
+        let hovered = try await scriptResult("""
+            return touches.includes("move:81:103") && document.getElementById("board").matches(":hover")
+                && !touches.some(e => e.startsWith("click:") || e.startsWith("pointerdown:"));
+            """)
+        try require(moved["posted"] as? Bool == true && hovered as? Bool == true &&
+                    !viewer.isVisible && window.firstResponder === draftResponder, "A background hover missed its target or pressed a button")
         let coordinate = await run("click", ["tab": target["tab"]!, "x": 71, "y": 98, "element": NSNull()])
         let pressed = try await scriptResult("return touches.includes('click:71:98');")
         try require(coordinate["posted"] as? Bool == true && pressed as? Bool == true &&

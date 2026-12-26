@@ -1475,28 +1475,42 @@ async fn a_mac_edit_reads_its_own_app_without_replaying_the_input() -> Result<()
 
 #[tokio::test]
 async fn a_failed_followup_read_preserves_the_confirmed_browser_click() -> Result<()> {
+    check_failed_observation(
+        json!({"action":"click","element":"submit","observe":"read","settle_ms":320}),
+        json!({"action":"read","settle_ms":320}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_browser_move_can_request_a_cropped_snapshot_without_replaying_input() -> Result<()> {
+    let rect = json!({"x":12,"y":24,"width":125,"height":80});
+    check_failed_observation(
+        json!({"action":"move","x":85,"y":53,"observe":"snapshot","resolution":"points","rect":rect}),
+        json!({"action":"snapshot","resolution":"points","rect":rect}),
+    )
+    .await
+}
+
+async fn check_failed_observation(mut args: Value, mut expected: Value) -> Result<()> {
     let (_tmp, app, r) = setup().await?;
     app.broker.arrived(&app, &uuid())?;
     let id = uuid();
     let cancel = CancellationToken::new();
-    let input = tools::execute(
-        &app,
-        &r,
-        &id,
-        "screen",
-        json!({"surface":"browser","action":"click","tab":"form","element":"submit","observe":"read","settle_ms":320}),
-        &cancel,
-    );
+    for request in [&mut args, &mut expected] {
+        request["surface"] = json!("browser");
+        request["tab"] = json!("form");
+    }
+    expected["owner"] = json!(r.id);
+    let action = args["action"].clone();
+    let input = tools::execute(&app, &r, &id, "screen", args, &cancel);
     let interface = async {
-        let click = app.broker.next(&app, Some(1000)).await;
-        assert_eq!(click["request"]["action"], "click");
+        let gesture = app.broker.next(&app, Some(1000)).await;
+        assert_eq!(gesture["request"]["action"], action);
         app.broker
-            .reply(json!({"id":click["id"],"result":{"ok":true,"clicked":true}}))?;
+            .reply(json!({"id":gesture["id"],"result":{"ok":true,"posted":true}}))?;
         let read = app.broker.next(&app, Some(1000)).await;
-        assert_eq!(
-            read["request"],
-            json!({"surface":"browser","action":"read","tab":"form","owner":r.id,"settle_ms":320})
-        );
+        assert_eq!(read["request"], expected);
         assert_eq!(
             find(
                 &app.db.lock(),
@@ -1513,7 +1527,7 @@ async fn a_failed_followup_read_preserves_the_confirmed_browser_click() -> Resul
     let (result, ()) = tokio::try_join!(input, interface)?;
     assert_eq!(
         result,
-        json!({"ok":true,"clicked":true,"observation_error":"Page changed"})
+        json!({"ok":true,"posted":true,"observation_error":"Page changed"})
     );
     Ok(())
 }

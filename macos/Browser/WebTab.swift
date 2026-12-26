@@ -536,7 +536,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
                 try await HelixWebFrames.advance(web, for: delay) { current() && viewport() == source }
             }
         }
-        let pointGesture = action == "drag" || (action == "click" && request.screenOption("element") == nil)
+        let pointGesture = action == "move" || action == "drag" || (action == "click" && request.screenOption("element") == nil)
         let pointScroll = action == "scroll" && (request.screenOption("x") != nil || request.screenOption("y") != nil)
         if pointGesture || pointScroll, let captured, captured != viewport() {
             throw HelixBrowserError("The page or its size changed. Read or capture it again before using coordinates.")
