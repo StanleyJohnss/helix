@@ -7,5 +7,5 @@ xcrun swiftc -j 2 -target "$(uname -m)-apple-macosx14.4" -swift-version 5 -parse
     "$ui"/Palette.swift "$ui"/Theme.swift "$ui"/Surfaces.swift "$ui"/Appearance.swift "$ui"/Typography.swift \
     "$ui"/Support.swift "$ui"/Motion.swift "$ui"/Icons.swift "$ui"/MarkdownSyntax.swift \
     "$ui"/../Workspace/Address.swift "$ui"/../Workspace/Context.swift \
-    "$ui"/GitDiff.swift "$ui"/GitReviewNotes.swift "$ui"/GitDiffView.swift "$ui"/Tests/GitReviewCheck.swift -o "$work/check"
+    "$ui"/GitDiff.swift "$ui"/Worktree.swift "$ui"/GitReviewNotes.swift "$ui"/GitDiffView.swift "$ui"/Tests/GitReviewCheck.swift -o "$work/check"
 "$work/check"

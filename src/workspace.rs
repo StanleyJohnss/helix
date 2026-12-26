@@ -46,7 +46,7 @@ pub struct Workspaces {
 }
 
 impl Workspaces {
-    fn gate(&self, project: &str) -> Arc<ProjectGate<()>> {
+    pub(crate) fn gate(&self, project: &str) -> Arc<ProjectGate<()>> {
         let mut projects = self.projects.lock();
         if let Some(gate) = projects.get(project).and_then(Weak::upgrade) {
             return gate;
@@ -192,6 +192,7 @@ async fn serialized<T: Send + 'static>(
         let _activity = app.updates.activity()?;
         ensure!(!cancel.is_cancelled(), "Cancelled");
         let path = Path::new(&project);
+        git::worktree::verify_run(&app.db.lock(), &run)?;
         check_root(path)?;
         ensure!(
             helix_worker::project_root(path, &app.root)? == path,

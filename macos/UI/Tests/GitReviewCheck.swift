@@ -4,7 +4,8 @@ import SwiftUI
 @MainActor final class HelixSession: ObservableObject {
     var diffNotes: [HelixDiffScope: HelixDiffNotes] = [:]
     var provider: HelixObject = ["account": "first"]
-    var project: HelixObject? = ["id": "repo"]
+    var project: HelixObject? = ["id": "repo", "path": "/project"]
+    var worktree: HelixWorktree?
     var threadID: String? = "chat"
     var connected = true, current = true, otherAccount = false, narrow = false
     var failure: String?
@@ -51,6 +52,26 @@ import SwiftUI
         // The owner's note stays separate from the excerpt. A failed submit
         // or a change of account must leave it in the originating chat.
         let session = HelixSession()
+        let row: HelixObject = ["id": "isolation", "project": "repo", "thread": "chat", "path": "/work/Одно",
+                                "branch": "helix/задача", "base": "origin/topic", "pr_base": "topic"]
+        let isolated = HelixWorktree(row)!
+        let saved = try JSONEncoder().encode(isolated.record)
+        let restored = try JSONDecoder().decode([String: String].self, from: saved)
+        precondition(HelixWorktree(restored) == isolated)
+        let detachedRow = row.merging(["thread": NSNull()]) { _, new in new }
+        let orphan = HelixWorktree(detachedRow)!
+        precondition(orphan.removeRequest["thread"] == nil && orphan.removeRequest.string("worktree") == "isolation")
+        session.worktree = isolated
+        let scope = HelixDiffScope(session, project: "repo", folder: "/project")
+        precondition(scope.request.string("worktree") == "isolation" && scope.request.string("thread") == "chat")
+        precondition(scope.worktree?.prBase == "topic")
+        let other = HelixDiffScope(session, project: "repo", folder: "/linked")
+        precondition(other.worktree == nil && other.request["worktree"] == nil)
+        let detached = row.merging(["branch": NSNull(), "created_branch": isolated.branch]) { _, new in new }
+        precondition(HelixWorktree.Status(detached)?.checkedOut == "Detached HEAD")
+        session.worktree = nil
+        let normal = HelixDiffScope(session, project: "repo", folder: "/project")
+        precondition(normal != scope && normal.request["worktree"] is NSNull)
         let source = HelixDiffSource(root: "/project", label: "Commit 123", revision: "123")
         let old = source.point(in: file, at: pair.left!)!
         let hunk = source.point(in: file, at: file.hunks[1].header)!
@@ -63,6 +84,11 @@ import SwiftUI
         session.submitTo = { _, _ in fatalError("Wrong account") }
         await notes.send(session)
         session.provider = ["account": "first"]
+        // The same thread can move to a checkout while a note is pending.
+        session.worktree = isolated
+        await notes.send(session)
+        precondition(notes.items.count == 2)
+        session.worktree = nil
         session.submitTo = { id, items in
             precondition(id == "chat" && items.count == 2 && items[0].quote == old.quote && items[1].comment == "Проверь границы")
             return false

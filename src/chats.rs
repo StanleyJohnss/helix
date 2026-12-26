@@ -28,7 +28,9 @@ fn select(db: &Connection, scope: &str, args: impl rusqlite::Params) -> Result<V
               WHERE r.thread=t.id AND r.scheduled AND r.parent IS NULL
                 AND e.kind='status' AND json_type(e.data,'$.schedule')='text' LIMIT 1
           ) END,
-          'can_assign',json(iif(EXISTS(
+          'worktree',CASE WHEN w.id IS NOT NULL THEN json_object('id',w.id,'thread',w.thread,'project',w.project,
+              'path',w.path,'cwd',w.cwd,'branch',w.branch,'base',w.base,'base_sha',w.base_sha,'pr_base',w.pr_base,'phase',w.phase) END,
+          'can_assign',json(iif(w.id IS NOT NULL OR EXISTS(
               SELECT 1 FROM runs r WHERE r.thread=t.id AND r.scheduled
               UNION ALL
               SELECT 1 FROM runs r WHERE r.thread=t.id AND r.status IN ('ready','running','paused','waiting')
@@ -43,7 +45,8 @@ fn select(db: &Connection, scope: &str, args: impl rusqlite::Params) -> Result<V
                   FROM runs r WHERE r.thread=t.id AND r.parent IS NOT NULL
               ) WHERE status='running'
           ),'[]')))
-         FROM threads t LEFT JOIN runs last ON last.rowid=(
+         FROM threads t LEFT JOIN chat_worktrees w ON w.thread=t.id
+         LEFT JOIN runs last ON last.rowid=(
              SELECT r.rowid FROM runs r WHERE r.thread=t.id AND r.parent IS NULL
              ORDER BY r.rowid DESC LIMIT 1
          ) WHERE {scope} ORDER BY t.updated DESC,t.rowid DESC"
@@ -174,6 +177,10 @@ pub fn assign(app: &Service, db: &Connection, args: &Value) -> Result<Value> {
         return Ok(thread);
     }
     ensure!(
+        thread["worktree"].is_null(),
+        "Remove this chat's worktree before changing projects."
+    );
+    ensure!(
         thread["can_assign"] == true,
         "Finish the task first. Scheduled chats stay with their project."
     );
@@ -255,6 +262,7 @@ mod tests {
         db.execute_batch(include_str!("migration_002.sql"))?;
         db.execute_batch(include_str!("migration_003.sql"))?;
         db.execute_batch(include_str!("migration_004.sql"))?;
+        git::worktree::init(&db)?;
         db.execute_batch(
             "INSERT INTO projects VALUES('p','Example','/test',0);
              INSERT INTO threads(id,project,title,updated) VALUES('a','p','One',0),('b','p','Two',0);

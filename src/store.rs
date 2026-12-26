@@ -74,6 +74,7 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     helix_calendar::init(&tx)?;
     find::init(&tx)?;
     folders::init(&tx)?;
+    git::worktree::init(&tx)?;
     fit::init(&tx)?;
     uploads::init(&tx)?;
     scratch::init(&tx)?;

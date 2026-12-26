@@ -114,7 +114,12 @@ fn all(app: &Service, db: &Connection, r: &Run) -> Result<(BTreeMap<String, Kind
         &mut issues,
     );
     if copies::trusted(app, &r.project)
-        && let Some(path) = find(db, "SELECT path FROM projects WHERE id=?", [&r.project])?
+        && let Some(path) = find(
+            db,
+            "SELECT coalesce(w.cwd,p.path) FROM projects p
+             LEFT JOIN chat_worktrees w ON w.thread=?2 AND w.project=p.id WHERE p.id=?1",
+            [&r.project, &r.thread],
+        )?
     {
         let dir = Path::new(&path).join(".helix/agents");
         scan(&dir, ".helix/agents", &mut kinds, &mut issues);

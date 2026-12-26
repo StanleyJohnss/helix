@@ -25,7 +25,12 @@ import SwiftUI
 
     var body: some View {
         if inHeader {
-            trigger
+            if let tree = session.worktree, let project {
+                VStack(alignment: .leading, spacing: 1) {
+                    trigger
+                    HelixWorktreeBadge(session: session, project: project, tree: tree)
+                }
+            } else { trigger }
         } else {
             HStack(spacing: 4) {
                 trigger
@@ -45,6 +50,13 @@ import SwiftUI
                     .help("Unlink this chat from the project")
                 }
                 Spacer(minLength: 0)
+                if let project {
+                    if let tree = session.worktree {
+                        HelixWorktreeBadge(session: session, project: project, tree: tree)
+                    } else if available {
+                        HelixNewWorktree(session: session, project: project, thread: threadID)
+                    }
+                }
             }
             .onHover { hover = $0 }
             .onChange(of: pinned) { _, open in if !open { hover = false } }
@@ -73,7 +85,7 @@ import SwiftUI
             }
             .font(.system(size: 13))
             .foregroundStyle(project != nil || taskID != nil || hover || pinned ? Color.helixConversation : Color.helixMuted)
-            .frame(height: 32)
+            .frame(height: inHeader && session.worktree != nil ? 18 : 32)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -100,6 +112,13 @@ import SwiftUI
                     session.dialog = .projectFolders(project)
                 }
                 .disabled(!session.connected)
+                if session.worktree != nil {
+                    Button("Git Worktrees…", systemImage: "arrow.triangle.branch") {
+                        dismiss()
+                        session.dialog = .worktrees(project, draft: nil)
+                    }
+                    .disabled(!session.connected)
+                }
                 Button("Show in Finder", systemImage: "folder") {
                     dismiss()
                     project.revealFolders()
@@ -145,6 +164,92 @@ import SwiftUI
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+}
+
+/// Probe just the chosen draft once. No project-wide status scans at launch.
+@MainActor private struct HelixNewWorktree: View {
+    @ObservedObject var session: HelixSession
+    let project: HelixObject
+    let thread: String
+    @State private var repository: String?
+
+    var body: some View {
+        let key = [project.recordID, thread]
+        HStack(spacing: 0) {
+            if repository == project.recordID {
+                Button {
+                    session.dialog = .worktrees(project, draft: thread)
+                } label: {
+                    HStack(spacing: 4) {
+                        HelixGlyph(.split, size: 13)
+                        Text("New Worktree").lineLimit(1)
+                    }
+                    .font(.callout).foregroundStyle(Color.helixAccentText)
+                    .padding(.vertical, 5).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Start this chat in a separate checkout on a new branch")
+            }
+        }
+        .task(id: key) {
+            let args: HelixObject = ["project": project.recordID, "thread": thread]
+            guard let reply = try? await session.transport.send("git.worktree_status", args) as? HelixObject,
+                  !Task.isCancelled, thread == session.threadID, project.recordID == session.project?.recordID else { return }
+            if let tree = HelixWorktree(reply.object("worktree")), tree.thread == thread, tree.project == project.recordID {
+                session.setWorktree(tree, for: thread, project: project.recordID, replacing: nil)
+            } else {
+                repository = reply.flag("repo") ? project.recordID : nil
+            }
+        }
+    }
+}
+
+@MainActor private struct HelixWorktreeBadge: View {
+    @ObservedObject var session: HelixSession
+    let project: HelixObject
+    let tree: HelixWorktree
+    @State private var latest: HelixWorktree.Status?
+    @State private var revision = 0
+    @Environment(\.helixType) private var type
+
+    var body: some View {
+        let status = latest?.id == tree.id ? latest : nil
+        let branch = status?.checkedOut ?? tree.branch
+        let label = [branch, status?.summary].compactMap { $0 }.joined(separator: ", ")
+        Button { session.dialog = .worktrees(project, draft: nil) } label: {
+            HStack(spacing: 4) {
+                HelixGlyph(.split, size: 13)
+                Text(verbatim: branch).font(type.code(11)).lineLimit(1).truncationMode(.middle)
+                if let status {
+                    if !status.error.isEmpty {
+                        Image(systemName: "exclamationmark.triangle").foregroundStyle(Color.helixAmber)
+                    } else {
+                        if status.dirty { Circle().fill(Color.helixAmber).frame(width: 6, height: 6) }
+                        if status.ahead > 0 { Text("↑\(status.ahead)").monospacedDigit().fixedSize() }
+                    }
+                }
+            }
+            .font(.caption).foregroundStyle(Color.helixAccentText)
+            .padding(.horizontal, 6).frame(height: 20)
+            .background(Color.helixTint, in: HelixShape(6, .continuous))
+        }
+        .buttonStyle(.plain)
+        .help(label + "\n" + tree.path)
+        .accessibilityLabel("Manage worktree, \(label)")
+        .disabled(!session.connected)
+        .task(id: [tree.id, session.thread?.string("last_run") ?? "", session.thread?.string("status") ?? "",
+                   String(session.connected), String(revision)]) {
+            guard session.connected, let thread = tree.thread else { return }
+            let args: HelixObject = ["project": project.recordID, "thread": thread]
+            let reply = try? await session.transport.send("git.worktree_status", args) as? HelixObject
+            guard !Task.isCancelled, session.threadID == thread, session.worktree?.id == tree.id else { return }
+            latest = reply.flatMap { HelixWorktree.Status($0.object("worktree")) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in revision += 1 }
+        .onReceive(NotificationCenter.default.publisher(for: .helixWorktreeChanged)) { notice in
+            if notice.object as? String == tree.id { revision += 1 }
+        }
     }
 }
 
