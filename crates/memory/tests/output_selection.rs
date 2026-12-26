@@ -159,8 +159,16 @@ fn keeping_recent_screen_groups_hides_only_visible_images_from_this_run_once() -
     let mut masked: serde_json::Value = serde_json::from_str(output("a").as_str().unwrap())?;
     masked.as_object_mut().unwrap().remove("images_omitted");
     assert_eq!(masked, code);
-    let note = after.last().unwrap().to_string();
-    assert!(note.contains("Keep this") && note.contains("Evidence"));
+    // Anchored notes stay at the edit boundary. Selected sources follow separately.
+    let note = &after[after.len() - 2];
+    assert_eq!(note, &before[before.len() - 2]);
+    assert!(note["content"].as_str().unwrap().contains("Keep this"));
+    assert!(
+        after.last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("Evidence")
+    );
     let noop = m.command(json!({"op":"edit","keep_screen_groups":1}))?;
     assert_eq!(noop["changed"], false);
     m.command(json!({"op":"undo"}))?;
