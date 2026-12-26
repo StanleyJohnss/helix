@@ -2066,6 +2066,7 @@ async fn project_folders_run_in_a_working_copy_until_changes_are_applied() -> Re
     let changes =
         commands::handle(&app, "project.changes", &json!({"project":id}), &uuid()).await?;
     assert_eq!(changes["copy"], true);
+    assert_eq!(changes["workspace"], json!(run.cwd));
     let file = &changes["files"][0];
     assert_eq!(
         (s(&file["path"]), s(&file["status"])),

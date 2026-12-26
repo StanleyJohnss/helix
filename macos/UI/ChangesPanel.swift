@@ -21,6 +21,9 @@ import SwiftUI
     @Published var copy = false
     @Published var trusted = false
     @Published var original = ""
+    /// The file under review may exist only in Helix's working copy.
+    @Published private(set) var workspace: String?
+    var reviewRoot: String { workspace ?? folder }
     @Published var files: [File] = []
     @Published var truncated = false
     @Published var checked: Set<String> = []
@@ -57,6 +60,7 @@ import SwiftUI
             copy = result.flag("copy")
             trusted = result.flag("trusted")
             original = result.string("original")
+            workspace = result["workspace"] as? String
             truncated = result.flag("truncated")
             let old = files
             files = result.rows("files").map {
@@ -326,7 +330,8 @@ import SwiftUI
     }
 
     private func open(_ file: HelixChangesModel.File) {
-        let path = (model.folder as NSString).appendingPathComponent(file.path)
+        let root = file.status == "deleted" ? model.folder : model.reviewRoot
+        let path = (root as NSString).appendingPathComponent(file.path)
         HelixBrowserBroker.shared.openDocument(HelixDocumentAddress(path: path))
     }
 
@@ -362,7 +367,7 @@ import SwiftUI
             }
             .padding(.horizontal, 12).padding(.vertical, 4)
             if let text = file.diff, !text.isEmpty {
-                let source = HelixDiffSource(root: model.folder, label: "Working copy", revision: file.digest)
+                let source = HelixDiffSource(root: model.reviewRoot, label: "Working copy", revision: file.digest)
                 HelixWorkingDiff(session: session, source: source, path: file.path, patch: text)
                     .id([file.path, file.digest])
             } else {

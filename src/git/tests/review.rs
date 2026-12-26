@@ -270,6 +270,64 @@ async fn repository_names_that_end_in_whitespace_stay_distinct() -> Result<()> {
 }
 
 #[tokio::test]
+async fn new_files_with_literal_names_and_conversion_warnings_are_actionable() -> Result<()> {
+    let world = World::new().await?;
+    world.put(".gitattributes", "*.txt text eol=lf\n")?;
+    world.commit("Normalize text").await?;
+    for (name, contents, index) in [
+        ("new.txt", "hello\r\n", "hello\n"),
+        ("-", "literal /./-\n", "literal /./-\n"),
+        ("  ", "space\n", "space\n"),
+    ] {
+        world.put(name, contents)?;
+        let diff = world.diff(name, false).await?;
+        world.act("stage_hunk", hunk(&diff, 0)).await?;
+        assert_eq!(world.index_text(name)?, index);
+        assert_eq!(fs::read_to_string(world.dir().join(name))?, contents);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn reviewing_a_copy_does_not_include_its_sources_pending_edits() -> Result<()> {
+    let world = World::new().await?;
+    world.git(&["config", "status.renames", "copies"])?;
+    let base = "ordinary line\n".repeat(15);
+    world.put("source", &base)?;
+    world.commit("Original").await?;
+    world.put("copy", &base)?;
+    let staged = format!("{base}only in the index\n");
+    world.put("source", &staged)?;
+    world.git(&["add", "source", "copy"])?;
+    world.put("source", "separate edit\n")?;
+    let diff = world.diff("copy", true).await?;
+    assert_eq!(diff["from"], "source");
+    assert!(!s(&diff["patch"]).contains("only in the index"));
+    world.act("unstage", json!({"paths":["copy"]})).await?;
+    assert_eq!(world.index_text("source")?, staged);
+    Ok(())
+}
+
+#[tokio::test]
+async fn discard_uses_worktree_coordinates_after_an_unselected_insertion() -> Result<()> {
+    let world = World::new().await?;
+    let block = "prefix\nA\nB\nC\nold\nD\nE\nF\nsuffix\n";
+    let changed = block.replace("old", "new");
+    let added = "extra\n".repeat(9);
+    world.put("file", &block.repeat(3))?;
+    world.commit("Base").await?;
+    world.put("file", &format!("{added}{block}{changed}{changed}"))?;
+    let diff = world.diff("file", false).await?;
+    world.act("discard_hunk", hunk(&diff, 2)).await?;
+    assert_eq!(
+        fs::read_to_string(world.dir().join("file"))?,
+        format!("{added}{block}{changed}{block}")
+    );
+    assert_eq!(world.index_text("file")?, block.repeat(3));
+    Ok(())
+}
+
+#[tokio::test]
 async fn overlapping_discard_cannot_drift_to_the_next_matching_hunk() -> Result<()> {
     let world = World::new().await?;
     let other = World::new().await?;

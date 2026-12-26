@@ -228,7 +228,7 @@ pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
                 })
                 .collect();
             json!({"project":id,"copy":uses_copy(app, &id, &path),"trusted":trusted(app, &id),
-                   "original":path,"files":files,"truncated":truncated})
+                   "original":path,"workspace":has_copy.then_some(layout.work),"files":files,"truncated":truncated})
         }
         "project.apply" => {
             ensure!(has_copy, "This project has no working copy");

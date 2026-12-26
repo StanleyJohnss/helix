@@ -131,6 +131,7 @@ async fn act(tools: &Tools, op: &str, folder: &Path, a: &Value) -> Result<Value>
 
 struct Finished {
     ok: bool,
+    code: Option<i32>,
     out: Vec<u8>,
     err: Vec<u8>,
 }
@@ -243,6 +244,7 @@ async fn run(
     );
     Ok(Finished {
         ok: status.success(),
+        code: status.code(),
         out,
         err,
     })

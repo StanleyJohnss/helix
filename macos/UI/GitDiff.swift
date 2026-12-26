@@ -86,10 +86,12 @@ struct HelixPatch: Sendable {
         var removals = 0
         var digits = 2
 
-        func rows(split: Bool, folded: Bool) -> [Row] {
+        func rows(split: Bool, folded: Bool, headers: Bool = true) -> ArraySlice<Row> {
             let rows = split ? columns : unified
-            guard folded else { return rows }
-            return rows.filter { lines[$0.id].kind != .unchanged }
+            let start = headers ? 0 : hunks.first?.header ?? 0
+            let visible = rows.dropFirst(start)
+            guard folded else { return visible }
+            return visible.filter { lines[$0.id].kind != .unchanged }[...]
         }
 
         /// Called once, off the main thread. Retain raw patch offsets even
@@ -223,6 +225,15 @@ enum HelixPatchEdit: Equatable {
     case hunk(Int)
     case discard(Int)
     case lines(Set<Int>)
+
+    /// A copy leaves its source in place. Unstaging that source as well
+    /// could lose a separate version kept only in the index.
+    static func filePaths(_ files: [HelixObject]) -> [String] {
+        files.flatMap { file in
+            let path = file.string("path"), from = file.string("from")
+            return file.string("status") == "renamed" && !from.isEmpty ? [path, from] : [path]
+        }
+    }
 
     func request(path: String, revision: String, staged: Bool) -> (String, [String: Any])? {
         guard !path.isEmpty, !revision.isEmpty else { return nil }

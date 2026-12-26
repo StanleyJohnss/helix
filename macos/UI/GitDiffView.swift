@@ -18,6 +18,7 @@ import SwiftUI
     @EnvironmentObject private var notes: HelixDiffNotes
     @AppStorage("HelixSplitDiff") private var wantColumns = false
     @State private var folded = false
+    @State private var showHeaders = false
     @State private var expanded = false
     @State private var selected = Set<Int>()
     @State private var confirming: Int?
@@ -52,7 +53,7 @@ import SwiftUI
                 Divider()
                 ScrollView(.vertical) {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(file.rows(split: split, folded: folded)) { row in
+                        ForEach(file.rows(split: split, folded: folded, headers: showHeaders)) { row in
                             VStack(alignment: .leading, spacing: 0) {
                                 content(row, split: split)
                                 if let editing, (row.left.map { file.lines[$0].offset == editing.key.offset } == true ||
@@ -81,6 +82,10 @@ import SwiftUI
             if fits {
                 Text("+\(file.additions)").foregroundStyle(HelixStyle.current.colors.syntaxString)
                 Text("−\(file.removals)").foregroundStyle(HelixStyle.current.colors.syntaxRemoved)
+            }
+            if !file.hunks.isEmpty {
+                HelixIconButton("info.circle", showHeaders ? "Hide patch headers" : "Show patch headers",
+                                size: 24, selected: showHeaders) { showHeaders.toggle() }
             }
             HelixIconButton("arrow.up.and.down.text.horizontal", folded ? "Show unchanged lines" : "Hide unchanged lines",
                             size: 24, selected: folded) {
@@ -152,7 +157,9 @@ import SwiftUI
         .background(Color.helixTint)
         if let actions, !actions.staged, confirming == number {
             VStack(alignment: .leading, spacing: 6) {
-                Text("Discard this hunk? These unstaged changes will be lost.")
+                let newFile = file.hunks.count == 1 && file.lines.prefix(while: { $0.kind == .meta }).contains { $0.text == "--- /dev/null" }
+                Text(newFile ? "Delete this untracked file? The hunk contains the entire file."
+                             : "Discard this hunk? These unstaged changes will be lost.")
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Button("Cancel") { confirming = nil }.buttonStyle(.helixSoft)
@@ -208,7 +215,7 @@ import SwiftUI
             .help("Ask Astra about this line")
             .accessibilityLabel("Ask Astra about \(line.kind == .removed ? "old" : "new") line \(line.new ?? line.old ?? 0)")
             VStack(alignment: .leading, spacing: 0) {
-                HelixDiffCode(text: line.text, language: file.path.language, emphasis: line.emphasis, ink: ink)
+                HelixDiffCode(text: line.text, language: file.path.language, emphasis: line.emphasis)
                     .equatable()
                 if line.noNewline {
                     Text("No newline at end of file").font(type.regular(11)).foregroundStyle(Color.helixMuted)
@@ -219,8 +226,7 @@ import SwiftUI
         .padding(.leading, 4).padding(.trailing, 7).padding(.vertical, 1)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background {
-            if marked { Color.helixSelection }
-            else if line.changed && contrast != .increased { ink.opacity(0.06) }
+            if line.changed && contrast != .increased { ink.opacity(0.06) }
         }
         .overlay(alignment: .leading) {
             if line.changed { ink.frame(width: marked ? 3 : 1.5) }
@@ -278,19 +284,17 @@ private struct HelixDiffCode: View, Equatable {
     let text: String
     let language: String
     let emphasis: NSRange?
-    let ink: Color
     @Environment(\.helixType) private var type
-    @Environment(\.colorSchemeContrast) private var contrast
 
     static func == (a: Self, b: Self) -> Bool {
-        a.text == b.text && a.language == b.language && a.emphasis == b.emphasis && a.ink == b.ink
+        a.text == b.text && a.language == b.language && a.emphasis == b.emphasis
     }
 
     var body: some View {
         var value = MarkdownSyntax.highlight(text, language: language)
         if let emphasis, let range = Range(emphasis, in: value) {
-            if contrast == .increased { value[range].underlineStyle = .single }
-            else { value[range].backgroundColor = ink.opacity(0.16) }
+            // Overlaying another fill can make syntax colors illegible.
+            value[range].underlineStyle = .single
         }
         return Text(value).font(type.code(11.5)).foregroundStyle(Color.helixConversation)
             .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
