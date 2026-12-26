@@ -67,12 +67,6 @@ fn main() -> std::io::Result<()> {
         "x86_64" => "x86_64-apple-macosx14.4",
         arch => panic!("Unsupported Mac architecture {arch}"),
     };
-    // Keep the four-worker ceiling and honor a smaller Cargo job count.
-    let jobs = env::var("NUM_JOBS")
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(4)
-        .clamp(1, 4);
     let mut compiler = Command::new("xcrun");
     compiler
         .args([
@@ -88,7 +82,7 @@ fn main() -> std::io::Result<()> {
             "-incremental",
             "-enable-batch-mode",
             "-j",
-            &jobs.to_string(),
+            "4",
             "-emit-const-values",
             "-Xfrontend",
             "-const-gather-protocols-file",
