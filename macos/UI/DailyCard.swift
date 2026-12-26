@@ -42,12 +42,20 @@ import SwiftUI
     private var midnight: NSObjectProtocol?
     private var switched: NSObjectProtocol?
 
+    static func initialVisibility(in defaults: UserDefaults) -> Bool {
+        // Older versions saved the deck at launch, even before the first explicit choice.
+        if defaults.object(forKey: preference) == nil && defaults.object(forKey: deckKey) == nil {
+            defaults.set(true, forKey: preference)
+        }
+        return !defaults.bool(forKey: preference)
+    }
+
     private init() {
         #if HELIX_UI_TESTING
         shown = true
         var deck = HelixDailyDeck()
         #else
-        shown = !UserDefaults.standard.bool(forKey: Self.preference)
+        shown = Self.initialVisibility(in: .standard)
         var deck = HelixDailyDeck(UserDefaults.standard.stringArray(forKey: Self.deckKey) ?? [])
         #endif
         page = deck.draw()

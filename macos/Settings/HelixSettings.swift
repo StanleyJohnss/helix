@@ -22,7 +22,7 @@ enum SettingsPane: String, CaseIterable {
     var summary: String {
         switch self {
         case .overview: "Your ChatGPT account, Mac permissions and optional services."
-        case .appearance: "Window theme, Dock icon and chat text."
+        case .appearance: "Window theme, Dock icon, chat text and cards in empty chats."
         case .instructions: "What Helix should know or do in every chat, scheduled task and subagent."
         case .prompts: "Messages you send often. Type / in the message field to use one."
         case .safety: "Optional, for projects you don’t trust."
@@ -74,6 +74,7 @@ final class SettingsService: ObservableObject {
 @MainActor
 final class HelixSettingsModel: ObservableObject {
     @Published private(set) var pane = SettingsPane.appearance
+    private(set) var showCards = false
     let transport: Transport
     let service: SettingsService
     let appearance: HelixAppearance
@@ -113,9 +114,13 @@ final class HelixSettingsModel: ObservableObject {
     }
 
     /// An empty name returns to the pane that was open last.
-    func open(_ name: String) { select(SettingsPane(rawValue: name) ?? pane) }
+    func open(_ name: String) {
+        if name == "cards" { select(.appearance, showCards: true) }
+        else { select(SettingsPane(rawValue: name) ?? pane) }
+    }
 
-    func select(_ pane: SettingsPane) {
+    func select(_ pane: SettingsPane, showCards: Bool = false) {
+        self.showCards = showCards
         self.pane = pane
         refresh()
     }
@@ -131,9 +136,12 @@ final class HelixSettingsModel: ObservableObject {
             instructions.load()
             claude.load()
         case .safety: protection.load()
-        case .chatgpt: plan.perform("status"); tip.load(); workflow.load()
+        case .chatgpt: plan.perform("status")
+        case .appearance:
+            tip.load()
+            workflow.load()
         case .gmail: mail.perform("status")
-        case .appearance, .background, .browser, .prompts: break
+        case .background, .browser, .prompts: break
         }
     }
 }
@@ -176,6 +184,7 @@ struct HelixSettings: View {
                 .padding(.bottom, 32)
                 .frame(maxWidth: .infinity)
             }
+            .defaultScrollAnchor(model.showCards ? .bottom : nil)
             .helixCleanScroll()
             .scrollBounceBehavior(.basedOnSize)
         }
@@ -194,6 +203,11 @@ struct HelixSettings: View {
             if !service.stopped { ServersPanel(session: model.servers) }
         case .appearance:
             AppearancePanel(appearance: model.appearance)
+            if service.stopped {
+                service.startRow("Start it to change workflow suggestions and daily tips.")
+            } else {
+                chatCards
+            }
         case .instructions where service.stopped:
             service.startRow("Start it to view and edit your instructions.")
         case .instructions:
@@ -226,26 +240,6 @@ struct HelixSettings: View {
             service.startRow("Start it to manage your \(model.pane.title) account.")
         case .chatgpt:
             ConnectorPane(session: model.plan) { ChatGPTPanel(session: model.plan, status: $0, provider: provider) }
-            SettingsGroup("Suggestions") {
-                ServiceSwitchPanel(
-                    title: "Workflow Suggestions",
-                    detail: """
-                        Shows a card on an empty chat when enough work has piled up to look for repeated commands. \
-                        Counting happens on this Mac and uses no tokens. A review starts only when you click it.
-                        """,
-                    session: model.workflow)
-            }
-            SettingsGroup("Daily card") {
-                ServiceSwitchPanel(
-                    title: "Daily tip from your chats",
-                    detail: """
-                        Once a day, when you open an empty chat, Astra writes a tip about your recent work. It uses your ChatGPT plan. \
-                        Helix sends the titles of up to 8 chats from the last 7 days and the first 300 characters of your latest message in each. \
-                        Chats that used Gmail, scheduled tasks and messages that look like they hold a password or key are left out. \
-                        This check can miss one. Turning this off deletes the tip.
-                        """,
-                    session: model.tip)
-            }
         case .gmail:
             ConnectorPane(session: model.mail) { GmailPanel(session: model.mail, status: $0) }
         case .background:
@@ -254,6 +248,29 @@ struct HelixSettings: View {
             SettingsGroup("Quick entry") { HelixQuickKeySettings() }
         case .browser:
             BrowserAccessView(service: service)
+        }
+    }
+
+    @ViewBuilder private var chatCards: some View {
+        SettingsGroup("Suggestions") {
+            ServiceSwitchPanel(
+                title: "Workflow Suggestions",
+                detail: """
+                    Shows a card on an empty chat when enough work has piled up to look for repeated commands. \
+                    Counting happens on this Mac and uses no tokens. A review starts only when you click it.
+                    """,
+                session: model.workflow)
+        }
+        SettingsGroup("Daily card") {
+            ServiceSwitchPanel(
+                title: "Daily tip from your chats",
+                detail: """
+                    Choose View → Daily Card to show the card. When you open an empty chat with the card enabled, Astra can write one tip a day using your ChatGPT plan. \
+                    Helix sends the titles of up to 8 chats from the last 7 days and the first 300 characters of your latest message in each. \
+                    Chats that used Gmail, scheduled tasks and messages that look like they hold a password or key are left out. \
+                    This check can miss one. Turning this off deletes the tip.
+                    """,
+                session: model.tip)
         }
     }
 }
