@@ -449,6 +449,37 @@ pub(super) struct Payload {
 }
 
 impl Memory<'_> {
+    /// Count visible outputs, newest first within each exchange. The slots
+    /// identify archived screenshots without reading any of the image bodies.
+    pub(super) fn hide_older_screens(
+        &self,
+        hidden: &mut BTreeSet<String>,
+        mut keep: u64,
+    ) -> Result<(u64, u64)> {
+        let mut query = self.db.prepare(
+            "SELECT b.id,s.key,json_array_length(s.value,'$.output.image_source_ids') AS images
+             FROM memory_blocks b JOIN memory_views v ON v.owner=b.id JOIN json_each(v.slots) s
+             WHERE b.project=? AND b.thread=? AND b.run=? AND b.kind='exchange' AND images>0
+             ORDER BY b.seq DESC,json_extract(s.value,'$.position') DESC",
+        )?;
+        let mut rows = query.query(params![self.project, self.thread, self.run])?;
+        let (mut groups, mut images) = (0, 0);
+        while let Some(row) = rows.next()? {
+            let id = row.get_ref(1)?.as_str()?;
+            if hidden.contains(row.get_ref(0)?.as_str()?) || hidden.contains(id) {
+                continue;
+            }
+            if keep > 0 {
+                keep -= 1;
+            } else {
+                hidden.insert(id.to_owned());
+                groups += 1;
+                images += row.get::<_, u64>(2)?;
+            }
+        }
+        Ok((groups, images))
+    }
+
     pub(super) fn hideable(&self) -> Result<BTreeMap<String, Payload>> {
         let mut q = self.db.prepare(
             "SELECT id,'exchange',NULL FROM memory_blocks

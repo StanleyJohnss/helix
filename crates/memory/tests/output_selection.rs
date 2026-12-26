@@ -95,6 +95,88 @@ fn masking_screen_pixels_keeps_the_receipt_and_restores_every_image() -> Result<
 }
 
 #[test]
+fn keeping_recent_screen_groups_hides_only_visible_images_from_this_run_once() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = Connection::open_in_memory()?;
+    init(&db)?;
+    let run = |id| Memory::new(&db, dir.path(), "project", "thread", id);
+    let m = run("current");
+    let image = json!({"type":"input_image","image_url":"data:image/png;base64,AA=="});
+    let frame = json!({"ok":true,"source_id":"frame","mime_type":"image/png","scale_x":2});
+    let single = |m: &Memory, id: &str| {
+        m.exchange(
+            id,
+            &[json!({"type":"function_call","name":"screen","call_id":id})],
+            &[json!({"type":"function_call_output","call_id":id,"output":[
+                {"type":"input_text","text":frame.to_string()},image]})],
+        )
+    };
+    single(&run("prior"), "earlier")?;
+    // Exceed the 16-row plan page and put two groups in the same exchange.
+    for i in 0..16 {
+        single(&m, &format!("step{i}"))?;
+    }
+    let code = json!({"ok":true,"preview":"Saved","exit_code":0,"frames":[frame,frame]});
+    let pair = json!([{"type":"input_text","text":code.to_string()},image,image]);
+    let text = json!("text".repeat(100));
+    let calls =
+        ["a", "b", "c"].map(|id| json!({"type":"function_call","name":"workspace","call_id":id}));
+    let results = [("a", &pair), ("b", &text), ("c", &pair)]
+        .map(|(id, output)| json!({"type":"function_call_output","call_id":id,"output":output}));
+    m.exchange("mixed", &calls, &results)?;
+    let hidden_owner = single(&m, "hidden-turn")?;
+    single(&m, "hidden-output")?;
+    let hidden_id = m.command(json!({"op":"plan"}))?["outputs"][0]["id"].clone();
+    let log = m.archive_bytes("log", b"Evidence", "code", false)?;
+    m.command(json!({"op":"edit","hide":[hidden_owner,hidden_id],"note":"Keep this","evidence":[{"id":log}]}))?;
+    let before = m.input()?;
+    let edit = json!({"op":"edit","base":1,"keep_screen_groups":1});
+    for key in ["hide", "show", "note", "evidence"] {
+        let mut invalid = edit.clone();
+        invalid[key] = if key == "note" { json!("") } else { json!([]) };
+        assert!(m.command(invalid).is_err());
+    }
+    for n in [json!(-1), json!(1.5), json!(false)] {
+        assert!(
+            m.command(json!({"op":"edit","keep_screen_groups":n}))
+                .is_err()
+        );
+    }
+    let changed = m.command(edit.clone())?;
+    assert_eq!(changed["hidden_screen_groups"], 17);
+    assert_eq!(changed["hidden_screen_images"], 18);
+    assert!(m.command(edit).is_err(), "Stale revision must be refused");
+    let after = m.input()?;
+    let output = |id: &str| {
+        &after
+            .iter()
+            .find(|v| v["call_id"] == id && v["type"] == "function_call_output")
+            .unwrap()["output"]
+    };
+    assert_eq!(output("earlier"), &before[1]["output"]);
+    assert_eq!(output("b"), &text);
+    assert_eq!(output("c"), &pair);
+    let mut masked: serde_json::Value = serde_json::from_str(output("a").as_str().unwrap())?;
+    masked.as_object_mut().unwrap().remove("images_omitted");
+    assert_eq!(masked, code);
+    let note = after.last().unwrap().to_string();
+    assert!(note.contains("Keep this") && note.contains("Evidence"));
+    let noop = m.command(json!({"op":"edit","keep_screen_groups":1}))?;
+    assert_eq!(noop["changed"], false);
+    m.command(json!({"op":"undo"}))?;
+    assert_eq!(&m.input()?[..before.len() - 1], &before[..before.len() - 1]);
+    let all = m.command(json!({"op":"edit","keep_screen_groups":0}))?;
+    assert_eq!(all["hidden_screen_images"], 20);
+    single(&m, "later")?;
+    assert!(
+        m.input()?
+            .iter()
+            .any(|v| v["call_id"] == "later" && v["output"].is_array())
+    );
+    Ok(())
+}
+
+#[test]
 fn masking_one_result_in_an_old_exchange_preserves_its_siblings_and_original() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("service.sqlite");
