@@ -244,7 +244,7 @@ private final class HelixViewerMessages: NSObject, WKScriptMessageHandler {
         // not start a speculative WebContent process for each short visit.
         warming = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
-            guard let self else { return }
+            guard !Task.isCancelled, let self else { return }
             warming = nil
             sweep()
             guard keeps, spares.isEmpty else { return }
