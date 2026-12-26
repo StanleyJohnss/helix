@@ -5,8 +5,26 @@ import WebKit
 /// system event queue nor the window under the user's pointer is involved.
 @MainActor
 struct HelixWebGesture {
+    // A native context menu can take focus and stall input in a background
+    // tab. Mark our secondary and Control clicks with a zero click count.
+    // Keep the page event in every frame, including embedded applications.
+    static let contextMenus = """
+    (() => {
+        let automated = false;
+        window.addEventListener("mousedown", event => {
+            automated = event.isTrusted && event.detail === 0 && (event.button === 2 || event.ctrlKey);
+        }, true);
+        window.addEventListener("mouseup", () => { automated = false; }, true);
+        window.addEventListener("contextmenu", event => {
+            if (automated && event.isTrusted) event.preventDefault();
+        }, true);
+    })();
+    """
+
     private let path: [CGPoint]
     private let moving: Bool
+    private let secondary: Bool
+    private let modifiers: NSEvent.ModifierFlags
     private let duration: Duration
     private let bounds: CGRect
     private let window: NSWindow
@@ -27,12 +45,14 @@ struct HelixWebGesture {
         }
         duration = try HelixWebFrames.duration(request)
         let button = request.screenOption("button") ?? "left"
-        let modifiers = request.screenOption("modifiers") ?? [String]()
+        secondary = button as? String == "right"
+        modifiers = NSEvent.ModifierFlags(rawValue: UInt(try HelixMacEvents.flags(request).rawValue))
         let count = request.screenOption("count") ?? 1
-        guard request.screenOption("element") == nil, button as? String == "left",
-              (modifiers as? [String])?.isEmpty == true, let number = count as? NSNumber,
+        guard request.screenOption("element") == nil, button as? String == "left" || secondary,
+              !secondary || (request["action"] as? String == "click" && duration == .zero),
+              let number = count as? NSNumber,
               CFGetTypeID(number) != CFBooleanGetTypeID(), number.doubleValue == 1 else {
-            throw HelixBrowserError("Use a single left button for a page gesture.")
+            throw HelixBrowserError("Use a single left click or a right click without a hold. Drags require the left button.")
         }
         if request["action"] as? String == "drag" {
             guard let steps = request["path"] as? [[String: Any]], steps.count >= 2 else {
@@ -49,9 +69,11 @@ struct HelixWebGesture {
     }
 
     private func event(_ type: NSEvent.EventType, _ point: CGPoint) throws -> NSEvent {
-        guard let event = NSEvent.mouseEvent(with: type, location: web.convert(point, to: nil), modifierFlags: [],
+        let count = moving || secondary || modifiers.contains(.control) ? 0 : 1
+        let released = moving || type == .leftMouseUp || type == .rightMouseUp
+        guard let event = NSEvent.mouseEvent(with: type, location: web.convert(point, to: nil), modifierFlags: modifiers,
             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-            context: nil, eventNumber: 1, clickCount: moving ? 0 : 1, pressure: moving || type == .leftMouseUp ? 0 : 1) else {
+            context: nil, eventNumber: 1, clickCount: count, pressure: released ? 0 : 1) else {
             throw HelixBrowserError("The browser couldn’t create the pointer event.")
         }
         return event
@@ -79,6 +101,16 @@ struct HelixWebGesture {
                 arguments: ["finished": finished], in: nil, in: .page, completionHandler: nil)
         }
         try await prepareButtons(until: finished)
+        if secondary {
+            let down = try event(.rightMouseDown, path[0])
+            let up = try event(.rightMouseUp, path[0])
+            guard ready() else { throw HelixBrowserError("The page changed. Check the tab before clicking.") }
+            pointer?.show(at: path[0])
+            web.rightMouseDown(with: down)
+            web.rightMouseUp(with: up)
+            _ = try? await web.evaluateJavaScript("0", in: nil, contentWorld: .defaultClient)
+            return ["ok": true, "posted": true]
+        }
         let down = try event(.leftMouseDown, path[0])
         guard ready() else {
             throw HelixBrowserError("The page changed. Check the tab before clicking.")
@@ -143,7 +175,7 @@ struct HelixWebGesture {
         window.addEventListener("pagehide", stop, options);
         let index = 0, started = false;
         const adjust = e => {
-            if (!e.isTrusted || e.button > 0) return;
+            if (!e.isTrusted || (e.button >= 0 && e.button !== button)) return;
             const down = e.type.endsWith("down"), up = e.type.endsWith("up");
             if (!started && !down) return;
             const next = up ? points.length - 1 : index;
@@ -153,15 +185,15 @@ struct HelixWebGesture {
             else if (!down && hit(index + 1)) ++index;
             else return;
             started = true;
-            const buttons = up ? 0 : 1;
+            const buttons = up ? 0 : button === 2 ? 2 : 1;
             if (e.buttons !== buttons) Object.defineProperty(e, "buttons", {value: buttons, configurable: true});
             if (e.type === "mouseup") stop();
         };
-        for (const kind of ["pointerdown", "pointermove", "pointerup", "mousedown", "mousemove", "mouseup"])
+        for (const kind of ["pointerdown", "pointermove", "pointerup", "mousedown", "mousemove", "mouseup", "contextmenu"])
             window.addEventListener(kind, adjust, options);
         """
         let points = path.map { [$0.x / zoom, $0.y / zoom] }
-        _ = try await web.callAsyncJavaScript(script, arguments: ["points": points, "finished": finished],
-                                              in: nil, contentWorld: .page)
+        let args: [String: Any] = ["points": points, "button": secondary ? 2 : 0, "finished": finished]
+        _ = try await web.callAsyncJavaScript(script, arguments: args, in: nil, contentWorld: .page)
     }
 }

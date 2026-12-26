@@ -838,6 +838,27 @@ struct BrowserChecks {
             """)
         try require(moved["posted"] as? Bool == true && hovered as? Bool == true &&
                     !viewer.isVisible && window.firstResponder === draftResponder, "A background hover missed its target or pressed a button")
+        _ = try await scriptResult("""
+            window.gestures = [];
+            for (const name of ["pointerdown", "pointerup", "click", "contextmenu"]) {
+                document.getElementById("board").addEventListener(name, e => {
+                    if (e.isTrusted) gestures.push([name, e.button, e.buttons, e.shiftKey, e.clientX].join(":"));
+                    if (name === "contextmenu") {
+                        if (e.defaultPrevented) gestures.push("page menu only");
+                        e.preventDefault();
+                    }
+                });
+            }
+            """)
+        let alternate = await run("click", ["tab": target["tab"]!, "x": 111, "y": 107, "button": "right"])
+        let shifted = await run("click", ["tab": target["tab"]!, "x": 113, "y": 109, "modifiers": ["shift"]])
+        let capturedClicks = try await scriptResult("return gestures") as? [String] ?? []
+        try require(alternate["posted"] as? Bool == true && shifted["posted"] as? Bool == true &&
+                    capturedClicks.contains("pointerdown:2:2:false:111") && capturedClicks.contains("pointerup:2:0:false:111") &&
+                    capturedClicks.contains("contextmenu:2:2:false:111") && capturedClicks.contains("page menu only") &&
+                    capturedClicks.filter({ $0.hasPrefix("click:") }) == ["click:0:0:true:113"] &&
+                    !viewer.isVisible && window.firstResponder === draftResponder,
+                    "A modified or secondary click lost its gesture or activated the wrong control")
         let coordinate = await run("click", ["tab": target["tab"]!, "x": 71, "y": 98, "element": NSNull()])
         let pressed = try await scriptResult("return touches.includes('click:71:98');")
         try require(coordinate["posted"] as? Bool == true && pressed as? Bool == true &&
