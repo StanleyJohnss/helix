@@ -693,11 +693,12 @@ extension Transport: HelixDocumentService {}
         retry = nil
         subscription?.cancel()
         subscribedThread = threadID
+        let instance = snapshot.number("instance")
         subscription = Task { [weak self, transport, threadID] in
             do {
                 try await transport.subscribe(thread: threadID) { [weak self] frames in
                     guard let self, self.threadID == threadID else { throw CancellationError() }
-                    await self.receive(frames, for: threadID)
+                    await self.receive(frames, for: threadID, from: instance)
                 }
             } catch {
                 guard !Task.isCancelled else { return }
@@ -724,13 +725,15 @@ extension Transport: HelixDocumentService {}
         }
     }
 
-    private func receive(_ frames: [HelixPush], for thread: String?) async {
+    private func receive(_ frames: [HelixPush], for thread: String?, from instance: Int64) async {
+        guard snapshot.number("instance") == instance else { return reconnect() }
         var refreshWindow = false, full = false
         for frame in frames {
             switch frame {
-            case let .ready(instance, at):
+            case let .ready(service, at):
+                guard service == instance else { return reconnect() }
                 retryDelay = 40
-                full = cursor != at || snapshot.number("instance") != instance
+                full = cursor != at
             case let .changed(at):
                 if at > (cursor ?? 0) { refreshWindow = true }
             case .clock: full = true
@@ -738,10 +741,14 @@ extension Transport: HelixDocumentService {}
             }
         }
         if full || refreshWindow { await refresh(force: full) }
-        guard !Task.isCancelled, let cursor, threadID == thread, current, !composingNewChat else { return }
-        let edits = HelixStream.Edits(frames, events: events, cursor: cursor)
-        if edits.missing { return await refresh(force: true) }
-        guard !edits.revised.isEmpty else { return }
+        let edits = await HelixStream.preview(frames) {
+            guard !Task.isCancelled, let cursor, threadID == thread, current, !composingNewChat,
+                  snapshot.number("instance") == instance else { return nil }
+            return (events, cursor)
+        } resync: {
+            await refresh(force: true)
+        }
+        guard let edits, !edits.revised.isEmpty else { return }
         appendingText = true
         revised = edits.revised
         snapshot["events"] = edits.events

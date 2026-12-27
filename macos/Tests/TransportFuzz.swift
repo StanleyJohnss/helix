@@ -218,6 +218,21 @@ private final class FakeService: @unchecked Sendable {
 
     private static func stream(_ transport: Transport) async {
         let row: HelixObject = ["id": 5, "run": "r", "kind": "assistant", "text": "A", "data": ["streaming": true]]
+        // Subscribe midway through a burst. The checkpoint repairs the
+        // missing globe, but the trailing exclamation is still only in memory.
+        let mixed: [HelixPush] = [.checkpoint(cursor: 12, event: 5, bytes: 5),
+                                  .delta(event: 5, run: "r", offset: 5, text: "!")]
+        var committed = row, reads = 0
+        let recovered = await HelixStream.preview(mixed) {
+            ([committed], Int64(11 + reads))
+        } resync: {
+            committed["text"] = "A🌏"
+            reads += 1
+        }
+        guard reads == 1, recovered?.events[0].string("text") == "A🌏!" else {
+            print("transport: a checkpoint swallowed a later fragment from the same frame")
+            exit(3)
+        }
         for gap in [true, false] {
             var frames: [HelixPush] = []
             do {

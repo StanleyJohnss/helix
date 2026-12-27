@@ -7,6 +7,21 @@ import Foundation
     static let shared = HelixStream()
     let changed = PassthroughSubject<[HelixObject]?, Never>()
 
+    /// The window can change while a missing prefix is being read.
+    static func preview(_ frames: [HelixPush], window: () -> (events: [HelixObject], cursor: Int64)?,
+                        resync: () async -> Void) async -> Edits? {
+        guard let current = window() else { return nil }
+        let edits = Edits(frames, events: current.events, cursor: current.cursor)
+        guard edits.missing else { return edits }
+        // A checkpoint and the start of the next uncommitted tail can
+        // share one frame. Replay it once against the refreshed prefix.
+        // Byte offsets skip everything the new snapshot already contains.
+        await resync()
+        guard let fresh = window(), fresh.cursor > current.cursor else { return nil }
+        let replay = Edits(frames, events: fresh.events, cursor: fresh.cursor)
+        return replay.missing ? nil : replay
+    }
+
     /// Apply a whole display frame once. A snapshot can run ahead of the
     /// socket. In that case its prefix already covers some of these deltas.
     /// Conversely, a new subscriber can miss a yet-to-be-journaled prefix.
