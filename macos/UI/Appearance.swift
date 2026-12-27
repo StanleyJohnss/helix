@@ -137,7 +137,9 @@ final class HelixAppearance: ObservableObject {
     }
 
     func resumeIfNeeded() {
-        if pending { applySelection() }
+        // Window updates continue while a sheet is open. Wait for it to
+        // close before recalculating all four contrast variants.
+        if pending && !unsavedForm && !editing() { applySelection() }
     }
 
     private func applySelection() {
