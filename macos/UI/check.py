@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import plistlib
 import sqlite3
+import subprocess
 import sys
 import tempfile
 
@@ -336,6 +337,8 @@ def scenario(home):
     agent_error(home, first[0])
     job_history(home, first[0])
     agent_history(home, first[0])
+    agent_steps(home, first[0])
+    changes_view(home)
 
 
 def stop_during_question(home):
@@ -567,7 +570,7 @@ def compact_steps(home, project):
         {"cmd": "history", "level": "group", "align": False}, view])
     closed, failure, group, opened = result[2:6]
     assert closed["row_kinds"][2:] == ["group", "note", "command", "answer"], closed["row_kinds"]
-    assert group["summary"] == "4 steps" and opened["row_kinds"].count("summary") == 2, opened["row_kinds"]
+    assert group["summary"] == "Checking files · 4 steps" and opened["row_kinds"].count("summary") == 2, opened["row_kinds"]
     assert failure["time"] == "exit 1" and failure["summary"] == "Check the output", failure
     [height] = [height for name, _, height in closed["list"]["shown"] if name == failure["id"]]
     assert height <= 26 and not closed["list"]["wrong"], height
@@ -583,10 +586,12 @@ def live_update(home, project):
 
     update = {"type": "message", "role": "assistant", "phase": "commentary",
               "content": [{"type": "output_text", "text": "I found the files.", "annotations": []}]}
-    script = [[command("true"), command("true")], [update, command("exit 1"),
+    code = {"name": "workspace", "args": {"op": "code", "script": "return 42", "status": "Calculate total"}}
+    memory = {"name": "memory", "args": {"op": "search", "query": "total", "status": "Check stored totals"}}
+    script = [[code, memory, command("true")], [update, command("exit 1"),
                command("while test ! -f checked; do sleep 0.1; done")], ["Done."]]
     call(home, "send", thread=thread, text="fixture:" + json.dumps(script))
-    wait_for(lambda: any("test ! -f checked" in e["data"].get("command", "")
+    wait_for(lambda: any("test ! -f checked" in (e["data"].get("command") or "")
                          for e in call(home, "snapshot", thread=thread)["events"] if e["kind"] == "tool"),
              "The last command did not start")
     show, view = {"cmd": "show", "thread": thread}, {"cmd": "inspect"}
@@ -594,15 +599,18 @@ def live_update(home, project):
     result = interface(home, [show, view, group, dict(group, index=1), view,
                               {"cmd": "touch", "path": str(Path(project["path"]) / "checked")},
                               {"cmd": "wait", "status": "completed"}, view,
-                              {"cmd": "history", "level": "turn", "align": False}, view, group, view])
+                              {"cmd": "history", "level": "turn", "align": False}, view, group, view,
+                              {"cmd": "history", "level": "command", "align": False, "open": False}])
     live, first, second, expanded = result[1:5]
     assert live["row_kinds"] == ["user", "tail", "group", "note", "group", "command"], live["row_kinds"]
-    assert [first["summary"], second["summary"]] == ["2 steps", "1 step"]
+    assert [first["summary"], second["summary"]] == ["Check stored totals · 3 steps", "exit 1"], (first, second)
     assert expanded["row_kinds"].count("command") == 4, expanded["row_kinds"]
     done, history, details = result[7:12:2]
     assert done["row_kinds"] == ["user", "header", "answer"], done["row_kinds"]
     assert history["row_kinds"] == ["user", "header", "group", "note", "group", "answer"], history["row_kinds"]
+    assert result[10]["summary"] == first["summary"]
     assert details["row_kinds"].count("command") == 2, details["row_kinds"]
+    assert result[-2]["summary"] == "Calculate total", result[-2]
     print("Passed live progress, automatic collapse on completion and reopening one group")
 
 
@@ -674,6 +682,44 @@ def agent_history(home, project):
     print("Passed one-line return, agent detail, Back to the activity list, Changes and Memory")
 
 
+def agent_steps(home, project):
+    """The inspector folds adjacent child steps without swallowing a progress update."""
+    thread = call(home, "thread.create", project=project["id"], title="Child steps")["id"]
+    command = {"name": "workspace", "args": {"op": "bash", "command": "true", "status": "Check sample files"}}
+    update = {"type": "message", "role": "assistant", "phase": "commentary",
+              "content": [{"type": "output_text", "text": "Files ready.", "annotations": []}]}
+    last = {"name": "memory", "args": {"op": "search", "query": "sample", "status": "Check saved samples"}}
+    child = "fixture:" + json.dumps([[command, command], [update, last], ["Checked."]])
+    script = [[{"name": "agent", "args": {"task": child, "files": []}},
+               {"name": "wait", "args": {"for": "child"}}], ["Done."]]
+    call(home, "send", thread=thread, text="fixture:" + json.dumps(script))
+    wait_for(lambda: call(home, "snapshot", thread=thread)["runs"][0]["status"] == "completed", "No reply")
+    report = interface(home, [{"cmd": "show", "thread": thread}, {"cmd": "keys", "keys": []},
+                              {"cmd": "show", "page": "subagent"},
+                              {"cmd": "probe", "seconds": 1}, {"cmd": "inspect"}], accessibility=True)
+    labels = report[-2]["labels"]
+    assert "Check sample files · 2 steps" in labels and "Check saved samples" in labels, labels
+    assert "Check sample files" not in labels
+    print("Passed grouped subagent steps separated by an update")
+
+
+def changes_view(home):
+    """Automatic Git selection stays local to a folder edited in place."""
+    with tempfile.TemporaryDirectory(prefix="helix-review-", dir="/tmp") as directory:
+        path = Path(directory).resolve()
+        subprocess.run(["git", "init", "-q", str(path)], check=True)
+        project = call(home, "project.create", name="Review folder", path=str(path))["id"]
+        thread = call(home, "thread.create", project=project, title="Review folder")["id"]
+        for trusted in (True, False):
+            call(home, "project.trust", project=project, trusted=trusted)
+            report = interface(home, [{"cmd": "show", "thread": thread}, {"cmd": "keys", "keys": []},
+                                      {"cmd": "layout", "action": "tab", "args": {"group": "changes"}},
+                                      {"cmd": "probe", "seconds": 1}, {"cmd": "inspect"}], accessibility=True)
+            labels = report[-2]["labels"]
+            assert ("Commit" in labels) == trusted and ("Review…" in labels) != trusted, labels
+    print("Passed Git in trusted folders and Review with a working copy")
+
+
 def job_history(home, project):
     # The queued job uses the executor name. Its later receipt must update
     # the same command, without breaking the group or hiding an earlier failure.
@@ -693,7 +739,7 @@ def job_history(home, project):
     pending = interface(home, [show, {"cmd": "wait", "status": "waiting"}, {"cmd": "inspect"}, group, operation])
     waiting = next(row for row in pending if "row_kinds" in row)
     assert waiting["row_kinds"] == ["user", "group", "command"], waiting["row_kinds"]
-    assert pending[-3]["summary"] == "1 step"
+    assert pending[-3]["summary"] == "exit 23"
     assert pending[-2]["status"] == "running"
     assert not pending[-2]["time"], "The launch receipt must not replace the live clock"
     [live] = call(home, "snapshot", thread=thread)["background_commands"]
@@ -704,7 +750,7 @@ def job_history(home, project):
     done = interface(home, [show, {"cmd": "wait", "status": "completed"},
                            {"cmd": "history", "level": "turn"}, group, operation,
                            {"cmd": "history", "level": "command", "index": 0}])
-    assert done[-4]["summary"] == "Ran 2 commands"
+    assert done[-4]["summary"] == "Checking the job history · 2 steps"
     assert done[-3]["id"] == pending[-2]["id"] and done[-3]["status"] == "success"
     assert call(home, "snapshot", thread=thread)["runs"][0]["usage"]["requests"] == 2
     assert done[-3]["source"] and done[-2]["status"] == "failed" and done[-2]["exit"] == 23

@@ -264,7 +264,7 @@ struct HelixRow: Identifiable {
                 defer { bundle.removeAll(keepingCapacity: true) }
                 let nested = inline || bundle.count > 1
                 if nested {
-                    let group = HelixOperationGroup(first: first, operations: bundle, inline: inline) { expanded[prefix + $0] }
+                    let group = HelixOperationGroup(first: first, operations: bundle) { expanded[prefix + $0] }
                     add(.group(group), group.id, first.event)
                     if !group.open { return }
                 }
@@ -544,11 +544,7 @@ struct HelixRow: Identifiable {
                 session.showActivity(agent)
             }
         case .group(let group):
-            HelixLogButton(kind: group.kind, title: prefix(child, item) + group.title, open: group.open,
-                           failed: group.failed, active: group.running && !group.open,
-                           time: group.failed ? "\(group.failures) failed" : "") {
-                toggle()
-            }
+            group.button(prefix: prefix(child, item)) { toggle() }
         case .command(let operation):
             HelixCommandRow(session: session, operation: operation, open: open) {
                 toggle()
@@ -886,14 +882,21 @@ struct HelixReasoningSummary: View {
     let expanded: Bool
     let toggle: () -> Void
 
+    static func heading(_ event: HelixObject) -> String {
+        let line = event.string("text").split(maxSplits: 1, whereSeparator: \.isNewline).first?
+            .trimmingCharacters(in: .whitespaces) ?? ""
+        let blocks = event.object("data").flag("streaming")
+            ? HelixMarkdown.parse(line, streaming: true) : MarkdownParsed.of(line, sources: []).blocks
+        let heading = blocks.first?.text ?? line
+        return heading.isEmpty ? "Reasoning summary" : heading
+    }
+
     var body: some View {
         let text = event.string("text")
         let data = event.object("data")
         let streaming = data.flag("streaming")
-        let line = text.split(maxSplits: 1, whereSeparator: \.isNewline).first?.trimmingCharacters(in: .whitespaces) ?? ""
-        let heading = HelixMarkdown.parse(line, streaming: streaming).first?.text ?? line
         VStack(alignment: .leading, spacing: 7) {
-            HelixLogButton(kind: .reasoning, title: expanded || heading.isEmpty ? "Reasoning summary" : heading,
+            HelixLogButton(kind: .reasoning, title: expanded ? "Reasoning summary" : Self.heading(event),
                            open: expanded, failed: data.flag("interrupted"), active: streaming, toggle: toggle)
             if expanded {
                 HelixMarkdown(text: text, citations: [], streaming: streaming, showsCopyButton: false)

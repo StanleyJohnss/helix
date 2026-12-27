@@ -297,6 +297,21 @@ def hover(home):
     assert on["hovering"] and not off["hovering"], (on["hovering"], off["hovering"])
 
 
+def commentary(home):
+    """A completed progress update has its own hover actions and stays put under the pointer."""
+    thread = keyboard.chat(home, "Progress")
+    note = {"type": "message", "role": "assistant", "phase": "commentary",
+            "content": [{"type": "output_text", "text": "Sample checked.", "annotations": []}]}
+    smoothness.send(home, thread, smoothness.scripted([note, smoothness.tool("workspace", op="bash", command="true")], ["Done."]))
+    smoothness.settled(home, thread)
+    event = next(e for e in call(home, "snapshot", thread=thread)["events"] if e["kind"] == "commentary")
+    row = f"event-{event['run']}-{event['id']}"
+    before, over = interface(home, show(thread), WIDE, {"cmd": "clickTurn"}, VIEW, dict(cmd="pointAt", row=row))
+    assert row + "#actions" in [part for part, *_ in before["shown"]], before["shown"]
+    assert row in over["hovering"] and not over["wrong"], over
+    still(before, over)
+
+
 def slash(home):
     """The list of commands of one chat does not act on another."""
     first, other = keyboard.chat(home, "First"), keyboard.chat(home, "Second")
@@ -427,7 +442,7 @@ def run(home, *commands):
 
 
 CHECKS = {item.__name__: item for item in (
-    returning, top, growing, streaming, restarting, resizing, sources, steps, disclosures, leaving, sending, scrollkeys, pinned, blocks, rows, bars, hover, slash, popovers,
+    returning, top, growing, streaming, restarting, resizing, sources, steps, disclosures, leaving, sending, scrollkeys, pinned, blocks, rows, bars, hover, commentary, slash, popovers,
     views, answers, paging, voiceover, composer)}
 
 if __name__ == "__main__":

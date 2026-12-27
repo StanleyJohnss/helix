@@ -5,7 +5,13 @@ import SwiftUI
 /// changes this window. Streaming updates replace events with the same ID.
 struct HelixAgentHistory {
     private(set) var events: [HelixObject] = []
-    private(set) var entries: [HelixObject] = []
+    struct Entry: Identifiable {
+        let event: HelixObject
+        var operations: [HelixOperation] = []
+        var id: Int64 { event.number("id") }
+        var lastID: Int64 { operations.last?.event.number("id") ?? id }
+    }
+    private(set) var entries: [Entry] = []
     private(set) var hasEarlier = false
     private(set) var loaded = false
 
@@ -43,12 +49,19 @@ struct HelixAgentHistory {
         // A sibling's progress or a scroll gesture does not change receipts.
         // The assignment has a separate section above the transcript.
         var questions = Set<String>()
-        entries = HelixRow.activity(events).filter { event in
+        entries.removeAll(keepingCapacity: true)
+        for event in HelixRow.activity(events) {
             let kind = event.string("kind")
-            if kind == "ask" || kind == "answer", !event.questionID.isEmpty {
-                return questions.insert(event.questionID).inserted
+            if kind == "ask" || kind == "answer", !event.questionID.isEmpty,
+               !questions.insert(event.questionID).inserted { continue }
+            if kind == "activity" && event.object("data").string("tool") == "agent" { continue }
+            // Keep live commands and messages in place between completed groups.
+            if let operation = HelixOperation(event, runStatus: item.status), operation.status != "running" {
+                if entries.last?.operations.last == nil { entries.append(Entry(event: event)) }
+                entries[entries.count - 1].operations.append(operation)
+            } else {
+                entries.append(Entry(event: event))
             }
-            return kind != "activity" || event.object("data").string("tool") != "agent"
         }
         loaded = true
     }
@@ -147,7 +160,7 @@ struct HelixAgentHistory {
         var entries = history.entries[...]
         // A finished agent's final answer has its own section.
         let answer = item.status == "completed" ? item.record.string("summary") : ""
-        if !answer.isEmpty, let last = entries.last, last.string("kind") == "assistant", last.string("text") == answer {
+        if !answer.isEmpty, let last = entries.last?.event, last.string("kind") == "assistant", last.string("text") == answer {
             entries.removeLast()
         }
         return ScrollViewReader { [entries] proxy in
@@ -168,8 +181,8 @@ struct HelixAgentHistory {
                         if entries.isEmpty {
                             Text(item.active ? "No messages yet" : "Nothing else was recorded").foregroundStyle(.secondary)
                         }
-                        ForEach(entries, id: \.transcriptID) { event in
-                            HelixAgentMessage(session: session, event: event, item: item) { following = false }
+                        ForEach(entries) { entry in
+                            HelixAgentEntry(session: session, entry: entry, item: item) { following = false }
                         }
                     } else if selected && error == nil && session.connected {
                         ProgressView().controlSize(.small).frame(maxWidth: .infinity)
@@ -182,10 +195,10 @@ struct HelixAgentHistory {
                     if following != pinned { following = pinned }
                 })
             }
-            .onChange(of: entries.first?.transcriptID) { old, next in
+            .onChange(of: entries.first?.id) { old, next in
                 guard let old, let next, next < old else { return }
-                if let anchor = entries.first(where: { $0.transcriptID >= old }) {
-                    proxy.scrollTo(anchor.transcriptID, anchor: .top)
+                if let anchor = entries.first(where: { $0.lastID >= old }) {
+                    proxy.scrollTo(anchor.id, anchor: .top)
                 }
             }
             .onChange(of: latestPage) {
@@ -199,8 +212,32 @@ struct HelixAgentHistory {
     }
 }
 
-private extension Dictionary where Key == String, Value == Any {
-    var transcriptID: Int64 { number("id") }
+@MainActor private struct HelixAgentEntry: View {
+    let session: HelixSession
+    let entry: HelixAgentHistory.Entry
+    let item: HelixActivityItem
+    let onInspect: () -> Void
+    @State private var open = false
+
+    var body: some View {
+        if entry.operations.count > 1, let first = entry.operations.first {
+            let group = HelixOperationGroup(first: first, operations: entry.operations) { _ in open }
+            VStack(alignment: .leading, spacing: 10) {
+                group.button {
+                    onInspect()
+                    open.toggle()
+                }
+                if open {
+                    ForEach(entry.operations) { operation in
+                        HelixAgentMessage(session: session, event: operation.event, item: item, onInspect: onInspect)
+                            .padding(.leading, 18)
+                    }
+                }
+            }
+        } else {
+            HelixAgentMessage(session: session, event: entry.event, item: item, onInspect: onInspect)
+        }
+    }
 }
 
 @MainActor private struct HelixAgentMessage: View {

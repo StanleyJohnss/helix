@@ -523,23 +523,12 @@ private struct HelixFigure: LabeledContentStyle {
         }
     }
 
-    private func documentationTitle(_ data: HelixObject, status: String) -> String {
-        let topic = data.string("topic")
-        let subject = topic.isEmpty || topic == "tools" ? "tool documentation" : topic + " documentation"
-        return switch status {
-        case "running": "Reading " + subject
-        case "cancelled": "Stopped reading " + subject
-        case "failed", "unknown": "Couldn’t read " + subject
-        default: "Read " + subject
-        }
-    }
-
     var body: some View {
         let data = event.object("data")
         let status = effectiveStatus
         let running = status == "running"
-        let label = data.string("tool") == "help" ? documentationTitle(data, status: status)
-            : running ? data.string("title", title) : title
+        let label = data.string("tool") == "help" ? data.documentationTitle(status: status)
+            : data.actionTitle ?? title
         VStack(alignment: .leading, spacing: 9) {
             HelixLogButton(kind: HelixStepKind.of(event), title: label,
                            open: expanded, failed: status == "failed", active: running,

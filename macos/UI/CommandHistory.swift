@@ -1,6 +1,24 @@
 import AppKit
 import SwiftUI
 
+extension Dictionary where Key == String, Value == Any {
+    var actionTitle: String? {
+        let title = string("title").trimmingCharacters(in: .whitespacesAndNewlines)
+        return title.isEmpty ? nil : title
+    }
+
+    func documentationTitle(status: String) -> String {
+        let topic = string("topic")
+        let subject = topic.isEmpty || topic == "tools" ? "tool documentation" : topic + " documentation"
+        return switch status {
+        case "running": "Reading " + subject
+        case "cancelled": "Stopped reading " + subject
+        case "failed", "unknown": "Couldn’t read " + subject
+        default: "Read " + subject
+        }
+    }
+}
+
 /// Classifications come from the service. The UI never reparses command
 /// syntax to decide whether a tool was granted access.
 struct HelixOperation: Identifiable {
@@ -67,7 +85,7 @@ struct HelixOperation: Identifiable {
 
     var showsCommand: Bool {
         !isWeb && title == "Shell" && !data.string("command").isEmpty
-            && data.string("title").isEmpty
+            && data.actionTitle == nil
     }
 
     private var output: String {
@@ -80,7 +98,7 @@ struct HelixOperation: Identifiable {
 
     /// The last printed line usually states the result.
     var lastLine: String {
-        guard !isWeb, activity == "command", status == "success", let line = lines.last else { return "" }
+        guard !isWeb, ["command", "git", "cargo", "code"].contains(activity), status == "success", let line = lines.last else { return "" }
         return line.prefix(160).trimmingCharacters(in: .whitespaces)
     }
 
@@ -118,7 +136,15 @@ struct HelixOperation: Identifiable {
         }
     }
 
-    var label: String {
+    var actionTitle: String? {
+        activity == "help" || isWeb || activity == "summary" ? nil : data.actionTitle
+    }
+
+    @MainActor var label: String {
+        if activity == "summary" { return HelixReasoningSummary.heading(event) }
+        if activity == "help" { return data.documentationTitle(status: status) }
+        if let actionTitle { return actionTitle }
+        if usesToolRow { return event.string("text", "Tool") }
         if isWeb {
             let action = data.object("action")
             let query = data.string("query", action.string("query", action.string("pattern")))
@@ -142,10 +168,7 @@ struct HelixOperation: Identifiable {
                                                     with: "", options: .regularExpression)
             return preview.isEmpty ? line : preview
         }
-        if title == "Shell", !data.string("title").isEmpty {
-            return data.string("title")
-        }
-        if status == "running" { return data.string("title", event.string("text")) }
+        if status == "running" { return event.string("text") }
         switch title {
         case "Code Mode": return "Ran Code Mode"
         case "Patch": return status == "success" ? "Applied a patch" : "Patch"
@@ -159,61 +182,67 @@ struct HelixOperation: Identifiable {
 struct HelixOperationGroup {
     let id: String
     let kind: HelixStepKind
-    let title: String
+    let heading: String
+    let count: String
+    var title: String { heading + count }
     let failures: Int
     var failed: Bool { failures > 0 }
     let running: Bool
     let open: Bool
 
-    init(first: HelixOperation, operations: [HelixOperation], inline: Bool, choice: (String) -> Bool?) {
+    @MainActor init(first: HelixOperation, operations: [HelixOperation], choice: (String) -> Bool?) {
         id = "group-" + first.id
         let current = operations.last { $0.status == "running" }
         kind = current?.kind ?? first.kind
         failures = operations.lazy.filter { $0.status == "failed" }.count
-        let liveCount = operations.lazy.filter { $0.status == "running" }.count
-        running = liveCount > 0
+        running = current != nil
         open = choice(id) ?? operations.contains { choice($0.id) == true }
-        if inline {
-            title = operations.count == 1 ? "1 step" : "\(operations.count) steps"
+        count = operations.count > 1 ? " · \(operations.count) steps" : ""
+        if operations.count == 1 {
+            heading = first.label
             return
         }
-        var order: [String] = [], counts: [String: Int] = [:]
-        for operation in operations {
-            if counts[operation.activity] == nil { order.append(operation.activity) }
-            counts[operation.activity, default: 0] += 1
-        }
-        if counts["summary"] != nil {
-            title = "\(operations.count) steps" + (running ? " · \(liveCount) running" : "")
+        // Keep the latest named action even when an untitled receipt follows it.
+        if let action = operations.reversed().lazy.compactMap(\.actionTitle).first {
+            heading = action
             return
         }
-        if running {
-            // A group can contain both finished and active work.
-            let category: String
-            if order == ["web"] { category = "web searches" }
-            else if order == ["command"] { category = "commands" }
-            else { category = "actions" }
-            let action = current?.data.string("title") ?? ""
-            title = !open && liveCount == 1 && !action.isEmpty
-                ? action : "\(operations.count) \(category) · \(liveCount) running"
+        if let summary = operations.last(where: { $0.activity == "summary" }) {
+            heading = summary.label
             return
         }
-        let summary = order.map { kind -> String in
-            let count = counts[kind] ?? 1
-            switch kind {
-            case "help": return "read documentation"
-            case "tool": return count == 1 ? "used a tool" : "made \(count) tool calls"
-            case "web": return "searched the web" + (count == 1 ? "" : " \(count) times")
-            case "open_page": return count == 1 ? "opened a page" : "opened \(count) pages"
-            case "find_in_page": return count == 1 ? "searched a page" : "searched pages \(count) times"
-            case "read": return count == 1 ? "read a file" : "read \(count) files"
-            case "search": return count == 1 ? "searched files" : "searched files \(count) times"
-            case "edit": return count == 1 ? "applied a patch" : "applied \(count) patches"
-            case "image": return count == 1 ? "viewed an image" : "viewed \(count) images"
-            case "wait": return count == 1 ? "watched a file" : "watched \(count) files"
-            default: return count == 1 ? "ran a command" : "ran \(count) commands"
+        if let current {
+            heading = current.label
+            return
+        }
+        var seen = Set<String>()
+        let categories = operations.map { operation -> String in
+            switch operation.activity {
+            case "help": return "documentation"
+            case "tool": return "tool calls"
+            case "web": return "web searches"
+            case "open_page": return "web pages"
+            case "find_in_page": return "page searches"
+            case "read": return "file reads"
+            case "search": return "file searches"
+            case "git": return "Git"
+            case "cargo": return "Cargo"
+            case "code": return "Code Mode"
+            case "edit": return "patches"
+            case "image": return "images"
+            case "wait": return "file watches"
+            default: return "shell commands"
             }
-        }.joined(separator: ", ")
-        title = summary.prefix(1).uppercased() + summary.dropFirst()
+        }.filter { seen.insert($0).inserted }.joined(separator: ", ")
+        heading = categories.prefix(1).uppercased() + categories.dropFirst()
+    }
+}
+
+extension HelixOperationGroup {
+    @MainActor func button(prefix: String = "", toggle: @escaping () -> Void) -> some View {
+        HelixLogButton(kind: kind, title: prefix + heading, open: open, failed: failed,
+                       active: running && !open, count: count,
+                       time: failed ? "\(failures) failed" : "", toggle: toggle)
     }
 }
 
@@ -228,6 +257,7 @@ struct HelixLogButton: View {
     var active = false
     var succeeded = false
     var command = false
+    var count = ""
     var detail = ""
     var time = ""
     var started: Int64 = 0
@@ -237,43 +267,57 @@ struct HelixLogButton: View {
     @FocusState private var focused: Bool
 
     var body: some View {
-        Button(action: toggle) {
-            HStack(spacing: 0) {
-                HelixStepIcon(kind: kind, state: active ? .running : failed ? .failed : succeeded ? .success : .idle,
-                              color: hover || focused ? .helixConversation : active ? .helixOutput : .helixMuted)
-                    .frame(width: 18, height: 18)
-                Text(verbatim: title)
-                    .font(command ? type.code(type.monoSize) : type.regular(type.monoSize)).monospacedDigit()
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .layoutPriority(1)
-                    .padding(.leading, 8)
-                if showsChevron {
-                    HelixGlyph(.chevr, size: 12)
-                        .rotationEffect(.degrees(open ? 90 : 0))
-                        .helixMotion(HelixMotion.quick, value: open)
-                        .padding(.leading, 5)
-                        .opacity(hover || open || focused ? 1 : 0.65)
-                }
-                if (hover || focused) && !detail.isEmpty {
-                    Text(verbatim: detail).font(type.regular(12)).monospacedDigit().lineLimit(1)
-                        .foregroundStyle(Color.helixMuted).padding(.leading, 8)
-                }
-                Spacer(minLength: 8)
-                outcome
+        Button(action: toggle) { row }
+            .buttonStyle(.plain)
+            .focused($focused)
+            .focusEffectDisabled()
+            .onHover { hover = $0 }
+            .onDisappear { hover = false }
+            .accessibilityLabel(accessibilityTitle)
+            .accessibilityValue((open ? "Expanded" : "Collapsed") + (active ? ", running" : "") + (failed ? ", " + failure : ""))
+            .accessibilityHint(open ? "Collapse details" : "Expand details")
+    }
+
+    private var accessibilityTitle: String {
+        command ? "Command " + title : title + count
+    }
+
+    private var row: some View {
+        HStack(spacing: 0) {
+            HelixStepIcon(kind: kind, state: active ? .running : failed ? .failed : succeeded ? .success : .idle,
+                          color: hover || focused ? .helixConversation : active ? .helixOutput : .helixMuted)
+                .frame(width: 18, height: 18)
+            heading
+            if showsChevron {
+                HelixGlyph(.chevr, size: 12)
+                    .rotationEffect(.degrees(open ? 90 : 0))
+                    .helixMotion(HelixMotion.quick, value: open)
+                    .padding(.leading, 5)
+                    .opacity(hover || open || focused ? 1 : 0.65)
             }
-            .frame(height: max(20, type.monoSize + 6))
-            .foregroundStyle(hover || focused ? Color.helixConversation : active ? .helixOutput : .helixMuted)
-            .helixRowHover(hover || focused)
+            if (hover || focused) && !detail.isEmpty {
+                Text(verbatim: detail).font(type.regular(12)).monospacedDigit().lineLimit(1)
+                    .foregroundStyle(Color.helixMuted).padding(.leading, 8)
+            }
+            Spacer(minLength: 8)
+            outcome
         }
-        .buttonStyle(.plain)
-        .focused($focused)
-        .focusEffectDisabled()
-        .onHover { hover = $0 }
-        .onDisappear { hover = false }
-        .accessibilityLabel(command ? "Command " + title : title)
-        .accessibilityValue((open ? "Expanded" : "Collapsed") + (active ? ", running" : "") + (failed ? ", " + failure : ""))
-        .accessibilityHint(open ? "Collapse details" : "Expand details")
+        .frame(height: max(20, type.monoSize + 6))
+        .foregroundStyle(hover || focused ? Color.helixConversation : active ? .helixOutput : .helixMuted)
+        .helixRowHover(hover || focused)
+    }
+
+    @ViewBuilder private var heading: some View {
+        Text(verbatim: title)
+            .font(command ? type.code(type.monoSize) : type.regular(type.monoSize)).monospacedDigit()
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .layoutPriority(1)
+            .padding(.leading, 8)
+        if !count.isEmpty {
+            Text(verbatim: count).font(type.regular(12)).monospacedDigit().fixedSize()
+                .foregroundStyle(Color.helixMuted)
+        }
     }
 
     private var failure: String { time.isEmpty ? "failed" : time }

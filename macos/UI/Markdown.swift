@@ -65,10 +65,10 @@ private struct MarkdownAnswer: View, Equatable {
                     group.sections[0].equatable()
                 }
             }
-            let canCopy = showsCopyButton && !blocks.isEmpty && !commentary && !streaming
-            let time = streaming || commentary || blocks.isEmpty ? 0 : answeredAt
+            let canCopy = showsCopyButton && !blocks.isEmpty && !streaming
+            let time = streaming || blocks.isEmpty ? 0 : answeredAt
             if canCopy || time > 0 {
-                MarkdownActions(text: canCopy ? MarkdownCitations.clean(text).text : nil, hover: hover, answeredAt: time)
+                MarkdownActions(text: canCopy ? MarkdownCitations.clean(text).text : nil, hover: hover, answeredAt: time, commentary: commentary)
                     .padding(.top, 4)
             }
         }
@@ -229,14 +229,14 @@ private struct MarkdownAnswer: View, Equatable {
                              return AnyView(section.equatable().textSelection(.enabled))
                          })
         }
-        let canCopy = !blocks.isEmpty && !commentary && !streaming
-        let time = streaming || commentary || blocks.isEmpty ? 0 : answeredAt
+        let canCopy = !blocks.isEmpty && !streaming
+        let time = streaming || blocks.isEmpty ? 0 : answeredAt
         if canCopy || time > 0 {
             var hasher = Hasher()
             hasher.combine(canCopy ? text : nil)
             hasher.combine(commentary)
             hasher.combine(time)
-            let actions = MarkdownActions(text: canCopy ? MarkdownCitations.clean(text).text : nil, hover: hover, answeredAt: time)
+            let actions = MarkdownActions(text: canCopy ? MarkdownCitations.clean(text).text : nil, hover: hover, answeredAt: time, commentary: commentary)
             pieces.append(Piece(id: "actions", gap: 4, content: hasher.finalize(), height: 24,
                                 shown: .hosted {
                                     HelixPerf.hosting("actions")
@@ -412,6 +412,8 @@ private struct MarkdownActions: View {
     let text: String?
     let hover: MarkdownHover
     let answeredAt: Int64
+    let commentary: Bool
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
 
     var body: some View {
         HStack(spacing: 8) {
@@ -421,11 +423,12 @@ private struct MarkdownActions: View {
                     .font(.system(size: 11.5)).monospacedDigit()
                     .foregroundStyle(Color.helixMuted)
                     .textSelection(.disabled)
+                    .opacity(!commentary || hover.inside || voiceOver ? 1 : 0)
                     .help(HelixFormat.date(answeredAt))
             }
             if let text {
                 // The glyph, not its hover box, lines up with the text.
-                HelixCopyButton(text: text, label: "Copy response", visible: hover.inside)
+                HelixCopyButton(text: text, label: commentary ? "Copy update" : "Copy response", visible: hover.inside)
                     .padding(.leading, answeredAt == 0 ? -5 : 0)
             }
         }

@@ -255,21 +255,15 @@ import SwiftUI
 
 @MainActor struct HelixGitPanel: View {
     @ObservedObject var session: HelixSession
-    @ObservedObject private var model: HelixGitModel
+    @ObservedObject var model: HelixGitModel
     @Environment(\.helixType) private var type
     @State private var page = HelixGitPage.files
     @State private var detail: HelixGitTarget?
     @State private var refresh = 0
     @StateObject private var listing = HelixGitListing()
 
-    init(session: HelixSession, project: String, folder: String) {
-        self.session = session
-        model = .of(session, project: project, folder: folder)
-    }
-
     var body: some View {
         content
-            .task { await model.refresh() }
             .onChange(of: page) { detail = nil }
             .onChange(of: model.branch) { detail = nil }
             // Tasks and other apps change the folder meanwhile.

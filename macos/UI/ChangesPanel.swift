@@ -47,9 +47,13 @@ import SwiftUI
     /// Helix created this project's folder, so tasks edit it directly and the
     /// service refuses to compare it.
     var stored: Bool {
-        if worktree != nil { return false }
+        Self.stored(scope)
+    }
+
+    static func stored(_ scope: HelixDiffScope) -> Bool {
+        if scope.worktree != nil { return false }
         let root = Transport.root.resolvingSymlinksInPath().path + "/"
-        return URL(fileURLWithPath: folder).resolvingSymlinksInPath().path.hasPrefix(root)
+        return URL(fileURLWithPath: scope.folder).resolvingSymlinksInPath().path.hasPrefix(root)
     }
 
     func refresh() async {
@@ -155,7 +159,6 @@ import SwiftUI
     @ObservedObject var session: HelixSession
     let project: String
     @State private var selection = ""
-    @AppStorage("HelixChangesView") private var view = "review"
 
     var body: some View {
         if let record = session.projects.first(where: { $0.recordID == project }) {
@@ -173,18 +176,39 @@ import SwiftUI
                     .lineLimit(1).truncationMode(.middle)
                     .padding(.horizontal, 12).padding(.top, 8)
                 }
-                HelixSegments(items: [("review", "Review", nil), ("git", "Git", nil)], selection: $view, fill: true)
-                    .padding(.horizontal, 12).padding(.vertical, 8)
-                if view == "git" {
-                    HelixGitPanel(session: session, project: project, folder: folder).id(folder)
-                } else {
-                    // Keep a review, including checked digests, local to this folder.
-                    HelixFolderChanges(session: session, project: project, folder: folder).id(folder)
-                }
+                let inPlace = scope.worktree == nil && (record.flag("trusted") || HelixChangesModel.stored(scope))
+                HelixChangesTabs(session: session, scope: scope, inPlace: inPlace).id(inPlace)
                 HelixDiffNoteBar(session: session)
             }
             .environmentObject(session.reviewNotes(scope))
             .id(scope)
+        }
+    }
+}
+
+@MainActor private struct HelixChangesTabs: View {
+    @ObservedObject var session: HelixSession
+    let scope: HelixDiffScope
+    let inPlace: Bool
+    @AppStorage("HelixChangesView") private var preferred = "review"
+    @State private var localChoice: String?
+
+    var body: some View {
+        // Opening a trusted repository must not change the working-copy preference.
+        let selection = inPlace ? Binding(get: { localChoice ?? "git" }, set: { localChoice = $0 }) : $preferred
+        HelixSegments(items: [("review", "Review", nil), ("git", "Git", nil)], selection: selection, fill: true)
+            .padding(.horizontal, 12).padding(.vertical, 8)
+        if selection.wrappedValue == "git" {
+            let git = HelixGitModel.of(session, project: scope.project, folder: scope.folder)
+            HelixGitPanel(session: session, model: git)
+                .task {
+                    await git.refresh()
+                    if !Task.isCancelled, inPlace, localChoice == nil, git.state?.flag("repo") == false {
+                        localChoice = "review"
+                    }
+                }
+        } else {
+            HelixFolderChanges(session: session, project: scope.project, folder: scope.folder)
         }
     }
 }
