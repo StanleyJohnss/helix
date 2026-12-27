@@ -136,7 +136,7 @@ pub fn find(sides: &[Side], part: Part, number: usize) -> Result<&Side> {
 }
 
 /// Each package part named, read once. Damaged ones are left out.
-pub fn load(doc: &Doc, sides: &[Side]) -> BTreeMap<String, Xml> {
+pub fn load<'a>(doc: &Doc, sides: impl IntoIterator<Item = &'a Side>) -> BTreeMap<String, Xml> {
     let mut out = BTreeMap::new();
     for side in sides {
         if !out.contains_key(&side.name)
