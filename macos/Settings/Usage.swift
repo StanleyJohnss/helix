@@ -57,7 +57,7 @@ private struct ContextReading {
 
 @MainActor
 struct HelixUsageControl: View {
-    enum Meter { case usage, context }
+    enum Meter: String { case usage, context }
     static let panelWidth: CGFloat = 310
     typealias Compaction = @MainActor () async throws -> Bool
     private let account: String?
@@ -121,7 +121,7 @@ struct HelixUsageControl: View {
                     let now = Date.now
                     let windows = report.current(at: now)
                     let limit = windows.min { $0.remaining < $1.remaining }
-                    MeterButton(title: "Usage", value: limit.map { $0.percent + " left" },
+                    MeterButton(meter: .usage, title: "Usage", value: limit.map { $0.percent + " left" },
                                 hint: account == nil ? "Usage for this chat" : hint(windows, now: now),
                                 warning: paused || (limit?.remaining ?? 100) < 10, open: presented(.usage)) {
                         HelixGlyph(.gauge, size: 16)
@@ -130,7 +130,7 @@ struct HelixUsageControl: View {
                 .anchorPreference(key: MeterAnchors.self, value: .bounds) { [.usage: $0] }
             }
             if reading.input != nil || selected == .context {
-                MeterButton(title: "Context", value: reading.share, hint: reading.hint,
+                MeterButton(meter: .context, title: "Context", value: reading.share, hint: reading.hint,
                             warning: (reading.fraction ?? 0) >= 0.85, open: presented(.context)) {
                     gauge
                 }
@@ -159,6 +159,10 @@ struct HelixUsageControl: View {
                     case .context: contextDetails
                     }
                 }
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("helix.meter." + selected.rawValue)
+                .accessibilityLabel(selected == .usage ? "Usage details" : "Context details")
+                .accessibilityAction(.escape) { self.selected = nil }
                 .id(selected)
                 .transition(.scale(scale: 0.96, anchor: .bottom).combined(with: .opacity))
             }
@@ -262,10 +266,11 @@ struct HelixUsageControl: View {
                 } label: {
                     HStack(spacing: 5) {
                         Text("Manage usage")
-                        Image(systemName: "arrow.up.right").font(.caption)
+                        Image(systemName: "arrow.up.right").font(.caption).accessibilityHidden(true)
                     }
                 }
                 .help("Open ChatGPT usage in your default browser")
+                .accessibilityIdentifier("helix.meter.manage")
                 #if HELIX_UI_TESTING
                 .disabled(true)
                 #endif
@@ -277,6 +282,9 @@ struct HelixUsageControl: View {
                 }
                 .fixedSize()
                 .help("Show chat usage details")
+                .accessibilityIdentifier("helix.meter.details")
+                .accessibilityLabel("Chat usage details")
+                .accessibilityHint("Shows a breakdown of usage for this chat.")
             }
         }
         .buttonStyle(UsageActionStyle())
@@ -438,6 +446,7 @@ private struct UsageActionStyle: ButtonStyle {
 }
 
 private struct MeterButton<Icon: View>: View {
+    let meter: HelixUsageControl.Meter
     let title: String
     let value: String?
     let hint: String
@@ -470,10 +479,11 @@ private struct MeterButton<Icon: View>: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .focusEffectDisabled()
         .help(hint)
         .accessibilityLabel(title)
-        .accessibilityValue(hint)
+        .accessibilityIdentifier("helix.composer." + meter.rawValue)
+        .accessibilityValue((open ? "Expanded, " : "Collapsed, ") + hint)
+        .accessibilityHint(open ? "Hides the details. Escape also closes them." : "Shows details above the message field.")
         .onHover { hovering = $0 }
         .helixMotion(HelixMotion.quick, value: open)
         .onChange(of: open) { _, open in if !open { hovering = false } }
@@ -505,10 +515,12 @@ private struct CompactContext: View {
                 }
                 .disabled(busy || action == nil)
                 .help("Use saved instructions, notes and source links on the next request. The original chat stays available.")
+                .accessibilityIdentifier("helix.meter.compact")
                 if let showMemory {
                     Spacer()
                     Button("Working memory", action: showMemory)
                         .help("Open working notes and version history")
+                        .accessibilityIdentifier("helix.meter.memory")
                 }
             }
             .buttonStyle(.bordered)

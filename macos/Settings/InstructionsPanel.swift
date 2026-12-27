@@ -54,6 +54,9 @@ final class InstructionsSession: ObservableObject {
                 file = path
                 saved = text
                 if draft == original { draft = text }
+                if command == "instructions.set" {
+                    AccessibilityNotification.Announcement("Instructions saved.").post()
+                }
             } catch {
                 self.error = error.localizedDescription
             }
@@ -76,17 +79,22 @@ struct InstructionsPanel: View {
                 editor
                 HStack(spacing: 12) {
                     if session.pending {
-                        ProgressView().controlSize(.small)
+                        ProgressView().controlSize(.small).helixStatus("settings.instructions.progress", "Updating instructions")
                     } else {
                         Text(session.changed ? "Unsaved changes" : session.draft.isEmpty ? "No instructions saved" : "Saved on this Mac")
+                            .accessibilityIdentifier("helix.settings.instructions.state")
                             .font(.callout).foregroundStyle(.secondary)
                     }
                     Spacer()
                     if session.changed {
                         Button("Revert") { session.revert() }
+                            .accessibilityIdentifier("helix.settings.instructions.revert")
+                            .accessibilityHint("Replaces the draft with the last saved instructions.")
                             .disabled(session.pending)
                     }
                     Button("Save") { session.save() }
+                        .accessibilityIdentifier("helix.settings.instructions.save")
+                        .accessibilityHint("Saves the instructions on this Mac. Command-S.")
                         .buttonStyle(.helixPrimary)
                         .keyboardShortcut("s", modifiers: .command)
                         .disabled(session.pending || !session.changed)
@@ -111,6 +119,8 @@ struct InstructionsPanel: View {
             .focused($editing)
             .focusEffectDisabled()
             .accessibilityLabel("Global instructions")
+            .accessibilityIdentifier("helix.settings.instructions.text")
+            .accessibilityHint("Edit instructions for all chats. Command-S saves your changes.")
             .overlay(alignment: .topLeading) {
                 if session.draft.isEmpty {
                     Text("For example, always ask before deleting files or emails.")

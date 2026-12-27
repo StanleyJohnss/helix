@@ -38,6 +38,9 @@ struct ScheduledTasksView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.helixType) private var type
     @State private var editor: PlannerDraft?
+    @State private var returnTo: String?
+    @FocusState private var backFocused: Bool
+    @AccessibilityFocusState private var detailSpoken: Bool
     @State private var cancelling: PlannerSchedule?
     @State private var deleting: PlannerSchedule?
     @State private var changing = false
@@ -80,13 +83,14 @@ struct ScheduledTasksView: View {
                     HStack(spacing: 0) {
                         if task == nil || split {
                             PlannerList(tasks: tasks, context: context, width: listWidth, query: $state.query,
-                                        selected: $state.selected, scrollPosition: $state.listPosition, changing: changing,
+                                        selected: $state.selected, returnTo: $returnTo,
+                                        scrollPosition: $state.listPosition, changing: changing,
                                         runNow: { change($0, "run_now") }, delete: { deleting = $0 },
                                         setActive: { change($0, $1 ? "resume" : "pause") }) { createTask }
                                 .frame(width: listWidth)
                         }
                         if let task {
-                            if split { Color.helixLine.frame(width: 1) }
+                            if split { Color.helixLine.frame(width: 1).accessibilityHidden(true) }
                             detail(task, split: split)
                                 .id(task.id)
                                 .transition(.opacity)
@@ -230,7 +234,7 @@ struct ScheduledTasksView: View {
                 editor = PlannerDraft(context: context)
             } label: {
                 HStack(spacing: 5) {
-                    Image(systemName: "plus")
+                    Image(systemName: "plus").accessibilityHidden(true)
                     Text("Add")
                 }
                 .font(type.medium(13))
@@ -243,9 +247,17 @@ struct ScheduledTasksView: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Add scheduled task")
             .help("Add scheduled task")
+            .accessibilityIdentifier("helix.schedule.add")
+            .accessibilityHint("Opens the schedule editor.")
         } else {
             Button(context.connected ? "Review plan…" : "Connect ChatGPT…") { onSettings("chatgpt") }
         }
+    }
+
+    private func closeDetails() {
+        guard !changing, editor == nil, cancelling == nil, deleting == nil else { return }
+        returnTo = state.selected
+        state.selected = nil
     }
 
     private func detail(_ task: PlannerSchedule, split: Bool) -> some View {
@@ -256,19 +268,23 @@ struct ScheduledTasksView: View {
                         .lineLimit(1)
                         .help(context.projectName(task.project))
                 } else {
-                    Button {
-                        state.selected = nil
-                    } label: {
+                    Button(action: closeDetails) {
                         Label("All tasks", systemImage: "chevron.left")
                     }
                     .buttonStyle(.plain)
+                    .accessibilityIdentifier("helix.schedule.back")
+                    .accessibilityHint("Returns to the list of schedules.")
+                    .focused($backFocused)
+                    .onAppear { backFocused = true }
                 }
                 Spacer(minLength: 0)
-                if changing { ProgressView().controlSize(.small) }
+                if changing {
+                    ProgressView().controlSize(.small).helixStatus("schedule.progress", "Updating " + task.title)
+                }
                 if task.canRunNow {
                     Button { change(task, "run_now") } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: "play.fill").font(.system(size: 10))
+                            Image(systemName: "play.fill").font(.system(size: 10)).accessibilityHidden(true)
                             Text("Run Now").font(type.medium(13))
                         }
                         .fixedSize()
@@ -280,10 +296,15 @@ struct ScheduledTasksView: View {
                     }
                     .buttonStyle(.plain)
                     .help("Start a run in a new chat and keep the schedule")
+                    .accessibilityIdentifier("helix.schedule.run")
+                    .accessibilityHint("Starts a new chat and keeps this schedule.")
                 }
                 if task.canEdit {
                     let paused = task.status == "paused"
                     Button(paused ? "Resume" : "Pause") { change(task, paused ? "resume" : "pause") }
+                        .accessibilityIdentifier("helix.schedule.pause")
+                        .accessibilityLabel(paused ? "Resume schedule" : task.activeRun == nil ? "Pause schedule" : "Pause schedule and cancel current run")
+                        .accessibilityHint(paused ? "Enables scheduled runs again." : "Stops future runs until you resume this schedule.")
                         .buttonStyle(.plain)
                     Button {
                         editor = PlannerDraft(context: context, source: task)
@@ -291,12 +312,16 @@ struct ScheduledTasksView: View {
                         Label("Edit", systemImage: "pencil")
                     }
                     .buttonStyle(.plain)
+                    .accessibilityIdentifier("helix.schedule.edit")
+                    .accessibilityHint("Opens the schedule editor.")
                 }
                 if task.canDelete {
                     Button(role: .destructive) { deleting = task } label: {
                         Label("Delete task…", systemImage: "trash")
                     }
                     .buttonStyle(.plain)
+                    .accessibilityIdentifier("helix.schedule.delete")
+                    .accessibilityHint("Asks before deleting the task and its run history.")
                     .fixedSize()
                 } else if !task.ended {
                     Menu {
@@ -311,10 +336,12 @@ struct ScheduledTasksView: View {
                     .menuIndicator(.hidden)
                     .fixedSize()
                     .accessibilityLabel("More task actions")
+                    .accessibilityIdentifier("helix.schedule.more")
+                    .accessibilityHint("Shows the option to cancel this schedule.")
                 }
                 if split {
                     HelixIconButton("xmark", "Close task details", id: "schedule.closeDetails",
-                                    hint: "Returns to the task list.") { state.selected = nil }
+                                    hint: "Returns to the task list.", action: closeDetails)
                 }
             }
             .disabled(changing)
@@ -326,6 +353,9 @@ struct ScheduledTasksView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(verbatim: task.title)
                             .font(type.heading(19))
+                            .accessibilityIdentifier("helix.schedule.title")
+                            .accessibilityFocused($detailSpoken)
+                            .onAppear { if !split { detailSpoken = true } }
                             .fixedSize(horizontal: false, vertical: true)
                             .accessibilityAddTraits(.isHeader)
                             .textSelection(.enabled)
@@ -352,6 +382,9 @@ struct ScheduledTasksView: View {
             }
         }
         .foregroundStyle(Color.helixConversation)
+        .background(HelixEscapeKey(enabled: enabled && !changing && !HelixQuickOpenState.shared.presented,
+                                   action: closeDetails))
+        .accessibilityAction(.escape, closeDetails)
     }
 
     @ViewBuilder private func notices(_ task: PlannerSchedule) -> some View {
@@ -366,6 +399,7 @@ struct ScheduledTasksView: View {
         if let run = task.activeRun {
             VStack(alignment: .leading, spacing: 6) {
                 Button("Open current run") { onRun(run) }
+                    .accessibilityIdentifier("helix.schedule.currentRun")
                     .buttonStyle(.link)
                     .foregroundStyle(Color.helixMint)
                 if task.canEdit {
@@ -396,6 +430,7 @@ struct ScheduledTasksView: View {
                 GridRow {
                     Text("Files").font(type.regular(12)).foregroundStyle(Color.helixOutput)
                     Button("Show in Finder") { NSWorkspace.shared.open(folder) }.buttonStyle(.link)
+                        .accessibilityIdentifier("helix.schedule.folder")
                 }
             }
             field("ChatGPT", context.profileName(task.account))
@@ -491,6 +526,8 @@ private struct PlannerInstructions: View {
                 .fixedSize(horizontal: false, vertical: true)
             if long {
                 Button(expanded ? "Show less" : "Show full instructions") { expanded.toggle() }
+                    .accessibilityIdentifier("helix.schedule.expandInstructions")
+                    .accessibilityValue(expanded ? "Expanded" : "Collapsed")
                     .buttonStyle(.link)
             }
         }

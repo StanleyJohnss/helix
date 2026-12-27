@@ -7,7 +7,7 @@ final class ServiceSwitch: ObservableObject {
     @Published private(set) var enabled: Bool?
     @Published private(set) var pending = false
     @Published private(set) var error: String?
-    private let prefix: String
+    fileprivate let prefix: String
     private let transport: Transport
     private let onSet: () -> Void
 
@@ -45,6 +45,7 @@ final class ServiceSwitch: ObservableObject {
 struct ServiceSwitchPanel: View {
     let title: String
     let detail: String
+    let hint: String
     @ObservedObject var session: ServiceSwitch
 
     var body: some View {
@@ -53,16 +54,20 @@ struct ServiceSwitchPanel: View {
                 if let enabled = session.enabled {
                     Toggle(title, isOn: Binding(get: { enabled }, set: { session.set($0) }))
                         .labelsHidden()
+                        .accessibilityIdentifier("helix.settings." + session.prefix + "toggle")
+                        .accessibilityLabel(title)
+                        .accessibilityHint(hint)
                         .toggleStyle(.switch)
                         .disabled(session.pending)
                 } else if session.pending {
-                    ProgressView().controlSize(.small)
+                    ProgressView().controlSize(.small).helixStatus("settings." + session.prefix + "loading", "Checking " + title)
                 }
             }
             if let error = session.error {
                 SettingsWarning(message: error)
                 if session.enabled == nil {
                     Button("Try again") { session.load() }
+                        .accessibilityIdentifier("helix.settings." + session.prefix + "retry")
                 }
             }
         }

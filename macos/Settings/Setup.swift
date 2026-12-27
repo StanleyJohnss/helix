@@ -119,11 +119,16 @@ struct HelixSetupView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Button(plan.status?.connected == true ? "Done" : "Skip for now") { finish(.close) }
                     .keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier("helix.setup.done")
+                    .accessibilityHint("Closes setup. You can return to these options in Settings.")
             }
         }
         .padding(20)
         .frame(width: Self.size.width, height: Self.size.height)
         .background(Color.helixSidebar)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Set up Helix")
+        .accessibilityIdentifier("helix.setup")
     }
 }
 
@@ -143,7 +148,7 @@ struct HelixSetupForm: View {
     @StateObject private var access = HelixMacAccess.forSettings
     @ObservedObject private var personal = HelixBrowserBroker.shared.personal
 
-    private enum Option { case mac, chrome, background, gmail }
+    private enum Option: String { case mac, chrome, background, gmail }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -206,6 +211,9 @@ struct HelixSetupForm: View {
             wake = status.wake
         }
         .onAppear { access.refresh() }
+        .onChange(of: plan.status?.connected) { previous, connected in
+            if previous == false && connected == true { AccessibilityNotification.Announcement("Signed in to ChatGPT.").post() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             refreshPermissions()
         }
@@ -214,10 +222,13 @@ struct HelixSetupForm: View {
     @ViewBuilder private var account: some View {
         if plan.pending == "login" {
             HStack {
-                ProgressView().controlSize(.small)
-                Text(plan.cancelling ? "Cancelling sign-in…" : "Continue in your browser.")
+                let status = plan.cancelling ? "Cancelling sign-in…" : "Continue in your browser."
+                ProgressView().controlSize(.small).helixStatus("setup.signInStatus", status)
+                Text(status).accessibilityHidden(true)
                 Spacer()
                 Button("Cancel") { plan.cancelLogin() }.disabled(plan.cancelling)
+                    .accessibilityIdentifier("helix.setup.cancel")
+                    .accessibilityLabel("Cancel ChatGPT sign-in")
             }.frame(height: 32)
         } else if let status = plan.status, !status.connected, status.accounts.isEmpty {
             Button {
@@ -227,6 +238,8 @@ struct HelixSetupForm: View {
             }
             .buttonStyle(.helixPrimary).controlSize(.large)
             .disabled(plan.pending != nil)
+            .accessibilityIdentifier("helix.setup.signIn")
+            .accessibilityHint("Opens the ChatGPT sign-in page in your browser.")
         } else {
             HStack {
                 Label(plan.status?.accountName ?? "ChatGPT", systemImage: "person.crop.circle")
@@ -238,6 +251,8 @@ struct HelixSetupForm: View {
                     else if !status.plan_enabled { Text("Plan off").foregroundStyle(.secondary) }
                 }
                 Button("Manage account", action: manage)
+                    .accessibilityIdentifier("helix.setup.account")
+                    .accessibilityHint("Opens ChatGPT settings.")
             }.frame(height: 32)
         }
     }
@@ -271,17 +286,19 @@ struct HelixSetupForm: View {
                 expanded = open ? nil : option
             } label: {
                 HStack(spacing: 10) {
-                    Image(systemName: symbol).frame(width: 18)
+                    Image(systemName: symbol).frame(width: 18).accessibilityHidden(true)
                     Text(title)
                     Spacer()
                     Text(status).font(.callout).foregroundStyle(.secondary)
-                    Image(systemName: open ? "chevron.down" : "chevron.right")
+                    Image(systemName: open ? "chevron.down" : "chevron.right").accessibilityHidden(true)
                         .font(.system(size: 10, weight: .semibold)).frame(width: 10).foregroundStyle(.secondary)
                 }
                 .frame(minHeight: 40).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(title)
+            .accessibilityIdentifier("helix.setup." + option.rawValue)
+            .accessibilityHint(open ? "Hides these settings." : "Shows these settings.")
             .accessibilityValue(status + (open ? ", expanded" : ", collapsed"))
             if open {
                 VStack(alignment: .leading, spacing: 10, content: detail).padding(.bottom, 14)

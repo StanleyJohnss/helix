@@ -67,7 +67,10 @@ struct PromptsPanel: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 10) {
                 TextField("Search prompts", text: $session.filter).textFieldStyle(.roundedBorder)
+                    .accessibilityIdentifier("helix.settings.prompts.search")
+                    .accessibilityLabel("Search prompts")
                 Button("New Prompt") { open(nil) }
+                    .accessibilityIdentifier("helix.settings.prompts.new")
             }
             if let error = store.error { SettingsWarning(message: error) }
             if shown.isEmpty {
@@ -93,7 +96,9 @@ struct PromptsPanel: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .overlay(alignment: .bottom) { Color.helixLine.frame(height: 1) }
+                    .accessibilityIdentifier("helix.settings.prompts.open.\(prompt.id)")
+                    .accessibilityHint("Opens the prompt for editing.")
+                    .overlay(alignment: .bottom) { Color.helixLine.frame(height: 1).accessibilityHidden(true) }
                 }
             }
         }
@@ -102,8 +107,10 @@ struct PromptsPanel: View {
     private var editor: some View {
         VStack(alignment: .leading, spacing: 10) {
             TextField("Name", text: $session.name).textFieldStyle(.roundedBorder).accessibilityLabel("Prompt name")
+                .accessibilityIdentifier("helix.settings.prompts.name")
             TextField("Description (optional)", text: $session.summary).textFieldStyle(.roundedBorder)
                 .accessibilityLabel("Prompt description")
+                .accessibilityIdentifier("helix.settings.prompts.description")
             Picker("Available in", selection: $session.project) {
                 Text("All projects").tag("")
                 ForEach(projects, id: \.recordID) { Text(verbatim: $0.string("name")).tag($0.recordID) }
@@ -118,10 +125,13 @@ struct PromptsPanel: View {
                 .frame(height: 220)
                 .background(Color.helixPanel, in: HelixShape(12))
                 .accessibilityLabel("Prompt text")
+                .accessibilityIdentifier("helix.settings.prompts.body")
+                .accessibilityHint("Use double braces around a variable name to ask for a value.")
             Text("Write {{name}} where a value is asked for.").font(.callout).foregroundStyle(.secondary)
             if !session.failure.isEmpty { SettingsWarning(message: session.failure) }
             HStack(spacing: 10) {
                 Button(session.changed ? "Discard Changes" : "Back") { close() }
+                    .accessibilityIdentifier("helix.settings.prompts.back")
                 Spacer()
                 if session.editing != nil {
                     Button(session.confirming ? "Delete the File" : "Delete") {
@@ -130,6 +140,8 @@ struct PromptsPanel: View {
                     .foregroundStyle(Color.helixBad)
                 }
                 Button("Save") { save() }
+                    .accessibilityIdentifier("helix.settings.prompts.save")
+                    .accessibilityHint("Saves the prompt. Command-S.")
                     .buttonStyle(.helixPrimary)
                     .keyboardShortcut("s", modifiers: .command)
                     .disabled(session.saving || !HelixPromptText.validName(session.name)

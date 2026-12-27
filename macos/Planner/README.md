@@ -8,7 +8,7 @@ If macOS needs your approval, choose **Open Login Items…** and allow Helix. Ch
 
 ## Set up a task
 
-1. Choose **Add**. Enter a title and instructions, choose a project or **Task folder**, check the ChatGPT profile, and set the date, time and zone. A new task defaults to one run tomorrow at 09:00 in the current zone. The zone stays fixed when you travel. Repeat options include daily, weekdays and weekly on the start date’s weekday.
+1. Choose **Add**. Enter a title and instructions, choose a project or **Task folder**, check the ChatGPT profile, and set the date, time and zone. A new task defaults to one run tomorrow at 09:00 in the current zone. The zone stays fixed when you travel. In the time zone picker, click a row or use the arrow keys and Return. Return also chooses a single search result. Escape keeps the previous zone. Repeat options include daily, weekdays and weekly on the start date’s weekday.
 2. Choose **Local continuation** or **Persistent**. Local continuation is the default. Tasks created here use GPT-6.3 Astra on your selected ChatGPT plan. To enable Persistent for new tasks, complete a Persistent turn with that model and profile. Existing tasks keep their mode if the profile reports **Not tested**.
 3. New and existing tasks use the same tools as a project chat. Put search instructions and any limits on the work in the prompt. Helix adds a previously saved search topic to the instructions if it was missing. When Gmail is connected, new tasks keep that mailbox. If it disconnects, other work can still run.
 4. **Wake Mac for this task** is off by default. If an active task requests a wake and the helper needs setup, choose **Open Background Settings…** and turn on **Wake this Mac**. If you skip setup, the task stays scheduled and can run when the Mac is available. Check **Mac wake** in the task details for confirmation.
@@ -33,7 +33,7 @@ In chat, ask Helix to run a task when mail arrives or a folder changes.
 
 ## Review tasks and results
 
-Search titles, instructions and project names. The filter menu can show just active, paused or past tasks and sort them by next run or task name. Select a row to see the instructions, next deadline, time zone, accounts and any reason the task is waiting. In a wide window you can switch tasks without closing the details. Use **All tasks** to return in a narrow window.
+Search titles, instructions and project names. The filter menu can show just active, paused or past tasks and sort them by next run or task name. Select a row to see the instructions, next deadline, time zone, accounts and any reason the task is waiting. In a wide window you can switch tasks without closing the details. Use **All tasks** or press Escape to return to the list in a narrow window.
 
 Choose **Run Now** in the task details or the row’s context menu to start work in a new chat. This uses your ChatGPT plan and keeps future dates and Mac wake requests. A paused task stays paused. A finished task stays in **Past tasks**. If a run is already due, the button starts that run once, including any missed dates. While a run is active, use **Open current run**.
 

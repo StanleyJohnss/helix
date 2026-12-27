@@ -128,6 +128,10 @@ struct GmailPanel: View {
                     .lineLimit(1).truncationMode(.middle)
                     .textSelection(.enabled).help(stateTitle)
                 Text(stateDetail)
+                    .accessibilityIdentifier("helix.settings.gmail.state")
+                    .onChange(of: status.connected) { _, connected in
+                        if connected { AccessibilityNotification.Announcement("Gmail connected.").post() }
+                    }
                     .font(.callout).foregroundStyle(Color.helixMuted)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -166,6 +170,8 @@ struct GmailPanel: View {
                     }
                 }
                 .labelsHidden()
+                .accessibilityIdentifier("helix.settings.gmail.access")
+                .accessibilityHint("Choose what Helix can do with this mailbox.")
             }
             ForEach(access.abilities, id: \.title) { ability in
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
@@ -229,10 +235,14 @@ struct GmailPanel: View {
         TextField("Email address (optional)", text: $address)
             .textFieldStyle(.roundedBorder).autocorrectionDisabled()
             .help("If you enter an address, Helix will only connect that account.")
+            .accessibilityIdentifier("helix.settings.gmail.address")
+            .accessibilityLabel("Gmail address, optional")
     }
 
     private var connectButton: some View {
         Button("Connect Gmail", action: connect)
+            .accessibilityIdentifier("helix.settings.gmail.connect")
+            .accessibilityHint("Opens Google sign-in in your browser.")
             .buttonStyle(.helixPrimary).controlSize(.large).fixedSize()
             .disabled(!status.configured && effectiveID.isEmpty)
     }
@@ -252,6 +262,8 @@ struct GmailPanel: View {
 
     private func disconnect(_ email: String) -> some View {
         Button("Disconnect…") { disconnecting = true }
+            .accessibilityIdentifier("helix.settings.gmail.disconnect")
+            .accessibilityHint("Asks before disconnecting Gmail.")
             .fixedSize()
             .confirmationDialog("Disconnect Gmail?", isPresented: $disconnecting) {
                 Button("Disconnect", role: .destructive) {
@@ -299,11 +311,13 @@ struct GmailPanel: View {
                         Text("Client ID")
                         TextField(bundledID.isEmpty ? "…apps.googleusercontent.com" : "Included in this build", text: $clientID)
                             .accessibilityLabel("Client ID").autocorrectionDisabled()
+                                .accessibilityIdentifier("helix.settings.gmail.clientID")
                     }
                     GridRow {
                         Text("Client secret")
                         SecureField("If required by your client", text: $secret)
                             .accessibilityLabel("Client secret")
+                                .accessibilityIdentifier("helix.settings.gmail.clientSecret")
                     }
                 }
                 .textFieldStyle(.roundedBorder)

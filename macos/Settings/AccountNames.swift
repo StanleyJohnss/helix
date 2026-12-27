@@ -89,6 +89,8 @@ struct AccountNameEditor: View {
             HStack {
                 TextField("Your name", text: $draft)
                     .accessibilityLabel("Local display name")
+                    .accessibilityIdentifier("helix.settings.displayName")
+                    .accessibilityHint(hint)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 150)
                     .autocorrectionDisabled()
@@ -97,6 +99,8 @@ struct AccountNameEditor: View {
                     save(name)
                 }
                 .disabled(tooLong || name == names.localName(for: account))
+                .accessibilityIdentifier("helix.settings.saveDisplayName")
+                .accessibilityHint("Updates the name shown in Helix on this Mac.")
             }
         }
         .preference(key: HelixUnsavedForm.self, value: draft != names.localName(for: account))

@@ -57,6 +57,11 @@ def expect(state, **wanted):
     assert found == wanted, f"expected {wanted}, found {found}"
 
 
+def press(name):
+    """Press exactly one Helix control in the fixture window using its accessibility action."""
+    return {"cmd": "pressAX", "control": name}
+
+
 def control(state, name):
     """Match an actual accessible control, independent of position and translated titles."""
     found = [item for item in state["ax"] if item["id"] == "helix." + name]
@@ -197,6 +202,24 @@ def composition(home):
     expect(rows[-1], draft="東京[Screen 1]", composer=True, marked=False)
 
 
+def meter_focus(home):
+    """Escape closes an in-window meter first. A new overlay cannot inherit it."""
+    thread = chat(home, "Meter")
+    rows = interface(home, {"cmd": "show", "thread": thread}, WIDE,
+                     {"cmd": "editor", "text": "Draft", "keepCaret": True, "focus": True},
+                     click(892, 785), AX, keys("escape"), AX, keys("x"),
+                     press("composer.usage"), AX, keys("cmd+shift+K"), AX, keys("escape"), AX, keys("y"),
+                     accessibility=True)
+    expect(rows[7], draft="Draftx", composer=True)
+    expect(rows[10], quick_open=True)
+    expect(rows[-1], draft="Draftxy", composer=True)
+    # A fading panel can still have a backing view. Check the state of the live trigger.
+    for index, state in ((4, "Expanded"), (6, "Collapsed"), (9, "Expanded"), (13, "Collapsed")):
+        meter = control(rows[index], "composer.usage")
+        expect(meter, label="Usage", role="AXButton")
+        assert state in meter["value"] and meter["help"], meter
+
+
 def usage_sheet(home):
     """The read-only usage sheet accepts Escape as well as its default Done action."""
     rows = interface(home, WIDE, {"cmd": "newChat"}, {"cmd": "editor", "text": "A", "focus": True, "keepCaret": True},
@@ -255,6 +278,55 @@ def prompt_edit(home):
     state = rows[-1]
     expect(state, prompt="alphax")
     assert "beta" in state["problem"], state
+
+
+def schedule_navigation(home):
+    """Escape returns to the originating task when details replaced the list."""
+    project = call(home, "project.create", name="Fixture")
+    task = call(home, "schedule.create", project=project["id"], title="Morning", prompt="Summarize notes.",
+                account="fixture", mode="local", repeat="daily", zone="UTC", date="2090-06-18", time="09:00")
+    name = "schedule.task." + task["id"]
+    rows = interface(home, {"cmd": "show", "page": "scheduled"}, dict(WIDE, sidebar=False, width=724, height=670),
+                     AX, press(name), AX, keys("escape"), AX, accessibility=True)
+    expect(control(rows[2], name), label="Morning", role="AXButton")
+    expect(control(rows[2], "schedule.enabled." + task["id"]), role="AXCheckBox", value="1")
+    expect(control(rows[2], "schedule.filters"), title="Filter and sort tasks")
+    expect(control(rows[4], "schedule.more"), title="More task actions")
+    expect(control(rows[4], "schedule.pause"), label="Pause schedule")
+    expect(control(rows[6], name), label="Morning")
+    assert not any(item["id"] == "helix.schedule.back" for item in rows[6]["ax"])
+
+
+def schedule_zone(home):
+    """The time zone popover owns Escape. The next key appends to the task name."""
+    rows = interface(home, {"cmd": "show", "page": "scheduled"}, WIDE, AX, press("schedule.add"), WIDE,
+                     keys("n"), AX, press("schedule.editor.zone"), AX, keys("a", "u", "s", "t", "r", "down", "escape"),
+                     keys("x"), AX, press("schedule.editor.zone"), keys("t", "o", "k", "y", "o", "return"),
+                     AX, keys("escape"), LOOK, accessibility=True)
+    expect(control(rows[6], "schedule.editor.name"), label="Task name", value="n")
+    expect(control(rows[6], "schedule.editor.instructions"), label="Instructions")
+    before = control(rows[6], "schedule.editor.zone")
+    expect(control(rows[8], "schedule.zone.search"), role="AXTextField", focused="1")
+    expect(rows[10], text="nx", window="sheet")
+    expect(control(rows[11], "schedule.editor.zone"), value=before["value"])
+    expect(control(rows[14], "schedule.editor.zone"), value="Asia/Tokyo")
+    expect(rows[-1], window="main", page="scheduled")
+
+
+def settings_controls(home):
+    """Account-independent settings expose the chosen theme and file actions. Escape resumes editing."""
+    rows = interface(home, WIDE, {"cmd": "newChat"},
+                     {"cmd": "editor", "text": "Draft", "focus": True, "keepCaret": True},
+                     keys("cmd+,"), AX, press("settings.pane.appearance"), AX, press("settings.pane.browser"),
+                     AX, keys("escape"), keys("x"), accessibility=True)
+    pane = rows[6]
+    expect(control(pane, "settings.pane.appearance"), selected="1")
+    expect(control(pane, "settings.appearance.files"), title="Import or export a theme")
+    themes = [item for item in pane["ax"] if item["id"].startswith("helix.settings.theme.")]
+    assert sum(item.get("selected") == "1" for item in themes) == 1, themes
+    expect(control(rows[8], "settings.pane.browser"), selected="1")
+    expect(control(rows[8], "settings.browser.data"), title="Browser data")
+    expect(rows[-1], draft="Draftx", composer=True)
 
 
 def schedule_sheet(home):
@@ -393,8 +465,8 @@ def browser_resize(home):
 CHECKS = {item.__name__: item for item in (
     accessible_editor, accessible_navigation, accessible_question, quick_open, overlay_focus, quick_draft,
     question_focus, composer_traversal, model_popover, sheet_traversal, composition, project_sheet,
-    usage_sheet, prompt_fields, prompt_text, prompt_sent, prompt_edit, schedule_sheet,
-    theme_sheet, theme_editor, send_options, question_escape, question_search, question_write,
+    meter_focus, usage_sheet, prompt_fields, prompt_text, prompt_sent, prompt_edit, schedule_sheet,
+    schedule_navigation, schedule_zone, settings_controls, theme_sheet, theme_editor, send_options, question_escape, question_search, question_write,
     question_reply, narrow_sidebar, inspector_resize, browser_resize,
 )}
 

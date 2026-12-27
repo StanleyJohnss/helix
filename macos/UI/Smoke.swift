@@ -35,7 +35,7 @@ import WebKit
                 output = root.appendingPathComponent("smoke-before.json")
             }
             window.alphaValue = 0
-            if steps.contains(where: { $0.flag("accessibility") || ["pressQuestion", "sendOption", "shortcut", "escape",
+            if steps.contains(where: { $0.flag("accessibility") || ["pressQuestion", "pressAX", "sendOption", "shortcut", "escape",
                                                         "controls", "quickOpen", "keys", "click"].contains($0.string("cmd")) }) {
                 // AppKit needs a window number for local events and the AX window list.
                 window.orderBack(nil)
@@ -442,6 +442,22 @@ import WebKit
                     var state = focus(session, window)
                     state["trapped"] = HelixQuickOpenState.shared.swallows(tab)
                     outcome = state
+                case "pressAX":
+                    let identifier = "helix." + step.string("control")
+                    var result = await HelixAccessibilityProbe.read(in: window.title, controls: true, press: identifier)
+                    // A new sheet can take another layout pass to publish its controls.
+                    // Never retry an action on an element we already found.
+                    for _ in 0..<20 {
+                        if result.controls.contains(where: { $0["id"] == identifier }) { break }
+                        try await Task.sleep(for: .milliseconds(50))
+                        result = await HelixAccessibilityProbe.read(in: window.title, controls: true, press: identifier)
+                    }
+                    guard result.pressed else {
+                        let count = result.controls.filter { $0["id"] == identifier }.count
+                        throw Failure("Could not press \(identifier) in the fixture window. Found \(count) matches.")
+                    }
+                    try await Task.sleep(for: .milliseconds(200))
+                    outcome = focus(session, window)
                 case "keys":
                     for key in step.strings("keys") {
                         try send(key, to: window)

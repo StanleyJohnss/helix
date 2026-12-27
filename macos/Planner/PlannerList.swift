@@ -50,6 +50,11 @@ struct PlannerList<Create: View>: View {
     let width: CGFloat
     @Binding var query: PlannerQuery
     @Binding var selected: String?
+    @Binding var returnTo: String?
+    @FocusState private var focused: String?
+    @AccessibilityFocusState private var spoken: String?
+    @FocusState private var searching: Bool
+    @AccessibilityFocusState private var searchSpoken: Bool
     @Binding var scrollPosition: String?
     let changing: Bool
     let runNow: (PlannerSchedule) -> Void
@@ -67,6 +72,7 @@ struct PlannerList<Create: View>: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 12) {
                 Text("Schedules")
+                    .accessibilityIdentifier("helix.schedule.heading")
                     .font(type.medium(narrow ? 21 : 24))
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 0)
@@ -99,6 +105,7 @@ struct PlannerList<Create: View>: View {
                     Label("No matching tasks", systemImage: "magnifyingglass")
                 } actions: {
                     Button("Clear filters") { query = PlannerQuery() }
+                        .accessibilityIdentifier("helix.schedule.reset")
                 }
             } else {
                 TimelineView(PlannerClock(visible: visible)) { tick in
@@ -126,12 +133,24 @@ struct PlannerList<Create: View>: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .foregroundStyle(Color.helixConversation)
+        .onChange(of: returnTo, initial: true) { _, id in
+            guard let id else { return }
+            returnTo = nil
+            if matches.contains(where: { $0.id == id }) {
+                focused = id
+                spoken = id
+            } else {
+                searching = true
+                searchSpoken = true
+            }
+        }
     }
 
     private func rows(_ tasks: [PlannerSchedule], now: Date) -> some View {
         ForEach(tasks) { task in
             PlannerRow(task: task, context: context, narrow: narrow, now: now,
                        selected: selected == task.id, changing: changing,
+                       focused: $focused, spoken: $spoken,
                        setActive: { setActive(task, $0) }) {
                 selected = task.id
             }
@@ -173,14 +192,22 @@ struct PlannerList<Create: View>: View {
             .accessibilityLabel("Filter and sort tasks")
             .accessibilityValue("\(query.filter.rawValue), sorted by \(query.order.rawValue)")
             .help("\(query.filter.rawValue) · Sort by \(query.order.rawValue.lowercased())")
+            .accessibilityIdentifier("helix.schedule.filters")
+            .accessibilityHint("Shows filter and sort options for scheduled tasks.")
             HStack(spacing: 7) {
                 Image(systemName: "magnifyingglass").accessibilityHidden(true)
                 TextField("Search", text: $query.search, prompt: Text("Search").foregroundColor(.helixControl))
                     .textFieldStyle(.plain)
                     .font(type.regular(13))
                     .accessibilityLabel("Search tasks, instructions and projects")
+                    .accessibilityIdentifier("helix.schedule.search")
+                    .accessibilityHint("Filters the task list. Escape clears the search.")
+                    .focused($searching)
+                    .accessibilityFocused($searchSpoken)
                     .foregroundStyle(Color.helixConversation)
-                    .onExitCommand { query.search = "" }
+                    .onExitCommand {
+                        if (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true { query.search = "" }
+                    }
                 if !query.search.isEmpty {
                     HelixIconButton("xmark.circle.fill", "Clear search", id: "schedule.clearSearch",
                                     hint: "Removes the text filter from the task list.", size: 21) { query.search = "" }
@@ -202,6 +229,8 @@ private struct PlannerRow: View {
     let now: Date
     let selected: Bool
     let changing: Bool
+    let focused: FocusState<String?>.Binding
+    let spoken: AccessibilityFocusState<String?>.Binding
     let setActive: (Bool) -> Void
     let open: () -> Void
     @State private var hover = false
@@ -228,6 +257,8 @@ private struct PlannerRow: View {
                       task.wake ? "asks the Mac to wake" : nil,
                       context.projects.isEmpty ? nil : context.projectName(task.project)]
             .compactMap { $0 }.joined(separator: ", ")
+        let failed = task.last?.status == "failed" && task.last?.revision == task.revision
+        let status = [timing, next, warning, failed ? "Last run failed" : nil].compactMap { $0 }.joined(separator: ", ")
         let nextText = Text(next)
             .font(type.regular(12))
             .foregroundStyle(warning != nil ? Color.helixAmber : off ? .helixMuted : .helixOutput)
@@ -245,7 +276,7 @@ private struct PlannerRow: View {
                             .foregroundStyle(Color.helixMuted)
                             .lineLimit(2)
                         if narrow { nextText }
-                        if task.last?.status == "failed", task.last?.revision == task.revision {
+                        if failed {
                             Label("Last run failed", systemImage: "exclamationmark.circle")
                                 .font(.callout).foregroundStyle(Color.helixAmber)
                         }
@@ -259,6 +290,13 @@ private struct PlannerRow: View {
             }
             .buttonStyle(.plain)
             .accessibilityAddTraits(selected ? .isSelected : [])
+            .help(warning ?? task.title)
+            .focused(focused, equals: task.id)
+            .accessibilityFocused(spoken, equals: task.id)
+            .accessibilityIdentifier("helix.schedule.task." + task.id)
+            .accessibilityLabel(Text(verbatim: task.title))
+            .accessibilityValue(Text(verbatim: status))
+            .accessibilityHint("Shows this task’s settings and run history.")
             Toggle(task.title, isOn: Binding(get: { task.status == "active" }, set: setActive))
                 .toggleStyle(.switch)
                 .controlSize(.small)
@@ -269,14 +307,15 @@ private struct PlannerRow: View {
                 .accessibilityLabel("Run " + task.title + " on schedule")
                 .help(task.activeRun != nil ? "Open the task to change it while it runs"
                       : task.status == "paused" ? "Resume this schedule" : "Pause this schedule")
+                .accessibilityIdentifier("helix.schedule.enabled." + task.id)
+                .accessibilityHint(task.activeRun == nil ? "Pauses or resumes scheduled runs." : "Open the task to pause it while it runs.")
         }
         .padding(.horizontal, 12)
         .frame(minHeight: 56)
         .background(selected ? Color.helixSelection : hover ? Color.helixHover : .clear,
                     in: HelixShape(10, .continuous))
         .onHover { hover = $0 }
-        .help(warning ?? task.title)
         .padding(.vertical, 2)
-        .overlay(alignment: .bottom) { Color.helixLine.frame(height: 0.5) }
+        .overlay(alignment: .bottom) { Color.helixLine.frame(height: 0.5).accessibilityHidden(true) }
     }
 }

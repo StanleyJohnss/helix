@@ -64,17 +64,22 @@ struct ServersPanel: View {
         if signingIn(server) {
             HStack(spacing: 10) {
                 ProgressView().controlSize(.small)
+                    .helixStatus("settings.server.pending." + server.id, session.cancelling ? "Cancelling sign-in" : "Signing in to " + server.name)
                 Button("Cancel") { session.cancelLogin() }.disabled(session.cancelling)
+                    .accessibilityIdentifier("helix.settings.server.cancel.\(server.id)")
+                    .accessibilityLabel("Cancel sign-in to \(server.name)")
             }
         } else {
             HStack(spacing: 10) {
                 if server.canSignIn {
                     Button("Sign In") { session.perform("login", ["server": server.name]) }
                         .accessibilityLabel("Sign in to \(server.name)")
+                        .accessibilityIdentifier("helix.settings.server.in.\(server.id)")
                 }
                 if server.saved {
                     Button("Sign Out") { session.perform("logout", ["server": server.name]) }
                         .accessibilityLabel("Sign out of \(server.name)")
+                        .accessibilityIdentifier("helix.settings.server.out.\(server.id)")
                 }
             }
             .disabled(session.pending != nil)

@@ -201,9 +201,14 @@ struct RemotePanel: View {
             if let status = remote.status {
                 SettingsRow("Allow remote access") {
                     HStack {
-                        if remote.busy { ProgressView().controlSize(.small) }
+                        if remote.busy {
+                            ProgressView().controlSize(.small).helixStatus("settings.remote.progress", "Updating Mobile Remote")
+                        }
                         Toggle("Allow remote access", isOn: Binding(get: { status.enabled }, set: remote.configure))
                             .labelsHidden().toggleStyle(.switch).tint(Color.helixSwitch)
+                            .accessibilityIdentifier("helix.settings.remote.enabled")
+                            .accessibilityLabel("Allow remote access")
+                            .accessibilityHint("Paired devices can read chats and run tasks on this Mac.")
                             .disabled(!status.enabled && remote.draft.number == nil)
                     }
                 }
@@ -218,6 +223,7 @@ struct RemotePanel: View {
                 }
             } else if remote.warning == nil {
                 ProgressView("Checking Mobile Remote…").controlSize(.small)
+                    .accessibilityIdentifier("helix.settings.remote.checking")
             }
             if let warning = remote.warning {
                 SettingsWarning(message: warning)
@@ -242,6 +248,9 @@ struct RemotePanel: View {
             HStack(spacing: 6) {
                 Text("Port")
                 TextField("Port", text: $remote.draft.port).frame(width: 62)
+                    .accessibilityIdentifier("helix.settings.remote.port")
+                    .accessibilityLabel("Port")
+                    .accessibilityHint("Enter a number from 1 to 65535.")
             }
         }
         if selected != .loopback && (!addresses.isEmpty || !remote.draft.address.isEmpty) {
@@ -263,6 +272,8 @@ struct RemotePanel: View {
         if status.enabled && (remote.draft != status.settings || status.url == nil) {
             SettingsRow("Update connection", detail: "Changing the network, address or port disconnects all devices.") {
                 Button("Apply Changes") { remote.configure(true) }.disabled(remote.draft.number == nil)
+                    .accessibilityIdentifier("helix.settings.remote.apply")
+                    .accessibilityHint("Changing the network, address or port disconnects all devices.")
             }
         }
     }
@@ -282,6 +293,7 @@ struct RemotePanel: View {
             }
         } else {
             Button(status.pairId == nil ? "Pair Device" : "Get New Code") { remote.pair() }
+                .accessibilityIdentifier("helix.settings.remote.pair")
         }
     }
 
@@ -302,6 +314,8 @@ struct RemotePanel: View {
             Text("Use once by \(code.expires.formatted(date: .omitted, time: .standard)). Keep this link private.")
                 .font(.callout).foregroundStyle(Color.helixMuted)
             Button(copied == code.id ? "Copied" : "Copy One-Time Link") { code.copyLink(); copied = code.id }
+                .accessibilityIdentifier("helix.settings.remote.copy")
+                .accessibilityHint("Copies the private pairing link to the clipboard.")
         }
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -322,7 +336,7 @@ struct RemotePanel: View {
                             .font(.callout).foregroundStyle(Color.helixMuted)
                     }
                 } icon: {
-                    Image(systemName: "iphone").foregroundStyle(Color.helixMuted)
+                    Image(systemName: "iphone").foregroundStyle(Color.helixMuted).accessibilityHidden(true)
                 }
             }
         }
