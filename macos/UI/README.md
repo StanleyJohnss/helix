@@ -159,7 +159,7 @@ The review covers the folder that tasks work in, which is the working copy if th
 
 ### Rewind a chat
 
-In an unscheduled chat, hover over the message that started a turn and choose **Rewind…** beside its time. Review the preview before confirming. Helix moves the later conversation, including that message, to a separate chat marked **(before rewind)**.
+In an unscheduled chat, open the **…** menu beside the time on the message that started a turn, or right-click the message. Choose **Rewind…**. Review the preview before confirming. Helix moves the later conversation, including that message, to a separate chat marked **(before rewind)**.
 
 **Also restore project files** can affect edits you or others made since that message. Check the file list first. A rewind leaves sent mail, web actions, background processes, Git history and changes outside the project in place.
 

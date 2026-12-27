@@ -28,26 +28,6 @@ struct HelixRewindReport {
     }
 }
 
-/// Shown on hover. Keyboard focus and VoiceOver reach it while hidden.
-struct HelixRewindButton: View {
-    @Environment(\.helixType) private var type
-    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
-    let visible: Bool
-    let action: () -> Void
-    @FocusState private var focused: Bool
-
-    var body: some View {
-        Button("Rewind…", action: action)
-            .buttonStyle(.plain)
-            .font(type.regular(11.5)).foregroundStyle(Color.helixMuted)
-            .focused($focused)
-            .opacity(visible || focused || voiceOver ? 1 : 0)
-            .help("Return the chat to before this message")
-            .accessibilityIdentifier("helix.chat.rewind")
-            .accessibilityHint("Opens a preview before you rewind.")
-    }
-}
-
 struct HelixRewindSheet: View {
     @Environment(\.helixType) private var type
     @Environment(\.dismiss) private var dismiss
