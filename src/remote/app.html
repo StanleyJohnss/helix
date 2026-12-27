@@ -111,7 +111,7 @@ svg { width: 23px; height: 23px; display: block; stroke: currentColor; stroke-wi
 #messages { padding: 18px 16px 8px; display: flex; flex-direction: column; gap: 22px }
 article { min-width: 0; overflow-wrap: anywhere }
 article .meta { display: flex; align-items: baseline; gap: 8px; margin-bottom: 5px }
-article time { font-variant-numeric: tabular-nums; font-size: .76rem }
+article time { font-variant-numeric: tabular-nums; font-size: .76rem; white-space: nowrap }
 article b { font-weight: 600 }
 .user { align-self: flex-end; max-width: 92%; padding: 10px 14px; border-radius: 18px 18px 5px 18px; background: var(--pane); white-space: pre-wrap }
 .assistant b { color: var(--accent) }
@@ -140,7 +140,8 @@ footer { flex: none; border-top: 1px solid var(--line); padding: 6px 14px max(10
 #actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: .87rem }
 #actions button, #questionBar button { padding: 6px 8px }
 #questionBar { color: var(--attention) }
-#questionBar strong { font-size: .9rem; overflow-wrap: anywhere }
+#questionBar strong { font-size: .9rem }
+#questionBar .cut { display: inline-block; max-width: 100%; vertical-align: bottom }
 #previous, #next { min-width: 44px; font-size: 1.25rem }
 #decision { min-height: 0; border: 0; margin: 0; padding: 0; min-width: 0 }
 #decisionBody { padding-bottom: 6px; gap: 8px }
@@ -947,7 +948,8 @@ function showDecision(agents = agentNames(snapshot.runs)) {
   const index = queue.indexOf(ticket);
   const agent = agents.get(ticket.run);
   ui.questionLabel.textContent = "Question" +
-    (queue.length > 1 ? " " + (index + 1) + " of " + queue.length : "") + (agent ? " · " + agent : "");
+    (queue.length > 1 ? " " + (index + 1) + " of " + queue.length : "");
+  if (agent) ui.questionLabel.append(" · ", element("span", "cut", agent));
   ui.previous.hidden = ui.next.hidden = queue.length < 2;
   ui.previous.disabled = index === 0;
   ui.next.disabled = index === queue.length - 1;
