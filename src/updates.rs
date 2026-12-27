@@ -213,6 +213,7 @@ impl Updates {
                     "No verified update is ready."
                 );
                 self.requested.store(true, Ordering::Release);
+                app.job_events.wake_for_update();
                 self.contact.lock().last_seen = Instant::now();
                 self.recheck.notify_one();
                 app.changed();
