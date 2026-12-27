@@ -111,7 +111,7 @@ struct HelixSectionHeader<Trailing: View>: View {
                         .foregroundStyle(Color.helixMuted)
                         .opacity(hover || hidden ? 1 : 0)
                     Spacer(minLength: 0)
-                    if hidden && count > 0 {
+                    if hidden && count > 0 && id != HelixLayout.Group.chats.rawValue {
                         Text(count.formatted()).font(.system(size: 11)).monospacedDigit().foregroundStyle(Color.helixMuted)
                     }
                 }
