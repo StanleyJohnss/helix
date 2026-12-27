@@ -583,6 +583,7 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
         clock = nil
         if let first = pace.spans.first, let last = pace.spans.last {
             rendering?.clear(NSUnionRange(first.range, last.range))
+            redrawInk(from: first.range.location)
         }
         pace = MarkdownPace()
     }
@@ -592,7 +593,9 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
     /// Rendering attributes leave the stored colors, layout and selection alone.
     /// A storage edit or appearance change also needs the hidden suffix repainted.
     func paint(at now: TimeInterval, refresh: Bool = false) {
-        guard let rendering else { return finishReveal() }
+        guard let rendering, let first = pace.spans.first else { return finishReveal() }
+        // Include the groups retiring this frame, even on the final tick.
+        defer { redrawInk(from: first.range.location) }
         if let retired = pace.retire(at: now) { rendering.clear(retired) }
         guard !pace.spans.isEmpty else { return finishReveal() }
         effectiveAppearance.performAsCurrentDrawingAppearance {
@@ -601,6 +604,26 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
         if clock == nil, window != nil {
             clock = MarkdownRendering.clock(for: self, selector: #selector(frame(_:)))
         }
+    }
+
+    /// AppKit caches paragraphs in separate views. Invalidating only the
+    /// text view leaves the last translucent image in those views on scroll.
+    private func redrawInk(from offset: Int) {
+        guard !bounds.isEmpty else { return }
+        var region = bounds
+        if let storage = contentStorage, let start = storage.location(storage.documentRange.location, offsetBy: offset),
+           let fragment = textLayoutManager?.textLayoutFragment(for: start) {
+            let y = textContainerOrigin.y + fragment.layoutFragmentFrame.minY
+            region.origin.y = y
+            region.size.height = max(0, bounds.maxY - y)
+        }
+        func invalidate(_ view: NSView, in rect: NSRect) {
+            view.setNeedsDisplay(rect)
+            for child in view.subviews where child.frame.intersects(rect) {
+                invalidate(child, in: child.convert(rect, from: view).intersection(child.bounds))
+            }
+        }
+        invalidate(self, in: region)
     }
 
     override func viewDidMoveToWindow() {

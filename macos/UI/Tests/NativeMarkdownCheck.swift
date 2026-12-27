@@ -370,6 +370,29 @@ import SwiftUI
         view.show(next)
         guard ink(start) == nil, ink(end) == nil, view.copyText == "example" else { fail("Completion left a pending fade.") }
 
+        // AppKit can cache each paragraph in its own view. A fresh bitmap
+        // of the parent would hide a stale paragraph on screen.
+        final class Paragraph: NSView {
+            var redrawn = false
+            override func setNeedsDisplay(_ rect: NSRect) {
+                if rect.intersects(bounds) { redrawn = true }
+                super.setNeedsDisplay(rect)
+            }
+        }
+        let prose = MarkdownTextView.make()
+        let page = window(prose, NSSize(width: 320, height: 100))
+        defer { page.contentView = nil }
+        let content = NSView(frame: prose.bounds), heading = Paragraph(frame: prose.bounds)
+        prose.addSubview(content)
+        content.addSubview(heading)
+        prose.show(NSAttributedString(string: "Section 3\nThe next paragraph"), reveal: .first, now: 0)
+        heading.redrawn = false
+        prose.paint(at: 0.07)
+        guard heading.redrawn else { fail("A paragraph kept the first translucent frame.") }
+        heading.redrawn = false
+        prose.paint(at: 0.5)
+        guard heading.redrawn else { fail("The final frame left stale ink on screen.") }
+
         let motion = MarkdownPace.enabled(visible: true, reduceMotion: true, voiceOver: false)
         let more = MarkdownNative.code(next.string + " ещё", language: "swift", type: type)
         view.grow(more, from: start, reveal: motion ? .append : .none, now: 1)
