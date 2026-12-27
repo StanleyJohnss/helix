@@ -106,7 +106,11 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     scratch::init(&tx)?;
     titles::init(&tx)?;
     tx.execute_batch(
-        "CREATE INDEX IF NOT EXISTS calls_turn ON calls(turn);
+        "CREATE TABLE IF NOT EXISTS run_repetitions(
+             run TEXT PRIMARY KEY REFERENCES runs ON DELETE CASCADE,
+             revision INTEGER NOT NULL, state TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS calls_turn ON calls(turn);
          CREATE INDEX IF NOT EXISTS pending_fork_results ON runs(started) WHERE fork_pending;
          CREATE INDEX IF NOT EXISTS runs_parent ON runs(parent);
          CREATE INDEX IF NOT EXISTS inbox_run ON inbox(run);

@@ -20,7 +20,7 @@ mod timeline;
 mod turn;
 
 pub use queue::{dispatch, settle};
-use repetition::Repeats;
+pub(crate) use repetition::reset as reset_repetitions;
 pub(crate) use timeline::{prepare_command, tool_finished, tool_started};
 use turn::{enqueue_calls, execute_turn};
 
@@ -56,6 +56,9 @@ pub(super) fn receive_ready(
         && !intake.ready(db, &r.id)?
     {
         return Ok(false);
+    }
+    if !incoming.is_empty() {
+        reset_repetitions(db, &r.id)?;
     }
     for row in incoming {
         let key = format!("signal:{}", s(&row["source"]));
@@ -176,7 +179,6 @@ async fn wait_for_retry(
 
 async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
     uploads::prepare_legacy(app, id, cancel).await?;
-    let mut repeats = Repeats::default();
     let mut outage = Outage::default();
     let mut prepared = false;
     loop {
@@ -200,7 +202,7 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
         }
         let turn = find(&app.db.lock(), "SELECT id FROM turns WHERE run=?", [id])?;
         if let Some(turn) = turn {
-            if !execute_turn(app, &r, &turn, &mut repeats, cancel).await? {
+            if !execute_turn(app, &r, &turn, cancel).await? {
                 return Ok(());
             }
             continue;

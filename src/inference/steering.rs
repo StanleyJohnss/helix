@@ -228,6 +228,7 @@ impl<'a> Delivery<'a> {
                     FROM inbox WHERE run=? AND source=? AND consumed=0 AND json_extract(payload,'$.status')='accepted'",
                     params![r.id, format!("followup:{}", offer.id)])?;
                 followups::include(app, db, r, &row, &mut offer.intake)?;
+                runtime::reset_repetitions(db, &r.id)?;
             }
             Ok(())
         })?;
