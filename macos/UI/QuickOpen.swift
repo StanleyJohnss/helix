@@ -8,13 +8,19 @@ import SwiftUI
     @Published private(set) var presented = false
     private weak var window: NSWindow?
     private var target: HelixFocusTarget?
+    private weak var unfocusedDraft: HelixDraft?
     private var monitor: Any?
 
-    func toggle(in window: NSWindow) {
+    func toggle(in window: NSWindow, session: HelixSession) {
         guard !presented else { close(); return }
         guard window.attachedSheet == nil else { return }
         self.window = window
         target = HelixFocusTarget(in: window)
+        // A shortcut can arrive before the new editor is mounted. Remember
+        // which draft was open and resolve its view only when closing.
+        if window.firstResponder === window, !session.settingsOpen, let id = session.threadID {
+            unfocusedDraft = session.draft(id)
+        }
         presented = true
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             MainActor.assumeIsolated { self?.swallows(event) == true } ? nil : event
@@ -35,11 +41,12 @@ import SwiftUI
         presented = false
         monitor.map(NSEvent.removeMonitor)
         monitor = nil
-        let previous = target
+        let previous = target, draft = unfocusedDraft
         target = nil
+        unfocusedDraft = nil
         window = nil
         DispatchQueue.main.async { [self] in
-            if !presented { previous?.restore() }
+            if !presented { previous?.restore(or: draft?.messageEditor) }
             action?()
         }
     }

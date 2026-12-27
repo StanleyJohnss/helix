@@ -372,10 +372,10 @@ import WebKit
                     // The soak check sends two bare toggles. A scripted
                     // selection may continue typing into an open field.
                     if step["text"] == nil, step["press"] == nil {
-                        quick.toggle(in: window)
+                        quick.toggle(in: window, session: session)
                         break
                     }
-                    if !quick.presented { quick.toggle(in: window) }
+                    if !quick.presented { quick.toggle(in: window, session: session) }
                     try await Task.sleep(for: .milliseconds(300))
                     guard let field = window.firstResponder as? NSTextView, field.isFieldEditor else {
                         throw Failure("Quick Open did not take the keyboard.")

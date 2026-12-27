@@ -20,8 +20,8 @@ import SwiftUI
     }
 
     @discardableResult
-    func restore() -> Bool {
-        guard let window, let view, view.window === window, !view.isHiddenOrHasHiddenAncestor,
+    func restore(or fallback: NSView? = nil) -> Bool {
+        guard let window, let view = view ?? fallback, view.window === window, !view.isHiddenOrHasHiddenAncestor,
               window.attachedSheet == nil, !window.helixComposing,
               window.makeFirstResponder(view) else { return false }
         if let selection, let editor = window.firstResponder as? NSTextView,

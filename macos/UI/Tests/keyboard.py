@@ -194,11 +194,15 @@ def composition(home):
     """Candidate navigation belongs to the input method. A paste survives its commit."""
     mark = {"cmd": "composition"}
     commit = dict(mark, commit="東京")
-    rows = interface(home, WIDE, {"cmd": "newChat"}, keys("cmd+shift+K"), mark, commit, keys("escape"),
+    # Quick Open can arrive before a new draft gets the keyboard. The fixture's
+    # bare escape step leaves the window itself as the first responder.
+    rows = interface(home, WIDE, {"cmd": "newChat"}, {"cmd": "editor", "focus": True},
+                     {"cmd": "escape"}, LOOK, keys("cmd+shift+K"), mark, commit, keys("escape"),
                      mark, {"cmd": "pasteImage"}, commit, LOOK)
-    expect(rows[3], marked=True, trapped=False)
-    expect(rows[4], text="東京", marked=False, trapped=True)
-    expect(rows[6], marked=True, composer=True)
+    expect(rows[4], composer=False, responder="NSWindow")
+    expect(rows[6], marked=True, trapped=False)
+    expect(rows[7], text="東京", marked=False, trapped=True)
+    expect(rows[9], marked=True, composer=True)
     expect(rows[-1], draft="東京[Screen 1]", composer=True, marked=False)
 
 

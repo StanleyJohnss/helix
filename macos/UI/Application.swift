@@ -715,7 +715,10 @@ enum HelixRestartError: LocalizedError {
     @objc private func findChats() { session.showSidebar(.search) }
     @objc private func archivedChats() { session.showSidebar(.toggleArchive) }
     @objc private func openQuickEntry() { quickEntry.open() }
-    @objc private func quickOpen() { session.openWindow(); HelixQuickOpenState.shared.toggle(in: main) }
+    @objc private func quickOpen() {
+        session.openWindow()
+        HelixQuickOpenState.shared.toggle(in: main, session: session)
+    }
     @objc private func toggleActivity() {
         guard session.current else { return }
         showMain()
