@@ -137,7 +137,7 @@ fn reminders(
             previous < mark && *used >= mark
         });
         if *used >= near || crossed {
-            notes.push(format!("Last input: {used}/{window} tokens ({source}). Growth and cache estimates: memory plan."));
+            notes.push(format!("Last input: {used}/{window} tokens ({source}). Use memory plan for output IDs, growth and the cost of a batch edit."));
         }
     }
     if !notes.is_empty() {
@@ -287,7 +287,7 @@ fn assemble(
     let settings = files.settings;
     let (window, source) = window_size(r.model.as_deref(), r.context_window, &settings);
     instructions.push_str(&format!(
-        "\nOn long tasks, manage working context within {window} tokens with memory. Use plan to select old outputs and edit to hide them in batches to preserve the cache. Read originals by ID instead of guessing."
+        "\nYour context window is {window} tokens. Monitor growth across large tool results. When space matters, memory plan gives output IDs and replay costs. Preserve facts needed later, then batch related removals in one memory edit. Each edit can invalidate cached work. Read originals by source ID when needed."
     ));
     // Only the suffix added here and by auto_recall is absent from local replay.
     let durable_items = input.len();

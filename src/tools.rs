@@ -51,7 +51,7 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         ),
         tool(
             "memory",
-            "Project history and context. op: index (note, revision), search (query), recall/read/bytes/image (id=source_id), stats, plan (growth/cache), edit (hide/show IDs or replace note with {op:'edit',base:revision,note}), undo, restore, compact, history.",
+            "Working context and archive. {op:'plan'} lists output IDs, revision, growth and cache cost. {op:'edit',base:revision,hide:[output IDs],note?:replacement} or show IDs. For many stale screenshots, one edit with keep_screen_groups:N keeps the newest N groups. index (note and sources), search (query), recall/read/bytes/image (id=source_id), stats, undo, restore, compact, history.",
             json!({"op":text,"id":text,"query":text,"hide":{"type":"array","items":text},"show":{"type":"array","items":text},"steps":{"type":"integer"}}),
         ),
         tool(

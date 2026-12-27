@@ -178,6 +178,7 @@ pub fn meter(
     db: &Connection,
     r: &Run,
     turn: &str,
+    results: &[Value],
     settings: &Result<config::Config>,
 ) -> Result<Option<String>> {
     let usage = db
@@ -196,9 +197,21 @@ pub fn meter(
         .filter(|&n| n <= tokens)
         .map(|n| format!(", cache {:.1}%", 100.0 * n as f64 / tokens as f64))
         .unwrap_or_default();
-    Ok(Some(format!(
-        "[Helix previous input {tokens}/{window}{cache}]"
-    )))
+    // The measured count predates these results. Give the model an early
+    // signal when a single text batch could fill a tenth of the window.
+    // Keep bytes explicit. A large register and prose tokenize differently.
+    let bytes: u64 = results
+        .iter()
+        .filter_map(|item| item["output"].as_str())
+        .map(|text| text.len() as u64)
+        .sum();
+    let mut meter = format!("[Helix previous input {tokens}/{window}{cache}]");
+    if bytes > 0 && bytes >= window.saturating_mul(4) / 10 {
+        meter.push_str(&format!(
+            " [New tool text adds {bytes} bytes. Memory plan lists output IDs for batch edits.]"
+        ));
+    }
+    Ok(Some(meter))
 }
 
 #[derive(Default)]

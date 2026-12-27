@@ -220,7 +220,13 @@ pub(super) async fn execute_turn(
             None
         } else {
             let settings = config::load(&service.root);
-            context_samples::meter(&service.db.lock(), &run, &turn_id, &settings)?
+            context_samples::meter(
+                &service.db.lock(),
+                &run,
+                &turn_id,
+                &turn_data.results,
+                &settings,
+            )?
         };
         let file = slot.prepare_exchange_with_meter(
             output.as_array().context("Invalid output")?,
