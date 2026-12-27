@@ -64,7 +64,7 @@ The first task asks for a working note, an appended correction, hiding a command
 
 ## Live measurements on 26 December 2026
 
-The [baseline service](https://github.com/StanleyJohnss/helix/commit/0b817b98f1a3854f44e91857e4f6ee6ee9157949) and the integration build used GPT-6.3 Astra, medium effort, an isolated evaluation sign-in and the same worker and helpers. Both services were debug builds. The baseline ran first. The runner recorded the checkout at report time while development continued. The service source snapshots were `0b817b98` and `68e1a2ef`. Both used the same checker and tasks. Each row sums two attempts. No usage counts were missing.
+The baseline service (the merge of `codex/astra-behavior-draft` in PR #88) and the integration build used GPT-6.3 Astra, medium effort, an isolated evaluation sign-in and the same worker and helpers. Both services were debug builds. The baseline ran first. The runner recorded the checkout at report time while development continued. The service source snapshots were `0b817b98` and `68e1a2ef`. Both used the same checker and tasks. Each row sums two attempts. No usage counts were missing.
 
 | Task and build | Passed | Requests | Input | Cached | Uncached | Output | Seconds |
 |---|---:|---:|---:|---:|---:|---:|---:|
