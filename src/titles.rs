@@ -196,7 +196,7 @@ async fn generate(app: &App, job: &Job, attempts: helix_provider::Attempts) -> R
         "Real credentials are disabled in title tests"
     );
     let provider = app.provider.as_ref().context("ChatGPT is unavailable")?;
-    let (tx, mut rx) = mpsc::channel(8);
+    let (tx, rx) = mpsc::channel(8);
     let stream = provider.respond_tracked(
         &job.account,
         request,
@@ -204,22 +204,37 @@ async fn generate(app: &App, job: &Job, attempts: helix_provider::Attempts) -> R
         app.shutdown.child_token(),
         attempts,
     );
+    read_title(app, job, stream, rx).await
+}
+
+async fn read_title(
+    app: &Service,
+    job: &Job,
+    stream: impl Future<Output = Result<Value>>,
+    mut rx: mpsc::Receiver<Value>,
+) -> Result<Value> {
     tokio::pin!(stream);
     let mut size = 0;
     let mut cursor = 0;
-    let mut check = tokio::time::interval(Duration::from_millis(250));
     loop {
+        // Subscribe before checking. A title can be revoked during provider
+        // backoff, but another text fragment alone needs no database read.
+        let moved = app.moved.notified();
+        let current = app.cursor.load(Ordering::Acquire);
+        if current != cursor {
+            cursor = current;
+            let valid = app
+                .db
+                .lock()
+                .prepare_cached("SELECT 1 FROM title_intents WHERE run=?")?
+                .exists([&job.run])?;
+            ensure!(
+                valid && connected(app, &job.account, &job.model),
+                "Title no longer needed"
+            );
+        }
         tokio::select! {
-            _ = check.tick() => {
-                // A title may outlive the main run. Stop consuming the stream
-                // on revocation, including a deletion during provider backoff.
-                let current = app.cursor.load(Ordering::Acquire);
-                if current != cursor {
-                    cursor = current;
-                    let valid = find(&app.db.lock(), "SELECT run FROM title_intents WHERE run=?", [&job.run])?;
-                    ensure!(valid.is_some() && connected(app, &job.account, &job.model), "Title no longer needed");
-                }
-            }
+            _ = moved => {}
             result = &mut stream => return result,
             Some(event) = rx.recv() => {
                 if event["type"] == "response.output_text.delta" {
@@ -318,6 +333,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rename_interrupts_a_title_during_provider_backoff() -> Result<()> {
+        let (_dir, app, r) = fixture(true, "New chat").await?;
+        let job = app.transaction(|db| reserve(&app, db, &r.id))?.unwrap();
+        let (_tx, rx) = mpsc::channel(1);
+        let title = read_title(&app, &job, std::future::pending(), rx);
+        tokio::pin!(title);
+        assert!(futures_util::poll!(&mut title).is_pending());
+        app.changed();
+        assert!(futures_util::poll!(&mut title).is_pending());
+        app.transaction(|db| chats::rename(db, &json!({"thread":r.thread,"title":"My title"})))?;
+        assert!(matches!(
+            futures_util::poll!(&mut title),
+            std::task::Poll::Ready(Err(error)) if error.to_string() == "Title no longer needed"
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn title_cost_is_separate_from_the_model_turn_and_does_not_enter_chat() -> Result<()> {
         let (_dir, app, r) = fixture(true, "New chat").await?;
         app.transaction(|db| {
@@ -327,6 +360,7 @@ mod tests {
         let dispatch = tokio::spawn(runtime::dispatch(app.clone()));
         let ready = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
+                let moved = app.moved.notified();
                 let complete = app.db.lock().query_row(
                     "SELECT EXISTS(SELECT 1 FROM runs r JOIN threads t ON r.thread=t.id
                      WHERE r.status='completed' AND r.id=? AND t.title='Fixture chat title')",
@@ -336,7 +370,7 @@ mod tests {
                 if complete {
                     return Ok::<_, anyhow::Error>(());
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                moved.await;
             }
         })
         .await;
