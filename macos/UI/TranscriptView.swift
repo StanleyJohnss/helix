@@ -20,6 +20,7 @@ struct TranscriptPart {
     var kept = false
     /// When it was written, in seconds since 1970. A turn's own line has none.
     var at: Int64 = 0
+    var streaming = false
     let content: Content
 }
 
@@ -62,13 +63,13 @@ struct TranscriptPart {
 
     required init?(coder: NSCoder) { nil }
 
-    func show(_ segment: MarkdownSegment, content: Int, open: OpenURLAction?) {
+    func show(_ segment: MarkdownSegment, content: Int, open: OpenURLAction?, reveal: MarkdownTextView.Reveal) {
         text.open = open
         self.content = content
         gap = segment.gap
         if quotes != segment.continuedQuotes || quotes > 0 { needsDisplay = true }
         quotes = segment.continuedQuotes
-        if let string = segment.text { text.show(string) }
+        if let string = segment.text { text.show(string, reveal: reveal) }
         needsLayout = true
     }
 
@@ -110,9 +111,9 @@ struct TranscriptPart {
         }
     }
 
-    func show(_ code: MarkdownCode, gap: CGFloat, lead: CGFloat, content: Int) {
+    func show(_ code: MarkdownCode, gap: CGFloat, lead: CGFloat, content: Int, reveal: MarkdownTextView.Reveal = .none) {
         self.content = content
-        block.show(code, gap: gap, lead: lead)
+        block.show(code, gap: gap, lead: lead, reveal: reveal)
     }
 
     func fit(width: CGFloat) {}
@@ -288,6 +289,9 @@ struct TranscriptPart {
     private var mountsAll = false
     /// Rows that have just come and rise into place.
     private var arriving = Set<String>()
+    /// Only changes received in this pass. Scrolling or returning to a chat
+    /// must not play an earlier burst again.
+    private var reveals: [String: MarkdownTextView.Reveal] = [:]
     /// When the reader last opened something. Its rows rise into place too.
     var unfolded = -1.0
     /// The pointer came to a row, or left it.
@@ -438,16 +442,39 @@ struct TranscriptPart {
     fileprivate func cell(_ id: String) -> TranscriptCell? { cells[id] }
     fileprivate var mounted: Int { cells.count }
 
+    private func prepareReveals(_ next: [TranscriptPart]) {
+        guard !parts.isEmpty, environment.values.allowsMarkdownMotion else { return }
+        for part in next where part.streaming {
+            let id = part.entry.id
+            if let old = cells[id] {
+                if old.content != part.entry.content { reveals[id] = .append }
+            } else if layout.index(of: id) == nil {
+                reveals[id] = .first
+            }
+        }
+    }
+
+    /// Completion can leave the rendered string identical down to its attributes.
+    func finishReveals(in row: String? = nil) {
+        for (id, cell) in cells {
+            if let row {
+                guard let index = layout.index(of: id), layout.entries[index].row == row else { continue }
+            }
+            (cell as? TranscriptTextCell)?.text.finishReveal()
+            (cell as? TranscriptCodeCell)?.block.text.finishReveal()
+        }
+    }
+
     private func mount(_ part: TranscriptPart) -> TranscriptCell {
         let id = part.entry.id
         if let cell = cells[id] {
             if cell.content == part.entry.content { return cell }
             switch (part.content, cell) {
             case (.text(let segment), let cell as TranscriptTextCell):
-                cell.show(segment, content: part.entry.content, open: environment.values.openURL)
+                cell.show(segment, content: part.entry.content, open: environment.values.openURL, reveal: reveals[id] ?? .none)
                 return cell
             case (.code(let code, let gap, let lead), let cell as TranscriptCodeCell):
-                cell.show(code, gap: gap, lead: lead, content: part.entry.content)
+                cell.show(code, gap: gap, lead: lead, content: part.entry.content, reveal: reveals[id] ?? .none)
                 return cell
             case (.table(let grid, let gap, let lead), let cell as TranscriptTableCell):
                 cell.show(grid, gap: gap, lead: lead, content: part.entry.content, open: environment.values.openURL)
@@ -468,13 +495,13 @@ struct TranscriptPart {
             host.view.frame = NSRect(x: columnX + part.inset, y: -10_000, width: columnWidth - part.inset, height: part.entry.estimate)
             document.addSubview(host.view)
         }
-        if arriving.contains(part.entry.row) { rise(cell.view) }
+        if !part.streaming && arriving.contains(part.entry.row) { rise(cell.view) }
         return cell
     }
 
     /// Lets a new row arrive without moving anything around it.
     private func rise(_ view: NSView) {
-        guard !environment.values.accessibilityReduceMotion else { return }
+        guard environment.values.allowsMarkdownMotion else { return }
         view.wantsLayer = true
         let fade = CABasicAnimation(keyPath: "opacity"), move = CABasicAnimation(keyPath: "transform.translation.y")
         fade.fromValue = 0
@@ -491,11 +518,11 @@ struct TranscriptPart {
             switch part.content {
             case .text(let segment):
                 let cell = spare.popLast() ?? TranscriptTextCell(frame: .zero)
-                cell.show(segment, content: part.entry.content, open: environment.values.openURL)
+                cell.show(segment, content: part.entry.content, open: environment.values.openURL, reveal: reveals[part.entry.id] ?? .none)
                 return cell
             case .code(let code, let gap, let lead):
                 let cell = spareCode.popLast() ?? TranscriptCodeCell()
-                cell.show(code, gap: gap, lead: lead, content: part.entry.content)
+                cell.show(code, gap: gap, lead: lead, content: part.entry.content, reveal: reveals[part.entry.id] ?? .none)
                 return cell
             case .table(let grid, let gap, let lead):
                 let cell = spareTables.popLast() ?? TranscriptTableCell()
@@ -691,7 +718,8 @@ struct TranscriptPart {
         for part in next where part.at > 0 && (opening || abs(now - Double(part.at)) < 2.5) && !old.contains(part.entry.row) {
             arriving.insert(part.entry.row)
         }
-        defer { arriving = [] }
+        prepareReveals(next)
+        defer { arriving = []; reveals = [:] }
         let place = row.flatMap(position)
         if place != nil { following = false }
         replace(next) { layout in
@@ -703,6 +731,8 @@ struct TranscriptPart {
     /// New contents of one row. False if the list does not have that row.
     func show(_ next: [TranscriptPart], for row: String) -> Bool {
         guard let last = parts.lastIndex(where: { $0.entry.row == row }) else { return false }
+        prepareReveals(next)
+        defer { reveals = [:] }
         var first = last
         while first > 0, parts[first - 1].entry.row == row { first -= 1 }
         parts.replaceSubrange(first...last, with: next)
@@ -760,6 +790,7 @@ struct TranscriptPart {
         if next != signature {
             signature = next
             environment.values = values
+            if !values.allowsMarkdownMotion { finishReveals() }
         }
         if mountsAll != self.mountsAll {
             self.mountsAll = mountsAll

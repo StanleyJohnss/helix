@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 
 /// Prose and code as AppKit text (TextKit 2), laid out like the SwiftUI blocks,
@@ -404,6 +405,11 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
     private var contentStorage: NSTextContentStorage?
     private var heights: [CGFloat: CGFloat] = [:]
     private var longest: CGFloat?
+    private var pace = MarkdownPace()
+    private var clock: CADisplayLink?
+
+    /// A new cell can still contain the text of a different answer.
+    enum Reveal { case none, first, append }
 
     private static let unbounded: CGFloat = 100_000
 
@@ -432,12 +438,20 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
 
     /// Replaces only what changed, so a growing answer lays out only its end
     /// and a selection above it stays.
-    func show(_ next: NSAttributedString, wraps: Bool = true) {
+    func show(_ next: NSAttributedString, wraps: Bool = true, reveal: Reveal = .none, now: TimeInterval = CACurrentMediaTime()) {
         if wraps != self.wraps {
             self.wraps = wraps
             heights = [:]
         }
-        guard let storage = textContentStorage, let text = storage.textStorage, !text.isEqual(to: next) else { return }
+        guard let storage = textContentStorage, let text = storage.textStorage else { return }
+        if text.isEqual(to: next) {
+            if reveal != .append { finishReveal() }
+            if reveal == .first {
+                pace.append(next.string, after: 0, now: now)
+                paint(at: now, refresh: true)
+            }
+            return
+        }
         var same = 0
         let limit = min(text.length, next.length)
         let old = text.string as NSString, new = next.string as NSString
@@ -450,26 +464,23 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
             while same < end, old.character(at: same) == new.character(at: same) { same += 1 }
             if same < end { break }
         }
-        heights = [:]
-        longest = nil
-        let selected = selectedRange()
-        storage.performEditingTransaction {
-            text.replaceCharacters(in: NSRange(location: same, length: text.length - same),
-                                   with: next.attributedSubstring(from: NSRange(location: same, length: next.length - same)))
+        // A new scalar can extend the last character, or share the leading
+        // surrogate of the one it replaces.
+        if same > 0, same < next.length {
+            same = new.rangeOfComposedCharacterSequence(at: same).location
         }
-        if selected.length > 0, NSMaxRange(selected) <= text.length { setSelectedRange(selected) }
+        let revised = reveal == .append && same < text.length && !next.string.utf8.starts(with: text.string.utf8)
+        longest = nil
+        replace(next, from: same, storage: storage, text: text, reveal: revised ? .none : reveal, now: now)
     }
 
     /// The same text with more at its end. Everything before `start` keeps its layout.
-    func grow(_ next: NSAttributedString, from start: Int) {
-        guard let storage = textContentStorage, let text = storage.textStorage, start <= text.length, start <= next.length else { return show(next, wraps: wraps) }
-        heights = [:]
-        let selected = selectedRange(), known = longest
-        storage.performEditingTransaction {
-            text.replaceCharacters(in: NSRange(location: start, length: text.length - start),
-                                   with: next.attributedSubstring(from: NSRange(location: start, length: next.length - start)))
+    func grow(_ next: NSAttributedString, from start: Int, reveal: Reveal = .none, now: TimeInterval = CACurrentMediaTime()) {
+        guard let storage = textContentStorage, let text = storage.textStorage, start >= 0, start <= text.length, text.length <= next.length else {
+            return show(next, wraps: wraps, reveal: reveal, now: now)
         }
-        if selected.length > 0, NSMaxRange(selected) <= text.length { setSelectedRange(selected) }
+        let known = longest
+        replace(next, from: start, storage: storage, text: text, reveal: reveal, now: now)
         // No line gets shorter, so only the new ones can be the longest.
         guard !wraps, let known, let layout = lay(Self.unbounded),
               let from = storage.location(storage.documentRange.location, offsetBy: start) else { return longest = nil }
@@ -480,6 +491,99 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
         }
         longest = max(known, ceil(width))
     }
+
+    private func replace(_ next: NSAttributedString, from start: Int, storage: NSTextContentStorage,
+                         text: NSTextStorage, reveal: Reveal, now: TimeInterval) {
+        if reveal != .append { finishReveal() }
+        // Syntax highlighting can revisit earlier characters. Fade only the
+        // letters beyond the old end, regardless of how far back the edit goes.
+        let offset = reveal == .first ? 0 : text.length
+        let selected = selectedRanges
+        heights = [:]
+        storage.performEditingTransaction {
+            text.replaceCharacters(in: NSRange(location: start, length: text.length - start),
+                                   with: next.attributedSubstring(from: NSRange(location: start, length: next.length - start)))
+        }
+        if selected.contains(where: { $0.rangeValue.length > 0 }),
+           selected.allSatisfy({ NSMaxRange($0.rangeValue) <= text.length }), selectedRanges != selected {
+            selectedRanges = selected
+        }
+        guard reveal != .none else { return }
+        pace.append(next.string, after: offset, now: now)
+        paint(at: now, refresh: true)
+    }
+
+    // MARK: Streaming ink
+
+    private func textRange(_ range: NSRange) -> NSTextRange? {
+        guard let storage = contentStorage,
+              let start = storage.location(storage.documentRange.location, offsetBy: range.location),
+              let end = storage.location(start, offsetBy: range.length) else { return nil }
+        return NSTextRange(location: start, end: end)
+    }
+
+    func finishReveal() {
+        guard !pace.spans.isEmpty || clock != nil else { return }
+        clock?.invalidate()
+        clock = nil
+        if let first = pace.spans.first, let last = pace.spans.last,
+           let all = textRange(NSUnionRange(first.range, last.range)) {
+            textLayoutManager?.invalidateRenderingAttributes(for: all)
+        }
+        pace = MarkdownPace()
+    }
+
+    @objc private func frame(_ sender: CADisplayLink) { paint(at: CACurrentMediaTime()) }
+
+    /// Rendering attributes leave the stored colors, layout and selection alone.
+    /// A storage edit or appearance change also needs the hidden suffix repainted.
+    func paint(at now: TimeInterval, refresh: Bool = false) {
+        guard let layout = textLayoutManager, let text = contentStorage?.textStorage else { return finishReveal() }
+        if let retired = pace.retire(at: now), let done = textRange(retired) {
+            layout.invalidateRenderingAttributes(for: done)
+        }
+        guard let last = pace.spans.last else { return finishReveal() }
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            for span in pace.spans {
+                if span.start >= now {
+                    if refresh, let hidden = textRange(NSUnionRange(span.range, last.range)) {
+                        layout.setRenderingAttributes([.foregroundColor: NSColor.clear, .backgroundColor: NSColor.clear], for: hidden)
+                    }
+                    break
+                }
+                let opacity = MarkdownReveal.opacity(elapsed: now - span.start)
+                text.enumerateAttributes(in: span.range, options: .longestEffectiveRangeNotRequired) { attributes, run, _ in
+                    guard let target = self.textRange(run) else { return }
+                    let link = attributes[.link] == nil ? nil : self.linkTextAttributes?[.foregroundColor] as? NSColor
+                    let color = link ?? attributes[.foregroundColor] as? NSColor ?? .textColor
+                    var ink: [NSAttributedString.Key: Any] = [.foregroundColor: color.withAlphaComponent(color.alphaComponent * opacity)]
+                    if let background = attributes[.backgroundColor] as? NSColor {
+                        ink[.backgroundColor] = background.withAlphaComponent(background.alphaComponent * opacity)
+                    }
+                    layout.setRenderingAttributes(ink, for: target)
+                }
+            }
+        }
+        if clock == nil, window != nil {
+            let link = displayLink(target: self, selector: #selector(frame(_:)))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+            link.add(to: .main, forMode: .common)
+            clock = link
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil else { return finishReveal() }
+        if !pace.spans.isEmpty { paint(at: CACurrentMediaTime(), refresh: true) }
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        finishReveal()
+    }
+
+    // MARK: Layout
 
     private func lay(_ width: CGFloat) -> NSTextLayoutManager? {
         guard let container = textContainer, let layout = textLayoutManager else { return nil }
@@ -562,6 +666,7 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
         super.viewDidChangeEffectiveAppearance()
         guard let layout = textLayoutManager else { return }
         layout.invalidateRenderingAttributes(for: layout.documentRange)
+        if !pace.spans.isEmpty { paint(at: CACurrentMediaTime(), refresh: true) }
         needsDisplay = true
     }
 
@@ -646,11 +751,11 @@ struct MarkdownNativeText: NSViewRepresentable {
         if view.linkTextAttributes?[.foregroundColor] as? NSColor != ink {
             view.linkTextAttributes = [.foregroundColor: ink, .cursor: NSCursor.pointingHand]
         }
-        view.show(text, wraps: wraps)
+        view.show(text, wraps: wraps, reveal: context.environment.revealMarkdown)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView view: MarkdownTextView, context: Context) -> CGSize? {
-        view.show(text, wraps: wraps)
+        view.show(text, wraps: wraps, reveal: context.environment.revealMarkdown)
         guard wraps else {
             let width = view.naturalWidth
             return CGSize(width: width, height: view.height(width: width))
@@ -666,4 +771,14 @@ struct MarkdownNativeText: NSViewRepresentable {
 extension EnvironmentValues {
     /// Off where the SwiftUI renderer is the one being compared.
     @Entry var helixNativeText: Bool = !HelixPerf.swiftUIText
+    @Entry var helixStreamingMarkdown = false
+
+    @MainActor var allowsMarkdownMotion: Bool {
+        MarkdownPace.enabled(visible: helixWindowVisible, reduceMotion: accessibilityReduceMotion,
+                             voiceOver: accessibilityVoiceOverEnabled || HelixPerf.voiceOver)
+    }
+
+    @MainActor fileprivate var revealMarkdown: MarkdownTextView.Reveal {
+        helixStreamingMarkdown && allowsMarkdownMotion ? .append : .none
+    }
 }

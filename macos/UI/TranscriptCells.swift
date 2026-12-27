@@ -523,6 +523,7 @@ private struct TranscriptHost: NSViewRepresentable {
         case .note, .answer:
             let item = row.record, data = item.object("data")
             let commentary = item.string("kind") == "commentary", streaming = data.flag("streaming")
+            if !streaming, old?.record.object("data").flag("streaming") == true { view.finishReveals(in: row.id) }
             let actionsHeight: CGFloat = commentary || streaming ? 0 : 28
             if voiceOver || !native {
                 estimate = MarkdownBlock.height(item.string("text")) + actionsHeight + (commentary ? 0 : 4)
@@ -545,7 +546,7 @@ private struct TranscriptHost: NSViewRepresentable {
                     case .table(let grid, let gap, let lead): .table(grid, gap: gap, lead: lead)
                     case .hosted(let view): .hosted(view)
                     }
-                    return TranscriptPart(entry: entry, inset: row.inset, at: at, content: content)
+                    return TranscriptPart(entry: entry, inset: row.inset, at: at, streaming: streaming, content: content)
                 }
             }
             if let old, old.read == nil, source != nil {

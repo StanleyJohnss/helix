@@ -39,6 +39,7 @@ import SwiftUI
         if let at = arguments.firstIndex(of: "--pictures") { return pictures(URL(fileURLWithPath: arguments[at + 1])) }
         if arguments.contains("--bench") { return bench() }
         if arguments.contains("--bars") { return verifyBars() }
+        verifyReveal()
         verifyContents()
         verifyGeometry(verbose: arguments.contains("--verbose"))
         verifyBaselines()
@@ -319,6 +320,66 @@ import SwiftUI
     /// From the top of the answer down.
     static func texts(_ view: NSView) -> [MarkdownTextView] {
         views(view, MarkdownTextView.self).sorted { $0.convert(NSPoint.zero, to: view).y < $1.convert(NSPoint.zero, to: view).y }
+    }
+
+    static func verifyReveal() {
+        // Run the real native edit and drawing code on a manual clock. No
+        // display callbacks or changes to system accessibility preferences.
+        let view = MarkdownTextView.make()
+        guard let layout = view.textLayoutManager, let storage = view.textContentStorage else { fail("Missing TextKit 2.") }
+        func ink(_ offset: Int) -> NSColor? {
+            var result: NSColor?
+            layout.enumerateRenderingAttributes(from: layout.documentRange.location, reverse: false) { _, attributes, range in
+                let from = storage.offset(from: storage.documentRange.location, to: range.location)
+                let to = storage.offset(from: storage.documentRange.location, to: range.endLocation)
+                if (from..<to).contains(offset) { result = attributes[.foregroundColor] as? NSColor }
+                return to <= offset
+            }
+            return result
+        }
+
+        let type = typography(14)
+        let prefix = "let example = ", extra = "👩‍💻 Привет, мир!"
+        let next = MarkdownNative.code(prefix + extra, language: "swift", type: type)
+        let start = prefix.utf16.count, end = next.length - 1
+        view.show(MarkdownNative.code(prefix, language: "swift", type: type))
+        let selection = NSRange(location: 4, length: 7)
+        view.setSelectedRange(selection)
+        // The tokenizer can re-highlight even the selected word.
+        view.grow(next, from: 0, reveal: .append, now: 0)
+        let height = view.height(width: 120)
+        guard ink(start) == .clear, ink(end) == .clear, ink(4) == nil,
+              view.string == prefix + extra, view.copyText == "example" else {
+            fail("New native text appeared at full opacity or lost its selectable layout.")
+        }
+        view.paint(at: 0.07)
+        guard let half = ink(start), abs(half.alphaComponent - 0.5) < 0.001, ink(start + 4) == half,
+              ink(end) == .clear, view.selectedRange() == selection, view.height(width: 120) == height,
+              view.textStorage?.isEqual(to: next) == true else { fail("Revealing ink changed the glyph, selection or stored colors.") }
+        view.show(next)
+        guard ink(start) == nil, ink(end) == nil, view.copyText == "example" else { fail("Completion left a pending fade.") }
+
+        let motion = MarkdownPace.enabled(visible: true, reduceMotion: true, voiceOver: false)
+        let more = MarkdownNative.code(next.string + " ещё", language: "swift", type: type)
+        view.grow(more, from: start, reveal: motion ? .append : .none, now: 1)
+        guard ink(more.length - 1) == nil, !MarkdownPace.enabled(visible: true, reduceMotion: false, voiceOver: true)
+        else { fail("Reduced motion or VoiceOver delayed new text.") }
+
+        var pace = MarkdownPace()
+        let burst = String(repeating: extra, count: 12)
+        pace.append(burst, after: 0, now: 0)
+        guard let last = pace.spans.last, (0.12...0.22).contains(last.start) else { fail("An isolated burst was not paced.") }
+        let early = pace.spans.prefix { $0.start <= 0.04 }.map(\.start)
+        pace.append(burst + burst, after: burst.utf16.count, now: 0.04)
+        guard pace.spans.prefix(early.count).map(\.start) == early,
+              let caught = pace.spans.first(where: { NSMaxRange($0.range) >= burst.utf16.count }), caught.start < last.start,
+              pace.retire(at: 0.04 + 0.22 + MarkdownReveal.duration) == NSRange(location: 0, length: burst.utf16.count * 2),
+              pace.spans.isEmpty else { fail("Catching up replayed visible letters or left a typing queue.") }
+        pace.append("👩", after: 0, now: 1)
+        pace.append("👩‍💻Я", after: 2, now: 1.02)
+        guard pace.spans.map(\.range) == [NSRange(location: 0, length: 5), NSRange(location: 5, length: 1)],
+              pace.spans.first?.start == 1 else { fail("A packet split an emoji into separate fades.") }
+        print("native ink: pacing, grapheme boundaries, selection, completion and accessibility ok")
     }
 
     static func verifyContents() {
