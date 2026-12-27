@@ -335,6 +335,56 @@ async fn a_paused_answer_survives_restart_exactly_once() -> Result<()> {
 }
 
 #[tokio::test]
+async fn upgrade_retires_pending_downloads_and_wakes_the_waiter_once() -> Result<()> {
+    let (tmp, app, r) = setup().await?;
+    app.transaction(|db| {
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS service_settings(singleton INTEGER PRIMARY KEY, protected INTEGER);
+             INSERT OR REPLACE INTO service_settings VALUES(1,0);
+             PRAGMA user_version=10;",
+        )?;
+        let args = json!({"op":"fetch","tool":"cargo","graph":"old"}).to_string();
+        db.execute(
+            "INSERT INTO approvals(id,run,root_run,revision,class,args,digest,title,detail,status,created,expires)
+             VALUES('download',?1,?1,1,'fetch',?2,'hash','Download','old','pending',0,?3)",
+            params![r.id, args, now() + 3600],
+        )?;
+        db.execute(
+            "INSERT INTO jobs(id,run,revision,args,status,started) VALUES('download',?,1,?,'approval',0)",
+            params![r.id, args],
+        )?;
+        db.execute(
+            "UPDATE runs SET status='waiting',wait_for='job:download' WHERE id=?",
+            [&r.id],
+        )?;
+        Ok(())
+    })?;
+    drop(app);
+    for _ in 0..2 {
+        let app = Service::open(tmp.path().canonicalize()?, true).await?;
+        let db = app.db.lock();
+        assert_eq!(Run::get(&db, &r.id)?.status, "ready");
+        assert_eq!(
+            one(
+                &db,
+                "SELECT json_array(a.status,j.status,a.args,a.detail) FROM approvals a JOIN jobs j USING(id) WHERE a.id='download'",
+                []
+            )?,
+            json!(["revoked", "failed", "{}", ""])
+        );
+        assert_eq!(
+            rows(
+                &db,
+                "SELECT json_quote(source) FROM inbox WHERE run=?",
+                [&r.id]
+            )?,
+            vec![json!("job:download")]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn upgrade_resumes_retired_tool_prompts_without_answering_real_questions() -> Result<()> {
     let (tmp, app, r) = setup().await?;
     let child = uuid();
