@@ -224,7 +224,7 @@ fn undo_targets_the_same_sheet_when_its_name_contains_two_apostrophes() {
     let before = made(
         "a.xlsx",
         json!({"sheets":[
-            {"name":"Дані О'Ніл", "rows":[[11]]},
+            {"name":"Дані О'Ніл", "rows":[[11],[99]]},
             {"name":"Дані О''Ніл", "rows":[[4],[5]]},
             {"name":"Итоги", "rows":[["=SUM('дані О''''Ніл'!$A$1:A2)"]]}
         ]}),

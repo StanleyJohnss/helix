@@ -117,7 +117,16 @@ fn fixture() -> Vec<u8> {
         ),
         (
             "xl/worksheets/_rels/sheet1.xml.rels",
-            rels(&[("rId1", "drawing", "../drawings/drawing1.xml")]),
+            rels(&[
+                ("rId1", "drawing", "../drawings/drawing1.xml"),
+                ("rId2", "comments", "../comments1.xml"),
+            ]),
+        ),
+        (
+            "xl/comments1.xml",
+            format!(
+                r#"<comments xmlns="{MAIN}"><authors><author>Reviewer</author></authors><commentList><comment ref="A8" authorId="0"><text><t>Check totals</t></text></comment></commentList></comments>"#
+            ),
         ),
         ("xl/drawings/drawing1.xml", drawing.into()),
         (
@@ -296,6 +305,41 @@ fn edits_only_what_changed() {
     // The array formula reads B2 and can't be calculated here.
     assert_eq!(cell(&model, 0, "A10")["stale"], true);
     assert_eq!(cell(&model, 0, "A11"), Value::Null);
+}
+
+#[test]
+fn editing_a_merged_heading_and_undoing_it_preserves_attached_content() {
+    let before = fixture();
+    let parts = unpack(&before);
+    let original = model(&before);
+    let after = apply(&before, json!([{"at":"cells=Budget!A8","value":"Updated"}]));
+    let reverts: Vec<_> = compare(book(), &before, &after)
+        .unwrap()
+        .into_iter()
+        .filter_map(|d| d.revert)
+        .collect();
+    let restored = edit(book(), &after, &reverts).unwrap();
+    for (bytes, heading) in [(&after, "Updated"), (&restored, "merged")] {
+        let shown = model(bytes);
+        assert_eq!(text(&shown, "A8"), heading);
+        assert_eq!(shown["sheets"][0]["merges"], json!(["A8:C8"]));
+        assert_eq!(
+            shown["sheets"][0]["charts"],
+            original["sheets"][0]["charts"]
+        );
+        let saved = unpack(bytes);
+        for name in [
+            "xl/styles.xml",
+            "xl/worksheets/_rels/sheet1.xml.rels",
+            "xl/comments1.xml",
+            "xl/drawings/drawing1.xml",
+            "xl/drawings/_rels/drawing1.xml.rels",
+            "xl/charts/chart1.xml",
+        ] {
+            assert_eq!(saved[name], parts[name], "{name}");
+        }
+    }
+    assert!(compare(book(), &before, &restored).unwrap().is_empty());
 }
 
 #[test]

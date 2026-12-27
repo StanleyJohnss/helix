@@ -69,6 +69,126 @@ fn reverted(path: &Path, before: &[u8], after: &[u8]) -> Vec<u8> {
     edit(path, after, &changes).unwrap()
 }
 
+/// Keep the chart and comment linked to the edited part. Comparing just the
+/// ZIP entries would miss an edit that dropped the anchor from the document.
+fn check_attached_parts(path: &Path, before: &[u8], body: &str, anchor: &str) {
+    let mut package = zip::ZipArchive::new(Cursor::new(before)).unwrap();
+    let replace = change(json!({"find":"Draft", "replace":"Final"}));
+    let edited = edit(path, before, &[replace]).unwrap();
+    let restored = reverted(path, before, &edited);
+    for (bytes, expected) in [(&edited, "Final"), (&restored, "Draft")] {
+        let shown = read(path, bytes, None, 10_000).unwrap();
+        assert!(shown.text.contains(expected), "{}", shown.text);
+        assert!(part(bytes, body).contains(anchor));
+        for i in 0..package.len() {
+            let entry = package.by_index_raw(i).unwrap();
+            let name = entry.name().unwrap();
+            if name != body {
+                assert_eq!(part(bytes, &name), part(before, &name), "{name}");
+            }
+        }
+    }
+    assert!(compare(path, before, &restored).unwrap().is_empty());
+}
+
+const CHART: &str = concat!(
+    r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart">"#,
+    r#"<c:chart><c:plotArea><c:pieChart><c:ser><c:idx val="0"/><c:order val="0"/>"#,
+    r#"<c:val><c:numLit><c:ptCount val="1"/><c:pt idx="0"><c:v>5</c:v></c:pt></c:numLit></c:val>"#,
+    "</c:ser></c:pieChart></c:plotArea></c:chart></c:chartSpace>"
+);
+
+fn with_chart_and_comment(
+    bytes: &[u8],
+    body: (&str, &str),
+    rels: &str,
+    chart: &str,
+    (comments, note): (&str, &str),
+    kind: &str,
+) -> Vec<u8> {
+    let ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    let links = part(bytes, rels).replace(
+        "</Relationships>",
+        &format!(
+            r#"<Relationship Id="rChart" Type="{ns}/chart" Target="/{chart}"/><Relationship Id="rComments" Type="{ns}/comments" Target="/{comments}"/></Relationships>"#
+        ),
+    );
+    let mime = "application/vnd.openxmlformats-officedocument";
+    let types = part(bytes, "[Content_Types].xml").replace(
+        "</Types>",
+        &format!(
+            r#"<Override PartName="/{chart}" ContentType="{mime}.drawingml.chart+xml"/><Override PartName="/{comments}" ContentType="{mime}.{kind}.comments+xml"/></Types>"#
+        ),
+    );
+    with(
+        bytes,
+        &[
+            body,
+            (rels, &links),
+            ("[Content_Types].xml", &types),
+            (chart, CHART),
+            (comments, note),
+        ],
+    )
+}
+
+#[test]
+fn word_round_trip_preserves_chart_comment_and_styles() {
+    let bytes = create(docx(), &json!("# Draft"), &no_images).unwrap();
+    let body = "word/document.xml";
+    let anchor = concat!(
+        r#"<w:p><w:commentRangeStart w:id="4"/><w:r><w:rPr><w:b/></w:rPr><w:t>Totals</w:t></w:r>"#,
+        r#"<w:commentRangeEnd w:id="4"/><w:r><w:commentReference w:id="4"/></w:r>"#,
+        r#"<w:r><w:drawing><wp:inline><wp:extent cx="300000" cy="300000"/><wp:docPr id="7" name="Sales"/>"#,
+        r#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">"#,
+        r#"<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="rChart"/>"#,
+        "</a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"
+    );
+    let document = part(&bytes, body).replace("<w:sectPr>", &format!("{anchor}<w:sectPr>"));
+    let note = format!(
+        r#"<w:comments {W}><w:comment w:id="4" w:author="Reviewer"><w:p><w:r><w:t>Check totals</w:t></w:r></w:p></w:comment></w:comments>"#
+    );
+    let before = with_chart_and_comment(
+        &bytes,
+        (body, &document),
+        "word/_rels/document.xml.rels",
+        "word/charts/chart1.xml",
+        ("word/comments.xml", &note),
+        "wordprocessingml",
+    );
+    check_attached_parts(docx(), &before, body, anchor);
+}
+
+#[test]
+fn slide_round_trip_preserves_chart_comment_and_master() {
+    let path = Path::new("a.pptx");
+    let bytes = create(
+        path,
+        &json!({"slides":[{"title":"Draft","body":"**Totals**"}]}),
+        &no_images,
+    )
+    .unwrap();
+    let body = "ppt/slides/slide1.xml";
+    let anchor = concat!(
+        r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="7" name="Sales"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>"#,
+        r#"<p:xfrm><a:off x="100" y="100"/><a:ext cx="300000" cy="300000"/></p:xfrm>"#,
+        r#"<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">"#,
+        r#"<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="rChart"/>"#,
+        "</a:graphicData></a:graphic></p:graphicFrame>"
+    );
+    let slide = part(&bytes, body).replace("</p:spTree>", &format!("{anchor}</p:spTree>"));
+    let note = r#"<p:cmLst xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"><p:cm authorId="0" idx="1"><p:pos x="10" y="10"/><p:text>Check totals</p:text></p:cm></p:cmLst>"#;
+    let before = with_chart_and_comment(
+        &bytes,
+        (body, &slide),
+        "ppt/slides/_rels/slide1.xml.rels",
+        "ppt/charts/chart1.xml",
+        ("ppt/comments/comment1.xml", note),
+        "presentationml",
+    );
+    check_attached_parts(path, &before, body, anchor);
+}
+
 #[test]
 fn byte_order_mark_does_not_shift_edits() {
     let bytes = word("<w:p><w:r><w:t>Alpha beta</w:t></w:r></w:p>");
