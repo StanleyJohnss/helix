@@ -201,9 +201,21 @@ enum Writer<'a> {
 fn change(app: &Service, r: &Run, mut args: Value, stopped: &CancellationToken) -> Result<Value> {
     let fields = args.as_object_mut().context("Expected config fields")?;
     let op = fields.remove("op").unwrap_or(json!("get"));
-    if op == "get" && fields.is_empty() {
+    if op == "get" {
         r.check(&app.db.lock())?;
-        return load(&app.root)?.preferences(&app.home.join("themes"));
+        let directory = app.home.join("themes");
+        if fields.is_empty() {
+            return load(&app.root)?.preferences(&directory);
+        }
+        // Inspect an inactive file before editing it without switching the
+        // owner's theme just to read its contents.
+        ensure!(
+            fields.len() == 1,
+            "Use get with an optional custom_theme ID."
+        );
+        let id = required(&args, "custom_theme")?;
+        let (_, file) = themes::resolve(&directory, id)?.context("Choose a custom theme ID.")?;
+        return Ok(json!({"custom_theme":file}));
     }
     ensure!(
         op == "set" && !fields.is_empty(),
@@ -263,7 +275,13 @@ impl ThemeEdit {
         let path = themes::target(directory, id)?;
         let before = Stamp::read(&path);
         let parent = path.parent().context("Missing theme directory")?;
-        let file = stage(parent, data)?.into_temp_path();
+        let staged = stage(parent, data)?;
+        if before.is_some() {
+            staged
+                .as_file()
+                .set_permissions(fs::metadata(&path)?.permissions())?;
+        }
+        let file = staged.into_temp_path();
         ensure!(
             themes::target(directory, id)? == path,
             "The theme changed while saving."
@@ -483,6 +501,30 @@ async fn only_interactive_leads_can_publish_valid_appearance_edits() -> Result<(
     let live = tool(&app, &r, json!({})).await?;
     assert_eq!(live["custom_theme"], edited);
     assert_eq!(live["theme"], "tide");
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn an_inactive_custom_theme_can_be_read_and_updated_in_place() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let (_tmp, app, r) = crate::tests::setup().await?;
+    let directory = app.home.join("themes");
+    fs::create_dir_all(&directory)?;
+    let file = directory.join("import.json");
+    fs::write(&file, r#"{"id":"tide","name":"Tide","texture":"dots"}"#)?;
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o640))?;
+    let mut edit = tool(&app, &r, json!({"op":"get","custom_theme":"tide"})).await?;
+    edit["custom_theme"]["name"] = json!("High Tide");
+    edit["op"] = json!("set");
+    let settings = tool(&app, &r, edit).await?;
+    assert!(settings.get("theme").is_none());
+    let updated: Value = serde_json::from_slice(&fs::read(&file)?)?;
+    assert_eq!(
+        updated,
+        json!({"id":"tide","name":"High Tide","texture":"dots"})
+    );
+    assert_eq!(file.metadata()?.permissions().mode() & 0o777, 0o640);
     Ok(())
 }
 

@@ -73,7 +73,7 @@ pub(super) async fn lookup(app: &App, r: &Run, a: &Value) -> Result<Value> {
             "note":"Briefly tell the user what you will do next in their language. Omit private details."
         }),
         "config" => json!({
-            "get":"Use {} or {op:'get'} for global settings and the active custom_theme, if any. Appearance fields may be absent before the Mac app first connects.",
+            "get":"Use {} or {op:'get'} for global settings and the active custom_theme, if any. Use {op:'get',custom_theme:'id'} to read another custom theme without switching. Appearance fields may be absent before the Mac app first connects.",
             "set":"Only the interactive lead, only when the owner explicitly asks. Supply op:'set' and the fields to change. Settings persist across all chats. Appearance changes apply in the app as soon as active edits allow.",
             "context_window":"Positive integer in tokens. Applies to new requests. See memory stats for the effective model limit. Keep selected context within the window using memory edits.",
             "auto_compact":"Set false to fail oversized requests instead of dropping the oldest work.",

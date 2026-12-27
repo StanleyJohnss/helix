@@ -66,13 +66,19 @@ In **Settings → Appearance**, choose **New Custom Theme…**. Name your theme,
 
 - Use **Light** and **Dark** to edit the two palettes independently. The preview updates as you adjust the surfaces, text, Astra, message bubbles, Send button and code colors. The WCAG indicator shows the lowest contrast ratio for the previewed mode, including Increase Contrast. Aim for at least 4.5:1. You can still save a lower-contrast theme.
 - Choose **Style** to change corners, the radius multiplier, texture, frame mark and fonts for chat, headings and code. Returning to a base theme restores its edits while the sheet stays open.
-- Click **Save and Use** to add the theme to `~/.helix/themes/` and select it. To revise a custom theme, select it and choose **Edit…**. **Save** keeps the file’s ID and name on disk even if you change the display name. If the file changed elsewhere, copy your draft before reopening it.
+- Click **Save and Use** to add the theme to `~/.helix/themes/` and select it. Helix generates an ID from the name and adds a number if needed. To revise a custom theme, select it and choose **Edit…**. **Save** keeps the ID and filename even if you change the display name. If the file changed elsewhere, copy your draft before reopening it.
 
 ### Share a theme
 
 **Copy Theme JSON** copies the selected theme or the draft in the editor. To try a theme someone sent you, copy the JSON object without Markdown fences and click **Paste Theme JSON** in Appearance. Helix checks it, saves it as a new file and selects it. If the ID or filename is taken, Helix makes a separate copy. An invalid paste leaves the files and your selection alone. Creating or pasting a theme turns off system matching and remembers the pair.
 
 The **…** menu offers **Export…**, **Import Theme…**, **Duplicate as Custom Theme…** and **Open Themes Folder**. Importing and duplicating leave your selection alone. For a selected custom theme, **Open JSON** opens its file in your default app and **Delete…** asks before moving it to the Trash. Saving external edits updates Helix automatically.
+
+### Ask Astra
+
+Ask the lead in an interactive chat to “make a theme called Tide with a teal accent and use it now.” You can also ask for a change to a saved theme without switching away from the one you’re using. For a separate version, ask for a new ID. Reusing an ID through `config` replaces the contents of that custom file.
+
+The [config tool](../../../src/tools/help.rs) reads the current settings with `{}` and an individual theme with `{"op":"get","custom_theme":"tide"}`. To save a theme, use `"op":"set"` and supply the complete theme object as `custom_theme`, including its `id`. To select it in the same request, include that ID as `theme`. Built-in IDs are reserved.
 
 ### JSON fields
 
