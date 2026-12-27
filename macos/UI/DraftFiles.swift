@@ -1,13 +1,11 @@
 import AppKit
 import ImageIO
-import QuickLook
 import SwiftUI
 
 /// The files of an unsent message, in one row.
 struct HelixDraftFiles: View {
     @ObservedObject var draft: HelixDraft
     let remove: (String) -> Void
-    @State private var preview: URL?
 
     var body: some View {
         let screens = draft.screens
@@ -16,7 +14,9 @@ struct HelixDraftFiles: View {
                 ForEach(draft.attachments) { item in
                     if let path = item.path {
                         let number = screens.firstIndex { $0.id == item.id }.map { $0 + 1 }
-                        HelixDraftAttachment(id: item.id, path: path, number: number, preview: $preview) { remove(path) }
+                        HelixDraftAttachment(id: item.id, path: path, number: number, preview: {
+                            preview(item.id, in: screens)
+                        }, remove: { remove(path) })
                     }
                 }
                 if draft.pendingPaste > 0 {
@@ -27,7 +27,19 @@ struct HelixDraftFiles: View {
             .padding(.horizontal, 4)
         }
         .frame(height: screens.isEmpty ? 28 : 40)
-        .quickLookPreview($preview, in: screens.compactMap { $0.path.map { URL(fileURLWithPath: $0) } })
+    }
+
+    private func preview(_ id: UUID, in screens: [HelixDraft.Attachment]) {
+        // An unfinished paste reserves a screen number but has no page yet.
+        var images: [HelixGalleryImage] = []
+        var index: Int?
+        for (offset, screen) in screens.enumerated() {
+            guard let path = screen.path else { continue }
+            if screen.id == id { index = images.count }
+            let url = URL(filePath: path, directoryHint: .notDirectory)
+            images.append(HelixGalleryImage(url: url, title: "Screen \(offset + 1) · " + url.lastPathComponent))
+        }
+        if let index { HelixImageGallery.show(images, at: index) }
     }
 }
 
@@ -35,7 +47,7 @@ private struct HelixDraftAttachment: View {
     let id: UUID
     let path: String
     let number: Int?
-    @Binding var preview: URL?
+    let preview: () -> Void
     let remove: () -> Void
     @State private var thumbnail: CGImage?
     @State private var folder = false
@@ -47,7 +59,7 @@ private struct HelixDraftAttachment: View {
             if let number, !folder {
                 let label = "Screen \(number)"
                 HStack(spacing: 3) {
-                    Button { preview = URL(fileURLWithPath: path) } label: {
+                    Button(action: preview) {
                         HStack(spacing: 7) {
                             Group {
                                 if let thumbnail {
@@ -66,7 +78,7 @@ private struct HelixDraftAttachment: View {
                     .help(path)
                     .accessibilityLabel("Preview " + label)
                     .accessibilityIdentifier("helix.attachment.preview.\(id)")
-                    .accessibilityHint("Opens the image in Quick Look.")
+                    .accessibilityHint("Opens the image in the Helix gallery.")
                     .contextMenu {
                         Button("Open in Helix") { HelixBrowserBroker.shared.openDocument(HelixDocumentAddress(path: path)) }
                     }

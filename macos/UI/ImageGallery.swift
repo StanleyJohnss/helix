@@ -40,6 +40,8 @@ struct HelixGalleryImage {
             return
         }
         #endif
+        // Quick Entry stays above regular windows while it holds a draft.
+        window.level = NSApp.keyWindow is HelixQuickPanel ? .floating : .normal
         window.makeKeyAndOrderFront(nil)
     }
 
@@ -79,6 +81,11 @@ struct HelixGalleryImage {
     }
 
     override func sendEvent(_ event: NSEvent) {
+        if event.type == .scrollWheel, let selection, selection.images.count > 1,
+           selection.canvas.magnification == 1, event.modifierFlags.isDisjoint(with: [.control, .option, .command]) {
+            selection.scroll(event)
+            return
+        }
         if event.type == .keyDown, event.modifierFlags.isDisjoint(with: [.control, .option, .command]),
            let selection {
             switch Int(event.keyCode) {
@@ -97,12 +104,31 @@ struct HelixGalleryImage {
     private(set) var index: Int
     let canvas = GalleryCanvas()
     private weak var window: NSWindow?
+    private var swipe = NSPoint.zero
+    private var paged = false
 
     init(_ images: [HelixGalleryImage], at index: Int, in window: NSWindow) {
         self.images = images
         self.index = index
         self.window = window
         window.title = images[index].title
+    }
+
+    // Mouse wheel notches page directly. A trackpad swipe should only turn
+    // one page, not race through the gallery as momentum trails off.
+    func scroll(_ event: NSEvent) {
+        guard event.momentumPhase.isEmpty else { return }
+        if event.phase.isEmpty || event.phase.contains(.began) {
+            swipe = .zero
+            paged = false
+        }
+        guard !paged, !event.phase.contains(.cancelled) else { return }
+        swipe.x += event.scrollingDeltaX
+        swipe.y += event.scrollingDeltaY
+        let delta = abs(swipe.x) > abs(swipe.y) ? swipe.x : swipe.y
+        guard delta != 0, event.phase.isEmpty || abs(delta) >= 24 else { return }
+        move(delta < 0 ? 1 : -1)
+        paged = true
     }
 
     func move(_ delta: Int) {
