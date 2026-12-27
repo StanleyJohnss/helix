@@ -46,6 +46,7 @@ import SwiftUI
     private var cells: [String: TranscriptCell] = [:]
     private var spare: [TranscriptTextCell] = [], spareCode: [TranscriptCodeCell] = [], spareTables: [TranscriptTableCell] = []
     private let document = Document()
+    let rail = HelixThreadRail()
     /// A change of ours moves the clip view too.
     private var working = false
     private var clipSize = CGSize.zero
@@ -226,6 +227,7 @@ import SwiftUI
             if cell.view.superview == nil { document.addSubview(cell.view) }
             if let host = cell as? TranscriptHostCell, host.sight.visible != shown.contains(index) { host.sight.visible = shown.contains(index) }
         }
+        rail.place(&next, in: document, margin: columnX, from: y - above, to: y + clipSize.height)
         if contentView.bounds.minY != y {
             contentView.scroll(to: NSPoint(x: 0, y: y))
             reflectScrolledClipView(contentView)
@@ -736,6 +738,8 @@ import SwiftUI
         for (id, cell) in cells { unmount(id, cell) }
         if let hovering { hovered?(hovering, false) }
         hovering = nil
+        rail.lanes = [:]
+        rail.removeFromSuperview()
         parts = []
         layout = TranscriptLayout()
         following = true

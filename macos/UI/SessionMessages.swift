@@ -95,9 +95,9 @@ extension HelixSession {
 
     /// Stops one agent and anything it started. Its edits stay in the project.
     func stopAgent(_ item: HelixActivityItem) {
-        guard item.kind == .subagent, item.active, let run = runs.first(where: {
-            $0.recordID == item.run && !$0.string("parent").isEmpty && $0.isActive
-        }) else { return }
+        guard current, connected, threadID == item.thread, item.kind == .subagent, item.active,
+              let run = run(id: item.run), run.isActive, !run.string("parent").isEmpty,
+              run.string("thread") == item.thread else { return }
         runAction("cancel", id: run.recordID)
     }
 

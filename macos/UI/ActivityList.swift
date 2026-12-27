@@ -215,6 +215,7 @@ struct HelixActivityItem: Identifiable {
     private let revision: UInt64?
     private let wakeDisabled: Bool
     @FocusState private var focus: String?
+    @State private var highlight: String?
 
     init(session: HelixSession, hidden: Bool) {
         self.session = session
@@ -269,6 +270,11 @@ struct HelixActivityItem: Identifiable {
         }
         let root = session.active ?? session.latestRoot
         VStack(alignment: .leading, spacing: 0) {
+            if let root, let braid = HelixBraid(root: root, items: items, in: session) {
+                HelixActivityBraid(model: braid, visible: revision != nil, highlight: $highlight) {
+                    Self.open($0, in: session)
+                }
+            }
             if let root, root.string("status") == "waiting" {
                 let wait = HelixWait(root)
                 if wait.canWake, let deadline = wait.wakeTime { timer(root, wait: wait, deadline: deadline) }
@@ -295,6 +301,12 @@ struct HelixActivityItem: Identifiable {
         HelixActivityRow(session: session, item: item, awaited: item.isAwaited(by: root)) {
             Self.open(item, in: session)
         }
+        .background(highlight == item.id ? Color.helixHover : .clear, in: HelixShape(10, .continuous))
+        .onHover { inside in
+            if inside { highlight = item.id }
+            else if highlight == item.id { highlight = nil }
+        }
+        .onDisappear { if highlight == item.id { highlight = nil } }
         .focusable()
         .focused($focus, equals: item.id)
         .onKeyPress(.return) {
@@ -418,11 +430,17 @@ struct HelixActivityItem: Identifiable {
                     .padding(.trailing, 8)
                     .focused($stopFocused)
                     .opacity(showStop ? 1 : 0)
+                    .allowsHitTesting(showStop)
             }
         }
         .onHover { hover = $0 }
         .onDisappear { hover = false }
         .help(item.label)
+        .contextMenu {
+            if stoppable && item.kind == .subagent {
+                Button("Stop Agent") { session.stopAgent(item) }
+            }
+        }
         .accessibilityLabel(item.label)
         .accessibilityValue(item.accessibilityValue(detail: detail))
         .accessibilityHint(item.kind == .subagent ? "Read this agent’s conversation" : "Show command details")

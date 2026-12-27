@@ -61,6 +61,22 @@ import SwiftUI
                           detail: cut == 0 ? "" : cut == 1 ? "1 agent stopped with it" : "\(cut) agents stopped with it")
         case .said:
             HelixUserMessage(item: item, transport: session.transport, at: HelixChat.sentAt(item), joined: true)
+        case .continued(let agent):
+            Button {
+                session.showActivity(agent)
+            } label: {
+                HStack(spacing: 9) {
+                    if let identity = agent.identity { HelixAgentEmblem(agent: identity) }
+                    Text(verbatim: agent.name + " continued").fontWeight(.medium)
+                    Text(verbatim: item.string("text")).foregroundStyle(Color.helixMuted)
+                    Spacer(minLength: 0)
+                    HelixGlyph(.chevr, size: 12)
+                }
+                .lineLimit(1).font(type.regular(13)).foregroundStyle(Color.helixOutput)
+                .frame(minHeight: 22).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Read this agent’s conversation")
         case .returned(let agent):
             HelixReturnRow(agent: agent, result: item.object("data")) {
                 draft.expanded[row.turnKey] = true
@@ -230,6 +246,9 @@ private struct HelixAgentRow: View {
         }
         .buttonStyle(.plain)
         .help(agent.label)
+        .contextMenu {
+            if stoppable { Button("Stop Agent") { session.stopAgent(agent) } }
+        }
         .accessibilityIdentifier("helix.chat.agent." + agent.id)
         .accessibilityLabel("Agent " + agent.label + (role.isEmpty ? "" : ", " + role))
         .accessibilityValue(agent.accessibilityValue(detail: detail))
