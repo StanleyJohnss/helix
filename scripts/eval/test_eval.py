@@ -57,14 +57,25 @@ class Numbers(unittest.TestCase):
                     CREATE TABLE read_samples(request_id, truncated_reads, truncated_recalls,
                         ccm_full, repeated_sources, repeated_files, rereads, reread_turns, reread_input_tokens);
                     INSERT INTO read_samples VALUES (4,1,1,1,1,0,2,1,100);
+                    ALTER TABLE runs ADD COLUMN context_window INTEGER DEFAULT 272000;
+                    CREATE TABLE context_samples(request_id, revision, operation,
+                        estimated_saved_tokens, estimated_reprocessed_tokens, break_even_requests);
+                    INSERT INTO context_samples VALUES (4,1,'edit',7000,1200,4),(7,2,'auto',NULL,NULL,NULL);
                 """)
             turns = runner.model_turns(service, "t")
         usage = dict(input=700, cached=282, requests=8)
         found = runner.compare(result(a=[outcome(model_turns=old, **usage)]),
-                               result(a=[outcome(model_turns=turns, **usage)]))
+                               result(a=[outcome(model_turns=turns, automatic_compactions=1, **usage)]))
         before, after = found["before"], found["after"]
         self.assertIsNone(before["ws_delta_share"])
         self.assertIsNone(before["rereads"])
+        self.assertNotIn("context_revision", old[3])
+        self.assertEqual(turns[3]["catalog_window"], 272000)
+        self.assertEqual(turns[3]["context_operation"], "edit")
+        self.assertEqual(turns[3]["estimated_saved_tokens"], 7000)
+        self.assertEqual(turns[6]["context_operation"], "auto")
+        self.assertEqual(after["automatic_compactions"], 1)
+        self.assertIsNone(before["automatic_compactions"])
         self.assertEqual(after["root_cache_share"], .6)
         self.assertEqual(after["subagent_cache_share"], .324)
         self.assertEqual(after["ws_delta_share"], .1429)
