@@ -569,7 +569,8 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             return result["ok"] as? Bool == false ? macFailure(result) : result
         } catch {
             let unknown = !(error is HelixBrowserError) &&
-                ["click", "move", "drag", "type", "select", "key", "scroll", "upload", "activate", "focus", "js"].contains(action)
+                (["click", "move", "drag", "type", "select", "key", "scroll", "upload", "activate", "focus", "js", "viewport"]
+                    .contains(action) || request["clear"] as? Bool == true)
             let message = (error as? HelixBrowserError)?.message ?? "The app or page did not confirm this action."
             return macFailure(["ok": false, "error": message, "outcome_unknown": unknown])
         }
@@ -654,7 +655,8 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             guard !tab.shown.isEmpty else { throw HelixBrowserError("Navigate to a page first.") }
             return await load(nil, in: tab, active: active)
         }
-        guard ["read", "type", "select", "key", "js", "click", "move", "drag", "snapshot", "sample", "scroll", "upload"].contains(action)
+        let diagnostics = ["console", "network", "inspect", "viewport"].contains(action)
+        guard diagnostics || ["read", "type", "select", "key", "js", "click", "move", "drag", "snapshot", "sample", "scroll", "upload"].contains(action)
             else { throw HelixBrowserError("Unsupported browser action. See screen help for browser actions.") }
         if action == "upload" && (!visible(tab) || tab.web.window?.isOnActiveSpace != true) {
             return ["ok": false, "requires_user": true, "error": "Use Watch Browser in Helix to choose a file."]
@@ -662,7 +664,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         var result = try await tab.interact(request, lease: generation.uuidString) {
             active() && mounted(tab)
         }
-        if result["ok"] as? Bool == true, ["read", "snapshot", "sample", "js"].contains(action) {
+        if result["ok"] as? Bool == true, diagnostics || ["read", "snapshot", "sample", "js"].contains(action) {
             guard mounted(tab) else { throw HelixBrowserError("The page changed.") }
             result["origin"] = tab.origin ?? ""
             result["tab"] = tab.id

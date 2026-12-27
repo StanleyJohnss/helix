@@ -13,7 +13,7 @@ use std::path::Path;
 
 // Keep the original call for replay. Stop copying at the card budget, counting
 // escaped strings, keys and JSON delimiters even in nested arguments.
-fn card_details(value: &Value, input: bool) -> Value {
+fn card_details(value: &Value, input_tool: Option<&str>) -> Value {
     fn charge(left: &mut usize, bytes: usize) -> Option<()> {
         *left = left.saturating_sub(bytes);
         (*left > 0).then_some(())
@@ -84,10 +84,17 @@ fn card_details(value: &Value, input: bool) -> Value {
         }
     }
 
+    let input = input_tool.is_some();
+    let skip_status = input_tool.is_some_and(|name| !tools::http_status_filter(name, value));
     // Reserve space for the omission marker in the outer object.
     let mut left = if input { 8192 } else { 16384 } - 16;
-    let mut detail =
-        copy(value, &mut left, if input { 2048 } else { 16384 }, input).unwrap_or_default();
+    let mut detail = copy(
+        value,
+        &mut left,
+        if input { 2048 } else { 16384 },
+        skip_status,
+    )
+    .unwrap_or_default();
     if left == 0 && detail.is_object() {
         detail["…"] = json!("…");
     }
@@ -139,7 +146,7 @@ pub(crate) fn tool_started(
         "surface":parsed["surface"].as_str().filter(|_| name == "screen"),
         "action":parsed["action"].as_str().filter(|_| matches!(name, "screen" | "gmail"))});
     if command.is_none() && parsed.is_object() {
-        data["args"] = card_details(parsed, true);
+        data["args"] = card_details(parsed, Some(name));
     }
     event(db, &r.id, "tool", tools::title(name, parsed), data)
 }
@@ -178,7 +185,7 @@ pub(crate) fn tool_finished(
         "success"
     };
     let preview = if (topic.is_some() || name == "extensions") && !failed {
-        let detail = card_details(data, false);
+        let detail = card_details(data, None);
         let pretty = serde_json::to_string_pretty(&detail)?;
         Some(if pretty.len() <= 16384 {
             pretty
@@ -188,7 +195,7 @@ pub(crate) fn tool_finished(
     } else if let Some(text) = data["preview"].as_str().or(data["error"].as_str()) {
         Some(clip(text, 16384))
     } else if outcome == "success" {
-        Some(card_details(data, false).to_string())
+        Some(card_details(data, None).to_string())
     } else {
         None
     };
@@ -324,6 +331,15 @@ mod tests {
         let (start, finish) = tool_card("config", args, limits.clone()).await?;
         assert_eq!(start["args"], json!({"op":"set","context_window":400000}));
         assert_eq!(finish["output"], limits.to_string());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn network_card_keeps_the_http_filter_out_of_the_progress_title() -> Result<()> {
+        let args = json!({"surface":"browser","action":"network","tab":"site","status":404});
+        let (start, _) = tool_card("screen", args, json!({"ok":true,"requests":[]})).await?;
+        assert_eq!(start["args"]["status"], 404);
+        assert!(start["title"].is_null());
         Ok(())
     }
 

@@ -64,9 +64,7 @@ pub(super) struct Observation {
 
 pub(super) fn observation(name: &str, args: &str, result: &Value) -> Result<Observation> {
     let mut args: Value = serde_json::from_str(args).unwrap_or_else(|_| Value::String(args.into()));
-    if let Some(fields) = args.as_object_mut() {
-        fields.remove("status");
-    }
+    tools::strip_progress(name, &mut args);
     let mut hash = Sha256::new();
     if let Some(fields) = result.as_object() {
         let mut stable = fields

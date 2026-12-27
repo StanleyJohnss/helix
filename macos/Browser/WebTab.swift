@@ -78,6 +78,9 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     private var inFlightScripts = 0
     private var picker: NSSavePanel?
     private var activeDownload: (task: WKDownload, file: BrowserDownloadFile)?
+    @Published var devToolsVisible = false
+    @Published private(set) var preview = HelixWebViewport.responsive
+    let diagnosticsChanged = PassthroughSubject<Void, Never>()
     @Published private(set) var transfer = ""
     /// The download that just finished, when Helix can show it.
     @Published private(set) var saved: URL?
@@ -149,6 +152,9 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
                     forMainFrameOnly: true, in: world))
             }
             HelixWebMarks.install(on: config.userContentController)
+            HelixWebDiagnostics.install(on: config.userContentController)
+            config.userContentController.addUserScript(WKUserScript(source: HelixWebInspection.script,
+                injectionTime: .atDocumentStart, forMainFrameOnly: true, in: world))
             // The delegate cannot distinguish a page-generated click from a
             // real click. Bind each navigation to its event in an isolated world.
             let gestures = """
@@ -165,6 +171,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         }
         let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 900, height: 620), configuration: config)
         live = web
+        web.isInspectable = true
         web.configuration.preferences.inactiveSchedulingPolicy = owner == nil ? .suspend : .none
         marks.attach(web)
         web.navigationDelegate = self
@@ -605,6 +612,22 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         }
     }
 
+    func pickElement() async throws -> [String: Any]? {
+        try await HelixWebInspection.pick(in: web, world: world)
+    }
+
+    func stopPicking() {
+        if let live { HelixWebInspection.cancel(in: live, world: world) }
+    }
+
+    func setPreview(_ value: HelixWebViewport) {
+        guard value != preview else { return }
+        bindings = UUID()
+        comparison = nil
+        pointer?.dismiss()
+        preview = value
+    }
+
     func interact(_ request: [String: Any], lease: String, active: () -> Bool) async throws -> [String: Any] {
         guard let site = origin, active(), !loading, failure == nil else {
             throw HelixBrowserError("Wait for the intended page to finish loading.")
@@ -617,6 +640,26 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         var elementLease: String { lease + page.uuidString + bindings.uuidString }
         let action = request["action"] as? String
         if action == "js" { return try await javaScript(request, site: site, current: current) }
+        if action == "console" || action == "network" {
+            let result = try await HelixWebDiagnostics.read(web, request: request)
+            guard current() else { throw HelixBrowserError("The page changed.") }
+            return result
+        }
+        if action == "viewport" {
+            let target = try HelixWebViewport(request)
+            setPreview(target)
+            // In a hidden task window SwiftUI can defer layout until the next
+            // display. Commit the new bounds before any dependent snapshot.
+            await Task.yield()
+            web.window?.contentView?.layoutSubtreeIfNeeded()
+            let size = web.bounds.size
+            guard current(), preview == target, target.size == nil || target.size == size,
+                  try await HelixWebViewport.rendered(size, in: web),
+                  current(), web.bounds.size == size, preview == target else {
+                return ["ok": false, "outcome_unknown": true, "error": "Check the selected page and its viewport size."]
+            }
+            return ["ok": true, "width": size.width, "height": size.height, "preset": target.name]
+        }
         if action == "read" || action == "snapshot" || action == "sample" {
             let delay = try HelixWebFrames.duration(request, field: "settle_ms")
             if delay > .zero {
@@ -696,6 +739,10 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         }
         var arguments: [String: Any] = ["kind": "webkit", "lease": elementLease, "origin": site]
         for key in ["action", "element", "text", "value", "label"] { arguments[key] = request[key] }
+        if action == "inspect" {
+            arguments["selector"] = request["selector"]
+            arguments["limit"] = request["limit"]
+        }
         if action == "scroll" {
             for key in ["x", "y", "dx", "dy"] { arguments[key] = request[key] }
         }
@@ -707,6 +754,9 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         guard var result = try await web.callAsyncJavaScript(frame + "return helixPage(request);", arguments: ["request": arguments],
             in: nil, contentWorld: world) as? [String: Any], result["ok"] is Bool
         else { throw HelixBrowserError("The page did not confirm this action.") }
+        if action == "inspect", !current() || viewport() != source {
+            throw HelixBrowserError("The page changed. Inspect it again.")
+        }
         // A successful click can start a navigation. Reads must describe the same document.
         if action == "read" {
             guard current() else { throw HelixBrowserError("The page changed.") }

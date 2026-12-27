@@ -249,6 +249,7 @@ struct BrowserChecks {
             return id
         }
         if mode == "login" {
+            try await diagnostics(tab)
             func settle() async throws {
                 for _ in 0..<240 {
                     try await Task.sleep(for: .milliseconds(50))
