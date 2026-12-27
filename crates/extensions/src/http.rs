@@ -462,3 +462,19 @@ fn parameters(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn excess_configured_headers_return_an_error_before_connecting() {
+        // The HTTP library cannot fit this many distinct fields in one map.
+        let headers = (0..32_768)
+            .map(|n| (format!("x-field-{n}"), String::new()))
+            .collect();
+        let result = Http::new("http://127.0.0.1/", &headers, Authorization::None).await;
+        let error = result.err().expect("Oversized header map was accepted");
+        assert!(error.to_string().contains("Too many MCP headers"));
+    }
+}
