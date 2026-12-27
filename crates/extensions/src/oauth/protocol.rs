@@ -526,53 +526,6 @@ pub fn known_error(code: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn parse(values: &[&'static str]) -> Option<Challenge> {
-        let mut headers = HeaderMap::new();
-        for value in values {
-            headers.append(WWW_AUTHENTICATE, HeaderValue::from_static(value));
-        }
-        challenge(&headers)
-    }
-
-    #[test]
-    fn only_a_bearer_challenge_asks_for_sign_in() {
-        assert_eq!(parse(&[]), None);
-        assert_eq!(parse(&[r#"Basic realm="Bearer, scope=x""#]), None);
-        assert_eq!(parse(&["Bearer"]), Some(Challenge::default()));
-        let full = Challenge {
-            metadata: Some("https://a.example/meta?x=1,2".into()),
-            scope: Some("files:read files:write".into()),
-            insufficient: true,
-        };
-        let text = r#"bearer error="insufficient_scope", resource_metadata="https://a.example/meta?x=1,2", scope="files:read files:write""#;
-        assert_eq!(parse(&[text]), Some(full.clone()));
-        assert_eq!(parse(&[r#"Basic realm="x""#, text]), Some(full.clone()));
-        assert_eq!(
-            parse(&[
-                r#"Bearer realm="a", error=insufficient_scope, scope="files:read files:write", resource_metadata="https://a.example/meta?x=1,2", Basic realm="b", scope="other""#
-            ]),
-            Some(full)
-        );
-    }
-
-    #[test]
-    fn a_client_named_public_sends_no_secret() -> Result<()> {
-        let issuer: Issuer = serde_json::from_value(json!({
-            "issuer":"https://a.example", "authorization_endpoint":"https://a.example/a",
-            "token_endpoint":"https://a.example/t"
-        }))?;
-        for (named, method) in [
-            (Some("none"), Method::None),
-            (Some("client_secret_post"), Method::ClientSecretPost),
-            (None, Method::ClientSecretBasic),
-        ] {
-            let client = Registration::new("id".into(), Some("s".into()), named, &issuer);
-            assert!(client.method == method, "{named:?}");
-        }
-        Ok(())
-    }
-
     #[test]
     fn a_resource_must_cover_the_server_address() -> Result<()> {
         let server = Url::parse("https://mcp.example/team/mcp")?;

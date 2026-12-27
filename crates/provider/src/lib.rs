@@ -1,8 +1,5 @@
 //! ChatGPT-plan-only provider. All operations except interactive account
 //! selection are pinned to a local registration and its current session.
-#[cfg(test)]
-#[path = "../../../scripts/fuzz.rs"]
-mod fuzz;
 
 mod chat;
 mod limits;

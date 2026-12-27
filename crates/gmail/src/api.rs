@@ -40,7 +40,8 @@ pub(crate) struct Rejected {
     retry_after: Option<Duration>,
 }
 
-pub(super) fn retry_after(value: &str) -> Option<Duration> {
+#[cfg(not(test))]
+fn retry_after(value: &str) -> Option<Duration> {
     if let Ok(seconds) = value.parse() {
         return Some(Duration::from_secs(seconds));
     }

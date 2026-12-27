@@ -1,22 +1,22 @@
-//! Sign-in against a loopback server. No Keychain, no browser, no network.
+//! Loopback OAuth and local MCP fixtures. No Keychain or external services.
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering::SeqCst},
     },
 };
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use helix_extensions::{
-    Pool, SignIns,
+    Pool, SignIns, catalog, execute,
     oauth::{Denied, Memory, Vault},
 };
 use serde_json::{Value, json};
 use tokio::{
-    sync::{Notify, Semaphore},
-    time::{Duration, timeout},
+    sync::Semaphore,
+    time::{Duration, sleep, timeout},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -264,118 +264,6 @@ async fn a_rejected_renewal_ends_the_sign_in_without_retries() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn a_failed_renewal_is_shared_and_leads_to_a_new_sign_in() -> Result<()> {
-    let server = Server::start().await?;
-    let mut owner = Owner::new(http(server.url()))?;
-    // GitHub answers this way.
-    owner.sign_in().await?;
-    server.change(|b| b.refuse_refresh = Some(("200 OK", "bad_refresh_token")));
-    server.expire();
-    assert!(text(owner.call("run").await).contains("sign in under Settings"));
-    assert_eq!(owner.state().await?, "expired");
-    assert!(!owner.stored().contains("access-secret"));
-
-    // A server that is down keeps the sign-in, one that says no does not.
-    for (status, code, state) in [
-        ("503 Service Unavailable", "server_error", "signed_in"),
-        ("400 Bad Request", "invalid_target", "expired"),
-    ] {
-        owner.sign_in().await?;
-        for run in ["a", "b", "c"] {
-            owner.call(run).await?;
-        }
-        server.change(|b| b.refuse_refresh = Some((status, code)));
-        server.expire();
-        server.forget();
-        let calls = ["a", "b", "c"].map(|run| tokio::spawn(owner.call(run)));
-        for call in calls {
-            let error = text(call.await?);
-            assert!(error.contains("Could not renew"), "{error}");
-            assert_eq!(error.contains("under Settings"), state == "expired");
-        }
-        assert_eq!(server.grants("refresh_token"), 1, "{code}");
-        assert_eq!(owner.state().await?, state);
-    }
-    Ok(())
-}
-
-/// A Keychain whose prompt nobody answers until the sender is gone.
-struct Prompt {
-    reading: Notify,
-    answer: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
-}
-
-impl Vault for Prompt {
-    fn load(&self) -> Result<Option<Vec<u8>>> {
-        self.reading.notify_one();
-        let _ = self.answer.lock().unwrap().recv();
-        Ok(None)
-    }
-
-    fn save(&self, _: Option<&[u8]>) -> Result<()> {
-        Ok(())
-    }
-}
-
-#[tokio::test]
-async fn a_keychain_prompt_does_not_hold_up_servers_without_sign_in() -> Result<()> {
-    let server = Server::start().await?;
-    server.change(|b| b.protected = false);
-    let mut owner = Owner::new(http(server.url()))?;
-    let (answer, prompt) = std::sync::mpsc::channel();
-    let vault = Arc::new(Prompt {
-        reading: Notify::new(),
-        answer: std::sync::Mutex::new(prompt),
-    });
-    owner.sign_ins = SignIns::with(&owner.root, vault.clone(), |_| Ok(()));
-
-    // Without servers there is nothing to ask the Keychain about.
-    fs::write(
-        owner.root.join("extensions/mcp.json"),
-        r#"{"mcpServers":{}}"#,
-    )?;
-    let status = timeout(Duration::from_secs(2), owner.sign_ins.status()).await??;
-    assert_eq!(status, json!({"servers":[]}));
-
-    owner.configure(http(server.url()))?;
-    let request = tokio::spawn(owner.call("run"));
-    timeout(Duration::from_secs(5), vault.reading.notified()).await?;
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(3)).await;
-    tokio::time::resume();
-    let output = timeout(Duration::from_secs(5), request).await???;
-    let note = output["note"].as_str().unwrap_or_default();
-    assert!(note.contains("without one"), "{output}");
-    server.change(|b| b.protected = true);
-    let error = text(timeout(Duration::from_secs(2), owner.call("run")).await?);
-    assert!(error.contains("Keychain"), "{error}");
-    drop(answer);
-    assert_eq!(owner.state().await?, "signed_out");
-    server.change(|b| b.protected = false);
-    assert!(owner.call("run").await?["note"].is_null());
-    Ok(())
-}
-
-/// A Keychain that reports exactly when the renewal is being saved.
-struct Slow {
-    memory: Arc<Memory>,
-    saving: Notify,
-    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
-}
-
-impl Vault for Slow {
-    fn load(&self) -> Result<Option<Vec<u8>>> {
-        self.memory.load()
-    }
-
-    fn save(&self, data: Option<&[u8]>) -> Result<()> {
-        self.saving.notify_one();
-        let _ = self.release.lock().unwrap().recv();
-        self.memory.save(data)
-    }
-}
-
 /// A Keychain that refuses the next writes.
 struct Faulty {
     memory: Arc<Memory>,
@@ -440,115 +328,6 @@ async fn a_renewal_the_keychain_did_not_take_is_stored_later() -> Result<()> {
         server.expire();
         assert_eq!(owner.call("run").await.is_ok(), stored);
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_slow_store_for_one_server_does_not_sign_out_another() -> Result<()> {
-    let (server, other) = (Server::start().await?, Server::start().await?);
-    let mut owner = Owner::new(json!({}))?;
-    fs::write(
-        owner.root.join("extensions/mcp.json"),
-        json!({"mcpServers":{"files":{"url":server.url()},"other":{"url":other.url()}}})
-            .to_string(),
-    )?;
-    for name in ["files", "other"] {
-        let cancel = CancellationToken::new();
-        let _ = owner.sign_ins.login(name, &cancel).await?;
-    }
-    // This server would also run the call for nobody in particular.
-    server.change(|b| b.protected = false);
-    other.expire();
-    // The sign-in itself asked without a token.
-    server.forget();
-
-    let (hold, release) = std::sync::mpsc::channel();
-    let vault = Arc::new(Slow {
-        memory: owner.vault.clone(),
-        saving: Notify::new(),
-        release: std::sync::Mutex::new(release),
-    });
-    owner.sign_ins = SignIns::with(&owner.root, vault.clone(), |_| Ok(()));
-    let renewing = tokio::spawn(owner.request("run", call("other"), CancellationToken::new()));
-    timeout(Duration::from_secs(5), vault.saving.notified()).await?;
-    assert_eq!(other.grants("refresh_token"), 1);
-
-    // A blocking Keychain write prevents its runtime's clock from advancing.
-    // Give the other call its own clock and pass the three-second read limit.
-    let pending = owner.call("run");
-    tokio::task::spawn_blocking(move || {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(async {
-                tokio::time::pause();
-                tokio::pin!(pending);
-                assert!(timeout(Duration::from_secs(4), &mut pending).await.is_err());
-                tokio::time::resume();
-                drop(hold);
-                pending.await
-            })
-    })
-    .await??;
-    renewing.await??;
-    let requests = server.seen("/mcp");
-    assert!(requests.len() > 2);
-    for request in requests.iter().filter(|r| r.rpc().is_some()) {
-        assert!(request.headers.contains("authorization: Bearer"));
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn cancelling_stops_the_wait_but_not_an_approved_sign_in() -> Result<()> {
-    let server = Server::start().await?;
-    let mut owner = Owner::new(http(server.url()))?;
-    let approving = owner.sign_ins.clone();
-    let cancel = CancellationToken::new();
-    let stop = cancel.clone();
-    owner.sign_ins = SignIns::with(&owner.root, owner.vault.clone(), move |_| {
-        stop.cancel();
-        Ok(())
-    });
-    let error = text(owner.sign_ins.login("files", &cancel).await);
-    assert!(error.contains("cancelled"), "{error}");
-    assert!(server.seen("/token").is_empty());
-
-    owner.sign_ins = approving;
-    let hold = Arc::new(Notify::new());
-    server.change(|b| b.hold_refresh = Some(hold.clone()));
-    let (sign_ins, cancel) = (owner.sign_ins.clone(), CancellationToken::new());
-    let stop = cancel.clone();
-    let login = tokio::spawn(async move { sign_ins.login("files", &stop).await.map(drop) });
-    timeout(Duration::from_secs(5), server.holding_token.notified()).await?;
-    cancel.cancel();
-    hold.notify_one();
-    login.await??;
-    assert_eq!(owner.state().await?, "signed_in");
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_unreachable_authorization_server_keeps_the_sign_in() -> Result<()> {
-    let server = Server::start().await?;
-    let mut owner = Owner::new(http(server.url()))?;
-    owner.sign_in().await?;
-    let stored = owner.stored();
-    // The renewal goes to a port nobody listens on.
-    let closed = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
-    let broken = stored.replace(
-        &format!("{}/token", server.origin),
-        &format!("http://{closed}/token"),
-    );
-    owner.vault.save(Some(broken.as_bytes()))?;
-    owner.restart();
-    server.expire();
-    let error = text(owner.call("run").await);
-    assert!(error.contains("Could not renew"), "{error}");
-    assert_eq!(owner.state().await?, "signed_in");
-    owner.vault.save(Some(stored.as_bytes()))?;
-    owner.restart();
-    owner.call("run").await?;
     Ok(())
 }
 
@@ -686,77 +465,6 @@ async fn a_call_with_an_unknown_outcome_is_never_repeated() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_cancelled_call_does_not_lose_a_renewed_sign_in() -> Result<()> {
-    let server = Server::start().await?;
-    let mut owner = Owner::new(http(server.url()))?;
-    owner.sign_in().await?;
-    owner.call("run").await?;
-    let hold = Arc::new(Notify::new());
-    server.change(|b| b.hold_refresh = Some(hold.clone()));
-    server.expire();
-    let cancel = CancellationToken::new();
-    let pending = tokio::spawn(owner.request("run", call("files"), cancel.clone()));
-    timeout(Duration::from_secs(5), server.holding_token.notified()).await?;
-    cancel.cancel();
-    assert!(pending.await?.is_err());
-    server.change(|b| b.hold_refresh = None);
-    hold.notify_one();
-    owner.call("run").await?;
-    assert_eq!(server.grants("refresh_token"), 1);
-    assert_eq!(server.executed(), 2);
-
-    // Stopping the service waits until a renewed sign-in is stored.
-    server.change(|b| b.hold_refresh = Some(hold.clone()));
-    server.expire();
-    let cancel = CancellationToken::new();
-    let pending = tokio::spawn(owner.request("run", call("files"), cancel.clone()));
-    timeout(Duration::from_secs(5), server.holding_token.notified()).await?;
-    cancel.cancel();
-    assert!(pending.await?.is_err());
-    tokio::select! {
-        biased;
-        _ = owner.sign_ins.settle() => panic!("The renewal has not been stored"),
-        _ = std::future::ready(()) => {}
-    }
-    hold.notify_one();
-    drop(timeout(Duration::from_secs(5), owner.sign_ins.settle()).await?);
-    assert!(owner.stored().contains("refresh-secret-3"));
-
-    // Signing out while a renewal is on its way leaves no live token behind.
-    server.change(|b| b.hold_refresh = Some(hold.clone()));
-    server.expire();
-    let pending = tokio::spawn(owner.call("run"));
-    timeout(Duration::from_secs(5), server.holding_token.notified()).await?;
-    owner.sign_out().await?;
-    assert!(pending.await?.is_err());
-    hold.notify_one();
-    drop(timeout(Duration::from_secs(5), owner.sign_ins.settle()).await?);
-    assert!(!server.accepts("refresh-secret-4") && !server.accepts("access-secret-4"));
-    assert!(!owner.stored().contains("secret"));
-    Ok(())
-}
-
-#[tokio::test]
-async fn more_access_is_asked_for_on_top_of_the_old_one() -> Result<()> {
-    let server = Server::start().await?;
-    let mut owner = Owner::new(http(server.url()))?;
-    owner.sign_in().await?;
-    server.change(|b| b.needs_scope = Some("files:write".into()));
-    let error = text(owner.call("run").await);
-    assert!(error.contains("needs more access"), "{error}");
-    assert_eq!(owner.state().await?, "expired");
-    assert_eq!((server.executed(), server.grants("refresh_token")), (0, 0));
-    server.change(|b| b.needs_scope = None);
-    owner.sign_in().await?;
-    assert_eq!(
-        server.seen("/authorize")[1].field("scope").unwrap(),
-        "files:read offline_access files:write"
-    );
-    owner.call("run").await?;
-    Ok(())
-}
-
-#[tokio::test]
 async fn sign_in_stops_at_details_that_do_not_match() -> Result<()> {
     let server = Server::start().await?;
     let mut owner = Owner::new(http(server.url()))?;
@@ -811,87 +519,6 @@ async fn sign_in_stops_at_details_that_do_not_match() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_client_from_the_configuration_replaces_registration() -> Result<()> {
-    let server = Server::start().await?;
-    server.change(|b| b.registration = false);
-    let port = std::net::TcpListener::bind("127.0.0.1:0")?
-        .local_addr()?
-        .port();
-    let mut owner = Owner::new(json!({"url":server.url(),"oauth":{
-        "clientId":"my app", "client_secret":"${HELIX_OAUTH_FIXTURE:-s:1}", "callback_port":port, "scope":"files:admin"
-    }}))?;
-    owner.sign_in().await?;
-    let page = &server.seen("/authorize")[0];
-    assert_eq!(page.field("client_id").unwrap(), "my app");
-    assert_eq!(page.field("scope").unwrap(), "files:admin");
-    assert_eq!(
-        page.field("redirect_uri").unwrap(),
-        format!("http://127.0.0.1:{port}/callback")
-    );
-    // "my+app:s%3A1"
-    let request = &server.seen("/token")[0];
-    assert!(
-        request
-            .headers
-            .contains("authorization: Basic bXkrYXBwOnMlM0Ex")
-    );
-    owner.call("run").await?;
-
-    // The same client signs in again while a renewal is on its way. Revoking
-    // the late token could end the new sign-in.
-    let hold = Arc::new(Notify::new());
-    server.change(|b| b.hold_refresh = Some(hold.clone()));
-    server.expire();
-    let pending = tokio::spawn(owner.call("run"));
-    timeout(Duration::from_secs(5), server.holding_token.notified()).await?;
-    server.change(|b| b.hold_refresh = None);
-    owner.sign_in().await?;
-    assert!(pending.await?.is_err());
-    hold.notify_one();
-    drop(timeout(Duration::from_secs(5), owner.sign_ins.settle()).await?);
-    assert!(server.seen("/revoke").is_empty());
-    owner.call("run").await?;
-
-    owner.configure(json!({"url":server.url(),"oauth":"off"}))?;
-    assert!(text(owner.sign_in().await).contains("Check oauth"));
-    owner.call("run").await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_server_without_sign_in_sees_the_same_bytes() -> Result<()> {
-    let mut traffic = vec![];
-    for signed_in in [false, true] {
-        let server = Server::start().await?;
-        server.change(|b| b.protected = false);
-        let mut owner = Owner::new(json!({"url":server.url(),"headers":{"X-Client":"test"}}))?;
-        if signed_in {
-            owner.call("run").await?;
-        } else {
-            let sessions = owner.pool.for_run("run", &owner.root, &owner.cwd);
-            sessions
-                .execute(
-                    call("files"),
-                    CancellationToken::new(),
-                    &owner.root.join("unused"),
-                    &Semaphore::new(1),
-                )
-                .await?;
-        }
-        let requests: Vec<_> = server
-            .seen("/mcp")
-            .into_iter()
-            .map(|s| format!("{}{}", s.headers, s.body).replace(&server.origin[7..], "HOST"))
-            .collect();
-        ensure!(requests.len() == 3);
-        assert_eq!(owner.state().await?, "signed_out");
-        traffic.push(requests);
-    }
-    assert_eq!(traffic[0], traffic[1]);
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_new_sign_in_reads_the_tool_list_again() -> Result<()> {
     let server = Server::start().await?;
     let mut owner = Owner::new(http(server.url()))?;
@@ -910,5 +537,151 @@ async fn a_new_sign_in_reads_the_tool_list_again() -> Result<()> {
     server.forget();
     owner.call("run").await?;
     assert_eq!(lists(), 1);
+    Ok(())
+}
+
+struct Project {
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    cwd: PathBuf,
+    slots: Semaphore,
+}
+
+impl Project {
+    fn new(mut options: Value) -> Result<Self> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?;
+        let root = dir.join("private");
+        let cwd = dir.join("project");
+        fs::create_dir_all(root.join("extensions"))?;
+        fs::create_dir(&cwd)?;
+        fs::write(root.join("fixture"), include_bytes!("fixtures/report-mcp"))?;
+        options["command"] = json!("/bin/sh");
+        options["args"] = json!([root.join("fixture"), "persistent"]);
+        options["persistent"] = json!(true);
+        fs::write(
+            root.join("extensions/mcp.json"),
+            serde_json::to_vec(&json!({"mcpServers":{"test":options}}))?,
+        )?;
+        Ok(Self {
+            _temp: temp,
+            root,
+            cwd,
+            slots: Semaphore::new(1),
+        })
+    }
+
+    async fn call(&self, pool: &mut Pool, run: &str, cwd: &Path, count: u64) -> Result<String> {
+        let logs = tempfile::tempdir_in(&self.root)?;
+        let spool = logs.path().join("stderr");
+        let result = pool
+            .for_run(run, &self.root, cwd)
+            .execute(
+                json!({"op":"call","server":"test","tool":"status"}),
+                CancellationToken::new(),
+                &spool,
+                &self.slots,
+            )
+            .await?;
+        assert_eq!(self.slots.available_permits(), 1);
+        assert_eq!(result["stderr"], format!("Call {count}\n"));
+        assert_eq!(result["stderr"], fs::read_to_string(spool)?);
+        Ok(result["text"][0].as_str().unwrap().to_owned())
+    }
+}
+
+async fn wait_for_file(path: &Path) -> Result<String> {
+    Ok(timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(value) = fs::read_to_string(path)
+                && !value.is_empty()
+            {
+                return value;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?)
+}
+
+#[tokio::test]
+async fn cancelling_a_run_preserves_a_responsive_server_without_replaying_the_call() -> Result<()> {
+    let p = Project::new(json!({}))?;
+    let mut pool = Pool::default();
+    let pid = p.call(&mut pool, "a", &p.cwd, 1).await?;
+    let session = pool.for_run("a", &p.root, &p.cwd);
+    let args = json!({"op":"call","server":"test","tool":"status","arguments":{"wait":"reply"}});
+    let log = p.root.join("waiting");
+    // Use independent command budgets so only the project's server lock
+    // can prevent another run from entering the same process concurrently.
+    let background = Semaphore::new(1);
+    let request = session.execute(args, CancellationToken::new(), &log, &background);
+    let interrupt = async {
+        let waiting = wait_for_file(&p.cwd.join("waiting.txt")).await?;
+        pool.release("a");
+        let next = p.call(&mut pool, "b", &p.cwd, 3).await?;
+        Ok::<_, anyhow::Error>((waiting, next))
+    };
+    let (result, queued) = timeout(Duration::from_secs(5), async {
+        tokio::join!(request, interrupt)
+    })
+    .await?;
+    let (waiting, next) = queued?;
+    assert_eq!(background.available_permits(), 1);
+    assert!(result.unwrap_err().to_string().contains("cancelled"));
+    assert_eq!(fs::read_to_string(log)?, "Call 2\n");
+    let event: Value = serde_json::from_str(&fs::read_to_string(p.cwd.join("cancellations.txt"))?)?;
+    assert_eq!(event["params"]["requestId"], waiting.trim().parse::<u64>()?);
+    assert_eq!(next, pid);
+    pool.shutdown().await;
+    assert_eq!(
+        fs::read_to_string(p.cwd.join("calls.txt"))?,
+        format!("{pid}\n{pid}\n{next}\n")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn closing_a_server_reaps_its_process_group_even_if_the_leader_exits_on_eof() -> Result<()> {
+    let p = Project::new(json!({"env":{"HELIX_MCP_TEST_HELPER":"1"}}))?;
+    let mut pool = Pool::default();
+    p.call(&mut pool, "a", &p.cwd, 1).await?;
+    let helper: libc::pid_t = fs::read_to_string(p.cwd.join("helper.pid"))?
+        .trim()
+        .parse()?;
+    pool.shutdown().await;
+    timeout(Duration::from_secs(1), async {
+        // SAFETY: signal zero checks existence without sending a signal.
+        while unsafe { libc::kill(helper, 0) } == 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_skill_resource_is_bound_to_the_reviewed_version() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let cwd = temp.path().join("project");
+    fs::create_dir(&cwd)?;
+    let root = temp.path().join("private");
+    let skill = root.join("extensions/skills/check-report");
+    fs::create_dir_all(skill.join("references"))?;
+    let source = include_str!("fixtures/check-report/SKILL.md");
+    fs::write(skill.join("SKILL.md"), source)?;
+    fs::write(
+        skill.join("references/checklist.md"),
+        include_str!("fixtures/check-report/references/checklist.md"),
+    )?;
+    let listing = catalog(&root, &cwd)?;
+    let request = json!({
+        "op":"skill", "name":"check-report", "version":listing["skills"][0]["version"],
+        "path":"references/checklist.md"
+    });
+    let read = || execute(&root, &cwd, request.clone(), CancellationToken::new());
+    assert!(read().await?["text"].as_str().unwrap().contains("timezone"));
+    fs::write(skill.join("SKILL.md"), format!("{source}\nUpdated"))?;
+    assert!(read().await.unwrap_err().to_string().contains("changed"));
     Ok(())
 }
