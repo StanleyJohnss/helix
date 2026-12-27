@@ -37,6 +37,28 @@ pub(super) struct Output {
     marker: Option<String>,
 }
 
+impl Slot {
+    // Positions come from a stored projection. Check both copies before
+    // replacing a result, and never replace the user's first text part.
+    fn part<'a>(&self, block: &'a mut [Value], position: usize) -> Result<&'a mut Value> {
+        let part = if let Some(output) = &self.output {
+            block
+                .get_mut(position)
+                .filter(|item| {
+                    item["type"] == "function_call_output" && item["call_id"] == output.call_id
+                })
+                .and_then(|item| item.get_mut("output"))
+        } else {
+            block
+                .first_mut()
+                .filter(|_| position != 0)
+                .and_then(|item| item.get_mut("content"))
+                .and_then(|parts| parts.get_mut(position))
+        };
+        part.context("The replay projection does not match the archived message.")
+    }
+}
+
 pub(super) type Slots = BTreeMap<String, Slot>;
 
 /// Backfill the projection for each preexisting input once. Missing projections
@@ -67,7 +89,7 @@ pub(super) fn register(db: &Connection, id: &str) -> Result<()> {
         "exchange" => return exchange_view(db, id, &items.iter().collect::<Vec<_>>(), raw.len()),
         "user" => {
             let item = items.first_mut().context("Missing archived message.")?;
-            if let Some(parts) = item["content"].as_array_mut() {
+            if let Some(parts) = item.get_mut("content").and_then(Value::as_array_mut) {
                 uploads(db, id, parts, &mut slots)?;
             }
         }
@@ -218,6 +240,9 @@ fn outputs(owner: &str, seq: i64, items: &mut [Cow<'_, Value>], slots: &mut Slot
     for (index, result) in results.iter_mut().enumerate().rev() {
         let original_bytes = encoded_len(result)?;
         tail += original_bytes + 1;
+        let Some(fields) = result.as_object() else {
+            continue;
+        };
         if result["type"] != "function_call_output" {
             continue;
         }
@@ -287,7 +312,7 @@ fn outputs(owner: &str, seq: i64, items: &mut [Cow<'_, Value>], slots: &mut Slot
         };
         // Build the replacement without cloning the original image data.
         let mut replacement = Value::Object(Default::default());
-        for (key, value) in result.as_object().unwrap() {
+        for (key, value) in fields {
             if key != "output" {
                 replacement[key] = value.clone();
             }
@@ -579,19 +604,16 @@ impl Memory<'_> {
                     let Some(i) = slot.position.filter(|_| hidden.contains(&id)) else {
                         continue;
                     };
+                    let part = slot.part(&mut block, i)?;
                     if let Some(marker) = slot.output.as_ref().and_then(|o| o.marker.as_ref()) {
-                        block[i]["output"] = json!(marker);
+                        *part = json!(marker);
                         continue;
                     }
                     if trimmed.is_empty() {
                         trimmed =
                             serde_json::from_str(compact.context("Missing replay projection.")?)?;
                     }
-                    if slot.output.is_some() {
-                        block[i]["output"] = trimmed[i]["output"].take();
-                    } else {
-                        block[0]["content"][i] = trimmed[0]["content"][i].take();
-                    }
+                    *part = slot.part(&mut trimmed, i)?.take();
                 }
             }
             // A retained exchange can refer to an omitted video. Remove only

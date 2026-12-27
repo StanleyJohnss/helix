@@ -5,7 +5,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -686,28 +686,25 @@ pub struct FileSlot {
 // The service holds a single-writer process lease. Register before creating
 // a ticket so a concurrent collector cannot see an unprotected copy. The
 // disk ticket survives a crash, but a live reservation cannot leak into exec.
-static WRITING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
 struct Writing(String);
+
+// Each lock protects a single set operation, with no I/O under the guard.
+// Preserve all live IDs even after a panic, including when unwinding a copy.
+fn reservations() -> MutexGuard<'static, HashSet<String>> {
+    static WRITING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+    WRITING.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 impl Drop for Writing {
     fn drop(&mut self) {
-        WRITING
-            .lock()
-            .expect("archive reservations")
-            .remove(&self.0);
+        reservations().remove(&self.0);
     }
 }
 
 impl Writing {
     fn start(root: &Path, staging: &str) -> Result<(Self, NamedTempFile, NamedTempFile)> {
         let id = Uuid::new_v4().to_string();
-        ensure!(
-            WRITING
-                .lock()
-                .expect("archive reservations")
-                .insert(id.clone()),
-            "Duplicate archive ID"
-        );
+        ensure!(reservations().insert(id.clone()), "Duplicate archive ID");
         let active = Self(id);
         let mut files = Builder::new();
         files.prefix(&active.0).rand_bytes(0);
@@ -735,7 +732,7 @@ impl Drop for Staged {
 
 impl Staged {
     fn publish(mut self, transactional: bool) -> Result<()> {
-        let (file, ticket) = self.paths.take().expect("unpublished copy");
+        let (file, ticket) = self.paths.take().context("Missing staged archive paths.")?;
         // On Unix keep() disarms cleanup without touching the filesystem.
         file.keep()?;
         if transactional {
@@ -745,7 +742,11 @@ impl Staged {
     }
 
     fn reopen(&self) -> Result<File> {
-        let file = private_file(&self.paths.as_ref().expect("unpublished copy").0)?;
+        let (path, _) = self
+            .paths
+            .as_ref()
+            .context("Missing staged archive paths.")?;
+        let file = private_file(path)?;
         let metadata = file.metadata()?;
         ensure!(
             (metadata.dev(), metadata.ino()) == self.identity,
@@ -1909,7 +1910,7 @@ impl Collection {
             if !Uuid::parse_str(&id).is_ok_and(|uuid| uuid.to_string() == id) {
                 continue;
             }
-            if WRITING.lock().expect("archive reservations").contains(&id) {
+            if reservations().contains(&id) {
                 continue;
             }
             let ticket = match OpenOptions::new()
