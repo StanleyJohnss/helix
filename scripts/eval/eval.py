@@ -232,16 +232,23 @@ def attempt(service, task, project, options, solution=None):
     started = time.monotonic()
     end = started + task.get("timeout", 900)
     root = send(messages.pop(0))
+
+    def stop(reason):
+        # Service shutdown leaves active runs eligible for recovery. Cancel this
+        # attempt before judge moves its project out of the working directory.
+        service.call_open("cancel", "already ended", run=root)
+        raise reason
+
     skipped = set()
     problem = None
     while True:
         if service.stop.wait(0.5 if service.live else 0.1):
-            raise RuntimeError("Stopped")
+            stop(RuntimeError("Stopped"))
         state = service.call("snapshot", thread=thread)
         runs = {run["id"]: run for run in state["runs"]}
         over = all(run["status"] in ENDED for run in runs.values())
         if state["provider"].get("usage_limited") is True:
-            raise Limit("The ChatGPT plan has no usage left")
+            stop(Limit("The ChatGPT plan has no usage left"))
         if messages and problem is None:
             after = messages[0].get("after", {}).get("file")
             if over and runs[root]["status"] == "completed":

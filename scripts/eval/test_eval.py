@@ -191,6 +191,26 @@ class Runs(unittest.TestCase):
         self.assertEqual(found["problems"], ["Out of time"])
         self.assertLess(found["seconds"], 30)
 
+    def test_stopping_after_send_cancels_the_run_before_the_project_moves(self):
+        call = self.service.call
+        sent = {}
+
+        def stop_after_send(cmd, **args):
+            result = call(cmd, **args)
+            if cmd == "send":
+                sent.update(thread=args["thread"], run=result["run"])
+                self.service.stop.set()
+            return result
+
+        try:
+            with patch.object(self.service, "call", stop_after_send), self.assertRaisesRegex(RuntimeError, "Stopped"):
+                self.play([dict(name="wait", args={"for": "timer", "seconds": 60})])
+        finally:
+            self.service.stop.clear()
+        snapshot = call("snapshot", thread=sent["thread"])
+        states = {run["id"]: run["status"] for run in snapshot["runs"]}
+        self.assertEqual(states[sent["run"]], "cancelled")
+
     def test_a_failed_run_never_passes(self):
         found = self.play(["touch done", dict(name="")])
         self.assertFalse(found["passed"], found)
