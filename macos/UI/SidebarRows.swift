@@ -244,6 +244,7 @@ import SwiftUI
         .contextMenu { actions }
         .overlay(alignment: .trailing) { if showActions { buttons } }
         .onHover { hover = $0 }
+        .preference(key: HelixKeepSidebarOpen.self, value: renaming)
         .alert("Rename Chat", isPresented: $renaming) {
             TextField("Chat name", text: $name).accessibilityIdentifier("helix.sidebar.rename")
             Button("Cancel", role: .cancel) {}
@@ -317,6 +318,7 @@ import SwiftUI
             Divider()
             Button("Delete Project…", role: .destructive) { session.dialog = .deleteProject(project) }
         }
+        .preference(key: HelixKeepSidebarOpen.self, value: confirmTrust)
         .confirmationDialog("Trust “\(project.string("name"))”?", isPresented: $confirmTrust, titleVisibility: .visible) {
             Button("Trust Project") {
                 session.request("project.trust", ["project": project.recordID, "trusted": true], key: "trust-" + project.recordID)

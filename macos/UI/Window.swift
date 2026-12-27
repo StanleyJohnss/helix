@@ -20,6 +20,8 @@ struct HelixWindow: View {
     @AppStorage("HelixSidebarWidth") private var savedSidebarWidth = 264.0
     @AppStorage("HelixPanelWidth") private var savedPanelWidth = 376.0
     @State private var sidebarDrag: (start: CGFloat, width: CGFloat)?
+    @State private var peeking = false
+    @State private var overSidebarButton = false
     @State private var coveredBrowser = false
     @State private var searchReturn: HelixFocusTarget?
     @FocusState private var searchFocused: Bool
@@ -59,6 +61,9 @@ struct HelixWindow: View {
             // At intermediate widths a large panel can cover the chat instead of squeezing its controls.
             let splitPanel = wide && available - panelWidth >= Self.chatWidth
             let expanded = browser.isPresented && session.browserExpanded
+            let canPeek = !sidebarShown && !expanded && !quickOpen.presented
+            let preview = canPeek && peeking
+            let sidebarVisible = sidebarShown || preview
             let sidebarOverlay = compact && sidebarShown && !expanded
             // Open with 488 points for chat. A drag can give it the same minimum as the other panels.
             let initialLimit = available - 488
@@ -132,10 +137,10 @@ struct HelixWindow: View {
             .overlay(alignment: .leading) {
                 ZStack(alignment: .leading) {
                     if compact && sidebarShown { dim { session.sidebar = false } }
-                    if sidebarShown {
-                        sidebar(width: sidebarWidth, compact: compact)
+                    if sidebarVisible {
+                        sidebar(width: sidebarWidth, compact: compact, preview: preview)
                             .overlay(alignment: .trailing) {
-                                if !compact {
+                                if docked {
                                     sidebarResizer(width: sidebarWidth, limit: limit)
                                     .offset(x: 3)
                                 }
@@ -143,13 +148,15 @@ struct HelixWindow: View {
                             .transition(.move(edge: .leading))
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .helixMotion(HelixMotion.slide, value: sidebarVisible)
                 .opacity(expanded ? 0 : 1)
-                .allowsHitTesting(!expanded)
-                .accessibilityHidden(expanded)
+                .allowsHitTesting(sidebarVisible && !expanded)
+                .accessibilityHidden(!sidebarVisible || expanded)
             }
             .overlay(alignment: .top) {
                 // The list has its own place for this, when it is on screen.
-                if !expanded, !session.settingsOpen, !sidebarShown || layout.editing {
+                if !expanded, !session.settingsOpen, !sidebarVisible || layout.editing {
                     HelixArchivedNote(session: session).frame(width: 300).padding(.top, 58)
                 }
             }
@@ -159,6 +166,8 @@ struct HelixWindow: View {
             .overlay {
                 if quickOpen.presented { HelixQuickOpen(session: session, size: proxy.size) }
             }
+            .modifier(HelixSidebarHover(enabled: canPeek, width: sidebarWidth, overButton: overSidebarButton,
+                                        editing: searchFocused || layout.editing, peeking: $peeking))
             .onChange(of: compact, initial: true) { _, value in
                 if value && session.sidebar {
                     // A window resize already moves the sidebar. Do not run a
@@ -222,13 +231,15 @@ struct HelixWindow: View {
             }
             .onChange(of: session.sidebar) { _, open in
                 if !compact || open { session.browserExpanded = false }
-                if !open {
+                if compact && open { browser.hideBrowser() }
+            }
+            .onChange(of: sidebarVisible) { _, visible in
+                if !visible {
                     HelixLayout.shared.editing = false
                     // The sidebar can still be mounted during its exit animation.
                     if searchFocused { searchReturn?.restore() }
                     searchReturn = nil
                 }
-                if compact && open { browser.hideBrowser() }
             }
             .onChange(of: session.sidebarRequest) { if session.sidebarRequest != nil { session.browserExpanded = false } }
             .onChange(of: expanded) { if !expanded { session.markViewed() } }
@@ -288,8 +299,8 @@ struct HelixWindow: View {
             }
     }
 
-    private func sidebar(width: CGFloat, compact: Bool) -> some View {
-        HelixSidebar(session: session, compact: compact, searchReturn: $searchReturn, focused: $searchFocused)
+    private func sidebar(width: CGFloat, compact: Bool, preview: Bool) -> some View {
+        HelixSidebar(session: session, compact: compact, preview: preview, searchReturn: $searchReturn, focused: $searchFocused)
             .font(typography.regular(13))
             .foregroundStyle(Color.helixConversation)
             .padding(.top, Self.margin)
@@ -304,9 +315,11 @@ struct HelixWindow: View {
     private func titlebar(_ docked: Bool) -> some View {
         HStack(spacing: 9) {
             if !docked {
-                if session.controlsInset > 0 { Color.clear.frame(width: max(0, session.controlsInset - 23)) }
-                HelixIconButton("sidebar.left", "Show Sidebar (⌘B)", id: "sidebar.show",
-                                hint: "Shows the chat list and project navigation.") { session.sidebar = true }
+                HelixShowSidebar(session: session)
+                    .accessibilityHidden(peeking)
+                    .onHover { overSidebarButton = $0 }
+                    .onDisappear { overSidebarButton = false }
+                    .padding(.leading, max(0, session.controlsInset - 14))
             }
             if session.settingsOpen {
                 if !docked {
@@ -319,13 +332,7 @@ struct HelixWindow: View {
                     Text("New chat").fontWeight(.semibold).helixTitle(14)
                 } else {
                     HelixProjectBar(session: session, draft: session.draft(thread.recordID),
-                                    threadID: thread.recordID, inHeader: true)
-                        .frame(maxWidth: 144, alignment: .leading)
-                        .fixedSize(horizontal: true, vertical: false)
-                    if !thread.string("project").isEmpty {
-                        Text(verbatim: "/").foregroundStyle(Color.helixFaint).accessibilityHidden(true)
-                    }
-                    Text(thread.string("title", "New Chat")).fontWeight(.medium).lineLimit(1).helixTitle(14)
+                                    threadID: thread.recordID, chatTitle: thread.string("title", "New Chat"))
                 }
             }
             Spacer(minLength: 0)
@@ -629,9 +636,72 @@ private struct HelixDragRegion: NSViewRepresentable {
     }
 }
 
+/// A temporary sidebar must stay mounted while a row owns a dialog or an edit.
+struct HelixKeepSidebarOpen: PreferenceKey {
+    static let defaultValue = false
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        value = value || nextValue()
+    }
+}
+
+/// Tracking the stationary window keeps the slide from triggering a mouse exit
+/// and leaves the edge available for clicks in the chat.
+private struct HelixSidebarHover: ViewModifier {
+    let enabled: Bool
+    let width: CGFloat
+    let overButton: Bool
+    let editing: Bool
+    @Binding var peeking: Bool
+    private enum Zone { case edge, sidebar, outside }
+    @State private var zone = Zone.outside
+    @State private var inUse = false
+
+    private var target: Zone? {
+        guard enabled else { return nil }
+        if peeking && (editing || inUse) { return .sidebar }
+        return overButton && zone == .sidebar ? .edge : zone
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .onPreferenceChange(HelixKeepSidebarOpen.self) { inUse = $0 }
+            .onContinuousHover { phase in
+                guard enabled else { return }
+                let next: Zone
+                switch phase {
+                case .active(let point):
+                    next = point.x < 8 ? .edge : point.x < width ? .sidebar : .outside
+                case .ended: next = .outside
+                }
+                if zone != next { zone = next }
+            }
+            .task(id: target) {
+                guard let target else {
+                    peeking = false
+                    zone = .outside
+                    return
+                }
+                // Brief passes over the edge and small excursions outside are harmless.
+                guard target != .sidebar, peeking != (target == .edge) else { return }
+                try? await Task.sleep(for: .milliseconds(target == .edge ? 140 : 180))
+                if !Task.isCancelled { peeking = target == .edge }
+            }
+    }
+}
+
+@MainActor private struct HelixShowSidebar: View {
+    let session: HelixSession
+
+    var body: some View {
+        HelixIconButton("sidebar.left", "Show Sidebar (⌘B)", id: "sidebar.show",
+                        hint: "Shows the chat list and project navigation.") { session.sidebar = true }
+    }
+}
+
 @MainActor private struct HelixSidebar: View {
     @ObservedObject var session: HelixSession
     let compact: Bool
+    let preview: Bool
     @State private var filter = ""
     private var searching: Bool { searchReturn != nil }
     @ObservedObject private var layout = HelixLayout.shared
@@ -668,8 +738,11 @@ private struct HelixDragRegion: NSViewRepresentable {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 3) {
-                if session.controlsInset == 0 {
+            HStack(spacing: preview ? 2 : 3) {
+                if preview {
+                    // Keep the toggle under the pointer so a click still pins the list.
+                    HelixShowSidebar(session: session)
+                } else if session.controlsInset == 0 {
                     HelixCoil().fill(Color.helixConversation)
                         .frame(width: 18, height: 18).accessibilityHidden(true)
                     Text("Helix").font(.system(size: 14, weight: .semibold)).padding(.leading, 5).accessibilityAddTraits(.isHeader)
@@ -691,14 +764,14 @@ private struct HelixDragRegion: NSViewRepresentable {
                         showArchive(!showingArchive)
                     }
                 }
-                if compact || !session.settingsOpen {
+                if !preview && (compact || !session.settingsOpen) {
                     HelixIconButton("sidebar.left", "Hide Sidebar (⌘B)", id: "sidebar.hide",
                                     hint: "Gives the chat more space.") { session.sidebar = false }
                 }
             }
             .foregroundStyle(Color.helixControl)
             .imageScale(.small)
-            .padding(.leading, 10)
+            .padding(.leading, preview ? max(14, session.controlsInset) - 8 : 10)
             // The strip shares its center line with the native window controls.
             .frame(height: 36)
             .padding(.bottom, 10)
@@ -727,7 +800,7 @@ private struct HelixDragRegion: NSViewRepresentable {
         .accessibilityElement(children: .contain)
         .accessibilityLabel(session.settingsOpen ? "Settings sidebar" : "Chat sidebar")
         .accessibilityIdentifier("helix.sidebar")
-        .accessibilityAddTraits(compact ? .isModal : [])
+        .accessibilityAddTraits(compact && !preview ? .isModal : [])
         .task(id: session.sidebarRequest) {
             guard let request = session.sidebarRequest else { return }
             switch request {
