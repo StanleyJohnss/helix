@@ -109,6 +109,19 @@ def near_end(home):
     assert end["following"] and abs(end["gap"]) < 1, end["gap"]
 
 
+def formula(home):
+    """A repeated formula keeps its measured height when the next paragraph arrives."""
+    thread = keyboard.chat(home, "Repeated formula")
+    # The fixture delivers one space per packet. Let the formula finish
+    # drawing before it stops being the last block.
+    answer = smoothness.scripted([r"$$\int_0^1 x^2 \, dx = \frac{1^3}{3}$$" + " " * 24 + "\n\nThe end."])
+    smoothness.send(home, thread, answer)
+    smoothness.settled(home, thread)
+    view, = interface(home, show(thread), WIDE, {"cmd": "compose", "text": answer},
+                      {"cmd": "wait", "status": "completed", "timeout": 60}, VIEW)
+    assert not view["wrong"], view["wrong"]
+
+
 def streaming(home):
     """A reply that grows changes its own row only. The list is then what making all of it anew gives."""
     thread = smoothness.chat(home, "Streaming", 2)
@@ -480,7 +493,7 @@ def run(home, *commands):
 
 
 CHECKS = {item.__name__: item for item in (
-    returning, top, growing, near_end, streaming, restarting, resizing, sources, steps, disclosures, leaving, sending, scrollkeys, pinned, blocks, rows, bars, hover, commentary, agent_cards, slash, popovers,
+    returning, top, growing, near_end, formula, streaming, restarting, resizing, sources, steps, disclosures, leaving, sending, scrollkeys, pinned, blocks, rows, bars, hover, commentary, agent_cards, slash, popovers,
     views, answers, paging, voiceover, composer)}
 
 if __name__ == "__main__":

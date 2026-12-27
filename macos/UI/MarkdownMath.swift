@@ -777,8 +777,7 @@ struct MarkdownFormula: View {
         Group {
             // Keep the measured prefix while the worker lays out the next
             // terms. A one-line TeX preview would collapse a tall formula.
-            if let layout, layout.key.size == key.size,
-               layout.key.source == source || (streaming && source.utf8.starts(with: layout.key.source.utf8)) {
+            if let layout, layout.key.size == key.size, source.utf8.starts(with: layout.key.source.utf8) {
                 let formula = FormulaDrawing(layout: layout, ink: ink)
                     .frame(width: ceil(layout.box.width) + 4, height: ceil(layout.box.height) + 4)
                 ViewThatFits(in: .horizontal) {

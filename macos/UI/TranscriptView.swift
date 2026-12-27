@@ -417,10 +417,13 @@ struct TranscriptPart {
             return .parts(read.map(\.entry))
         }
         let part = parts[index]
-        let cell = near ? mount(part) : cells[part.entry.id] ?? make(part)
+        // A mounted part just outside the window may still show an earlier
+        // packet. Update it before measuring the new content.
+        let mounted = near || cells[part.entry.id] != nil
+        let cell = mounted ? mount(part) : make(part)
         let height = HelixPerf.time("measure") { cell.height(width: columnWidth - part.inset) }
         if !cell.holds, !cell.changed { remember(part.entry, height) }
-        if !near, cells[part.entry.id] !== cell { keep(cell) }
+        if !mounted { keep(cell) }
         return .height(height)
     }
 
@@ -459,8 +462,11 @@ struct TranscriptPart {
     private static var heights: [Known: CGFloat] = [:]
 
     private func height(known entry: TranscriptEntry) -> CGFloat? {
-        // What was opened in a view, or has arrived in it, is not in a height from before.
-        if let cell = cells[entry.id], cell.content == entry.content, cell.holds || cell.changed { return nil }
+        // A hosted view can keep its state across updates. A formula may
+        // already be drawn where another instance measured a placeholder.
+        if let cell = cells[entry.id], cell.holds || cell.changed || (cell is TranscriptHostCell && cell.content != entry.content) {
+            return nil
+        }
         return Self.heights[Known(content: entry.content, width: columnWidth)]
     }
 
