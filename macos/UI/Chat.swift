@@ -27,7 +27,7 @@ struct HelixRow: Identifiable {
     var inset: CGFloat {
         if nested { return 34 }
         switch kind {
-        case .step, .summary, .wake, .agent, .returned, .group, .command, .halt, .research: return 10
+        case .step, .summary, .wake, .returned, .group, .command, .halt, .research: return 10
         default: return 0
         }
     }
@@ -131,15 +131,20 @@ struct HelixRow: Identifiable {
         // A cold run only needs a row if this page refers to it. In particular
         // a parent receipt can be visible without the original assignment.
         var referenced = Set<String>()
-        var assignments: [String: HelixObject] = [:]
+        var assignments: [String: HelixObject] = [:], summaries: [String: String] = [:]
         for event in session.shownEvents {
             let id = event.string("run")
             referenced.insert(id)
             switch event.string("kind") {
             case "activity" where event.object("data").string("tool") == "agent":
                 assignments[id] = event
+            case "assistant":
+                summaries[id] = event.string("text")
             case "job":
-                referenced.insert(event.object("data").string("child"))
+                let data = event.object("data"), child = data.string("child")
+                guard !child.isEmpty else { continue }
+                referenced.insert(child)
+                if summaries[child] == nil { summaries[child] = data.string("summary") }
             case "tool", "result":
                 referenced.insert(event.object("data").string("operation_id"))
             default: break
@@ -148,10 +153,11 @@ struct HelixRow: Identifiable {
         for id in referenced where !id.isEmpty && items[id] == nil {
             guard var child = session.run(id: id), !child.string("parent").isEmpty,
                   child.string("thread") == thread else { continue }
-            if let assignment = assignments[child.recordID] {
-                child["event"] = assignment
-                child["title"] = assignment.string("text")
-            }
+            let assignment = assignments[id] ?? [:]
+            child["event"] = assignment
+            let task = assignment.string("text")
+            child["title"] = assignment.object("data").actionTitle ?? (task.isEmpty ? "Subagent" : String(task.prefix(192)))
+            if let summary = summaries[id] { child["summary"] = String(summary.prefix(1025)) }
             items[child.recordID] = HelixActivityItem(kind: .subagent, record: child, thread: thread,
                                                       hue: session.agentHues[child.recordID] ?? .azure)
         }
@@ -534,7 +540,7 @@ struct HelixRow: Identifiable {
         case .wake:
             HelixWakeEvent(event: item)
         case .agent(let agent):
-            HelixAgentRow(agent: agent) {
+            HelixAgentRow(session: session, agent: agent) {
                 draft.expanded[row.turnKey] = true
                 session.showActivity(agent)
             }
@@ -633,46 +639,82 @@ struct HelixStepLine: View {
     }
 }
 
-/// A row that opens its agent. The time gives way to a chevron on hover.
+/// The assignment opens the transcript. Stop is a separate target over the second line.
 private struct HelixAgentRow: View {
     @Environment(\.helixType) private var type
+    let session: HelixSession
     let agent: HelixActivityItem
     let action: () -> Void
     @State private var hover = false
 
+    private var detail: String {
+        switch agent.status {
+        case "cancelled": return "Stopped · edits stay in project"
+        case "failed", "interrupted":
+            let error = agent.record.string("error")
+            return error.isEmpty ? agent.outcome : error
+        default: return agent.active ? agent.state : agent.outcome
+        }
+    }
+
     var body: some View {
-        let detail = agent.running ? agent.progress?.detail ?? "" : agent.state
+        let role = agent.event.object("data").string("type").trimmingCharacters(in: .whitespacesAndNewlines)
+        let stoppable = HelixStopButton.available(agent, in: session)
+        let shape = HelixShape(11, .continuous)
+        let detail = self.detail
+        let progress = agent.progress?.detail ?? ""
         Button(action: action) {
-            HStack(spacing: 9) {
-                HelixStepIcon(kind: .subagent, state: agent.running ? .running : .idle, color: agent.hue.color)
-                    .frame(width: 18, height: 18)
-                Text(verbatim: agent.title).foregroundStyle(hover ? Color.helixConversation : .helixOutput)
-                    .lineLimit(1).layoutPriority(1)
-                if !detail.isEmpty {
-                    Text(verbatim: detail).foregroundStyle(Color.helixMuted).lineLimit(1)
-                }
-                Spacer(minLength: 8)
-                ZStack(alignment: .trailing) {
-                    Group {
-                        if agent.active { HelixElapsed(started: agent.record.number("started")) }
-                        else if let duration = agent.duration { Text(HelixFormat.elapsed(duration)) }
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    HelixStrand(state: agent.glyph, hue: agent.hue)
+                    Text(verbatim: agent.title)
+                        .font(type.medium(13)).foregroundStyle(Color.helixConversation)
+                    if !role.isEmpty {
+                        Text(verbatim: role).font(type.regular(11))
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Color.helixLine, in: HelixShape(5))
                     }
-                    .font(type.regular(12)).monospacedDigit().opacity(hover ? 0 : 1)
-                    HelixGlyph(.chevr, size: 12).opacity(hover ? 1 : 0).offset(x: hover ? 0 : -4)
+                    Spacer(minLength: 0)
+                    if agent.active && agent.record.number("started") > 0 {
+                        HelixElapsed(started: agent.record.number("started"))
+                    } else if let duration = agent.duration {
+                        Text(HelixFormat.elapsed(duration)).monospacedDigit().fixedSize()
+                    }
+                    HelixGlyph(.chevr, size: 12)
                 }
-                .fixedSize().layoutPriority(3)
-                .foregroundStyle(Color.helixMuted)
+                .frame(minHeight: 18)
+                Group {
+                    if let progress = agent.progress { HelixLiveLabel(progress: progress) }
+                    else { Text(verbatim: detail) }
+                }
+                .padding(.leading, 26).padding(.trailing, stoppable ? 26 : 0)
+                .frame(maxWidth: .infinity, minHeight: 16, alignment: .leading)
             }
-            .font(type.regular(13))
-            .frame(minHeight: 22)
-            .helixRowHover(hover)
+            .lineLimit(1).font(type.regular(12)).foregroundStyle(Color.helixMuted)
+            .padding(.horizontal, 12).padding(.vertical, 9)
+            .background(Color.helixSurface, in: shape)
+            .overlay(shape.strokeBorder(hover ? Color.helixComposerLine : .helixLine))
+            .overlay(alignment: .leading) { Rectangle().fill(agent.hue.color).frame(width: 3) }
+            .clipShape(shape)
+            .contentShape(shape)
         }
         .buttonStyle(.plain)
-        .onHover { hover = $0 }
-        .helixMotion(HelixMotion.quick, value: hover)
         .help("View agent activity")
-        .accessibilityLabel("Agent · " + agent.title)
-        .accessibilityValue(agent.running && !detail.isEmpty ? detail : agent.state)
+        .accessibilityLabel("Agent · " + agent.title + (role.isEmpty ? "" : " · " + role))
+        .accessibilityValue(Text(verbatim: progress.isEmpty ? detail : progress))
+        .accessibilityActions {
+            if stoppable { Button("Stop agent") { session.stopAgent(agent) } }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if stoppable {
+                HelixStopButton(session: session, item: agent)
+                    .opacity(hover ? 1 : 0).allowsHitTesting(hover)
+                    .padding(.trailing, 5).padding(.bottom, 4)
+            }
+        }
+        .onHover { hover = $0 }
+        .onDisappear { hover = false }
+        .helixMotion(HelixMotion.quick, value: hover)
     }
 }
 
@@ -711,11 +753,10 @@ private struct HelixReturnRow: View {
                 HelixGlyph(status == "cancelled" ? .stop : .merge)
                     .foregroundStyle(agent.hue.color)
                     .frame(width: 18, height: 18)
-                Text(verbatim: agent.title).foregroundStyle(Color.helixOutput)
+                Text(verbatim: agent.title).foregroundStyle(Color.helixMuted)
                 Text(verbatim: preview).foregroundStyle(Color.helixMuted)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 HelixGlyph(.chevr, size: 12).foregroundStyle(Color.helixMuted)
-                    .opacity(hover ? 1 : 0).offset(x: hover ? 0 : -4)
             }
             .lineLimit(1)
             .font(type.regular(13))
