@@ -97,7 +97,7 @@ struct HelixDocumentView: View {
     @State private var versions = false
 
     var body: some View {
-        if let embedded = tab.embedded { embedded().id(tab.id) }
+        if let embedded = tab.embedded { embedded }
         else { document }
     }
 
@@ -316,7 +316,7 @@ struct HelixDocumentView: View {
             else { HelixLiveHTML(tab: tab, openLink: openLink).id(tab.id) }
         case .solid: HelixSolidContainer(tab: tab, workspace: workspace).id(tab.id)
         case .other: HelixQuickLook(tab: tab).id(tab.id)
-        case .artifact: EmptyView()
+        case .embedded: EmptyView()
         }
     }
 

@@ -152,7 +152,8 @@ private struct HelixPanelContent: View {
     private static let drag = "helix-tab:"
 
     private func documentTab(_ document: HelixDocumentTab) -> some View {
-        HelixTabLabel(title: document.name, icon: HelixDocumentKind.icon(document.path), help: document.path,
+        HelixTabLabel(title: document.name, icon: document.embedded?.icon ?? HelixDocumentKind.icon(document.path),
+                      help: document.embedded?.title ?? document.path,
                       selected: workspace.selected === document, fresh: workspace.fresh.contains(document.id)) {
             workspace.select(document)
         } close: {
@@ -160,8 +161,10 @@ private struct HelixPanelContent: View {
         }
         .contextMenu {
             Button("Close Tab") { broker.close(document) }
-            Button("Copy Path") { HelixFormat.copy(document.path) }
-            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([document.url]) }
+            if document.kind != .embedded {
+                Button("Copy Path") { HelixFormat.copy(document.path) }
+                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([document.url]) }
+            }
         }
     }
 }

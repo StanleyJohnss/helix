@@ -131,6 +131,7 @@ import SwiftUI
         verifyBlocks()
         verifyDarkTableWeight()
         verifyLinks()
+        verifyFileReferences()
         verifyStream()
         verifyBreaks()
         verifyTaskMarkers()
@@ -197,6 +198,42 @@ import SwiftUI
               linked[1].content.runs.contains(where: { $0.link?.path == "/report" }) else {
             fail("Unicode citation drifted through emphasis or replaced an existing link.")
         }
+    }
+
+    static func verifyFileReferences() {
+        let source = """
+        [Go to code](src/Hello%20World.swift:12-14), `src/Модуль.rs:5`, src/tests.py:2-6.
+        Also (file:///tmp/a%20b.swift:17), [file](file:///tmp/other.rs#L3-L5) and [root](main.swift:8).
+
+        [Web](https://example.invalid/src/foo.rs:4) [remote](file://server/foo.txt)
+        [account](mailto:alice@example.invalid) localhost:8080 example.org:443
+
+        ```
+        src/inside.swift:9
+        ```
+        """
+        let blocks = HelixMarkdown.parse(source)
+        let links = blocks.flatMap { block in
+            block.content.runs.compactMap { run in
+                run.link.map { (String(block.content[run.range].characters), $0) }
+            }
+        }
+        guard links.map({ $0.0 }) == ["Go to code", "src/Модуль.rs:5", "src/tests.py:2-6",
+                                     "file:///tmp/a%20b.swift:17", "file", "root", "Web"],
+              links.last?.1.scheme == "https" else {
+            fail("Chat file references were lost or misidentified: \(links)")
+        }
+        guard HelixDocumentAddress(url: links[0].1) == nil,
+              HelixDocumentAddress(url: links[0].1, roots: ["/checkout"]) ==
+                HelixDocumentAddress(path: "/checkout/src/Hello World.swift", location: "line=12-14"),
+              HelixDocumentAddress(url: links[1].1, roots: ["/other"]) ==
+                HelixDocumentAddress(path: "/other/src/Модуль.rs", location: "line=5"),
+              HelixDocumentAddress(url: links[5].1, roots: ["/checkout"]) ==
+                HelixDocumentAddress(path: "/checkout/main.swift", location: "line=8")
+        else { fail("A relative link did not follow the selected project.") }
+        guard HelixDocumentAddress(url: links[3].1) == HelixDocumentAddress(path: "/tmp/a b.swift", location: "line=17"),
+              HelixDocumentAddress(url: links[4].1) == HelixDocumentAddress(path: "/tmp/other.rs", location: "line=3-5")
+        else { fail("The lines in a file URL became part of the file name.") }
     }
 
     static func verifyStream() {

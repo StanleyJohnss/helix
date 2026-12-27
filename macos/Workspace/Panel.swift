@@ -96,8 +96,8 @@ struct HelixPanelFocus: NSViewRepresentable {
             if window.firstResponder is WKWebView, event.modifierFlags.intersection([.command, .control]).isEmpty {
                 workspace.keyed = Date()
             }
-            // An artifact's page keeps its own keys.
-            guard let tab = workspace.selected, tab.kind != .artifact else { return false }
+            // Embedded tools keep their own keys.
+            guard let tab = workspace.selected, tab.kind != .embedded else { return false }
             let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
             let key = event.charactersIgnoringModifiers?.lowercased()
             // Text fields and the page's editors keep their own undo.

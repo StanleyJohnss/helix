@@ -230,7 +230,7 @@ struct HelixWindow: View {
         }
         .sheet(item: $session.dialog) { HelixProjectDialog(session: session, dialog: $0) }
         .environment(\.openURL, OpenURLAction { url in
-            if let address = HelixDocumentAddress(url: url) {
+            if let address = HelixDocumentAddress(url: url, roots: session.workspaceRoots) {
                 browser.openDocument(address)
                 return .handled
             }

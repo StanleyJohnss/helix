@@ -10,6 +10,8 @@ struct HelixWorktree: Hashable, Identifiable {
     let base: String
     let prBase: String?
     let path: String
+    /// The project may be a subdirectory of the checkout.
+    let cwd: String
 
     init?(_ row: HelixObject) {
         let created = row.string("created_branch", row.string("branch"))
@@ -22,10 +24,11 @@ struct HelixWorktree: Hashable, Identifiable {
         base = row.string("base")
         prBase = row["pr_base"] as? String
         path = row.string("path")
+        cwd = row.string("cwd").hasPrefix("/") ? row.string("cwd") : path
     }
 
     var record: [String: String] {
-        var fields = ["id": id, "project": project, "branch": branch, "base": base, "path": path]
+        var fields = ["id": id, "project": project, "branch": branch, "base": base, "path": path, "cwd": cwd]
         fields["thread"] = thread
         fields["pr_base"] = prBase
         return fields

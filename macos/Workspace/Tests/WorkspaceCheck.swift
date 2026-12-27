@@ -87,10 +87,11 @@ private struct Failure: LocalizedError {
         for unsafe in ["https://x.example/a.pdf", "mailto:a@b.invalid", "file://server/share/a", "relative/a.txt", "//host/a"] {
             try require(HelixDocumentAddress(url: URL(string: unsafe)!) == nil, "accepted " + unsafe)
         }
-        try require(HelixDocumentAddress.inCode("/Users/x/report.pdf") != nil
-                    && HelixDocumentAddress.inCode("~/notes/a.md:3") != nil, "code path")
-        for code in ["/usr/bin/env", "a/b.txt", "/model", "// comment.swift", "/tmp/a.txt and more"] {
-            try require(HelixDocumentAddress.inCode(code) == nil, "linked code " + code)
+        for code in ["/Users/x/report.pdf", "~/notes/a.md:3", "a/b.txt", "main.swift:9", "src/Модуль.rs:3-6"] {
+            try require(HelixDocumentAddress.reference(code, code: true) != nil, "missed code path " + code)
+        }
+        for code in ["/usr/bin/env", "/model", "// comment.swift", "/tmp/a.txt and more", "https://x.example/a.swift:4"] {
+            try require(HelixDocumentAddress.reference(code, code: true) == nil, "linked code " + code)
         }
 
         let cells = HelixLocation("cells=R&D!B2&text=a&b=c&page=9")
@@ -199,6 +200,15 @@ private struct Failure: LocalizedError {
 
         try require(restored.close(restored.documents[1], web: []) == restored.documents.first?.id
                     && restored.selected?.path == a.path, "close selects neighbour")
+        let roots = [root.path, folder.path]
+        guard let url = HelixDocumentAddress.reference("a.txt:4-7", code: false),
+              let address = HelixDocumentAddress(url: url, roots: roots),
+              let existing = restored.selected else { throw Failure(errorDescription: "Missing file link") }
+        try require(HelixDocumentAddress(typed: "a.txt:4-7", roots: roots) == address &&
+                    restored.open(address) === existing && existing.reveal?.at == "line=4-7"
+                    && restored.documents.count == 1, "A line link to a linked folder did not reuse the tab.")
+        try require(HelixDocumentAddress(typed: "missing.txt", roots: roots) == nil &&
+                    HelixDocumentAddress(typed: "state", roots: roots) == nil, "A missing file or folder replaced a search.")
     }
 
     /// Data files must never be copied into document history by opening or refreshing the grid.
@@ -888,6 +898,7 @@ private struct Failure: LocalizedError {
         try typed("\"/tmp/missing file\"", "/tmp/missing file")
         try typed("~/notes.md", NSHomeDirectory() + "/notes.md")
         try typed("file:///tmp/a%20b.txt", "/tmp/a b.txt")
+        try typed("file:///tmp/a%23b.swift:7-8", "/tmp/a#b.swift", "line=7-8")
         try typed("file:///tmp/a b.pdf#page=2", "/tmp/a b.pdf", "page=2")
         try typed("file://localhost/tmp/a", "/tmp/a")
         try typed(named.path, named.path)
@@ -1004,6 +1015,18 @@ private struct Failure: LocalizedError {
         again.restore(from: store)
         try require(built == 1 && workspace.documents.count == 1 && workspace.selected?.name == "Plan"
                     && again.documents.isEmpty && workspace.recents.isEmpty, "artifact tab")
+
+        workspace.showChanges(AnyView(Text("First turn")))
+        let changes = workspace.selected
+        workspace.select(workspace.documents[0])
+        workspace.showChanges(AnyView(Text("Second turn")))
+        try require(workspace.selected === changes && changes?.name == "Changes" && workspace.documents.count == 2,
+                    "opening another turn should reuse the Changes tab")
+        workspace.flush()
+        let restored = HelixWorkspace()
+        restored.restore(from: store)
+        try require(restored.documents.isEmpty && restored.recents.isEmpty, "Changes was saved as a file")
+        if let changes { workspace.close(changes, web: []) }
 
         // Under pressure the oldest page with unsaved edits refuses eviction.
         // The next oldest is released and can be recreated when selected.

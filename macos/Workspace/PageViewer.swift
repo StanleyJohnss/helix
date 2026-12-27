@@ -571,8 +571,13 @@ struct HelixPageContainer: NSViewRepresentable {
             tab.location = message.string("at")
             tab.position = message.string("label")
         case "link":
-            if let url = URL(string: message.string("url")),
-               ["http", "https", "helix-doc"].contains(url.scheme?.lowercased() ?? "") { openLink(url) }
+            guard let url = URL(string: message.string("url")) else { return }
+            if tab.model?.flag("markdown") == true,
+               let address = HelixDocumentAddress(url: url, roots: [tab.url.deletingLastPathComponent().path]) {
+                openLink(address.url)
+            } else if ["http", "https", "helix-doc"].contains(url.scheme?.lowercased() ?? "") {
+                openLink(url)
+            }
         case "change":
             tab.changeSeen(Int(message.number("index")))
         default:

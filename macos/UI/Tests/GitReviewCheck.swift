@@ -55,6 +55,9 @@ import SwiftUI
         let row: HelixObject = ["id": "isolation", "project": "repo", "thread": "chat", "path": "/work/Одно",
                                 "branch": "helix/задача", "base": "origin/topic", "pr_base": "topic"]
         let isolated = HelixWorktree(row)!
+        precondition(isolated.cwd == isolated.path)
+        let nested = HelixWorktree(row.merging(["cwd": "/work/Одно/Sources"]) { _, new in new })!
+        precondition(HelixWorktree(nested.record)?.cwd == "/work/Одно/Sources")
         let saved = try JSONEncoder().encode(isolated.record)
         let restored = try JSONDecoder().decode([String: String].self, from: saved)
         precondition(HelixWorktree(restored) == isolated)

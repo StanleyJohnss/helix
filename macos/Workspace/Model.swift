@@ -132,6 +132,34 @@ struct HelixReview: Equatable {
 /// its WebKit process. Native artifact controls have no page to release.
 typealias HelixEmbeddedPanel = (view: () -> AnyView, live: () -> Bool, wake: () -> Void, park: () -> Bool)
 
+/// These tabs share selection and ordering with documents, but have no path to
+/// watch, save in the recent files list or restore on a later launch.
+@MainActor enum HelixEmbeddedTab: View {
+    case artifact(key: String, title: String, panel: HelixEmbeddedPanel)
+    case changes(AnyView)
+
+    var title: String {
+        switch self {
+        case .artifact(_, let title, _): title
+        case .changes: "Changes"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .artifact: "square.on.square"
+        case .changes: "plus.forwardslash.minus"
+        }
+    }
+
+    var body: some View {
+        switch self {
+        case .artifact(_, _, let panel): panel.view()
+        case .changes(let view): view
+        }
+    }
+}
+
 @MainActor final class HelixDocumentTab: ObservableObject, Identifiable {
     enum Load: Equatable { case loading, ready, missing, unreadable(String) }
     struct Reveal: Equatable { let at: String; let token: Int }
@@ -140,11 +168,12 @@ typealias HelixEmbeddedPanel = (view: () -> AnyView, live: () -> Bool, wake: () 
     let path: String
     let kind: HelixDocumentKind
     var url: URL { URL(fileURLWithPath: path) }
-    var name: String { title ?? url.lastPathComponent }
-    /// For a tab that is not a file: its title and what it shows.
-    private var title: String?
-    private(set) var panel: HelixEmbeddedPanel?
-    var embedded: (() -> AnyView)? { panel?.view }
+    var name: String { embedded?.title ?? url.lastPathComponent }
+    @Published var embedded: HelixEmbeddedTab?
+    var panel: HelixEmbeddedPanel? {
+        if case .artifact(_, _, let panel) = embedded { return panel }
+        return nil
+    }
     var hasPage: Bool { page is HelixRetainedViewer || panel?.live() == true }
 
     @Published private(set) var load = Load.loading
@@ -224,12 +253,10 @@ typealias HelixEmbeddedPanel = (view: () -> AnyView, live: () -> Bool, wake: () 
         dataStudio = HelixDocumentKind.dataTypes.contains(url.pathExtension.lowercased())
     }
 
-    /// A tab for something that lives in the chat rather than on disk.
-    init(artifact key: String, title: String, panel: HelixEmbeddedPanel) {
-        path = "helix-artifact:" + key
-        kind = .artifact
-        self.title = title
-        self.panel = panel
+    init(embedded: HelixEmbeddedTab) {
+        path = ""
+        kind = .embedded
+        self.embedded = embedded
         load = .ready
     }
 
@@ -241,7 +268,7 @@ typealias HelixEmbeddedPanel = (view: () -> AnyView, live: () -> Bool, wake: () 
 
     /// Starts loading once. Views call this when the tab first appears.
     func start() {
-        guard kind != .artifact, opening == nil else { return }
+        guard kind != .embedded, opening == nil else { return }
         watcher = HelixFileWatcher(path: path) { [weak self] in Task { await self?.diskChanged() } }
         opening = Task { await read() }
     }

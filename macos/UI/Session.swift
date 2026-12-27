@@ -540,6 +540,18 @@ extension Transport: HelixDocumentService {}
         else { return nil }
         return tree
     }
+    /// Relative links, file search and the terminal share the chat’s working folder.
+    /// Only the primary folder follows a chat worktree.
+    var workspaceRoots: [String] {
+        if let project {
+            let copy = project.flag("copy") ? active?["cwd"] as? String : nil
+            let primary = worktree?.cwd ?? copy ?? project.string("path")
+            return ([primary] + project.strings("folders")).filter { $0.hasPrefix("/") }
+        }
+        guard let thread, standalone, let local = HelixLocalFolder.chat(thread) else { return [] }
+        return [local.path]
+    }
+
     var current: Bool { composingNewChat || threadID != nil && snapshot.string("thread") == threadID }
     var hasEarlier: Bool { current && !composingNewChat && snapshot.flag("has_earlier") }
     var runs: [HelixObject] { current && !composingNewChat ? currentRuns : [] }
