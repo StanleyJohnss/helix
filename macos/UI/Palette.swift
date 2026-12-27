@@ -10,9 +10,18 @@ extension HelixTone {
 
 /// Resolve in the current drawing appearance, including Increase Contrast.
 /// Color wells can supply wide-gamut colors. Theme files use 8-bit sRGB.
-struct HelixRGB {
+struct HelixRGB: Equatable, Sendable {
     private let red, green, blue: Double
     let alpha: CGFloat
+
+    init(hex: Int, alpha: CGFloat = 1) {
+        red = Double((hex >> 16) & 255) / 255
+        green = Double((hex >> 8) & 255) / 255
+        blue = Double(hex & 255) / 255
+        self.alpha = alpha
+    }
+
+    var color: NSColor { HelixTone.srgb(hex, alpha: alpha) }
 
     init(_ color: Color) {
         let value = NSColor(color).usingColorSpace(.sRGB) ?? HelixTone.srgb(0)
@@ -95,16 +104,18 @@ enum HelixAccent: RawRepresentable, Hashable {
     enum Preset: String, CaseIterable {
         case blue, purple, pink, red, orange, yellow, green, teal
 
-        var color: Color {
+        var color: Color { tone.color }
+
+        var tone: HelixTone {
             switch self {
-            case .blue:   HelixTone.tone(0x1063CB, 0x78B7FF, contrast: 0xADD4FF, lightContrast: 0x003D91)
-            case .purple: HelixTone.tone(0x7540C5, 0xC09BFF, contrast: 0xDEC9FF, lightContrast: 0x512396)
-            case .pink:   HelixTone.tone(0xBC246F, 0xFF8DC8, contrast: 0xFFC4E1, lightContrast: 0x88104F)
-            case .red:    HelixTone.tone(0xC12F37, 0xFF8C87, contrast: 0xFFBDBA, lightContrast: 0x8F141B)
-            case .orange: HelixTone.tone(0xAB4800, 0xFFA768, contrast: 0xFFD0A9, lightContrast: 0x7F3000)
-            case .yellow: HelixTone.tone(0x886600, 0xFCD456, contrast: 0xFFEA97, lightContrast: 0x5D4400)
-            case .green:  HelixTone.tone(0x18733D, 0x6CDE91, contrast: 0xA8F4BE, lightContrast: 0x005027)
-            case .teal:   HelixTone.tone(0x007371, 0x5AD8CF, contrast: 0xA2F4EB, lightContrast: 0x00514F)
+            case .blue:   HelixTone(0x1063CB, 0x78B7FF, contrast: 0xADD4FF, lightContrast: 0x003D91)
+            case .purple: HelixTone(0x7540C5, 0xC09BFF, contrast: 0xDEC9FF, lightContrast: 0x512396)
+            case .pink:   HelixTone(0xBC246F, 0xFF8DC8, contrast: 0xFFC4E1, lightContrast: 0x88104F)
+            case .red:    HelixTone(0xC12F37, 0xFF8C87, contrast: 0xFFBDBA, lightContrast: 0x8F141B)
+            case .orange: HelixTone(0xAB4800, 0xFFA768, contrast: 0xFFD0A9, lightContrast: 0x7F3000)
+            case .yellow: HelixTone(0x886600, 0xFCD456, contrast: 0xFFEA97, lightContrast: 0x5D4400)
+            case .green:  HelixTone(0x18733D, 0x6CDE91, contrast: 0xA8F4BE, lightContrast: 0x005027)
+            case .teal:   HelixTone(0x007371, 0x5AD8CF, contrast: 0xA2F4EB, lightContrast: 0x00514F)
             }
         }
     }
@@ -123,6 +134,21 @@ enum HelixAccent: RawRepresentable, Hashable {
         case .system: "system"
         case .preset(let preset): preset.rawValue
         case .custom(let hex): String(format: "#%06X", hex)
+        }
+    }
+
+    func sample(_ mode: NSAppearance.Name) -> HelixRGB? {
+        switch self {
+        case .theme: return nil
+        case .preset(let preset): return preset.tone.sample(mode)
+        case .custom(let hex): return HelixRGB(hex: hex)
+        case .system:
+            let dark = mode == .darkAqua || mode == .accessibilityHighContrastDarkAqua
+            let appearance = NSAppearance(named: mode) ?? NSAppearance(named: dark ? .darkAqua : .aqua)
+            let accent = Color(nsColor: .controlAccentColor)
+            var value = HelixRGB(accent)
+            appearance?.performAsCurrentDrawingAppearance { value = HelixRGB(accent) }
+            return value
         }
     }
 

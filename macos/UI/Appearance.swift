@@ -20,15 +20,13 @@ enum HelixTheme: String, CaseIterable {
     func appearance(in style: HelixStyle) -> NSAppearance? { named(style.forced) }
 
     private func named(_ forced: NSAppearance.Name?) -> NSAppearance? {
-        let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
-        let light: NSAppearance.Name = highContrast ? .accessibilityHighContrastAqua : .aqua
-        let dark: NSAppearance.Name = highContrast ? .accessibilityHighContrastDarkAqua : .darkAqua
-        if let forced { return NSAppearance(named: forced == .aqua ? light : dark) }
-        switch self {
-        case .system: return nil
-        case .light: return NSAppearance(named: light)
-        case .dark: return NSAppearance(named: dark)
+        guard forced != nil || self != .system else { return nil }
+        let mode = forced ?? (self == .light ? .aqua : .darkAqua)
+        if NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
+            let high: NSAppearance.Name = mode == .aqua ? .accessibilityHighContrastAqua : .accessibilityHighContrastDarkAqua
+            if let appearance = NSAppearance(named: high) { return appearance }
         }
+        return NSAppearance(named: mode)
     }
 }
 

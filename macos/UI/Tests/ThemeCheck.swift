@@ -7,13 +7,9 @@ import SwiftUI
 struct ThemeCheck {
     static var failures: [String] = []
 
-    static func rgba(_ color: Color, _ appearance: NSAppearance) -> [Double] {
-        var result: [Double] = []
-        appearance.performAsCurrentDrawingAppearance {
-            let value = NSColor(color).usingColorSpace(.sRGB)!
-            result = [value.redComponent, value.greenComponent, value.blueComponent, value.alphaComponent].map(Double.init)
-        }
-        return result
+    static func rgba(_ color: HelixTone, _ name: NSAppearance.Name) -> [Double] {
+        let value = color.sample(name).color
+        return [value.redComponent, value.greenComponent, value.blueComponent, value.alphaComponent].map(Double.init)
     }
 
     static func over(_ top: [Double], _ base: [Double]) -> [Double] {
@@ -45,11 +41,16 @@ struct ThemeCheck {
     }
 
     @MainActor static func accents(_ defaults: UserDefaults) throws -> Int {
+        let exported = try HelixThemeFile(.instrument, id: "sample", name: "Sample").data()
+        let object = try JSONSerialization.jsonObject(with: exported) as? [String: Any]
+        let dark = object?["dark"] as? [String: Any]
+        let contrast = dark?["contrast"] as? [String: String]
+        expect(contrast?["ink"] == "#FFFFFF", "the export lost Instrument’s high-contrast white ink")
         let choices: [HelixAccent] = [.theme, .system] + HelixAccent.Preset.allCases.map(HelixAccent.preset)
             + [0xFFFFFF, 0x000000, 0xFFFF00, 0x757575, 0xB4076D].map(HelixAccent.custom)
         let modes: [NSAppearance.Name] = [.aqua, .darkAqua, .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua]
         var checked = 0
-        func fixed(_ c: HelixColors) -> [Color] {
+        func fixed(_ c: HelixColors.Display) -> [Color] {
             [c.syntaxString, c.syntaxLiteral, c.syntaxKeyword, c.syntaxName, c.syntaxRemoved,
              c.bad, c.amber, c.azure, c.iris, c.rose, c.moss, c.machine]
         }
@@ -81,8 +82,8 @@ struct ThemeCheck {
                            "\(tag) missed an accent token")
                 }
                 for name in modes {
-                    let mode = NSAppearance(named: name)!
-                    func value(_ color: Color) -> [Double] { rgba(color, mode) }
+                    let c = tinted.palette
+                    func value(_ tone: HelixTone) -> [Double] { rgba(tone, name) }
                     let canvas = value(c.canvas), surface = over(value(c.surface), canvas)
                     let send = over(value(c.send), surface)
                     expect(ratio(over(value(c.sendInk), send), send) >= 4.5, "\(tag) \(name) unreadable Send")
@@ -97,15 +98,15 @@ struct ThemeCheck {
         }
         let custom = try HelixThemeFile.read(Data(##"""
             {"light":{"canvas":"#F6F6F6","side":"#DCDCDC","surface":"#DFDFDF","well":"#111111",
-                      "alpha":{"side":0.7,"surface":0.5},"contrast":{"surface":"#CECECE"}}}
+                      "alpha":{"side":0.7,"surface":0.5},
+                      "contrast":{"canvas":"#080808","side":"#141414","surface":"#222222","well":"#F4F4F4"}}}
             """##.utf8), filename: "opposite-well").style
-        let palette = custom.accented(.custom(0xFFFF00), tintSend: true).colors
+        let palette = custom.accented(.custom(0xFFFF00), tintSend: true).palette
         for name in [NSAppearance.Name.aqua, .accessibilityHighContrastAqua] {
-            let mode = NSAppearance(named: name)!
-            let canvas = rgba(palette.canvas, mode)
-            let backgrounds = [canvas, over(rgba(palette.surface, mode), canvas), over(rgba(palette.sidebar, mode), canvas)]
+            let canvas = rgba(palette.canvas, name)
+            let backgrounds = [canvas, over(rgba(palette.surface, name), canvas), over(rgba(palette.sidebar, name), canvas)]
             for base in backgrounds {
-                expect(ratio(rgba(palette.accentText, mode), base) >= 4.5, "an opposite-mode well weakened link contrast")
+                expect(ratio(rgba(palette.accentText, name), base) >= 4.5, "an opposite-mode well weakened link contrast")
                 checked += 1
             }
         }
@@ -113,18 +114,17 @@ struct ThemeCheck {
         let mixed = try HelixThemeFile.read(Data(##"""
             {"light":{"canvas":"#000000","side":"#FFFFFF","surface":"#767676","well":"#111111"}}
             """##.utf8), filename: "mixed").style
-        HelixStyle.current = mixed.accented(.custom(0xFFFF00), tintSend: true)
+        let c = mixed.accented(.custom(0xFFFF00), tintSend: true).palette
         for name in [NSAppearance.Name.aqua, .accessibilityHighContrastAqua] {
-            let mode = NSAppearance(named: name)!
-            func check(_ ink: Color, on base: Color, _ label: String) {
-                expect(ratio(rgba(ink, mode), rgba(base, mode)) >= 4.5, "mixed theme has unreadable \(label)")
+            func check(_ ink: HelixTone, on base: HelixTone, _ label: String) {
+                expect(ratio(rgba(ink, name), rgba(base, name)) >= 4.5, "mixed theme has unreadable \(label)")
                 checked += 1
             }
-            check(.helixAccentText, on: .helixCanvas, "chat links")
-            check(.helixSidebarAccentText, on: .helixSidebar, "sidebar links")
-            check(.helixSurfaceAccentText, on: .helixSurface, "composer links")
-            check(.helixSend, on: .helixSurface, "Send fill")
-            check(.helixSendInk, on: .helixSend, "Send")
+            check(c.accentText, on: c.canvas, "chat links")
+            check(c.sidebarAccent ?? c.accentText, on: c.sidebar, "sidebar links")
+            check(c.surfaceAccent ?? c.accentText, on: c.surface, "composer links")
+            check(c.send, on: c.surface, "Send fill")
+            check(c.sendInk, on: c.send, "Send")
         }
 
         let held = HelixAppearance()
@@ -177,11 +177,11 @@ struct ThemeCheck {
         expect(day.name == "Чай" && day.modes == .light && day.texture == .fiber && day.monoFace == "PT Mono",
                "partial theme properties or Cyrillic name were lost")
         let light = NSAppearance(named: .aqua)!
-        expect(abs(rgba(day.colors.syntaxName, light)[1] - 17.0 / 255) < 0.001, "custom syntax color was lost")
+        expect(abs(rgba(day.palette.syntaxName, .aqua)[1] - 17.0 / 255) < 0.001, "custom syntax color was lost")
         expect(day.twist.count == 2 && appearance.themeNotes.contains { $0.message.contains("syntax.future") },
                "an unknown nested field hid a valid custom palette")
         let dark = NSAppearance(named: .darkAqua)!
-        expect(rgba(night.colors.composerLine, dark) == rgba(HelixStyle.instrument.colors.composerLine, dark),
+        expect(night.palette.composerLine.sample(true) == HelixStyle.instrument.palette.composerLine.sample(true),
                "a missing frame turned an inherited translucent border opaque")
         expect(night.modes == .dark && night.textFace == nil, "missing font should fall back")
         let note = appearance.themeNotes.first { $0.url.lastPathComponent == "night.json" }?.message ?? ""
@@ -194,7 +194,7 @@ struct ThemeCheck {
         appearance.save(to: defaults)
         let restored = HelixAppearance()
         restored.load(from: defaults)
-        restored.follow(NSAppearance(named: .darkAqua)!)
+        restored.follow(dark)
         expect(restored.style == night, "low-contrast theme cannot be selected in a saved pair")
         restored.follow(light)
         expect(restored.style == day, "custom daytime theme was not restored")
@@ -248,10 +248,9 @@ struct ThemeCheck {
             """##.utf8), filename: "pinned").style
         let exported = try HelixThemeFile(pinned, id: "copy", name: "Copy").data()
         let copy = try HelixThemeFile.read(exported, filename: "copy").style
-        let high = NSAppearance(named: .accessibilityHighContrastAqua)!
-        expect(rgba(pinned.colors.output, high) == rgba(copy.colors.output, high),
+        expect(pinned.palette.output.sample(false, contrast: true) == copy.palette.output.sample(false, contrast: true),
                "duplicating a theme changed its explicit high-contrast color")
-        expect(abs(rgba(pinned.colors.machine, light)[3] - 0.6) < 0.001, "a secondary color lost its opacity")
+        expect(abs(pinned.palette.machine.sample(false).alpha - 0.6) < 0.001, "a secondary color lost its opacity")
         for original in HelixStyle.builtIn {
             let file = HelixThemeFile(original, id: original.id + "-copy", name: original.name)
             let copy = try HelixThemeFile.read(file.data(), filename: "copy")
@@ -267,11 +266,14 @@ struct ThemeCheck {
                 for high in [false, true] {
                     let name: NSAppearance.Name = dark ? (high ? .accessibilityHighContrastDarkAqua : .darkAqua)
                         : (high ? .accessibilityHighContrastAqua : .aqua)
-                    let mode = NSAppearance(named: name)!
-                    let tokens = zip(Mirror(reflecting: original.colors).children, Mirror(reflecting: style.colors).children)
+                    let tokens = zip(Mirror(reflecting: original.palette).children, Mirror(reflecting: style.palette).children)
                     for (a, b) in tokens {
-                        guard let expected = a.value as? Color, let actual = b.value as? Color else { continue }
-                        let equal = zip(rgba(expected, mode), rgba(actual, mode)).allSatisfy { abs($0 - $1) < 0.001 }
+                        if a.label == "sidebarAccent" || a.label == "surfaceAccent" { continue }
+                        guard let expected = a.value as? HelixTone, let actual = b.value as? HelixTone else {
+                            failures.append("A palette role has no sample")
+                            continue
+                        }
+                        let equal = expected.sample(name) == actual.sample(name)
                         expect(equal, "\(style.id) changed \(a.label ?? "color") in \(name.rawValue)")
                     }
                 }
@@ -298,10 +300,9 @@ struct ThemeCheck {
             case .dark: [.darkAqua, .accessibilityHighContrastDarkAqua]
             }
             for name in names {
-                let appearance = NSAppearance(named: name)!
-                let colors = style.colors
-                func value(_ color: Color) -> [Double] { rgba(color, appearance) }
-                func check(_ label: String, _ text: Color, on surface: [Double]) {
+                let colors = style.palette
+                func value(_ color: HelixTone) -> [Double] { rgba(color, name) }
+                func check(_ label: String, _ text: HelixTone, on surface: [Double]) {
                     let result = ratio(over(value(text), surface), surface)
                     checked += 1
                     expect(result >= 4.5, "\(style.id) \(name.rawValue): \(label) \(String(format: "%.2f", result))")
@@ -371,8 +372,8 @@ struct ThemeCheck {
         let pair = HelixAppearance()
         pair.load(from: defaults)
         for name in [NSAppearance.Name.aqua, .accessibilityHighContrastDarkAqua, .accessibilityHighContrastAqua, .darkAqua] {
-            pair.follow(NSAppearance(named: name)!)
             let dark = name == .darkAqua || name == .accessibilityHighContrastDarkAqua
+            pair.follow(NSAppearance(named: name) ?? NSAppearance(named: dark ? .darkAqua : .aqua)!)
             expect(pair.style == (dark ? .nightShift : .zine) && HelixStyle.current == pair.style, "wrong theme for \(name)")
             expect(pair.displayed.appearance == nil && pair.availableModes == .both, "a one-mode member locked the system pair")
         }

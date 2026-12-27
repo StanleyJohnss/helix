@@ -506,6 +506,8 @@ private struct StyleChoice: View {
 
 @MainActor private struct AccentControls: View {
     @ObservedObject var appearance: HelixAppearance
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
     @State private var editing = false
     @State private var draft = ""
 
@@ -567,7 +569,9 @@ private struct StyleChoice: View {
     private var customButton: some View {
         option("Custom", color: custom ? selection.color : nil, selected: custom) {
             guard !editing else { return }
-            draft = custom ? selection.rawValue : HelixRGB(.helixMint).text
+            // Button actions can run outside the window's drawing appearance.
+            let mint = appearance.displayed.style.palette.mint
+            draft = custom ? selection.rawValue : mint.sample(scheme == .dark, contrast: contrast == .increased).text
             editing = true
         }
         .help(custom ? selection.rawValue : "Choose a custom color")
