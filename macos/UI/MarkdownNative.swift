@@ -510,7 +510,13 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
         }
         guard reveal != .none else { return }
         pace.append(next.string, after: offset, now: now)
-        paint(at: now, refresh: true)
+        // A plain append keeps earlier rendering attributes. Leave their next
+        // update to the display link instead of painting twice in one frame.
+        if clock != nil, start == offset, let layout = textLayoutManager {
+            hideInk(NSRange(location: offset, length: next.length - offset), in: layout)
+        } else {
+            paint(at: now, refresh: true)
+        }
     }
 
     // MARK: Streaming ink
@@ -520,6 +526,11 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
               let start = storage.location(storage.documentRange.location, offsetBy: range.location),
               let end = storage.location(start, offsetBy: range.length) else { return nil }
         return NSTextRange(location: start, end: end)
+    }
+
+    private func hideInk(_ range: NSRange, in layout: NSTextLayoutManager) {
+        guard range.length > 0, let target = textRange(range) else { return }
+        layout.setRenderingAttributes([.foregroundColor: NSColor.clear, .backgroundColor: NSColor.clear], for: target)
     }
 
     func finishReveal() {
@@ -546,9 +557,7 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             for span in pace.spans {
                 if span.start >= now {
-                    if refresh, let hidden = textRange(NSUnionRange(span.range, last.range)) {
-                        layout.setRenderingAttributes([.foregroundColor: NSColor.clear, .backgroundColor: NSColor.clear], for: hidden)
-                    }
+                    if refresh { hideInk(NSUnionRange(span.range, last.range), in: layout) }
                     break
                 }
                 let opacity = MarkdownReveal.opacity(elapsed: now - span.start)

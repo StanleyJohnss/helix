@@ -651,9 +651,7 @@ struct TranscriptPart {
     // MARK: Scrolling
 
     private var canAnimate: Bool {
-        let values = environment.values
-        return !inLiveResize && !mountsAll && !values.accessibilityReduceMotion
-            && !values.accessibilityVoiceOverEnabled && values.helixWindowVisible && window != nil
+        !inLiveResize && !mountsAll && environment.values.allowsMarkdownMotion && window != nil
     }
 
     private static let motionKey = "helix.follow"
@@ -918,6 +916,7 @@ struct TranscriptPart {
     /// Another chat.
     func clear() {
         stopMotion()
+        finishReveals()
         gesture = false
         for (id, cell) in cells { unmount(id, cell) }
         if let hovering { hovered?(hovering, false) }
