@@ -2,6 +2,8 @@
 
 Start with the [source build](README.md#build-from-source) on a Mac. Each developer uses their own ChatGPT sign-in and local update key, stored in `~/Library/Application Support/org.helix.signing/`. Keep that key, `.helix-local/`, account data and raw logs out of Git, issues and pull requests.
 
+Please follow the [code of conduct](CODE_OF_CONDUCT.md) in project discussions and reviews.
+
 ## License
 
 Submit code you have the right to share under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`). Identify any third-party material in your pull request and include its license and required notices.
