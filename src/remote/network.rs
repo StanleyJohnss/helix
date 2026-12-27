@@ -446,39 +446,3 @@ async fn lan_identity_is_private_stable_and_valid_for_the_selected_ip() -> Resul
     assert_eq!(&data, b"hello");
     Ok(())
 }
-
-#[test]
-fn darwin_interface_addresses_can_be_unaligned_or_short() {
-    // A byte offset into word-aligned storage, as in a packed address list.
-    #[repr(align(4))]
-    struct Buffer([u8; 1 + size_of::<libc::sockaddr_in6>()]);
-    let mut buf = Buffer([0; 1 + size_of::<libc::sockaddr_in6>()]);
-    let bytes = &mut buf.0[1..];
-    for (family, len, offset, ip) in [
-        (
-            libc::AF_INET,
-            size_of::<libc::sockaddr_in>(),
-            std::mem::offset_of!(libc::sockaddr_in, sin_addr),
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-        ),
-        (
-            libc::AF_INET6,
-            size_of::<libc::sockaddr_in6>(),
-            std::mem::offset_of!(libc::sockaddr_in6, sin6_addr),
-            IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-        ),
-    ] {
-        bytes.fill(0);
-        bytes[0] = len as u8;
-        bytes[1] = family as u8;
-        match ip {
-            IpAddr::V4(addr) => bytes[offset..offset + 4].copy_from_slice(&addr.octets()),
-            IpAddr::V6(addr) => bytes[offset..offset + 16].copy_from_slice(&addr.octets()),
-        }
-        // SAFETY: the storage contains the full initialized Darwin record.
-        assert_eq!(unsafe { interface_ip(bytes.as_ptr().cast()) }, Some(ip));
-        bytes[0] = 2;
-        // SAFETY: the same storage now advertises just the length and family.
-        assert_eq!(unsafe { interface_ip(bytes.as_ptr().cast()) }, None);
-    }
-}

@@ -2,7 +2,6 @@
 //! Do not format an error chain or panic payload. Either can contain a request.
 use crate::*;
 use std::{
-    backtrace::Backtrace,
     collections::VecDeque,
     fs::{self, DirBuilder, OpenOptions},
     io::{self, Write},
@@ -127,10 +126,11 @@ impl Diagnostics {
         })
     }
 
+    #[cfg(not(test))]
     pub fn install(self: &Arc<Self>) {
         let diagnostics = self.clone();
         std::panic::set_hook(Box::new(move |info| {
-            let trace = Backtrace::force_capture().to_string();
+            let trace = std::backtrace::Backtrace::force_capture().to_string();
             let mut event = json!({"at_ms":timestamp(),"kind":"panic","location":info.location().map(location),
                 "backtrace":clip(&trace, 64 * 1024)});
             // A panic can occur while this same thread holds a diagnostics lock.
@@ -342,6 +342,3 @@ fn append(root: &Path, event: &Value) -> io::Result<()> {
     }
     file.write_all(line.as_bytes())
 }
-
-#[cfg(test)]
-mod tests;

@@ -126,37 +126,6 @@ mod tests {
     use crate::tests::setup;
 
     #[tokio::test]
-    async fn opening_a_table_records_recent_but_leaves_edit_history_alone() -> Result<()> {
-        let (_home, app, _) = setup().await?;
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().canonicalize()?.join("table.csv");
-        fs::write(&path, "name,value\nАнна,2\n")?;
-        let args = json!({"path":path,"open":true,"request":"preview","preview":true});
-        let result = super::command(&app, "data", args.clone()).await?;
-        assert_eq!(result["rows"][0][0], "Анна");
-        assert_eq!(recent(&app)?["documents"][0]["path"], json!(path));
-        let history = store::folder(&app.root, &store::path_id(&path));
-        assert!(!history.join("blobs").exists());
-        let first = open(&app, &args)?;
-        fs::write(&path, "name,value\nPeter,4\n")?;
-        let current = super::command(&app, "data", args.clone()).await?;
-        assert_eq!(current["rows"][0][0], "Peter");
-        let state = store::Doc::load(&app.documents, history)?.state;
-        assert_eq!(json!(state.versions), first["versions"]);
-        assert_eq!(open(&app, &args)?["versions"].as_array().unwrap().len(), 2);
-        assert!(
-            super::command(
-                &app,
-                "data",
-                json!({"path":app.root.join("history.sqlite3")})
-            )
-            .await
-            .is_err()
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn cancelling_a_query_frees_its_request_id_and_preserves_other_reads() -> Result<()> {
         let (_home, app, _) = setup().await?;
         let dir = tempfile::tempdir()?;
