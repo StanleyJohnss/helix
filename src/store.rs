@@ -99,6 +99,15 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     find::init(&tx)?;
     folders::init(&tx)?;
     git::worktree::init(&tx)?;
+    if !tx.column_exists(None, "workspace_snapshots", "result_revision")? {
+        tx.execute_batch(
+            "ALTER TABLE workspace_snapshots ADD COLUMN result_revision INTEGER NOT NULL DEFAULT 1;
+             UPDATE workspace_snapshots AS s SET result_revision=r.revision FROM runs r
+             WHERE s.kind='result' AND s.run=r.id AND r.revision<>1;
+             DROP INDEX IF EXISTS one_fork_result;
+             CREATE UNIQUE INDEX one_fork_result ON workspace_snapshots(run,result_revision) WHERE kind='result';"
+        )?;
+    }
     workspace::changes::init(&tx)?;
     fit::init(&tx)?;
     context_samples::init(&tx)?;
@@ -654,7 +663,8 @@ pub fn last_answer(db: &Connection, run: &str) -> Result<Option<(String, String)
     Ok(db
         .query_row(
             "SELECT text,'answer:' || coalesce(source,id) FROM events
-             WHERE run=? AND kind='assistant' ORDER BY id DESC LIMIT 1",
+             WHERE run=?1 AND revision=(SELECT revision FROM runs WHERE id=?1)
+               AND kind='assistant' ORDER BY id DESC LIMIT 1",
             [run],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
@@ -664,7 +674,7 @@ pub fn last_answer(db: &Connection, run: &str) -> Result<Option<(String, String)
 pub fn child_result(db: &Connection, run: &str, mut result: Value) -> Result<()> {
     let row = one(
         db,
-        "SELECT json_array(parent,status,error) FROM runs WHERE id=?",
+        "SELECT json_array(parent,status,error,revision) FROM runs WHERE id=?",
         [run],
     )?;
     if let Some(parent) = row[0].as_str() {
@@ -672,6 +682,7 @@ pub fn child_result(db: &Connection, run: &str, mut result: Value) -> Result<()>
         result["child"] = json!(run);
         result["status"] = row[1].clone();
         result["error"] = row[2].clone();
+        result["revision"] = row[3].clone();
         if let Some((text, key)) = &answer
             && text.len() > SUMMARY
         {

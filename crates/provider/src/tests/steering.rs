@@ -133,6 +133,7 @@ impl Fixture {
             attempts,
             Steering {
                 run: "run".into(),
+                parent: None,
                 durable_items: input.as_array().unwrap().len(),
                 inbox,
             },
@@ -491,6 +492,8 @@ async fn simultaneous_children_keep_their_deltas_across_runtime_hints() -> Resul
             emit(&mut ws, completed(&id, json!([message(&id)]))).await?;
             prior = Some(id);
         }
+        // Releasing the lead also releases its parked children.
+        assert!(!matches!(ws.next().await, Some(Ok(Message::Text(_)))));
         Ok::<_, anyhow::Error>(())
     };
     let server = async {
@@ -525,6 +528,7 @@ async fn simultaneous_children_keep_their_deltas_across_runtime_hints() -> Resul
                     attempts.clone(),
                     Steering {
                         run: run.into(),
+                        parent: Some("lead".into()),
                         inbox,
                         durable_items: history.len(),
                     },
@@ -541,11 +545,15 @@ async fn simultaneous_children_keep_their_deltas_across_runtime_hints() -> Resul
                 assert_eq!(metric["replay_reason"], "first_turn");
             }
             history.extend_from_slice(response["output"].as_array().unwrap());
+            if turn == 10 {
+                fx.provider.handoff(&fx.account.id, run);
+            }
         }
         Ok::<_, anyhow::Error>(())
     };
     paired(server, async {
         tokio::try_join!(run_child("alpha"), run_child("beta"))?;
+        fx.provider.handoff(&fx.account.id, "lead");
         Ok(())
     })
     .await

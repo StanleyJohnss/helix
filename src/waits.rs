@@ -306,6 +306,9 @@ pub fn resume(db: &Connection, r: &Run, root: &Path, signal: &str) -> Result<()>
         "job" => ("job", "Resumed after a command finished"),
         "child" => ("child", "Resumed after an agent finished"),
         "wake" => ("wake", "Resumed early"),
+        "followup" if r.parent.is_some() => {
+            ("message", "Resumed after a message from the lead agent")
+        }
         "followup" | "steer" => ("message", "Resumed after your message"),
         "answer" => ("answer", "Resumed after your answer"),
         "approval" => ("approval", "Resumed after your decision"),

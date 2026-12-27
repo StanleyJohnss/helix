@@ -67,8 +67,8 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         ),
         tool(
             "jobs",
-            "List jobs/agents. Use job ID for results, stdin, eof:true or signal (INT/TERM/KILL).",
-            json!({"job":text,"stdin":text,"signal":text}),
+            "List jobs/agents. Use job ID for results, stdin, eof:true or signal (INT/TERM/KILL). With child ID: op cancel, steer an active agent with text, or continue a completed agent with text and optional budget.",
+            json!({"job":text,"stdin":text,"signal":text,"child":text,"op":text,"text":text,"budget":{"type":"integer"}}),
         ),
     ];
     if r.parent.is_none() {
@@ -231,7 +231,7 @@ pub async fn execute_with_preview(
             Ok(json!({"artifact_id":id,"revision":1}))
         }),
         "wait" => app.transaction(|db| waits::register(db, r, &a)),
-        "jobs" => jobs::execute(app, r, &a).await,
+        "jobs" => jobs::execute(app, r, id, &a).await,
         "agent" => agent::spawn_child(app, r, id, &a, progress, cancel).await,
         "workspace" => {
             match helix_worker::operation(&a)? {

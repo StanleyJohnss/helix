@@ -61,7 +61,12 @@ pub(super) fn receive_ready(
         reset_repetitions(db, &r.id)?;
     }
     for row in incoming {
-        let key = format!("signal:{}", s(&row["source"]));
+        // Each completion of a continued child uses the same wait channel.
+        let key = if row["kind"] == "child" {
+            format!("signal:child-result:{}", row["id"])
+        } else {
+            format!("signal:{}", s(&row["source"]))
+        };
         match s(&row["kind"]) {
             "followup" => {
                 followups::include(app, db, r, &row, intake)?;

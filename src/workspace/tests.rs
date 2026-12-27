@@ -370,11 +370,43 @@ async fn restart_keeps_a_waiting_fork_and_publishes_its_result_once_before_disca
     app.db
         .lock()
         .execute("UPDATE jobs SET status='completed' WHERE id=?", [job])?;
+    let resume = json!({"op":"continue","child":child,"text":"Edit the other file."});
+    let continued = tools::execute(
+        &app,
+        &parent,
+        &uuid(),
+        "jobs",
+        resume.clone(),
+        &app.shutdown,
+    )
+    .await?;
+    assert_eq!(continued["fork"], *fork);
+    assert_eq!(Run::get(&app.db.lock(), &child)?.cwd, path);
+    app.transaction(|db| {
+        let run = Run::get(db, &child)?;
+        runtime::receive(&app, db, &run)?;
+        finish(db, &child, "completed", None)
+    })?;
+    publish(&app, &child).await?;
+    let messages = rows(
+        &app.db.lock(),
+        "SELECT payload FROM inbox WHERE run=? AND kind='child' ORDER BY seq",
+        [&r.id],
+    )?;
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["result_snapshot"], saved);
+    assert_ne!(messages[1]["result_snapshot"], saved);
+    assert_eq!(messages[1]["files"], json!(["late", "one"]));
     let lease = Selection::new(&app, &parent, &discard)?;
     assert!(call(&app, &parent, discard.clone()).await.is_err());
     drop(lease);
     assert_eq!(call(&app, &parent, discard).await?["discarded"], true);
     assert!(!path.exists());
+    assert!(
+        tools::execute(&app, &parent, &uuid(), "jobs", resume, &app.shutdown)
+            .await
+            .is_err()
+    );
     assert_eq!(fs::read_to_string(r.cwd.join("one"))?, "old\n");
     assert!(Selection::new(&app, &parent, &receipt).is_err());
     Ok(())

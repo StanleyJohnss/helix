@@ -16,6 +16,7 @@ async fn turn(fx: &Fixture, run: &str, scope: &str, input: Value) -> Result<()> 
             attempts.clone(),
             Steering {
                 run: run.into(),
+                parent: None,
                 durable_items: input.as_array().unwrap().len(),
                 inbox,
             },

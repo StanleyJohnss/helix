@@ -50,6 +50,7 @@ pub(super) async fn lookup(app: &App, r: &Run, a: &Value) -> Result<Value> {
             "result":"Pass {job:ID} for one job's full result. Read its complete output with memory read and the source_id.",
             "input":"Send {job,stdin} to an interactive job. Include a newline when needed. Use {job,eof:true} to close stdin.",
             "signal":"Use {job,signal} with INT, TERM or KILL to interrupt or stop one of your running jobs.",
+            "agent":"Use {op:'cancel',child:ID} to stop one agent and its jobs. Send {op:'steer',child:ID,text} to an active agent or {op:'continue',child:ID,text,budget?} to a completed agent after its result arrives. Continuing shares a fresh budget and keeps its history, settings and original workspace. A discarded fork cannot continue.",
             "wait":"Call wait with {for:'job:ID'} or {for:'child:ID'} for completion without polling."
         }),
         "ask" => json!({

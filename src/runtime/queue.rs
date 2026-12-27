@@ -165,24 +165,20 @@ fn claim(app: &App) -> Result<()> {
             let terminal = {
                 let db = app.db.lock();
                 db.query_row(
-                    "SELECT status, parent, account FROM runs WHERE id=?",
+                    "SELECT status, account FROM runs WHERE id=?",
                     [&id],
-                    |row| {
-                        Ok((
-                            row.get::<_, String>(0)?,
-                            row.get::<_, Option<String>>(1)?,
-                            row.get::<_, String>(2)?,
-                        ))
-                    },
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
                 )
                 .ok()
             };
-            if let Some((status, parent, account)) = terminal
+            if let Some((status, account)) = terminal
                 && matches!(status.as_str(), "failed" | "completed" | "cancelled")
             {
                 // A completed lead run can leave long-lived background jobs
                 // (such as `caffeinate` or a dev server) running and stoppable.
-                if status == "completed" && parent.is_none() {
+                // Child runs have already waited for their jobs. Their lead
+                // can continue them on the same socket until its own exit.
+                if status == "completed" {
                     app.release_run(&id);
                     if let Some(provider) = &app.provider {
                         provider.handoff(&account, &id);

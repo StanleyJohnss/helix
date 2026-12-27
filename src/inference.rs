@@ -731,6 +731,7 @@ pub async fn respond(
             cancel,
             Some(helix_provider::Steering {
                 run: r.id.clone(),
+                parent: r.parent.clone(),
                 inbox,
                 durable_items,
             }),
