@@ -69,11 +69,13 @@ struct HelixStrand: View {
     var animateRunning = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.helixOnSelection) private var onSelection
+    @Environment(\.helixLocalAccent) private var localAccent
 
     private var color: Color {
         if let onSelection { return onSelection }
         if state == .ask { return .helixAmber }
         if state == .wait && hue == .mint { return .helixMachine }
+        if hue == .mint, let localAccent { return localAccent }
         // A broken strand is an ending. Only a failed command is an error.
         return state == .fail && hue == .machine ? .helixBad : hue.color
     }
@@ -83,7 +85,7 @@ struct HelixStrand: View {
         ZStack {
             if state == .run {
                 HelixVisibleMotion { visible in
-                    HelixTurning(hue: hue, tone: onSelection, moving: animateRunning && visible && !reduceMotion)
+                    HelixTurning(hue: hue, tone: color, moving: animateRunning && visible && !reduceMotion)
                 }
                 .transition(.scale(scale: 0.78).combined(with: .opacity))
             } else if state == .ask {

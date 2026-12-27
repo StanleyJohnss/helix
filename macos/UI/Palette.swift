@@ -162,6 +162,10 @@ extension Color {
     static var helixSendInk: Color { HelixStyle.current.colors.sendInk }
     static var helixKnob: Color { HelixStyle.current.colors.knob }
     static var helixMint: Color { HelixStyle.current.colors.mint }
+    static var helixSidebarMint: Color { HelixStyle.current.colors.sidebarAccent ?? .helixMint }
+    static var helixSidebarAccentText: Color { HelixStyle.current.colors.sidebarAccent ?? .helixAccentText }
+    static var helixSurfaceMint: Color { HelixStyle.current.colors.surfaceAccent ?? .helixMint }
+    static var helixSurfaceAccentText: Color { HelixStyle.current.colors.surfaceAccent ?? .helixAccentText }
     static var helixAzure: Color { HelixStyle.current.colors.azure }
     static var helixIris: Color { HelixStyle.current.colors.iris }
     static var helixRose: Color { HelixStyle.current.colors.rose }

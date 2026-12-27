@@ -82,7 +82,7 @@ import SwiftUI
             }
             Spacer(minLength: 0)
             if item.isAwaited(by: root) {
-                Text("Helix waits for this").font(.system(size: 11)).foregroundStyle(Color.helixAccentText)
+                Text("Helix waits for this").font(.system(size: 11)).foregroundStyle(Color.helixSidebarAccentText)
                     .lineLimit(1)
             }
         }

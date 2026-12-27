@@ -238,6 +238,7 @@ struct HelixQuickEntryView: View {
                 controls
             }
             .disabled(draft.sending)
+            .helixLocalAccent(HelixStyle.current.colors.surfaceAccent)
             .padding(.horizontal, 10).padding(.top, 14).padding(.bottom, 9)
             .background {
                 // Leave the space outside the card transparent. Only the backing
@@ -249,7 +250,7 @@ struct HelixQuickEntryView: View {
             }
             .overlay {
                 let accent = hoveringFiles || (focused && HelixStyle.current.overridesAccent)
-                border.strokeBorder(accent ? Color.helixMint : .helixComposerLine,
+                border.strokeBorder(accent ? Color.helixSurfaceMint : .helixComposerLine,
                                     lineWidth: hoveringFiles ? 2 : max(1, HelixStyle.current.frame))
                     .allowsHitTesting(false)
             }

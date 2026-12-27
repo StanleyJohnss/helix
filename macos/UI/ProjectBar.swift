@@ -170,6 +170,7 @@ import SwiftUI
 /// Probe just the chosen draft once. No project-wide status scans at launch.
 @MainActor private struct HelixNewWorktree: View {
     @ObservedObject var session: HelixSession
+    @Environment(\.helixLocalAccent) private var localAccent
     let project: HelixObject
     let thread: String
     @State private var repository: String?
@@ -185,7 +186,7 @@ import SwiftUI
                         HelixGlyph(.split, size: 13)
                         Text("New Worktree").lineLimit(1)
                     }
-                    .font(.callout).foregroundStyle(Color.helixAccentText)
+                    .font(.callout).foregroundStyle(localAccent ?? .helixAccentText)
                     .padding(.vertical, 5).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -207,6 +208,7 @@ import SwiftUI
 
 @MainActor private struct HelixWorktreeBadge: View {
     @ObservedObject var session: HelixSession
+    @Environment(\.helixLocalAccent) private var localAccent
     let project: HelixObject
     let tree: HelixWorktree
     @State private var latest: HelixWorktree.Status?
@@ -230,7 +232,7 @@ import SwiftUI
                     }
                 }
             }
-            .font(.caption).foregroundStyle(Color.helixAccentText)
+            .font(.caption).foregroundStyle(localAccent ?? .helixAccentText)
             .padding(.horizontal, 6).frame(height: 20)
             .background(Color.helixTint, in: HelixShape(6, .continuous))
         }

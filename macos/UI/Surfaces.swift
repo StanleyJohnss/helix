@@ -1,6 +1,18 @@
 import AppKit
 import SwiftUI
 
+extension EnvironmentValues {
+    @Entry var helixLocalAccent: Color?
+}
+
+extension View {
+    /// Native links and strands need the same local ink as SwiftUI links.
+    @ViewBuilder func helixLocalAccent(_ color: Color?) -> some View {
+        if let color { tint(color).environment(\.helixLocalAccent, color) }
+        else { self }
+    }
+}
+
 /// Custom themes color system secondary text too. The default leaves it to AppKit.
 struct HelixInks: ViewModifier {
     func body(content: Content) -> some View {

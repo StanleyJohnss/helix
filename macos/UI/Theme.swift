@@ -82,23 +82,30 @@ struct HelixStyle: Identifiable, Equatable {
         let night = colors.accent(tint, in: .darkAqua)
         let highDay = colors.accent(tint, in: .accessibilityHighContrastAqua)
         let highNight = colors.accent(tint, in: .accessibilityHighContrastDarkAqua)
+        let modes = [day, night, highDay, highNight]
+        func tone(_ key: KeyPath<HelixColors.Accent, Int>) -> Color {
+            HelixTone.tone(day[keyPath: key], night[keyPath: key],
+                           contrast: highNight[keyPath: key], lightContrast: highDay[keyPath: key])
+        }
         var result = self
         result.accentID = ":\(accent.rawValue):\(tintSend)"
         if accent == .system {
-            result.accentID += ":\(day.hex):\(night.hex):\(highDay.hex):\(highNight.hex)"
+            result.accentID += modes.map { ":\($0.canvas):\($0.sidebar):\($0.surface)" }.joined()
         }
         if tint != nil {
-            let color = HelixTone.tone(day.hex, night.hex, contrast: highNight.hex, lightContrast: highDay.hex)
+            let color = tone(\.canvas)
             result.overridesAccent = true
             result.colors.mint = color
             result.colors.accentText = color
             result.colors.toggle = color
             result.twist[0] = color
+            if modes.contains(where: { $0.sidebar != $0.canvas }) { result.colors.sidebarAccent = tone(\.sidebar) }
+            if modes.contains(where: { $0.surface != $0.canvas }) { result.colors.surfaceAccent = tone(\.surface) }
         }
         if tintSend {
             result.originalSend = (colors.send, colors.sendInk)
-            result.colors.send = result.colors.mint
-            result.colors.sendInk = HelixTone.tone(day.ink, night.ink, contrast: highNight.ink, lightContrast: highDay.ink)
+            result.colors.send = result.colors.surfaceAccent ?? result.colors.mint
+            result.colors.sendInk = tone(\.ink)
         }
         return result
     }
@@ -148,23 +155,43 @@ struct HelixColors {
     var bad, amber, accentText, toggle: Color
     var syntaxString, syntaxLiteral, syntaxKeyword, syntaxName, syntaxRemoved: Color
 
-    fileprivate func accent(_ tint: Color?, in mode: NSAppearance.Name) -> (hex: Int, ink: Int) {
-        var result = (0, 0xFFFFFF)
+    /// These exist only when a custom palette mixes backgrounds that
+    /// cannot share the canvas accent. They never enter a theme file.
+    var sidebarAccent, surfaceAccent: Color?
+
+    fileprivate struct Accent {
+        let canvas, sidebar, surface, ink: Int
+
+        init(_ base: HelixRGB, sidebar: HelixRGB? = nil, surface: HelixRGB? = nil) {
+            canvas = base.hex
+            self.sidebar = (sidebar ?? base).hex
+            self.surface = (surface ?? base).hex
+            ink = (surface ?? base).contrastingInk
+        }
+    }
+
+    fileprivate func accent(_ tint: Color?, in mode: NSAppearance.Name) -> Accent {
+        var result = Accent(HelixRGB(mint))
         NSAppearance(named: mode)?.performAsCurrentDrawingAppearance {
             let base = HelixRGB(canvas), composer = HelixRGB(surface).over(base)
-            let color: HelixRGB
-            if let tint {
-                let high = mode == .accessibilityHighContrastAqua || mode == .accessibilityHighContrastDarkAqua
-                let surfaces = [base, HelixRGB(sidebar).over(base), composer]
-                let source = HelixRGB(tint)
-                let all = source.legible(on: surfaces + [HelixRGB(well).over(base)], increased: high)
-                // A custom code well may be dark on a light page, or vice versa.
-                color = surfaces.allSatisfy { all.contrast(on: $0) >= 4.5 }
-                    ? all : source.legible(on: surfaces, increased: high)
-            } else {
-                color = HelixRGB(mint).over(composer)
+            guard let tint else {
+                result = Accent(HelixRGB(mint).over(composer))
+                return
             }
-            result = (color.hex, color.contrastingInk)
+            let high = mode == .accessibilityHighContrastAqua || mode == .accessibilityHighContrastDarkAqua
+            let side = HelixRGB(sidebar).over(base), source = HelixRGB(tint)
+            let surfaces = [base, side, composer]
+            // A custom theme can have a dark code well on an otherwise light page.
+            for backgrounds in [surfaces + [HelixRGB(well).over(base)], surfaces] {
+                let shared = source.legible(on: backgrounds, increased: high)
+                if backgrounds.allSatisfy({ shared.contrast(on: $0) >= 4.5 }) {
+                    result = Accent(shared)
+                    return
+                }
+            }
+            result = Accent(source.legible(on: [base], increased: high),
+                            sidebar: source.legible(on: [side], increased: high),
+                            surface: source.legible(on: [composer], increased: high))
         }
         return result
     }

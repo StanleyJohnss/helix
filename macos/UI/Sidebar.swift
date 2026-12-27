@@ -573,7 +573,7 @@ private struct HelixSidebarDrop: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .background(targeted ? Color.helixMint.opacity(0.14) : .clear)
+            .background(targeted ? Color.helixSidebarMint.opacity(0.14) : .clear)
             .onDrop(of: heading ? [.helixChat, .helixHeading] : [.helixChat], isTargeted: $targeted) { _ in accept() }
     }
 }
@@ -651,7 +651,7 @@ private struct HelixHiddenRow: View {
     var body: some View {
         HelixAddRow(title: "\(count) hidden \(count == 1 ? "group" : "groups")", icon: .lid, help: "Show or hide groups", action: action)
             .overlay(alignment: .trailing) {
-                if news { Circle().fill(Color.helixMint).frame(width: 7, height: 7).padding(.trailing, 13).allowsHitTesting(false) }
+                if news { Circle().fill(Color.helixSidebarMint).frame(width: 7, height: 7).padding(.trailing, 13).allowsHitTesting(false) }
             }
             .accessibilityValue(news ? "Something new" : "")
     }
@@ -697,7 +697,7 @@ private struct HelixMoreRow: View {
             HStack(spacing: 6) {
                 Text(title).font(.system(size: 12))
                 Spacer(minLength: 0)
-                if news { Circle().fill(Color.helixMint).frame(width: 7, height: 7) }
+                if news { Circle().fill(Color.helixSidebarMint).frame(width: 7, height: 7) }
             }
             .foregroundStyle(hover ? Color.helixConversation : .helixMuted)
             // Lines up with the titles above.
@@ -735,7 +735,7 @@ private struct HelixMoreRow: View {
             Text(verbatim: title).lineLimit(1).truncationMode(.middle)
             Spacer(minLength: 0)
             Button("Undo") { session.unarchive(recent.chats, open: recent.open) }
-                .buttonStyle(.plain).fontWeight(.semibold).foregroundStyle(Color.helixMint)
+                .buttonStyle(.plain).fontWeight(.semibold).foregroundStyle(Color.helixSurfaceMint)
                 .padding(.vertical, 6).contentShape(Rectangle())
         }
         .font(.system(size: 12)).foregroundStyle(Color.helixConversation)
@@ -835,7 +835,7 @@ private struct HelixMoreRow: View {
         if presentation.question || thread.isActive {
             HelixStrand(state: presentation.question ? .ask : HelixState(presentation.status))
         } else if presentation.unread {
-            Circle().fill(presentation.selected && HelixStyle.current.inks ? Color.helixRowSelectionMark : .helixMint)
+            Circle().fill(presentation.selected && HelixStyle.current.inks ? Color.helixRowSelectionMark : .helixSidebarMint)
                 .frame(width: 7, height: 7)
         }
     }

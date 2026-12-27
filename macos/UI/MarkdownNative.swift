@@ -648,7 +648,8 @@ struct MarkdownNativeText: NSViewRepresentable {
 
     func updateNSView(_ view: MarkdownTextView, context: Context) {
         view.open = context.environment.openURL
-        let ink = inlineActions ? NSColor(Color.helixAccentText) : NSColor.helixLink
+        let ink = context.environment.helixLocalAccent.map { NSColor($0) }
+            ?? (inlineActions ? NSColor(Color.helixAccentText) : NSColor.helixLink)
         if view.linkTextAttributes?[.foregroundColor] as? NSColor != ink {
             view.linkTextAttributes = [.foregroundColor: ink, .cursor: NSCursor.pointingHand]
         }

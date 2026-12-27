@@ -110,6 +110,23 @@ struct ThemeCheck {
             }
         }
 
+        let mixed = try HelixThemeFile.read(Data(##"""
+            {"light":{"canvas":"#000000","side":"#FFFFFF","surface":"#767676","well":"#111111"}}
+            """##.utf8), filename: "mixed").style
+        HelixStyle.current = mixed.accented(.custom(0xFFFF00), tintSend: true)
+        for name in [NSAppearance.Name.aqua, .accessibilityHighContrastAqua] {
+            let mode = NSAppearance(named: name)!
+            func check(_ ink: Color, on base: Color, _ label: String) {
+                expect(ratio(rgba(ink, mode), rgba(base, mode)) >= 4.5, "mixed theme has unreadable \(label)")
+                checked += 1
+            }
+            check(.helixAccentText, on: .helixCanvas, "chat links")
+            check(.helixSidebarAccentText, on: .helixSidebar, "sidebar links")
+            check(.helixSurfaceAccentText, on: .helixSurface, "composer links")
+            check(.helixSend, on: .helixSurface, "Send fill")
+            check(.helixSendInk, on: .helixSend, "Send")
+        }
+
         let held = HelixAppearance()
         held.style = .gouache
         held.editing = { true }
