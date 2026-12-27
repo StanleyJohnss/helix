@@ -313,6 +313,30 @@ impl Shadow {
             .collect())
     }
 
+    fn comparison(&self) -> Command {
+        let mut cmd = self.git();
+        cmd.args([
+            "--literal-pathspecs",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+        ]);
+        cmd
+    }
+
+    /// Show renames as a single row. An empty path list requests diffstats.
+    pub(super) fn turn_diff(&self, from: &str, to: &str, paths: &[&str]) -> Result<Vec<u8>> {
+        let mut cmd = self.comparison();
+        cmd.arg("--find-renames");
+        if paths.is_empty() {
+            cmd.args(["--numstat", "-z"]);
+        } else {
+            cmd.args(["--patch", "--src-prefix=a/", "--dst-prefix=b/"]);
+        }
+        run(cmd.args([from, to, "--"]).args(paths))
+    }
+
     pub(super) fn diff(
         &self,
         from: Option<&str>,
@@ -330,15 +354,8 @@ impl Shadow {
         };
         let compare = |format: &[&str]| {
             run(self
-                .git()
-                .args([
-                    "--literal-pathspecs",
-                    "diff",
-                    "--no-renames",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--no-color",
-                ])
+                .comparison()
+                .arg("--no-renames")
                 .args(format)
                 .args([from, to, "--"])
                 .args(files))
@@ -346,18 +363,12 @@ impl Shadow {
         let mut paths = Vec::new();
         let (mut added, mut deleted) = (0_u64, 0_u64);
         let stats = compare(&["--numstat", "-z"])?;
-        for record in records(&stats) {
-            let mut fields = record.splitn(3, |b| *b == b'\t');
-            for count in [&mut added, &mut deleted] {
-                let n = fields.next().context("Missing Git line count")?;
-                if n != b"-" {
-                    *count += std::str::from_utf8(n)?.parse::<u64>()?;
-                }
-            }
-            paths.push(String::from_utf8_lossy(
-                fields.next().context("Missing Git diff path")?,
-            ));
-        }
+        let text = String::from_utf8_lossy(&stats);
+        crate::git::stats::parse(&text, |stat| {
+            added += stat.counts.added;
+            deleted += stat.counts.removed;
+            paths.push(stat.path);
+        })?;
         let mut result = json!({"changed_files":paths.len(), "files":paths, "insertions":added, "deletions":deleted});
         if patch {
             result["patch"] = json!(String::from_utf8_lossy(&compare(&["--patch"])?));

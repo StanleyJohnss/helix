@@ -645,6 +645,33 @@ impl Shadow {
         Ok((stage, skipped))
     }
 
+    /// Write observed blobs directly, without consulting the live folder or index.
+    pub(in crate::workspace) fn write_tree(
+        &self,
+        files: &BTreeMap<PathBuf, Entry>,
+    ) -> Result<String> {
+        let stage = Stage::new(&self.dir)?;
+        let mut entries = Vec::new();
+        for (path, entry) in files {
+            write!(entries, "{:o} {}\t", entry.mode, entry.oid)?;
+            append_path(&mut entries, path);
+        }
+        let mut cmd = self.git();
+        cmd.env("GIT_INDEX_FILE", stage.index()).args([
+            "-c",
+            "core.ignoreCase=false",
+            "update-index",
+            "-z",
+            "--index-info",
+        ]);
+        checked(feed(&mut cmd, &entries)?)?;
+        line(
+            self.git()
+                .env("GIT_INDEX_FILE", stage.index())
+                .arg("write-tree"),
+        )
+    }
+
     /// Fails if any source cannot be read.
     pub(in crate::workspace) fn capture(&self, root: &Path) -> Result<Capture> {
         self.image(root, false)

@@ -145,8 +145,8 @@ impl Workspace<'_> {
             params![id, self.run.root_run],
         )?;
         db.execute(
-            "DELETE FROM workspace_edits WHERE owner=?",
-            [&self.run.root_run],
+            "DELETE FROM workspace_edits WHERE owner=? AND safety<>?",
+            params![self.run.root_run, edits::TURN],
         )?;
         Ok(())
     }

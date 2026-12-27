@@ -225,7 +225,7 @@ fn idle(app: &Service, db: &Connection, thread: &str) -> Result<()> {
     Ok(())
 }
 
-fn folder_idle(db: &Connection, run: &str) -> Result<()> {
+pub(crate) fn folder_idle(db: &Connection, run: &str) -> Result<()> {
     ensure!(
         find(
             db,
@@ -406,10 +406,10 @@ fn branch(db: &Connection, thread: &str, id: &str) -> Result<()> {
     chats::insert(db, id, &row[0], &title)
 }
 
-struct Hold<'a>(&'a Service, Vec<String>);
+pub(crate) struct Hold<'a>(&'a Service, Vec<String>);
 
 impl<'a> Hold<'a> {
-    fn new(app: &'a Service, threads: Vec<String>) -> Result<Self> {
+    pub(crate) fn new(app: &'a Service, threads: Vec<String>) -> Result<Self> {
         let mut held = app.rewinding.lock();
         ensure!(
             !threads.iter().any(|t| held.contains(t)),

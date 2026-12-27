@@ -316,12 +316,27 @@ impl Workspace<'_> {
                 Some((safety_id, selection)),
             )
             .with_context(|| format!("Merge interrupted. Safety snapshot {safety_id}"))?;
+        // Record only our side, even when an apply merged in local edits.
+        // A complete restore changes the model's checkpoint, not the
+        // starting point of the task shown to the owner.
+        let delta: BTreeMap<_, _> = changes
+            .applied
+            .iter()
+            .map(|name| (name.clone(), target.get(name).cloned()))
+            .collect();
+        let mut turn = delta.clone();
+        if !turn.is_empty() {
+            let baseline = baseline_id(&self.app.db.lock(), &self.run.root_run)?
+                .context("Missing task baseline")?;
+            self.attribute(&ancestor, &mut turn, &baseline, edits::TURN)?;
+        }
         self.app
             .transaction(|db| {
                 db.execute(
                     "DELETE FROM workspace_edits WHERE owner=? AND safety=?",
                     params![self.run.root_run, safety_id],
                 )?;
+                self.record_edits(db, edits::TURN, &turn)?;
                 if let Some(id) = restore
                     && selection.is_empty()
                     && changes.complete()
@@ -329,13 +344,6 @@ impl Workspace<'_> {
                 {
                     self.set_head(db, id)
                 } else {
-                    // Record only our side. Lines from the live tree are still
-                    // the owner's changes when undoing a partial or merged apply.
-                    let delta = changes
-                        .applied
-                        .iter()
-                        .map(|name| (name.clone(), target.get(name).cloned()))
-                        .collect();
                     self.record_edits(db, "", &delta)
                 }
             })
@@ -390,7 +398,9 @@ impl Workspace<'_> {
             rescue: self.rescue(root, snapshot, None, true)?,
             respelled: respelled(target, &aligned),
         };
-        let changes = self.transfer(root, &base, current, &aligned, &incoming, None)?;
+        let mut changes = self.transfer(root, &base, current, &aligned, &incoming, None)?;
+        // Excluded paths were deliberately left alone, not restored.
+        changes.conflicts.extend(changes.excluded);
         Ok((
             names(&changes.applied),
             names(&changes.conflicts),

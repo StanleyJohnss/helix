@@ -228,8 +228,26 @@ pub async fn execute_with_preview(
                 jobs::work(app, &selection.run, id, auth, cancel, false, selected).await
             }
         }
-        "extensions" => extensions::execute(app, r, id, auth, cancel).await,
-        "document" => documents::tool::execute(app, r, id, auth.into_args(), cancel).await,
+        "extensions" => {
+            workspace::Observation::track(
+                app,
+                r,
+                cancel,
+                a["op"] == "call",
+                extensions::execute(app, r, id, auth, cancel),
+            )
+            .await
+        }
+        "document" => {
+            workspace::Observation::track(
+                app,
+                r,
+                cancel,
+                matches!(s(&a["op"]), "edit" | "create" | "restore" | "export"),
+                documents::tool::execute(app, r, id, auth.into_args(), cancel),
+            )
+            .await
+        }
         "schedule" => effects::schedule(app, r, id, auth).await,
         "gmail" => mail::execute(app, r, id, auth, cancel).await,
         "screen" => screen::execute(app, r, id, auth, cancel).await,

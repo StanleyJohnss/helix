@@ -141,6 +141,8 @@ async fn files_move_between_the_index_and_the_folder() -> Result<()> {
     assert_eq!(files(&shown["staged"]), [("*.txt", "added")]);
     assert_eq!(files(&shown["unstaged"]), [("a b.txt", "untracked")]);
     assert_eq!(shown["head"], Value::Null);
+    assert_eq!(shown["staged"][0]["added"], 1);
+    assert_eq!(shown["unstaged"][0]["added"], 1);
     let shown = world.act("unstage", json!({"paths":["*.txt"]})).await?;
     assert_eq!(shown["staged"], json!([]));
 
@@ -171,6 +173,9 @@ async fn files_move_between_the_index_and_the_folder() -> Result<()> {
         .iter()
         .find(|f| f["status"] == "renamed");
     assert_eq!(renamed.unwrap()["from"], "*.txt");
+    assert_eq!(renamed.unwrap()["added"], 0);
+    assert_eq!(shown["unstaged"][0]["added"], 1);
+    assert_eq!(shown["unstaged"][0]["removed"], 1);
     let shown = world
         .act("unstage", json!({"paths":["название.txt","*.txt"]}))
         .await?;
