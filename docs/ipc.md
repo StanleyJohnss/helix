@@ -11,9 +11,9 @@ The interface asks for `snapshot` with `windowed:true`, optionally a thread ID. 
 ```text
 {
   cursor, thread?, events_after?, runs_after?, lists_after?, page_events, has_earlier?,
-  appearance?:{revision,theme?,paired,mode?,accent?,accent_send?},
   context_state?:{run,revision,last_request:{run,model?,window_source,context_window?,input_tokens?,
                   cached_tokens?,output_tokens?,cache_share?,remaining?,reserve?,near_limit?}},
+  appearance?:{revision,theme?,paired,mode?,accent?,accent_send?},
   projects:[{id,seq,name,path,created,folders,copy,trusted}], threads:[{id,seq,project,standalone,task_folder?,can_assign,empty,title,updated,status,last_run?,last_started?,last_ended?,pinned,pinned_at}],
   runs:[{id,thread,parent?,root_run,revision,status,stage?,started,ended?,mode,model?,effort?,account,gmail?,cwd,error?,deadline?,
          wait_for?,wake_at?,wait_note?,wait_id?,usage:{input,output,cached,missing,requests,duration_ms,last_input?,cache_reported,estimated_cost_usd?}}],

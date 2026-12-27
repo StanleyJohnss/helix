@@ -981,8 +981,8 @@ struct HelixThemeFile: Codable {
         let key = (id ?? filename).trimmingCharacters(in: .whitespacesAndNewlines)
         let title = (name ?? key).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty, !title.isEmpty, !key.contains("/"), !key.contains(":"),
-              !key.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
-              !title.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
+              key.rangeOfCharacter(from: .controlCharacters) == nil,
+              title.rangeOfCharacter(from: .controlCharacters) == nil
         else { throw Problem("Use a name and an ID without line breaks or path separators.") }
         let inferred: HelixStyle.Modes = light == nil && dark != nil ? .dark : dark == nil && light != nil ? .light : .both
         let mode = option("modes", modes, inferred)

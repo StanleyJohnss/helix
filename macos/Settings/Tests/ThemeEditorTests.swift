@@ -64,7 +64,7 @@ struct ThemeEditorTests {
         let files = try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted()
         precondition(files == ["tide-copy.json", "untitled.json"])
 
-        for invalid in [#"{"id":"../unsafe"}"#, #"{"unrelated":true}"#] {
+        for invalid in [#"{"id":"../unsafe"}"#, #"{"name":"line\u0001break"}"#, #"{"unrelated":true}"#] {
             _ = try ThemeTransfer.copy(Data(invalid.utf8))
             do {
                 _ = try ThemeTransfer.paste(into: appearance)

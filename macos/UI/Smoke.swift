@@ -1040,6 +1040,7 @@ import WebKit
             "private_folder": session.thread.flatMap(HelixLocalFolder.chat) != nil,
             "thread": session.threadID ?? "", "title": session.thread?.string("title") ?? "",
             "sidebar": session.sidebar,
+            "theme": HelixStyle.current.id,
             "build": Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "",
             "healthy": session.updateHealthy, "update": session.update,
             "mac_controls": CommandLine.arguments.contains("--reopen-mac-controls"),
@@ -1240,6 +1241,16 @@ import WebKit
             throw Failure("Unable to render window.")
         }
         content.cacheDisplay(in: content.bounds, to: bitmap)
+        // AppKit draws the sheet material behind the captured content view.
+        if window.sheetParent != nil, let context = NSGraphicsContext(bitmapImageRep: bitmap) {
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = context
+            window.effectiveAppearance.performAsCurrentDrawingAppearance {
+                NSColor.windowBackgroundColor.setFill()
+                NSRect(origin: .zero, size: bitmap.size).fill(using: .destinationOver)
+            }
+            NSGraphicsContext.restoreGraphicsState()
+        }
         guard let data = bitmap.representation(using: .png, properties: [:]) else { throw Failure("PNG failed.") }
         try data.write(to: file, options: .atomic)
     }
