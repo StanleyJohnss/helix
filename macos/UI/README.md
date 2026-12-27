@@ -87,11 +87,20 @@ Save a role for subagents as a Markdown file in `~/.helix/agents`, for example `
 ---
 description: Finds defects in a change
 effort: high
+workspace: fork
+budget: 40
 ---
 Report only defects you can explain with a concrete case. Do not edit files.
 ```
 
-`description` is required and tells Astra when to use the type. `effort` is optional and must be a level the chat’s model offers. The text below the header is added to the project’s rules for that agent. The model is always the chat’s own. In a chat with **Persistent**, `effort` has no effect.
+`description` is required and tells Astra when to use the type. The text below the header adds instructions to the project’s rules for that agent. All other fields are optional.
+
+- `workspace: fork` always gives this agent a separate APFS copy. Without it the lead can choose the shared folder or a fork.
+- `budget` is a positive number of model requests. The agent gets up to that many, subject to the lead’s smaller allocation and available budget. The lead keeps at least one request.
+- `model` takes an exact model ID from your ChatGPT account’s catalog. Without it the agent uses the lead’s model. The lead can choose a role but cannot supply a different model ID in the tool call.
+- `effort` and `speed` inherit the lead’s settings unless specified. Use a supported effort and a [speed tier ID](../../crates/provider/README.md) such as `priority`, or `speed: standard` for normal speed. **Persistent** ignores fixed effort and does not support accelerated speeds.
+
+Helix checks these choices together before it starts the agent. If the account does not offer that combination, the lead receives an error and keeps its budget. Changing a role file does not change an agent already at work.
 
 Ask for a type by name, such as “have a reviewer check this”, or let Astra choose. The agent’s page shows its type. A trusted project can keep its own types in `.helix/agents`, and they replace yours with the same name. Types in other projects are ignored. Helix reads the file when an agent starts, so an edit applies to the next one.
 

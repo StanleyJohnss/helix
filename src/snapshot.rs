@@ -270,8 +270,7 @@ fn build(
         'model',model,'context_window',context_window,
         'started',started,'ended',ended,'mode',mode,'effort',effort,
         'changes',json((SELECT preview FROM workspace_changes WHERE run=runs.id)),
-        'speed',(SELECT coalesce(json_extract(e.data,'$.speed'),if(json_extract(e.data,'$.fast'),'priority')) FROM events e
-            WHERE e.run=runs.root_run AND e.kind='user' ORDER BY e.id LIMIT 1),'account',account,'gmail',gmail,'cwd',cwd,
+        'speed',(SELECT speed FROM run_speeds WHERE id=runs.id),'account',account,'gmail',gmail,'cwd',cwd,
         'wait_for',CASE WHEN status='waiting' THEN wait_for END,'wake_at',CASE WHEN status='waiting' THEN wake_at END,
         'wait_id',CASE WHEN status='waiting' THEN (SELECT max(e.id) FROM events e WHERE e.run=runs.id
             AND e.revision=runs.revision AND e.kind='status' AND json_extract(e.data,'$.phase')='waiting') END,

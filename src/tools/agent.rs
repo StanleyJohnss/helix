@@ -39,8 +39,11 @@ pub(super) async fn spawn_child(
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let config = &args["workspace"];
     let kind = agents::chosen(app, parent, args).await?;
+    let role_budget = kind.as_ref().and_then(|k| k.budget);
+    let requested = requested.into_iter().chain(role_budget).min();
+    let config = &args["workspace"];
+    let requires_fork = kind.as_ref().is_some_and(|k| k.fork);
     // Check before cloning, then check again in the transaction that
     // reserves the budget. Concurrent Code Mode calls can fill the last slot.
     fn available(db: &Connection, limit: usize, parent: &Run) -> Result<i64> {
@@ -109,8 +112,9 @@ pub(super) async fn spawn_child(
         )?;
             if let Some(kind) = &kind {
                 db.execute(
-                    "UPDATE runs SET instructions=?1,effort=coalesce(?2,effort) WHERE id=?3",
-                    params![kind.instructions(&parent.instructions), kind.effort, id],
+                    "UPDATE runs SET instructions=?1,effort=coalesce(?2,effort),model=coalesce(?3,model),
+                     context_window=CASE WHEN ?3 IS NULL THEN context_window ELSE ?4 END WHERE id=?5",
+                    params![kind.instructions(&parent.instructions), kind.effort, kind.model, kind.context_window, id],
                 )?;
                 receipt["type"] = json!(kind.name);
             }
@@ -120,6 +124,12 @@ pub(super) async fn spawn_child(
                 .assignment(&parent.id, &task, &files)?;
             let mut data = json!({"tool":"agent","parent":parent.id,"title":title,
                 "fork":child.fork,"type":receipt["type"]});
+            if let Some(speed) = kind.as_ref().and_then(|k| k.speed.as_ref()) {
+                data["speed"] = json!(speed);
+            }
+            if let Some(budget) = role_budget {
+                data["role_budget"] = json!(budget);
+            }
             if let Some(name) = name {
                 data["name"] = Value::String(name);
             }
@@ -129,12 +139,13 @@ pub(super) async fn spawn_child(
             Ok(receipt)
         }
     };
-    let result = if config.is_null() || config == "shared" {
+    let shared = config.is_null() || config == "shared";
+    let result = if shared && !requires_fork {
         workspace::baseline(app, parent, cancel).await?;
         let (_publication, settings) = config::snapshot(&app.root);
         let limit = settings?.max_subagents;
         app.transaction(|db| publish(db, json!({"workspace":"shared"}), limit))?
-    } else if config == "fork" || config["mode"] == "fork" {
+    } else if shared || config == "fork" || config["mode"] == "fork" {
         let mut fork = workspace::agent_fork(app, parent, id, config, cancel, publish).await?;
         fork["workspace"] = json!("fork");
         fork

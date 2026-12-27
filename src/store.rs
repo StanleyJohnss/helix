@@ -446,7 +446,7 @@ pub struct Run {
     pub gmail: Option<String>,
     pub mode: String,
     pub effort: Option<String>,
-    /// Chosen with the first message and shared by every agent of the task.
+    /// Inherited from the first message unless the owner set the agent's speed.
     #[serde(default)]
     pub speed: Option<String>,
     pub status: String,
@@ -474,8 +474,7 @@ impl Run {
             "SELECT r.id,r.thread,coalesce(t.project,'chat:'||t.id),r.root_run,r.parent,
                     r.cwd,r.account,r.model,r.context_window,r.gmail,r.mode,r.effort,r.status,
                     r.revision,r.deadline,r.instructions,r.turns,r.budget,r.scheduled,
-                    (SELECT coalesce(json_extract(e.data,'$.speed'),if(json_extract(e.data,'$.fast'),'priority'))
-                     FROM events e WHERE e.run=r.root_run AND e.kind='user' ORDER BY e.id LIMIT 1),
+                    (SELECT speed FROM run_speeds WHERE id=r.id),
                     r.fork
              FROM runs r JOIN threads t ON r.thread=t.id WHERE r.id=?",
         )?
