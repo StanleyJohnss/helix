@@ -1,4 +1,60 @@
+import AppKit
 import SwiftUI
+
+extension HelixTone {
+    static func hex(_ text: String) -> Int? {
+        guard text.utf8.count == 7, text.first == "#", text.dropFirst().allSatisfy(\.isHexDigit) else { return nil }
+        return Int(text.dropFirst(), radix: 16)
+    }
+}
+
+/// Resolve in the current drawing appearance, including Increase Contrast.
+/// Color wells can supply wide-gamut colors. Theme files use 8-bit sRGB.
+struct HelixRGB {
+    private let red, green, blue: Double
+    let alpha: CGFloat
+
+    init(_ color: Color) {
+        let value = NSColor(color).usingColorSpace(.sRGB) ?? .black
+        red = max(0, min(1, Double(value.redComponent)))
+        green = max(0, min(1, Double(value.greenComponent)))
+        blue = max(0, min(1, Double(value.blueComponent)))
+        alpha = value.alphaComponent
+    }
+
+    private init(_ red: Double, _ green: Double, _ blue: Double) {
+        self.red = red
+        self.green = green
+        self.blue = blue
+        alpha = 1
+    }
+
+    var hex: Int {
+        func byte(_ value: Double) -> Int { Int((value * 255).rounded()) }
+        return byte(red) << 16 | byte(green) << 8 | byte(blue)
+    }
+
+    var text: String { String(format: "#%06X", hex) }
+
+    func over(_ background: Self) -> Self {
+        let a = Double(alpha)
+        return Self(red * a + background.red * (1 - a),
+                    green * a + background.green * (1 - a),
+                    blue * a + background.blue * (1 - a))
+    }
+
+    var luminance: Double {
+        func linear(_ value: Double) -> Double {
+            value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue)
+    }
+
+    func contrast(on background: Self) -> Double {
+        let a = over(background).luminance, b = background.luminance
+        return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+    }
+}
 
 /// The app's color tokens, read from the chosen theme.
 extension Color {
