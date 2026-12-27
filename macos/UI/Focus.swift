@@ -19,14 +19,16 @@ import SwiftUI
         selection = editor?.selectedRange()
     }
 
-    func restore() {
+    @discardableResult
+    func restore() -> Bool {
         guard let window, let view, view.window === window, !view.isHiddenOrHasHiddenAncestor,
               window.attachedSheet == nil, !window.helixComposing,
-              window.makeFirstResponder(view) else { return }
+              window.makeFirstResponder(view) else { return false }
         if let selection, let editor = window.firstResponder as? NSTextView,
            editor === view || editor.delegate === view, NSMaxRange(selection) <= editor.string.utf16.count {
             editor.setSelectedRange(selection)
         }
+        return true
     }
 }
 

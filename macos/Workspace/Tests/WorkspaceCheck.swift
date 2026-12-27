@@ -998,7 +998,7 @@ private struct Failure: LocalizedError {
         let live = folder.appendingPathComponent("live.html")
         try Data("""
             <p>Apple and apple.</p><p hidden>apple</p><ul><li>APPLE</li><li>app<b>le</b></li></ul>
-            <script>const apple = 1</script>
+            <script>const apple = 1</script><!-- 🌙 今日 今日 -->
             """.utf8).write(to: live)
         tab = workspace.open(HelixDocumentAddress(path: live.path))
         await tab.settled()
@@ -1011,6 +1011,27 @@ private struct Failure: LocalizedError {
         try await wait("live find \(tab.found)") { tab.found == "1 of 4" }
         tab.find("apple", step: 1)
         try await wait("live find next \(tab.found)") { tab.found == "2 of 4" }
+
+        // Source owns the same toolbar. A match in a comment is absent from the rendered page.
+        tab.query = "今日"
+        tab.openFind(in: window)
+        tab.find(tab.query, step: 1)
+        try await wait("page matched a hidden comment") { tab.found == "No matches" }
+        tab.source = true
+        try await wait("source did not take over the toolbar") { tab.viewer is HelixSourceView.Viewer }
+        try await wait("source did not refresh search results") { tab.found == "1 of 2" }
+        tab.find("今日", step: -1)
+        try await wait("source find wraps backwards") { tab.found == "2 of 2" }
+        guard let viewer = tab.viewer as? HelixSourceView.Viewer,
+              let source = find(NSTextView.self, in: viewer.content), let size = source.font?.pointSize else {
+            throw Failure(errorDescription: "No source text.")
+        }
+        tab.viewer?.zoom(1)
+        try require((source.font?.pointSize ?? 0) > size, "source zoom")
+        tab.viewer?.zoom(0)
+        try require(source.font?.pointSize == size, "source zoom reset")
+        tab.source = false
+        try await wait("page kept source search results") { tab.found == "No matches" }
         window.close()
         tab.stop()
 

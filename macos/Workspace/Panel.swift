@@ -10,6 +10,8 @@ struct HelixTabLabel: View {
     let help: String
     let selected: Bool
     let fresh: Bool
+    var moveLeft: (() -> Void)?
+    var moveRight: (() -> Void)?
     let choose: () -> Void
     let close: () -> Void
     @State private var hover = false
@@ -34,7 +36,11 @@ struct HelixTabLabel: View {
             .accessibilityValue(fresh ? "New" : "")
             .accessibilityHint("Shows this tab in the panel.")
             .accessibilityAddTraits(selected ? [.isSelected] : [])
-            .accessibilityAction(named: "Close Tab", close)
+            .accessibilityActions {
+                Button("Close Tab", action: close)
+                if let moveLeft { Button("Move Tab Left", action: moveLeft) }
+                if let moveRight { Button("Move Tab Right", action: moveRight) }
+            }
             HelixIconButton("xmark", "Close " + title, id: "tab.close.\(id)",
                             hint: "Closes this tab and keeps the panel open if other tabs remain.",
                             size: 20, glyphSize: 11, action: close)
@@ -92,7 +98,7 @@ struct HelixPanelFocus: NSViewRepresentable {
         deinit { if let monitor { NSEvent.removeMonitor(monitor) } }
 
         /// Returns true when the event was consumed.
-        private func seen(_ event: NSEvent) -> Bool {
+        func seen(_ event: NSEvent) -> Bool {
             guard let workspace, let window, event.window === window else { return false }
             if event.type != .keyDown {
                 let inside = bounds.contains(convert(event.locationInWindow, from: nil))
@@ -116,7 +122,8 @@ struct HelixPanelFocus: NSViewRepresentable {
                 return true
             }
             if key == "f", flags == .command, tab.kind != .other {
-                tab.finding = true
+                guard !window.helixComposing, !window.helixHasPopover else { return false }
+                tab.openFind(in: window)
                 return true
             }
             return false
@@ -146,6 +153,7 @@ struct HelixStartPage: View {
             VStack(spacing: 10) {
                 HelixGlyph(.globe, size: 30).foregroundStyle(Color.helixMuted)
                 Text("Open a page or a file").font(.system(size: 15, weight: .semibold))
+                    .accessibilityIdentifier("helix.workspace.start")
                 Text("Search, enter a web address, open a file or drop one here.")
                     .multilineTextAlignment(.center).foregroundStyle(Color.helixMuted).frame(maxWidth: 260)
                 ViewThatFits(in: .horizontal) {
@@ -178,7 +186,11 @@ struct HelixStartPage: View {
 
     @ViewBuilder private var buttons: some View {
         Button("Search or Browse", action: browse).buttonStyle(.helixSoft)
+            .accessibilityIdentifier("helix.workspace.browse")
+            .accessibilityHint("Opens the address field for a search or website.")
         Button("Open File…", action: openFile).buttonStyle(.helixSoft)
+            .accessibilityIdentifier("helix.workspace.openFile")
+            .accessibilityHint("Chooses a local file for a new tab.")
     }
 }
 

@@ -129,6 +129,8 @@ A `.hcad` file stores named values, part operations, joints and loads in JSON. `
 
 The panel draws with Metal (`macos/Workspace/Solid*.swift`). The service builds the shape and leaves meshes in a cache folder; only parts that changed are loaded again. One request runs at a time, and values that change meanwhile go with the next one. A slider writes the file once, when it is let go. Physics runs in the service and the panel asks for one step per frame. Pictures for Astra come from a renderer in Rust, so they need no window.
 
+Choose **Measure** and click two points or use the keyboard. Option and an arrow key move the cross from the center of the view. Add Shift for one-point steps. Return picks a point, and Escape ends measurement. The arrow keys alone still turn the model.
+
 Stress figures are linear estimates for solid or evenly filled parts. Threads, gear flanks, lofts and sweeps are faceted in STEP.
 
 ## Panel
@@ -136,6 +138,8 @@ Stress figures are linear estimates for solid or evenly filled parts. Threads, g
 Web tabs and documents share one tab strip. `+` opens a new web tab, a file or a recent document. Files can also be dropped on the panel, or opened with ⌘O, from an attachment, a file path in an answer, the Changes tab or a link.
 
 A document has one quiet toolbar: position ("Page 3 of 12", "Budget · B2:D5"), find, zoom, comments, versions and a menu. Selecting anything shows a small bar beside the selection: **Ask Astra**, **Comment**, **Copy**. **Ask Astra** puts a chip with the place in the message field and focuses it. **Comment** opens an inline note. Draft comments collect in a tray: "3 comments · Send to Astra".
+
+With a document focused, press ⌘F to search. Press it again to select the query. Return and Shift-Return step through matches. Escape closes search and returns to the field you left. For live HTML, **Source** searches the displayed code, including comments. Switching back counts only matches on the rendered page.
 
 When Astra has changed an open file since the user last reviewed it, a bar says "Astra changed 4 places" with previous and next, **Review**, **Undo** and **Keep**. Changed places are marked in the document. **Undo** restores the version from before Astra's work.
 

@@ -127,6 +127,23 @@ private struct Failure: LocalizedError {
         tab.go(to: "view=top")
         try await wait("link to a view") { abs((model.renderer?.camera.elevation ?? 0) - 90) < 0.01 }
 
+        // The same hit test and snapping must work without a pointer.
+        func key(_ code: UInt16, _ flags: NSEvent.ModifierFlags = []) throws {
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+                                              windowNumber: stage.window.windowNumber, context: nil,
+                                              characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code)
+            else { throw Failure(errorDescription: "No measurement key event") }
+            stage.view.keyDown(with: event)
+        }
+        model.measuring = true
+        try key(36)
+        try require(model.measured?.a != nil, "Return did not choose the first measurement point")
+        for _ in 0..<5 { try key(124, .option) }
+        try key(36)
+        try require((model.measured?.distance ?? 0) > 0, "Option-Right did not move the second measurement point")
+        try key(53)
+        try require(!model.measuring && model.measured == nil, "Escape kept a measurement active")
+
         // Measuring across the case gives its size.
         model.choose(nil)
         tab.go(to: "view=iso")

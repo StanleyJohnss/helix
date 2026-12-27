@@ -446,13 +446,19 @@ final class HelixCommentDraft {
             || keyed.map { Date().timeIntervalSince($0) < HelixShowRules.recent } == true
     }
 
-    /// Whether the keyboard belongs to the panel.
+    /// The anchor is a sibling of the panel controls. Only use geometry when
+    /// the responder is in this window and has a real frame.
+    func contains(_ view: NSView, in window: NSWindow) -> Bool {
+        guard let anchor, anchor.window === window, view.window === window, !view.bounds.isEmpty else { return false }
+        return anchor.bounds.insetBy(dx: -1, dy: -1).contains(anchor.convert(view.bounds, from: view))
+    }
+
+    /// SwiftUI may leave the entire hosting view as first responder after a click.
     func hasFocus(in window: NSWindow) -> Bool {
-        guard window.attachedSheet == nil, let anchor, anchor.window === window else { return false }
+        guard window.attachedSheet == nil, anchor?.window === window else { return false }
         if let view = window.firstResponder as? NSView {
-            let frame = anchor.convert(view.bounds, from: view)
-            if anchor.bounds.insetBy(dx: -1, dy: -1).contains(frame) { return true }
-            if (view as? NSText)?.isEditable == true { return false }
+            if contains(view, in: window) { return true }
+            if view is NSControl || (view as? NSText)?.isEditable == true { return false }
         }
         return clickedInside
     }

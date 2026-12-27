@@ -70,7 +70,14 @@ import simd
     @Published private(set) var values: [String: Double] = [:]
     @Published private(set) var chosen: HelixSolidHit?
     @Published private(set) var highlighted: String?
-    @Published var measuring = false { didSet { if !measuring { measured = nil } } }
+    @Published var measuring = false {
+        didSet {
+            if !measuring {
+                view?.clearAim()
+                measured = nil
+            }
+        }
+    }
     @Published private(set) var measured: Measured? { didSet { view?.redraw() } }
     @Published var cut = HelixSolidLook.Cut() { didSet { relook() } }
     @Published var explode = 1.0 { didSet { unmark(); relook() } }

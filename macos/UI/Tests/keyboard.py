@@ -451,6 +451,41 @@ def question_reply(home):
     assert answered["row_kinds"] == ["user", "question", "header", "answer"], answered["row_kinds"]
 
 
+def browser_address(home):
+    """Command-L and Escape leave the draft and its insertion point intact, even after a second Command-L."""
+    rows = interface(home, WIDE, {"cmd": "newChat"},
+                     {"cmd": "toggleBrowser"}, WIDE,
+                     {"cmd": "editor", "text": "Draft", "keepCaret": True, "focus": True}, AX,
+                     LOOK, keys("cmd+l", "x", "y", "cmd+l"), AX, keys("escape"), keys("z"), AX, accessibility=True)
+    expect(rows[6], composer=True, draft="Draft")
+    expect(rows[10], composer=True, draft="Draftz")
+    expect(rows[7], text="xy", selection="{0, 2}")
+    expect(control(rows[8], "browser.address"), value="xy", role="AXTextField", label="Search Google or enter URL")
+    expect(control(rows[-1], "browser.address"), value="")
+    expect(control(rows[5], "browser.add"), title="Add Tab")
+    tab, = [item for item in rows[5]["ax"] if item["id"].startswith("helix.tab.select.")]
+    expect(tab, selected="1", label="New Tab")
+    expect(control(rows[5], "tab.close." + tab["id"].rsplit(".", 1)[1]), label="Close New Tab")
+
+
+def document_find(home):
+    """Find in a document stays there on repeated Command-F. Escape restores the previous editor."""
+    with tempfile.TemporaryDirectory(prefix="helix-keydoc-", dir="/tmp") as folder:
+        path = Path(folder).resolve() / "Draft.txt"
+        path.write_text("Mint notes. Second mint item.")
+        rows = interface(home, WIDE, {"cmd": "newChat"},
+                         {"cmd": "editor", "text": "Draft", "keepCaret": True, "focus": True},
+                         {"cmd": "document", "path": str(path), "expect": "Mint"}, WIDE, AX,
+                         press("document.find"), keys("m", "i", "n", "t"), AX,
+                         keys("cmd+f"), AX, keys("escape"), keys("z"), AX, accessibility=True)
+    expect(rows[12], composer=True, draft="Draftz")
+    expect(rows[9], text="mint", selection="{0, 4}")
+    expect(control(rows[10], "document.findField"), role="AXTextField", value="mint", label="Find in document")
+    expect(control(rows[10], "document.findStatus"), value="1 of 2")
+    expect(control(rows[-1], "document.find"), value="Closed")
+    assert not any(item["id"] == "helix.sidebar.searchField" for item in rows[10]["ax"])
+
+
 def browser_resize(home):
     """Drag the browser edge, fill the window and return to the same split."""
     view = {"cmd": "inspect"}
@@ -467,7 +502,7 @@ CHECKS = {item.__name__: item for item in (
     question_focus, composer_traversal, model_popover, sheet_traversal, composition, project_sheet,
     meter_focus, usage_sheet, prompt_fields, prompt_text, prompt_sent, prompt_edit, schedule_sheet,
     schedule_navigation, schedule_zone, settings_controls, theme_sheet, theme_editor, send_options, question_escape, question_search, question_write,
-    question_reply, narrow_sidebar, inspector_resize, browser_resize,
+    question_reply, narrow_sidebar, inspector_resize, browser_address, document_find, browser_resize,
 )}
 
 

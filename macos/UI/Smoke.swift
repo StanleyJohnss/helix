@@ -35,6 +35,11 @@ import WebKit
                 output = root.appendingPathComponent("smoke-before.json")
             }
             window.alphaValue = 0
+            if ProcessInfo.processInfo.environment["HELIX_UI_CHECK_AX"] == "1" {
+                // AXWindows only includes windows on the active Space. Keep this
+                // transparent fixture behind the user even when they switch Spaces.
+                window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            }
             if steps.contains(where: { $0.flag("accessibility") || ["pressQuestion", "pressAX", "sendOption", "shortcut", "escape",
                                                         "controls", "quickOpen", "keys", "click"].contains($0.string("cmd")) }) {
                 // AppKit needs a window number for local events and the AX window list.
@@ -444,14 +449,7 @@ import WebKit
                     outcome = state
                 case "pressAX":
                     let identifier = "helix." + step.string("control")
-                    var result = await HelixAccessibilityProbe.read(in: window.title, controls: true, press: identifier)
-                    // A new sheet can take another layout pass to publish its controls.
-                    // Never retry an action on an element we already found.
-                    for _ in 0..<20 {
-                        if result.controls.contains(where: { $0["id"] == identifier }) { break }
-                        try await Task.sleep(for: .milliseconds(50))
-                        result = await HelixAccessibilityProbe.read(in: window.title, controls: true, press: identifier)
-                    }
+                    let result = await HelixAccessibilityProbe.read(in: window.title, controls: true, press: identifier)
                     guard result.pressed else {
                         let count = result.controls.filter { $0["id"] == identifier }.count
                         throw Failure("Could not press \(identifier) in the fixture window. Found \(count) matches.")
@@ -997,7 +995,7 @@ import WebKit
         var (text, code) = special[last] ?? (last, 0)
         if last == "tab", flags.contains(.shift) { text = "\u{19}" }
         if ["up", "down", "home", "end", "pageup", "pagedown"].contains(last) { flags.formUnion([.numericPad, .function]) }
-        code = code == 0 ? ["n": 45, "k": 40, "e": 14, "b": 11, "f": 3, "s": 1, "1": 18, "2": 19][last.lowercased()] ?? 0 : code
+        code = code == 0 ? ["n": 45, "k": 40, "l": 37, "e": 14, "b": 11, "f": 3, "s": 1, "1": 18, "2": 19][last.lowercased()] ?? 0 : code
         guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: target.windowNumber, context: nil,
             characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)
@@ -1011,6 +1009,8 @@ import WebKit
         let flags = event.modifierFlags
         // AppKit runs key monitors first, but not in an inactive app. Ask this one directly.
         if HelixQuickOpenState.shared.swallows(event) { return }
+        if let panel = HelixBrowserBroker.shared.workspace.anchor as? HelixPanelFocus.Anchor,
+           panel.seen(event) { return }
         if flags.contains(.command), NSApp.mainMenu?.performKeyEquivalent(with: event) == true { return }
         if target.performKeyEquivalent(with: event) { return }
         target.sendEvent(event)

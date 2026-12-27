@@ -13,6 +13,7 @@ struct HelixVersionList: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text("Versions").font(.system(size: 11, weight: .medium)).foregroundStyle(Color.helixMuted)
+                .accessibilityIdentifier("helix.versions.heading")
                 .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 4)
                 .accessibilityAddTraits(.isHeader)
             if versions.isEmpty {
@@ -43,7 +44,13 @@ struct HelixVersionList: View {
             Spacer(minLength: 4)
             if !current {
                 Button("Compare") { compare(version) }
+                    .accessibilityIdentifier("helix.versions.compare.\(version.id)")
+                    .accessibilityLabel("Compare version from \(Self.time(version.at))")
+                    .accessibilityHint("Shows changes since this version.")
                 Button("Restore") { restore(version) }
+                    .accessibilityIdentifier("helix.versions.restore.\(version.id)")
+                    .accessibilityLabel("Restore version from \(Self.time(version.at))")
+                    .accessibilityHint("Replaces the file with the contents of this version.")
             }
         }
         .buttonStyle(.helixSoft)
@@ -54,6 +61,7 @@ struct HelixVersionList: View {
 private struct HelixFindBar: View {
     @ObservedObject var tab: HelixDocumentTab
     @State private var query: String
+    @State private var anchor = HelixFocusAnchor()
     @FocusState private var focused: Bool
 
     init(tab: HelixDocumentTab) {
@@ -62,15 +70,17 @@ private struct HelixFindBar: View {
     }
 
     private func close() {
-        tab.query = ""
-        tab.find("", step: 1)
-        tab.finding = false
+        if anchor.window?.helixComposing != true { tab.closeFind() }
     }
 
     var body: some View {
         HStack(spacing: 4) {
             TextField("Find in document", text: $query)
                 .textFieldStyle(.plain).focused($focused)
+                .background(anchor.allowsHitTesting(false))
+                .accessibilityIdentifier("helix.document.findField")
+                .accessibilityLabel("Find in document")
+                .accessibilityHint("Return moves to the next match, Shift-Return to the previous one. Escape closes search.")
                 .onSubmit { tab.find(query, step: NSApp.currentEvent?.modifierFlags.contains(.shift) == true ? -1 : 1) }
                 .onChange(of: query) {
                     tab.query = query
@@ -78,6 +88,11 @@ private struct HelixFindBar: View {
                 }
                 .onExitCommand(perform: close)
             Text(tab.found).font(.system(size: 11)).foregroundStyle(Color.helixMuted)
+                .helixStatus("document.findStatus", tab.found)
+                .accessibilityHidden(tab.found.isEmpty)
+                .onChange(of: tab.found) {
+                    if focused && !tab.found.isEmpty { AccessibilityNotification.Announcement(tab.found).post() }
+                }
             HelixIconButton("chevron.up", "Previous match", id: "document.previousMatch",
                             hint: "Moves to the preceding search result.", size: 24) { tab.find(query, step: -1) }
             HelixIconButton("chevron.down", "Next match", id: "document.nextMatch",
@@ -87,8 +102,20 @@ private struct HelixFindBar: View {
         }
         .font(.system(size: 13))
         .padding(.leading, 14).padding(.trailing, 8).frame(height: 36)
-        .overlay(alignment: .bottom) { Color.helixLine.frame(height: 1) }
-        .task { await Task.yield(); focused = true }
+        .overlay(alignment: .bottom) { Color.helixLine.frame(height: 1).accessibilityHidden(true) }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Document search")
+        .accessibilityIdentifier("helix.document.search")
+        .accessibilityAction(.escape, close)
+        .task(id: tab.findRequest) {
+            await Task.yield()
+            guard !Task.isCancelled, tab.finding, anchor.window?.helixComposing != true else { return }
+            if focused, let editor = anchor.window?.firstResponder as? NSTextView, editor.isFieldEditor {
+                editor.selectAll(nil)
+            } else {
+                focused = true
+            }
+        }
     }
 }
 
@@ -136,6 +163,7 @@ struct HelixDocumentView: View {
             Text(verbatim: tab.position.isEmpty ? tab.name : tab.position)
                 .font(.system(size: 12.5)).foregroundStyle(Color.helixMuted).lineLimit(1).truncationMode(.middle)
                 .help(tab.path)
+                .accessibilityIdentifier("helix.document.position")
                 .accessibilityLabel(tab.position.isEmpty ? tab.name : tab.name + ", " + tab.position)
             Spacer(minLength: 6)
             Group {
@@ -161,13 +189,18 @@ struct HelixDocumentView: View {
                     }
                     .buttonStyle(.helixSoft).controlSize(.small)
                     .help(tab.dataStudio ? "Open the file with comments and version history" : "Explore rows in Data Studio")
+                    .accessibilityIdentifier("helix.document.dataStudio")
+                    .accessibilityValue(tab.dataStudio ? "Data Studio" : "Editor")
                 }
                 if tab.kind != .other {
                     if !tab.dataStudio {
                         HelixIconButton("magnifyingglass", "Find (⌘F)", id: "document.find",
                                         hint: "Searches this document.",
                                         value: tab.finding ? "Open" : "Closed",
-                                        size: 26, selected: tab.finding) { tab.finding.toggle() }
+                                        size: 26, selected: tab.finding) {
+                            if tab.finding { tab.closeFind() }
+                            else { tab.openFind(in: workspace.anchor?.window) }
+                        }
                     }
                     HelixIconButton("minus.magnifyingglass", "Zoom out", id: "document.zoomOut",
                                     hint: "Decreases the document scale.", size: 26) { tab.viewer?.zoom(-1) }
@@ -195,8 +228,11 @@ struct HelixDocumentView: View {
             .disabled(!readable)
             menu
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Document toolbar")
+        .accessibilityIdentifier("helix.document.toolbar")
         .padding(.leading, 14).padding(.trailing, 8).frame(height: 36)
-        .overlay(alignment: .bottom) { Color.helixLine.frame(height: 1) }
+        .overlay(alignment: .bottom) { Color.helixLine.frame(height: 1).accessibilityHidden(true) }
     }
 
     @ViewBuilder private var comments: some View {
@@ -215,7 +251,10 @@ struct HelixDocumentView: View {
         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
         .padding(.horizontal, 5)
         .help("Comments")
-        .accessibilityLabel("Comments, \(open.count) open")
+        .accessibilityLabel("Comments")
+        .accessibilityIdentifier("helix.document.comments")
+        .accessibilityValue("\(open.count) open")
+        .accessibilityHint("Lists comments for this document.")
     }
 
     private var menu: some View {
@@ -241,6 +280,8 @@ struct HelixDocumentView: View {
         .padding(.horizontal, 5)
         .help("Document actions")
         .accessibilityLabel("Document actions")
+        .accessibilityIdentifier("helix.document.actions")
+        .accessibilityHint("Shows file, link, undo and reload actions.")
     }
 
     @ViewBuilder private var bars: some View {
@@ -257,6 +298,8 @@ struct HelixDocumentView: View {
         if let recovery = tab.recovery {
             HelixBar(text: recovery, warning: true) {
                 Button("Dismiss") { tab.recovery = nil }
+                    .accessibilityIdentifier("helix.document.dismissRecovery")
+                    .accessibilityLabel("Dismiss recovery message")
             }
             .help(recovery)
         }
@@ -264,9 +307,16 @@ struct HelixDocumentView: View {
             HelixBar(text: notice, warning: true) {
                 if tab.held != nil {
                     Button("Copy Your Text") { HelixFormat.copy(tab.heldText) }
+                        .accessibilityIdentifier("helix.document.copyHeld")
+                        .accessibilityHint("Copies the unsaved text to the clipboard.")
                     Button("Discard") { tab.discardHeld() }
+                        .accessibilityIdentifier("helix.document.discardHeld")
+                        .accessibilityLabel("Discard unsaved text")
+                        .accessibilityHint("Removes the text that could not be written to the file.")
                 } else {
                     Button("Dismiss") { tab.notice = nil }
+                        .accessibilityIdentifier("helix.document.dismissNotice")
+                        .accessibilityLabel("Dismiss document message")
                 }
             }
         }
@@ -290,15 +340,26 @@ struct HelixDocumentView: View {
             }
             if current["revert"] != nil {
                 Button("Undo This") { Task { await tab.revertChange() } }
+                    .accessibilityIdentifier("helix.review.undoChange")
+                    .accessibilityHint("Reverts only the displayed change.")
             }
             if review.comparing {
                 Button("Restore") { Task { await tab.restore(review.base) } }
+                    .accessibilityIdentifier("helix.review.restore")
+                    .accessibilityHint("Replaces the file with the earlier version.")
                 Button("Done") { tab.dismissReview() }
+                    .accessibilityIdentifier("helix.review.done")
+                    .accessibilityHint("Closes the comparison.")
             } else {
                 Button("Review") { tab.showChange(review.index) }
+                    .accessibilityIdentifier("helix.review.start")
+                    .accessibilityHint("Shows the selected change.")
                 Button(review.mixed ? "Undo All" : "Undo") { Task { await tab.restore(review.base) } }
                     .help(review.mixed ? "Also undoes the changes made outside Astra" : "Undo Astra’s changes")
+                    .accessibilityIdentifier("helix.review.undo")
                 Button("Keep") { Task { await tab.keep() } }.buttonStyle(.helixPrimary).controlSize(.small)
+                    .accessibilityIdentifier("helix.review.keep")
+                    .accessibilityHint("Keeps the current changes and ends this review.")
             }
         }
     }
@@ -307,6 +368,7 @@ struct HelixDocumentView: View {
         switch tab.load {
         case .loading:
             ProgressView().controlSize(.small).accessibilityLabel("Opening " + tab.name)
+                .accessibilityIdentifier("helix.document.loading")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .missing:
             state("questionmark.folder", "File not found",

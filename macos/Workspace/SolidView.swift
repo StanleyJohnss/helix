@@ -32,7 +32,8 @@ import simd
         setAccessibilityElement(true)
         setAccessibilityRole(.image)
         setAccessibilityLabel("3D model")
-        setAccessibilityHelp("Drag to turn, scroll to move, pinch to zoom. Arrow keys turn, F fits.")
+        setAccessibilityIdentifier("helix.solid.canvas")
+        setAccessibilityHelp("Drag or use the arrow keys to turn. Scroll to move, pinch to zoom, F to fit. In Measure, use Option with arrows and Return.")
     }
     required init(coder: NSCoder) { fatalError() }
 
@@ -195,6 +196,7 @@ import simd
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
+        clearAim()
         let point = point(event)
         press = (point, false, nil, 0)
         if model.mode == .physics, let renderer = model.renderer, let hit = renderer.hit(point, in: bounds.size) {
@@ -254,7 +256,53 @@ import simd
         turn { $0.zoom(factor, at: spot(point), aspect: aspect, limits: limits) }
     }
 
+    func clearAim() {
+        guard marks.target != nil else { return }
+        marks.target = nil
+        setAccessibilityValue(nil)
+        redraw()
+    }
+
+    /// Both input methods use the same visible surfaces and corner snapping.
+    private func measure(_ event: NSEvent) -> Bool {
+        guard model.measuring, model.ready, let renderer = model.renderer,
+              event.modifierFlags.isDisjoint(with: [.command, .control]) else { return false }
+        var point = marks.target ?? CGPoint(x: bounds.midX, y: bounds.midY)
+        let pick = event.keyCode == 36 || event.keyCode == 76
+        if pick && event.isARepeat { return true }
+        if !pick {
+            guard event.modifierFlags.contains(.option) else { return false }
+            let step: CGFloat = event.modifierFlags.contains(.shift) ? 1 : 8
+            switch event.keyCode {
+            case 123: point.x -= step
+            case 124: point.x += step
+            case 125: point.y += step
+            case 126: point.y -= step
+            default: return false
+            }
+        }
+        point.x = max(0, min(bounds.width - 1, point.x))
+        point.y = max(0, min(bounds.height - 1, point.y))
+        marks.target = point
+        redraw()
+        let hit = renderer.hit(point, in: bounds.size)
+        if pick { model.clicked(hit, at: point) }
+        let value: String
+        if let hit {
+            let location = renderer.snap(hit, near: point, in: bounds.size)
+            let coordinates = [location.x, location.y, location.z].map(HelixSolidFormat.length).joined(separator: ", ")
+            value = model.scene.parts[hit.part].name + ", " + coordinates + " mm"
+        } else {
+            value = "Outside the model"
+        }
+        setAccessibilityValue(value)
+        NSAccessibility.post(element: self, notification: .valueChanged)
+        if pick && hit == nil { AccessibilityNotification.Announcement(value).post() }
+        return true
+    }
+
     override func keyDown(with event: NSEvent) {
+        if measure(event) { return }
         guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return super.keyDown(with: event) }
         switch event.keyCode {
         case 123: turn { $0.orbit(-10, 0) }
@@ -277,12 +325,21 @@ import simd
 /// The measured line over the drawing.
 private final class HelixSolidMarks: NSView {
     private let line = CAShapeLayer(), dots = CAShapeLayer()
+    private let halo = CAShapeLayer(), cross = CAShapeLayer()
+    var target: CGPoint?
     private let text = CATextLayer()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         wantsLayer = true
-        for part in [line, dots, text] { layer?.addSublayer(part) }
+        for part in [line, dots, text, halo, cross] { layer?.addSublayer(part) }
+        // A two-tone cross remains visible on dark and light materials alike.
+        halo.fillColor = nil
+        cross.fillColor = nil
+        halo.strokeColor = NSColor.white.cgColor
+        halo.lineWidth = 3
+        cross.strokeColor = NSColor.black.cgColor
+        cross.lineWidth = 1
         line.fillColor = nil
         line.lineWidth = 1.5
         text.fontSize = 12
@@ -300,8 +357,24 @@ private final class HelixSolidMarks: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
-        isHidden = measured == nil
-        guard let measured else { return }
+        isHidden = measured == nil && target == nil
+        if let target {
+            let aim = CGMutablePath()
+            aim.addLines(between: [CGPoint(x: target.x - 8, y: target.y), CGPoint(x: target.x + 8, y: target.y)])
+            aim.move(to: CGPoint(x: target.x, y: target.y - 8))
+            aim.addLine(to: CGPoint(x: target.x, y: target.y + 8))
+            halo.path = aim
+            cross.path = aim
+        } else {
+            halo.path = nil
+            cross.path = nil
+        }
+        guard let measured else {
+            line.path = nil
+            dots.path = nil
+            text.isHidden = true
+            return
+        }
         effectiveAppearance.performAsCurrentDrawingAppearance {
             line.strokeColor = NSColor(Color.helixMint).cgColor
             dots.fillColor = NSColor(Color.helixMint).cgColor
@@ -345,6 +418,8 @@ final class HelixViewCube: NSView {
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
         setAccessibilityLabel("View cube")
+        setAccessibilityIdentifier("helix.solid.cube")
+        setAccessibilityHelp("Choose a face to look at that side of the model.")
     }
     required init?(coder: NSCoder) { fatalError() }
 
@@ -429,6 +504,8 @@ final class HelixViewCube: NSView {
             let child = HelixCubeSide()
             child.setAccessibilityRole(.button)
             child.setAccessibilityLabel(Self.sides[side].title + " view")
+            child.setAccessibilityIdentifier("helix.solid.cube." + Self.sides[side].title.lowercased())
+            child.setAccessibilityHelp("Turns the model to this view.")
             child.setAccessibilityParent(self)
             child.press = { [weak self] in self?.turn(Self.sides[side].azimuth, Self.sides[side].elevation) }
             return child

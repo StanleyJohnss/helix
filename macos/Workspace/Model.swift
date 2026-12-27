@@ -167,7 +167,16 @@ typealias HelixEmbeddedPanel = (view: () -> AnyView, live: () -> Bool, wake: () 
     @Published private(set) var held: [[String: Any]]?
     @Published var openComment: String?
     @Published private(set) var draft: HelixCommentDraft?
-    @Published var finding = false { didSet { if !finding { query = "" } } }
+    @Published var finding = false {
+        didSet {
+            if !finding {
+                query = ""
+                findOrigin = nil
+            }
+        }
+    }
+    @Published private(set) var findRequest = 0
+    private var findOrigin: HelixFocusTarget?
     @Published private(set) var found = ""
     @Published var source = false
     @Published var thumbnails = false
@@ -757,6 +766,26 @@ typealias HelixEmbeddedPanel = (view: () -> AnyView, live: () -> Bool, wake: () 
 
     // MARK: Find
 
+    func openFind(in window: NSWindow?) {
+        if !finding && !dataStudio { findOrigin = HelixFocusTarget(in: window) }
+        finding = true
+        findRequest &+= 1
+    }
+
+    func closeFind() {
+        let previous = findOrigin
+        find("", step: 1)
+        finding = false
+        DispatchQueue.main.async { [weak self] in
+            if self?.finding == false { previous?.restore() }
+        }
+    }
+
+    /// A live page and its source share a search field but have different matches.
+    func refreshFind(in viewer: HelixDocumentViewer) {
+        if self.viewer === viewer && finding && !query.isEmpty { find(query, step: 1) }
+    }
+
     /// The latest words asked for. Answers for earlier ones are dropped.
     private var wanted = ""
 
@@ -765,7 +794,7 @@ typealias HelixEmbeddedPanel = (view: () -> AnyView, live: () -> Bool, wake: () 
         wanted = query
         Task {
             let result = await viewer.find(query, step: step)
-            guard wanted == query else { return }
+            guard wanted == query, self.viewer === viewer else { return }
             if query.isEmpty { found = "" } else { setFound(count: result.count, index: result.index) }
         }
     }
