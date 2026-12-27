@@ -119,10 +119,36 @@ pub fn queue(
     let mut message = json!({"id":id,"run":r.id,"revision":r.revision,"account":r.account,
         "text":text,"at":now(),"status":"queued","delivery":delivery,"woke":woke,
         "files":args["files"].as_array().map(Vec::as_slice).unwrap_or_default()});
+    if !files.is_empty() {
+        // Classify the captured bytes once. The original paths may already be stale.
+        message["has_image"] = json!(!uploads::screens(&files).is_empty());
+    }
     with_context(&mut message, &selected);
     notify(db, &r.id, &source, "followup", &message)?;
     uploads::stage(db, &r.id, &source, &mut files)?;
     Ok(json!({"id": id}))
+}
+
+/// Image steers can lose the warm prefix on the server's automatic successor.
+/// Check the first eligible message *before* filtering images so later text
+/// cannot overtake it. Older attachments lack a classification and take the
+/// same path through the next regular request.
+pub fn next_steer(db: &Connection, run: &str) -> Result<Option<Value>> {
+    let Some(raw) = find(
+        db,
+        "SELECT payload FROM inbox WHERE run=? AND kind='followup' AND consumed=0
+         AND json_extract(payload,'$.delivery') IS NOT 'after_turn'
+         AND json_extract(payload,'$.status')='queued' ORDER BY seq LIMIT 1",
+        [run],
+    )?
+    else {
+        return Ok(None);
+    };
+    let message: Value = serde_json::from_str(&raw)?;
+    if message["files"].as_array().is_some_and(|f| !f.is_empty()) && message["has_image"] != false {
+        return Ok(None);
+    }
+    Ok(Some(message))
 }
 
 pub fn pending_safe(db: &Connection, run: &str) -> Result<bool> {
@@ -178,7 +204,7 @@ fn selected(message: &Value) -> &[Value] {
 pub fn list(db: &Connection, thread: Option<&str>) -> Result<Vec<Value>> {
     rows(
         db,
-        "SELECT json_insert(json_remove(i.payload,'$.woke'),'$.delivery','next_safe') FROM inbox i JOIN runs r ON r.id=i.run
+        "SELECT json_insert(json_remove(i.payload,'$.woke','$.has_image'),'$.delivery','next_safe') FROM inbox i JOIN runs r ON r.id=i.run
          WHERE r.thread=? AND r.parent IS NULL AND i.kind='followup' AND i.consumed=0
          ORDER BY i.seq",
         [thread],
@@ -402,6 +428,42 @@ mod tests {
         r.check(db)?;
         runtime::receive(app, db, r)?;
         inference::request(r, db, app)
+    }
+
+    #[tokio::test]
+    async fn screenshot_and_later_text_wait_in_order_for_the_next_request() -> Result<()> {
+        let (_tmp, app, r) = start().await?;
+        let file = r.cwd.join("capture.dat");
+        let png = b"\x89PNG\r\n\x1a\n";
+        std::fs::write(&file, png)?;
+        let mut message = args(&r, "Old caption");
+        message["files"] = json!([file]);
+        let id = uuid();
+        commands::handle(&app, "followup.queue", &message, &id).await?;
+        std::fs::remove_file(file)?;
+        commands::handle(&app, "followup.queue", &args(&r, "Then compare."), &uuid()).await?;
+        let mut edit = args(&r, "New caption");
+        edit["id"] = json!(id);
+        commands::handle(&app, "followup.edit", &edit, &uuid()).await?;
+        app.transaction(|db| {
+            assert!(next_steer(db, &r.id)?.is_none());
+            assert!(pending_safe(db, &r.id)?);
+            runtime::receive(&app, db, &r)?;
+            runtime::receive(&app, db, &r)?;
+            let replay = r.history(db, &app.root).replay_items()?;
+            let [.., image, text] = &replay[..] else {
+                bail!("Missing messages")
+            };
+            assert_eq!(image["content"][0]["text"], "New caption");
+            assert_eq!(
+                image["content"][2],
+                helix_memory::media::part("image/png", png, "")?
+            );
+            assert_eq!(text["content"], "Then compare.");
+            assert_eq!(replay.iter().filter(|item| *item == image).count(), 1);
+            assert!(list(db, Some(&r.thread))?.is_empty());
+            Ok(())
+        })
     }
 
     #[tokio::test]

@@ -46,17 +46,9 @@ impl<'a> Delivery<'a> {
             let changed = app.followup_changed.notified();
             let prepared = app.transaction(|db| {
                 r.check_effect(db)?;
-                let Some(raw) = find(
-                    db,
-                    "SELECT payload FROM inbox WHERE run=? AND kind='followup' AND consumed=0
-                     AND json_extract(payload,'$.delivery') IS NOT 'after_turn'
-                     AND json_extract(payload,'$.status')='queued' ORDER BY seq LIMIT 1",
-                    [&r.id],
-                )?
-                else {
+                let Some(message) = followups::next_steer(db, &r.id)? else {
                     return Ok(None);
                 };
-                let message: Value = serde_json::from_str(&raw)?;
                 ensure!(
                     message["account"] == r.account && message["revision"] == r.revision,
                     "Stale follow-up"
