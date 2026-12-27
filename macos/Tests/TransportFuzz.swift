@@ -156,7 +156,7 @@ private final class FakeService: @unchecked Sendable {
                 #"{"type":"ready","instance":10,"cursor":11}"#,
                 #"{"type":"delta","run":"r","event":5,"offset":1,"text":"🌏"}"#,
                 #"{"type":"delta","run":"r","event":5,"offset":5,"text":"!"}"#,
-                #"{"type":"checkpoint","cursor":12,"event":5,"bytes":6}"#,
+                #"{"type":"checkpoint","cursor":12,"run":"r","event":5,"bytes":6}"#,
                 #"{"type":"checkpoint","cursor":13}"#,
                 gap ? #"{"type":"changed","cursor":15}"# : #"{"type":"changed","cursor":14}"#
             ]
@@ -221,7 +221,7 @@ private final class FakeService: @unchecked Sendable {
         let row: HelixObject = ["id": 5, "run": "r", "kind": "assistant", "text": "A", "data": ["streaming": true]]
         // Subscribe midway through a burst. The checkpoint repairs the
         // missing globe, but the trailing exclamation is still only in memory.
-        let mixed: [HelixPush] = [.checkpoint(cursor: 12, event: 5, bytes: 5),
+        let mixed: [HelixPush] = [.checkpoint(cursor: 12, event: 5, run: "r", bytes: 5),
                                   .delta(event: 5, run: "r", offset: 5, text: "!")]
         var committed = row, reads = 0
         let recovered = await HelixStream.preview(mixed) {
@@ -245,7 +245,7 @@ private final class FakeService: @unchecked Sendable {
                 }
             } catch Finished.received {
                 precondition(!gap)
-                guard frames.count == 5, case .changed(14) = frames.last else {
+                guard frames.count == 5, case .checkpoint(12, 5, "r", 6) = frames[3], case .changed(14) = frames.last else {
                     print("transport: a checkpoint from another chat woke the window or broke its cursor")
                     exit(3)
                 }

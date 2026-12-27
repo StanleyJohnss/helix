@@ -47,10 +47,11 @@ import Foundation
                     guard event.string("run") == run, event.object("data").flag("streaming"),
                           length(index) == offset else { continue }
                     tails[index, default: ""].append(text)
-                case let .checkpoint(at, id, bytes) where at > cursor:
+                case let .checkpoint(at, id, run, bytes) where at > cursor:
                     // An unloaded event is fetched with its page.
                     if let index = events.lastIndex(where: { $0.number("id") == id }),
-                       events[index].object("data").flag("streaming"), length(index) < bytes {
+                       events[index].object("data").flag("streaming"),
+                       events[index].string("run") != run || length(index) < bytes {
                         missing = true
                     }
                 default: break

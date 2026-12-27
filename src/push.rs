@@ -12,6 +12,7 @@ const CHUNK: usize = 8 * 1024;
 #[derive(Clone)]
 pub struct Checkpoint {
     pub thread: String,
+    pub run: String,
     pub event: i64,
     pub bytes: usize,
 }
@@ -125,7 +126,7 @@ pub async fn subscribe(app: &App, socket: &mut UnixStream, args: &Value) -> Resu
                 }
                 Ok(Frame::Changed(cursor, Some(mark))) => {
                     if selected == Some(&mark.thread) {
-                        json!({"type":"checkpoint","cursor":cursor,"event":mark.event,"bytes":mark.bytes})
+                        json!({"type":"checkpoint","cursor":cursor,"event":mark.event,"run":mark.run,"bytes":mark.bytes})
                     } else {
                         json!({"type":"checkpoint","cursor":cursor})
                     }

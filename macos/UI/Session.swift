@@ -736,6 +736,11 @@ extension Transport: HelixDocumentService {}
                 full = cursor != at
             case let .changed(at):
                 if at > (cursor ?? 0) { refreshWindow = true }
+            case let .checkpoint(at, _, run, _) where at > (cursor ?? 0):
+                // An agent has a separately paged transcript. Only an open
+                // detail view needs its timeline, including events off this page.
+                if activityPresented, case let .activity(item) = activityPanel,
+                   item.kind == .subagent, item.run == run { refreshWindow = true }
             case .clock: full = true
             default: break
             }

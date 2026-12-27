@@ -687,7 +687,7 @@ private final class LocalWire: @unchecked Sendable {
 enum HelixPush: Sendable {
     case ready(instance: Int64, cursor: Int64)
     case changed(Int64)
-    case checkpoint(cursor: Int64, event: Int64, bytes: Int)
+    case checkpoint(cursor: Int64, event: Int64, run: String, bytes: Int)
     case delta(event: Int64, run: String, offset: Int, text: String)
     case clock
 }
@@ -764,7 +764,8 @@ private final class PushReader {
         // A text commit in another chat advances the wire cursor above.
         // There is no open row to check, so leave the main actor asleep.
         if row["event"] == nil { return nil }
-        guard let event, let bytes = row["bytes"] as? Int, bytes >= 0 else { throw LinkError.invalid }
-        return .checkpoint(cursor: next, event: event, bytes: bytes)
+        guard let event, let run = row["run"] as? String, let bytes = row["bytes"] as? Int,
+              bytes >= 0 else { throw LinkError.invalid }
+        return .checkpoint(cursor: next, event: event, run: run, bytes: bytes)
     }
 }

@@ -80,6 +80,8 @@ A blocking worker pins a read-only WAL snapshot while it copies the service’s 
 
 The native window follows the [live subscription](ipc.md#live-window) on a separate verified socket. The service sends visible text fragments from memory, including public summary parts, and publishes state cursors only after commit. The window applies text to the matching event and run once per display frame. A text-only checkpoint confirms the committed length. A state change asks for a snapshot delta, and search links arrive with the stage change. Slow clients resynchronize from SQLite. Closing a window leaves the run and its journal intact.
 
+An open agent transcript can show previews of rows shared with the main chat. The agent's own checkpoints refresh its timeline so it can also follow rows outside the chat page. Text from other agents leaves the parent's cards alone until a stage, status or result changes.
+
 ## Downloads
 
 Run a regular Bash command such as `curl -fL -o report.csv 'https://example.org/report.csv?year=2026'`. For a long transfer, set `background: true`, then wait for `job:ID`. As with any command, **Activity** shows progress, output and exit status and lets you stop the command. The command determines the URL, query parameters, redirects, destination and handling of name collisions. There is no additional confirmation per file.

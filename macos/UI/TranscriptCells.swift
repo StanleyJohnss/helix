@@ -278,7 +278,13 @@ private struct TranscriptHost: NSViewRepresentable {
         var changed: [Int] = []
         for record in records {
             let id = record.number("id")
-            guard let index = rows.lastIndex(where: { $0.record.number("id") == id && $0.id.hasPrefix("event-") }) else { return false }
+            guard let index = rows.lastIndex(where: { $0.record.number("id") == id && $0.id.hasPrefix("event-") }) else {
+                // Child text belongs to the agent's own transcript. The
+                // parent's card changes on stage transitions and completion.
+                if record.object("data").flag("streaming"),
+                   session.run(id: record.string("run"))?.string("parent").isEmpty == false { continue }
+                return false
+            }
             let old = rows[index].record
             if old.string("text").utf8.count == record.string("text").utf8.count,
                (old as NSDictionary).isEqual(to: record) { continue }

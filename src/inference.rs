@@ -548,22 +548,22 @@ impl Stream {
         if self.pending.is_empty() {
             return Ok(());
         }
-        // Only a pure append to an existing root event can skip a snapshot.
-        // A child can also change the activity summary in its parent's chat.
-        let checkpoint =
-            if self.pending.len() == 1 && self.ready_summaries.is_empty() && r.parent.is_none() {
-                self.pending.first_key_value().and_then(|(index, text)| {
-                    self.written
-                        .get(index)
-                        .map(|&(event, bytes)| push::Checkpoint {
-                            thread: r.thread.clone(),
-                            event,
-                            bytes: bytes + text.len(),
-                        })
-                })
-            } else {
-                None
-            };
+        // A pure append to a single row needs only its committed length.
+        // The run ID lets an open agent transcript follow its own timeline.
+        let checkpoint = if self.pending.len() == 1 && self.ready_summaries.is_empty() {
+            self.pending.first_key_value().and_then(|(index, text)| {
+                self.written
+                    .get(index)
+                    .map(|&(event, bytes)| push::Checkpoint {
+                        thread: r.thread.clone(),
+                        run: r.id.clone(),
+                        event,
+                        bytes: bytes + text.len(),
+                    })
+            })
+        } else {
+            None
+        };
         app.commit(checkpoint, |db| self.write_pending(app, db, r, turn))
     }
 
@@ -1092,6 +1092,47 @@ mod tests {
                 .filter(|row| row["kind"] == "assistant")
                 .count(),
             1
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_agent_append_identifies_its_own_transcript_without_invalidating_the_chat()
+    -> Result<()> {
+        use crate::ipc::tests::{frame, request};
+        let (_tmp, app, lead) = crate::tests::setup().await?;
+        let made = tools::execute(
+            &app,
+            &lead,
+            &uuid(),
+            "agent",
+            json!({"task":"Check the report."}),
+            &CancellationToken::new(),
+        )
+        .await?;
+        let child = Run::get(&app.db.lock(), required(&made, "child")?)?;
+        let mut client = request(&app, "snapshot.subscribe", &lead.thread).await?;
+        assert_eq!(frame(&mut client).await?["type"], "ready");
+        let mut stream = Stream::default();
+        let delta = |text: &str| json!({"type":"response.output_text.delta", "delta":text});
+        stream.receive(&app, &child, "turn", &delta("One"))?;
+        let first = frame(&mut client).await?;
+        assert_eq!(first["run"], child.id);
+        assert_eq!(frame(&mut client).await?["type"], "changed");
+        stream.receive(&app, &child, "turn", &delta(" two"))?;
+        assert_eq!(frame(&mut client).await?["text"], " two");
+        stream.flush(&app, &child, "turn")?;
+        let checkpoint = frame(&mut client).await?;
+        assert_eq!(checkpoint["type"], "checkpoint");
+        assert_eq!(checkpoint["run"], child.id);
+        assert_eq!(checkpoint["event"], first["event"]);
+        let page = activity::transcript(
+            &app.db.lock(),
+            &json!({"thread":lead.thread,"run":child.id}),
+        )?;
+        assert_eq!(
+            page["events"].as_array().unwrap().last().unwrap()["text"],
+            "One two"
         );
         Ok(())
     }
