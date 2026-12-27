@@ -60,6 +60,8 @@ The original audit measured about 8.3 KB, including 2,143 bytes of instructions 
 
 With the [updated behavior instructions](../src/behavior.md), the first request in the `short_chat` fixture measured 9,771 bytes. Instructions used 3,590 bytes, tool definitions 5,826, the envelope 305 and the message 50. This follow-up measures the serialized request only. It does not measure how often Astra finishes a task or how well it responds to corrections.
 
+On 27 December, the fixture at `67c16e2` exceeded the budgets after the addition of subtask titles. Shortening the [agent and title descriptions](../src/tools.rs) reduced the first request from 10,319 to 10,237 bytes. The complete tools array fell from 6,230 to 6,148 bytes, or from 6,273 to 6,191 with `video_read`. Both runs used 3,758 bytes of instructions. The argument names, types and order stayed the same.
+
 ## Fixed here
 
 - **False successes in the audit.** All eight scripted code edits used an unsupported patch format and both spreadsheet reads had invalid addresses. The scripts now check the resulting file after every unified diff and require both reads to return the actual value of B249.
