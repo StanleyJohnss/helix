@@ -1126,6 +1126,33 @@ async fn sign_out_cancels_streams_and_keeps_registrations_separate() -> Result<(
 }
 
 #[tokio::test]
+async fn full_saved_usage_counters_do_not_wrap_or_block_a_response() -> Result<()> {
+    let (root, server, provider, account) = fixture().await?;
+    let vault = provider.0.vault.clone();
+    drop(provider);
+    let path = root.path().join("chatgpt/registrations.json");
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let usage = &mut saved["accounts"][0]["usage"];
+    usage["requests"] = json!(u64::MAX);
+    usage["missing_cached_tokens"] = json!(u64::MAX);
+    std::fs::write(&path, serde_json::to_vec(&saved)?)?;
+
+    let reopened = Provider::open(root.path(), server.http(), vault)?;
+    server.models();
+    server.complete(json!([]), json!({"input_tokens":5,"output_tokens":2}));
+    run(&reopened, &account, json!({"input":[]})).await?;
+
+    let saved: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    let usage = &saved["accounts"][0]["usage"];
+    assert_eq!(usage["requests"], u64::MAX);
+    assert_eq!(usage["missing_cached_tokens"], u64::MAX);
+    assert_eq!(usage["input_tokens"], 5);
+    assert_eq!(usage["output_tokens"], 2);
+    assert_eq!(usage["missing_usage"], 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn concurrent_runs_keep_partial_token_counts_and_distinct_cache_gaps() -> Result<()> {
     let (_root, server, provider, account) = fixture().await?;
     server.models();
