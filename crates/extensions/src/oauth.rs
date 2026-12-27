@@ -1014,3 +1014,24 @@ pub(super) fn check_fuzzed_options(server: &Server, port: u64, rng: &mut crate::
         assert_eq!(parsed.scope.as_deref(), Some("read list"));
     }
 }
+
+#[cfg(test)]
+#[tokio::test]
+async fn sign_out_still_cancels_existing_sessions_after_a_registry_panic() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let owner = SignIns::with(root.path(), Arc::new(Memory::default()), |_| {
+        bail!("Unexpected browser request")
+    });
+    let previous = owner.access("reports");
+    let epochs = &owner.epochs;
+    let interrupted = std::panic::catch_unwind(|| {
+        let _guard = epochs.lock().unwrap();
+        panic!("Interrupted registry update");
+    });
+    assert!(interrupted.is_err());
+
+    let _ = owner.logout("reports").await?;
+    assert!(previous.epoch().is_cancelled());
+    assert!(!owner.access("reports").epoch().is_cancelled());
+    Ok(())
+}
