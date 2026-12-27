@@ -292,4 +292,19 @@ mod tests {
         }
         assert!(format!("{:#}", run("width + heigth").unwrap_err()).contains("heigth"));
     }
+
+    #[test]
+    fn expression_boundaries_include_nested_functions_and_unicode_space() {
+        let scope = crate::fields::Scope::default();
+        assert_eq!(
+            scope
+                .eval("if(\u{2003}hypot(3, 4) >= 5, atan2(1, 0), 0)")
+                .unwrap(),
+            90.0
+        );
+        let nested = |depth| format!("{}2{}", "abs(".repeat(depth), ")".repeat(depth));
+        assert_eq!(scope.eval(&nested(63)).unwrap(), 2.0);
+        let message = format!("{:#}", scope.eval(&nested(64)).unwrap_err());
+        assert!(message.contains("Too many nested parentheses"), "{message}");
+    }
 }
