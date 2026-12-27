@@ -24,10 +24,10 @@ def click(x, y):
     return {"cmd": "click", "x": x, "y": y}
 
 
-def interface(home, *steps):
+def interface(home, *steps, accessibility=False):
     script = home / "smoke.json"
     script.write_text(json.dumps([*steps, {"cmd": "quit"}]))
-    ui = launch(home, "Helix", HELIX_UI_SMOKE=str(script))
+    ui = launch(home, "Helix", HELIX_UI_SMOKE=str(script), HELIX_UI_CHECK_AX="1" if accessibility else "0")
     try:
         status = ui.wait(timeout=60)
     finally:
@@ -149,6 +149,37 @@ def question_write(home):
            draft="Why? b")
 
 
+def send_options(home):
+    """During a wait, only the explicit interrupt replaces work. Return wakes the same task."""
+    thread = chat(home, "Delivery")
+    timer = "fixture:" + json.dumps([[{"name": "wait", "args": {"seconds": 3600, "for": "timer"}}], ["Done."]])
+    start = [{"cmd": "compose", "text": timer}, {"cmd": "wait", "status": "waiting"}]
+    view, done = {"cmd": "inspect"}, {"cmd": "wait", "status": "completed"}
+    (home / "sample.txt").write_text("New information")
+    rows = interface(home, {"cmd": "show", "thread": thread}, WIDE, *start, view,
+                     {"cmd": "editor", "text": "Later", "focus": True}, view,
+                     {"cmd": "sendOption", "title": "Queue After Current Task"}, {"cmd": "editor", "expect": ""},
+                     {"cmd": "snapshot", "args": {"thread": thread}},
+                     {"cmd": "editor", "text": "Now", "focus": True}, keys("return"), done,
+                     *start, {"cmd": "editor", "text": "Also now", "focus": True},
+                     {"cmd": "sendOption", "title": "Send at Best Moment"}, done,
+                     *start, {"cmd": "compose", "text": "", "attach": True, "draft": True}, view,
+                     {"cmd": "sendOption", "title": "Interrupt and Send"}, done, accessibility=True)
+    empty, text, file = [row for row in rows if "labels" in row]
+    assert "Send options" not in empty["labels"]
+    for state in (text, file):
+        assert {"Send options", "Stop task", "Wake and send"} <= set(state["labels"]), state["labels"]
+    queued, = [row for row in rows if isinstance(row.get("followups"), list)]
+    assert queued["runs"][-1]["status"] == "waiting"
+    message, = queued["followups"]
+    expect(message, delivery="after_turn", text="Later")
+    events = call(home, "snapshot", thread=thread)["events"]
+    sent = [event for event in events if event["kind"] == "user"]
+    assert {"Now", "Also now"} <= {event["text"] for event in sent if event["data"].get("followup_id")}
+    interrupted, = [event for event in sent if event["data"].get("correction")]
+    assert interrupted["data"]["files"] == ["sample.txt"], interrupted
+
+
 def narrow_sidebar(home):
     """Choosing the open chat uncovers it in a narrow window."""
     thread = chat(home, "Open chat")
@@ -205,7 +236,7 @@ def browser_resize(home):
 
 
 CHECKS = {item.__name__: item for item in (quick_open, prompt_fields, prompt_text, prompt_sent, prompt_edit, schedule_sheet,
-                                          theme_sheet, theme_editor,
+                                          theme_sheet, theme_editor, send_options,
                                           question_escape, question_search, question_write, question_reply, narrow_sidebar, inspector_resize, browser_resize)}
 
 

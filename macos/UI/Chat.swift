@@ -465,7 +465,7 @@ struct HelixRow: Identifiable {
                 .buttonStyle(.helixPrimary)
             }
             if news > 0 { HelixSinceLastVisit(session: session, limit: news) }
-            if card { HelixDailyPad { session.openSettings("chatgpt") }.padding(.top, 8).padding(.bottom, 12) }
+            if card { HelixDailyPad { session.openSettings("cards") }.padding(.top, 8).padding(.bottom, 12) }
         }
     }
 

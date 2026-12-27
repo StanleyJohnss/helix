@@ -189,7 +189,7 @@ extension HelixSession {
                 line: state.line, busy: model.starting,
                 review: { model.start(session) },
                 later: { Task { await model.later(session, account: state.account) } },
-                settings: { session.openSettings("chatgpt") })
+                settings: { session.openSettings("cards") })
         }
     }
 }

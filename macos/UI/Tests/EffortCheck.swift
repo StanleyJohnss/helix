@@ -48,6 +48,16 @@ import SwiftUI
                          "The \(effort) button is too small for the popover's anchor")
         }
         precondition(sizes("persistent")[0].width > initial[0].width + 20, "The button keeps room for a longer effort")
+        // The minimum split leaves 176 pt for the model with both meters,
+        // Attach, Stop, Send and its menu. Keep the names ahead of the twist.
+        let narrow = NSSize(width: 176, height: 30)
+        func fit(_ choices: [String]) -> NSSize {
+            let label = HelixEffortLabel(model: model.string("display_name"), effort: "xhigh",
+                                         levels: choices, presented: false, speed: speeds[0])
+            return NSHostingController(rootView: label).sizeThatFits(in: narrow)
+        }
+        let plain = fit([])
+        precondition(plain.width < narrow.width && fit(levels) == plain, "The twist displaced the model name, expected \(plain), got \(fit(levels))")
         winding()
     }
 

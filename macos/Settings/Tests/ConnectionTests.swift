@@ -244,8 +244,13 @@ struct ConnectionTests {
         let model = HelixSettingsModel(transport: transport, onChange: {}, onStop: {})
         model.open("chatgpt")
         let window = window(model)
+        until { model.plan.status != nil }
+        precondition(transport.sent == ["provider.status"], "ChatGPT still loads the empty chat preferences")
+        model.open("cards")
+        precondition(model.pane == .appearance && model.showCards)
         until { model.tip.enabled == false && model.workflow.enabled == true }
         model.open("gmail")
+        precondition(!model.showCards)
         until { transport.sent.contains("gmail.status") }
         // Opening Background can only inspect the connection. The normal send
         // path could start a stopped service or interact with an account.
@@ -298,6 +303,8 @@ struct ConnectionTests {
         NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: window)
         model.open("background")
         until { transport.serviceChecks > 0 }
+        model.open("appearance")
+        window.contentView?.layoutSubtreeIfNeeded()
         model.open("instructions")
         window.contentView?.layoutSubtreeIfNeeded()
         precondition(transport.sent.isEmpty && transport.stopped)

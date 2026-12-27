@@ -3,7 +3,7 @@ import SwiftUI
 
 /// As wide as its text. The trailing edge stays put in the composer, and the
 /// popover hangs from `anchorWidth` there, so a longer effort grows to the left
-/// without moving it. Only the model name may truncate in a split view.
+/// without moving it. Drop the decorative twist before shortening the name.
 struct HelixEffortLabel: View {
     static let anchorWidth: CGFloat = 120
     private static let turn: CGFloat = 6
@@ -21,11 +21,10 @@ struct HelixEffortLabel: View {
         return full.hasPrefix("GPT-") && full.contains(" ") ? String(full.dropFirst(4)) : full
     }
 
-    var body: some View {
+    private func label(steps: [String]) -> some View {
         let persistent = effort == "persistent"
-        let steps = EffortScale.fixedLevels.filter(levels.contains)
         let lit = persistent ? steps.count : steps.firstIndex(of: effort).map { $0 + 1 } ?? 0
-        HStack(spacing: 8) {
+        return HStack(spacing: 8) {
             Text(verbatim: name).fontWeight(.medium).foregroundStyle(Color.helixConversation)
                 .lineLimit(1).truncationMode(.tail)
             HStack(spacing: 7) {
@@ -43,6 +42,14 @@ struct HelixEffortLabel: View {
                 }
             }
             .fixedSize()
+        }
+    }
+
+    var body: some View {
+        let steps = EffortScale.fixedLevels.filter(levels.contains)
+        ViewThatFits(in: .horizontal) {
+            if steps.count > 1 { label(steps: steps).fixedSize() }
+            label(steps: [])
         }
         .font(.system(size: 13))
         .padding(.horizontal, 10)

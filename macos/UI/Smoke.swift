@@ -35,7 +35,7 @@ import WebKit
                 output = root.appendingPathComponent("smoke-before.json")
             }
             window.alphaValue = 0
-            if steps.contains(where: { ["pressQuestion", "shortcut", "escape", "controls", "quickOpen", "keys", "click"].contains($0.string("cmd")) }) {
+            if steps.contains(where: { ["pressQuestion", "sendOption", "shortcut", "escape", "controls", "quickOpen", "keys", "click"].contains($0.string("cmd")) }) {
                 // AppKit routes local mouse events only after the window has a number.
                 window.orderBack(nil)
             }
@@ -746,6 +746,21 @@ import WebKit
                     }
                 case "pressQuestion":
                     try await press(step.string("control"), in: window)
+                case "sendOption":
+                    // Select from the native menu without moving the pointer.
+                    let choice = step.string("title")
+                    let center = NotificationCenter.default
+                    let observer = center.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main) { note in
+                        MainActor.assumeIsolated {
+                            guard let menu = note.object as? NSMenu else { return }
+                            menu.cancelTrackingWithoutAnimation()
+                            let index = menu.indexOfItem(withTitle: choice)
+                            if index >= 0 { menu.performActionForItem(at: index) }
+                        }
+                    }
+                    defer { center.removeObserver(observer) }
+                    try await press("send-options", in: window)
+                    try await Task.sleep(for: .milliseconds(250))
                 case "answerFirst":
                     guard let question = session.pendingQuestions.first
                     else { throw Failure("Expected a question in this chat.") }

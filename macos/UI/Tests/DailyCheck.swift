@@ -4,6 +4,7 @@ import SwiftUI
 /// Every day must have a card, and every claim needs a source.
 @main private struct DailyCheck {
     @MainActor static func main() async {
+        visibility()
         let cards = HelixDailyCard.all
         precondition(Set(cards.map(\.id)).count == cards.count, "Card IDs repeat")
         let box = CGRect(x: 0, y: 0, width: 100, height: 96)
@@ -60,6 +61,23 @@ import SwiftUI
         daily.open()
         precondition(daily.card.id == turned, "Settings turned the page")
         print("Passed \(cards.count) daily cards")
+    }
+
+    @MainActor private static func visibility() {
+        precondition(HelixDaily.shared.shown, "UI fixtures must start with the card visible")
+        let suite = "helix.daily.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        precondition(!HelixDaily.initialVisibility(in: defaults), "A new profile shows the card")
+        defaults.set(["next"], forKey: "DailyCardDeck")
+        precondition(!HelixDaily.initialVisibility(in: defaults), "The card appeared on relaunch")
+        defaults.removeObject(forKey: "HideDailyCard")
+        precondition(HelixDaily.initialVisibility(in: defaults), "An upgrade hid the existing deck")
+        defaults.set(true, forKey: "HideDailyCard")
+        precondition(!HelixDaily.initialVisibility(in: defaults), "An upgrade showed a hidden card")
+        defaults.removeObject(forKey: "DailyCardDeck")
+        defaults.set(false, forKey: "HideDailyCard")
+        precondition(HelixDaily.initialVisibility(in: defaults), "An explicit opt-in was lost")
     }
 
     /// A tip never replaces a page that is being read, and one off switch clears it.

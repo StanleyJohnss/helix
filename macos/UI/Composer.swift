@@ -452,6 +452,7 @@ struct HelixComposer: View {
                 .padding(.trailing, 4)
 
             modelButton(canChange)
+                .layoutPriority(1)
 
             Spacer().frame(width: 8)
 
@@ -471,6 +472,19 @@ struct HelixComposer: View {
                 .questionControl("stop")
                 .padding(.trailing, 7)
                 .transition(.opacity)
+
+                if hasMessage {
+                    Menu { sendOptions(run) } label: {
+                        HelixGlyph("chevron.down", size: 13)
+                            .frame(width: 24, height: 30)
+                            .contentShape(Rectangle())
+                    }
+                    .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                    .disabled(!canSend)
+                    .help("Choose when to send")
+                    .accessibilityLabel("Send options")
+                    .questionControl("send-options")
+                }
             }
             if active != nil || !stopButton { mainButton(stops: stopButton) }
         }
@@ -491,7 +505,10 @@ struct HelixComposer: View {
                 if draft.sending && active == nil {
                     HelixStrand(state: .queue).frame(width: 30)
                 } else if sendingWakesRun && !stops {
-                    Text("Wake & Send").font(type.medium(12)).fixedSize().padding(.horizontal, 10)
+                    ViewThatFits(in: .horizontal) {
+                        Text("Wake & Send").font(type.medium(12)).fixedSize().padding(.horizontal, 10)
+                        HelixGlyph(.send).frame(width: 30)
+                    }
                 } else {
                     HelixGlyph(.send)
                         .scaleEffect(stops ? 0.3 : 1).opacity(stops ? 0 : 1)
@@ -510,24 +527,26 @@ struct HelixComposer: View {
         .disabled(!enabled)
         .accessibilityLabel(draft.sending && active == nil ? "Starting" : title)
         .help(stops ? "Stop task" : active == nil ? "Return to send. Shift-Return for a new line." : sendingWakesRun
-              ? "Return wakes this task and sends your message. Running commands keep going. Right-click for more options."
-              : "Return sends at the next safe moment without stopping work. Right-click for more options.")
+              ? "Return wakes this task and sends your message. Running commands keep going."
+              : "Return sends at the next safe moment without stopping work.")
         .questionControl(stops ? "stop" : "send")
         .contextMenu {
-            if !stops, let run = active {
-                Button("Send at Best Moment") { submit(.nextSafe, to: run) }
-                Button("Queue After Current Task") { submit(.afterTurn, to: run) }
-                    .keyboardShortcut(.return, modifiers: [.command, .shift])
-                Divider()
-                Text("Stops current work and all subagents")
-                Button("Interrupt and Send", role: .destructive) { submit(.interrupt, to: run) }
-            }
+            if !stops, let run = active { sendOptions(run) }
         }
         .background {
             if !stops, enabled, let run = active {
                 QueueShortcut(controller: slash) { submit(.afterTurn, to: run) }
             }
         }
+    }
+
+    @ViewBuilder private func sendOptions(_ run: HelixObject) -> some View {
+        Button("Send at Best Moment") { submit(.nextSafe, to: run) }
+        Button("Queue After Current Task") { submit(.afterTurn, to: run) }
+            .keyboardShortcut(.return, modifiers: [.command, .shift])
+        Divider()
+        Text("Stops current work and all subagents")
+        Button("Interrupt and Send", role: .destructive) { submit(.interrupt, to: run) }
     }
 
     /// A shortcut in a closed context menu needs its own key equivalent.
