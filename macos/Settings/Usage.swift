@@ -410,6 +410,8 @@ private struct MissingPlanReading: View {
                     website.show(account, name: name)
                 }
                 .buttonStyle(UsageActionStyle())
+                .accessibilityIdentifier("helix.meter.usage.signIn")
+                .accessibilityHint("Opens a separate window to connect ChatGPT Usage.")
             }
         }
         .font(.callout).foregroundStyle(.secondary)

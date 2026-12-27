@@ -239,6 +239,7 @@ extension View {
                         Image(systemName: "arrow.down")
                             .font(.caption).foregroundStyle(Color.helixOutput)
                             .accessibilityLabel("Scroll for more")
+                            .accessibilityIdentifier("helix.ask.moreBelow")
                             .padding(.trailing, 8)
                     }
                 }
@@ -591,7 +592,7 @@ struct HelixQuestionPrompt: View {
         if let agent {
             Button { session.showActivity(agent) } label: {
                 HStack(spacing: 5) {
-                    Circle().fill(agent.hue.color).frame(width: 6, height: 6)
+                    Circle().fill(agent.hue.color).frame(width: 6, height: 6).accessibilityHidden(true)
                     Text(verbatim: agent.title).lineLimit(1)
                 }
                 .font(.callout)
@@ -602,6 +603,8 @@ struct HelixQuestionPrompt: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("View agent activity, " + agent.title)
+            .accessibilityIdentifier("helix.ask.agent." + question.recordID)
+            .accessibilityHint("Shows the agent’s activity for this question.")
             .help("View agent activity")
         }
     }
