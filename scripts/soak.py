@@ -416,7 +416,6 @@ def migration_kill(home):
             BEGIN
                 INSERT OR REPLACE INTO event_edits VALUES(new.id,-1);
             END;
-            DROP TABLE service_settings;
             DROP TABLE approvals;
             DROP TABLE audit;
             PRAGMA user_version=7;
@@ -431,8 +430,8 @@ def migration_kill(home):
             == [("record_edit",)], "Rollback left a partial search migration")
     with service(home):
         require(rows(home, "PRAGMA user_version") == version, "Migration did not finish")
-        require(rows(home, "SELECT protected FROM service_settings") == [(1,)],
-                "Lost the v7 settings default")
+        require(not rows(home, "SELECT name FROM sqlite_master WHERE name='service_settings'"),
+                "Restored obsolete service settings")
         require(rows(home, "SELECT id,kind,text FROM events ORDER BY id") == history, "History changed")
         require(not rows(home, "SELECT id FROM searchable EXCEPT SELECT rowid FROM message_fts"),
                 "Migrated messages are missing from search")

@@ -19,7 +19,6 @@ use tokio_util::sync::CancellationToken;
 
 mod activity;
 mod agents;
-mod approvals;
 #[path = "../macos/Artifacts/validate.rs"]
 mod artifact;
 mod availability;
@@ -129,7 +128,6 @@ struct Service {
     profiles: Mutex<Value>,
     login: Mutex<HashMap<String, CancellationToken>>,
     worker: helix_worker::Worker,
-    worker_start: std::sync::OnceLock<CancellationToken>,
     workspaces: workspace::Workspaces,
     remote: remote::Remote,
     /// Chats being rewound. New work waits until the move is done.
@@ -143,8 +141,6 @@ struct Service {
     broker: broker::Broker,
     active: Mutex<HashMap<String, CancellationToken>>,
     jobs: Mutex<HashMap<String, CancellationToken>>,
-    /// Foreground workspace calls running without the sandbox, by call id.
-    unconfined: Mutex<HashMap<String, CancellationToken>>,
     tips: tips::Tips,
     documents: documents::Documents,
     snapshots: Mutex<snapshot::Reader>,
@@ -177,9 +173,6 @@ impl Service {
         settings.await??;
         let startup = startup?;
         let home = guidance::init(&db, &root, fixture || cfg!(feature = "eval"))?;
-        // Existing tests exercise every tool. Protected mode has its own tests.
-        #[cfg(test)]
-        db.execute("UPDATE service_settings SET protected=0", [])?;
         let updates = updates::Updates::new(&root, &db, startup)?;
         let shutdown = CancellationToken::new();
         let (provider, gmail, power, profiles) = if !fixture {
@@ -239,7 +232,6 @@ impl Service {
             profiles: Mutex::new(profiles),
             login: Mutex::default(),
             worker,
-            worker_start: Default::default(),
             workspaces: workspace::Workspaces::default(),
             remote: remote::Remote::default(),
             rewinding: Default::default(),
@@ -251,7 +243,6 @@ impl Service {
             broker,
             active: Mutex::default(),
             jobs: Mutex::default(),
-            unconfined: Mutex::default(),
             tips: tips::Tips::default(),
             documents: documents::Documents::default(),
             snapshots: Default::default(),
@@ -402,7 +393,7 @@ const STOP_WINDOW: Duration = Duration::from_secs(7);
 /// finishing work.
 async fn serve() -> Result<Option<std::time::Instant>> {
     let (root, fixture) = ipc::storage()?;
-    let Some((listener, lease)) = ipc::listen(&root)? else {
+    let Some((listener, _lease)) = ipc::listen(&root)? else {
         return Ok(None);
     };
     let app = Service::open(root.clone(), fixture)
@@ -417,27 +408,7 @@ async fn serve() -> Result<Option<std::time::Instant>> {
     tokio::spawn(store::sync_records(app.clone()));
     tokio::spawn(hooks::monitor(app.clone()));
     tokio::spawn(availability::monitor(app.clone()));
-    // Accept IPC during cleanup. Keep the lease even if accept fails or
-    // shutdown runs out of time before the blocking scan has finished.
-    let lease = Arc::new(lease);
-    let scanning = lease.clone();
-    let service = app.clone();
-    let ready = app.worker_start.get_or_init(CancellationToken::new).clone();
-    let runtime = tokio::spawn(async move {
-        let worker = service.worker.clone();
-        if tokio::task::spawn_blocking(move || {
-            let _lease = scanning;
-            worker.stop_orphans();
-        })
-        .await
-        .is_err()
-        {
-            service.shutdown.cancel();
-            return;
-        }
-        ready.cancel();
-        runtime::dispatch(service).await;
-    });
+    let runtime = tokio::spawn(runtime::dispatch(app.clone()));
     let slots = Arc::new(Semaphore::new(64));
     loop {
         tokio::select! {

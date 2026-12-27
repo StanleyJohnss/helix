@@ -31,7 +31,7 @@ impl Startup {
 
 pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    ensure!(version <= 10, "This database needs a newer Helix version");
+    ensure!(version <= 11, "This database needs a newer Helix version");
     if version == 0 {
         db.execute_batch("PRAGMA auto_vacuum=INCREMENTAL")?;
     }
@@ -62,13 +62,8 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     if version < 6 {
         tx.execute_batch(include_str!("migration_006.sql"))?;
     }
-    // An experimental build used schema 7 for workspaces before the
-    // protected-mode migration landed. Keep its snapshots and apply
-    // the missing settings and approvals in this same transaction.
+    // Two pre-release builds used version 7. One already has workspace snapshots.
     let versioned = version == 7 && tx.table_exists(None, "workspace_snapshots")?;
-    if version < 7 || (versioned && !tx.table_exists(None, "service_settings")?) {
-        tx.execute_batch(include_str!("migration_007.sql"))?;
-    }
     if version < 8 {
         tx.execute_batch(include_str!("migration_008.sql"))?;
     }
@@ -76,11 +71,6 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
         tx.execute_batch("PRAGMA user_version=9")?;
     } else if version < 9 {
         tx.execute_batch(include_str!("migration_009.sql"))?;
-    }
-    if version == 0 {
-        // Protected mode is optional: a new install starts with it off. An
-        // existing one keeps its setting, and an unreadable one stays on.
-        tx.execute("UPDATE service_settings SET protected=0", [])?;
     }
     helix_memory::init(&tx)?;
     if let Err(error) = helix_memory::RecordSync::recover(&tx, root) {
@@ -129,7 +119,9 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
          CREATE INDEX IF NOT EXISTS active_questions ON questions(run) WHERE status='open';",
     )?;
     let archived = recover(&tx, root)?;
-    approvals::recover(&tx)?;
+    if version < 11 {
+        retire_offline_settings(&tx)?;
+    }
     snapshot::track(&tx)?;
     history::init(&tx)?;
     notes::forget_legacy_conflicts(&tx)?;
@@ -323,15 +315,60 @@ pub fn owner_instructions(db: &Connection) -> Result<String> {
     .unwrap_or_default())
 }
 
-pub fn protected_mode(db: &Connection) -> Result<bool> {
-    Ok(db
-        .query_row(
-            "SELECT protected FROM service_settings WHERE singleton=1",
+/// Never let an update run previously restricted work with broader access.
+/// Preserve the task, schedule and decision history in the startup transaction.
+fn retire_offline_settings(db: &Connection) -> Result<()> {
+    for row in rows(
+        db,
+        "SELECT json_array(run,id) FROM jobs WHERE status='approval'",
+        [],
+    )? {
+        let (run, id) = (s(&row[0]), s(&row[1]));
+        let message = "This download request expired during the update. Nothing was downloaded.";
+        let result = json!({"job":id,"status":"failed","error":message,"executed":false});
+        db.execute(
+            "UPDATE jobs SET status='failed',result=?,args='{}' WHERE id=?",
+            params![result.to_string(), id],
+        )?;
+        event(db, run, "job", message, result.clone())?;
+        notify(db, run, &format!("job:{id}"), "job", &result)?;
+    }
+    db.execute(
+        "UPDATE approvals SET status='revoked',decided=?,args='{}',detail=''
+                WHERE status IN ('pending','approved') OR (status='consumed' AND scope='task')",
+        [now()],
+    )?;
+    db.execute(
+        "UPDATE approvals SET args='{}',detail='' WHERE args<>'{}' OR detail<>''",
+        [],
+    )?;
+    if db.table_exists(None, "service_settings")?
+        && !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM service_settings WHERE singleton=1 AND protected=0)",
             [],
-            |r| r.get::<_, bool>(0),
-        )
-        .optional()?
-        .unwrap_or(true))
+            |row| row.get::<_, bool>(0),
+        )?
+    {
+        for root in rows(
+            db,
+            "SELECT DISTINCT json_quote(root_run) FROM runs WHERE status IN ('ready','running','waiting')",
+            [],
+        )? {
+            commands::pause_tree(db, s(&root))?;
+        }
+        // A running one-time schedule has no next occurrence. Its run was paused above.
+        for task in rows(
+            db,
+            "SELECT json_object('id',id,'revision',revision) FROM calendar_tasks
+            WHERE status='active' AND (active_run IS NULL OR json_extract(task,'$.repeat')<>'once'
+              OR EXISTS(SELECT 1 FROM calendar_triggers WHERE schedule_id=calendar_tasks.id))",
+            [],
+        )? {
+            helix_calendar::command(db, "pause", task, now())?;
+        }
+    }
+    db.execute_batch("DROP TABLE IF EXISTS service_settings; PRAGMA user_version=11;")?;
+    Ok(())
 }
 
 pub fn event(db: &Connection, run: &str, kind: &str, text: &str, data: Value) -> Result<()> {
@@ -410,15 +447,9 @@ pub struct Run {
     pub turns: i64,
     pub budget: i64,
     pub scheduled: bool,
-    #[serde(default = "protected_default")]
-    pub protected: bool,
     // Supplied only by the service for an executing background script.
     #[serde(skip)]
     pub job: Option<String>,
-}
-
-fn protected_default() -> bool {
-    true
 }
 
 impl Run {
@@ -431,7 +462,7 @@ impl Run {
                     r.revision,r.deadline,r.instructions,r.turns,r.budget,r.scheduled,
                     (SELECT coalesce(json_extract(e.data,'$.speed'),if(json_extract(e.data,'$.fast'),'priority'))
                      FROM events e WHERE e.run=r.root_run AND e.kind='user' ORDER BY e.id LIMIT 1),
-                    coalesce((SELECT protected FROM service_settings WHERE singleton=1),1),r.fork
+                    r.fork
              FROM runs r JOIN threads t ON r.thread=t.id WHERE r.id=?",
         )?
         .query_row([id], |row| {
@@ -457,8 +488,7 @@ impl Run {
                 budget: row.get(17)?,
                 scheduled: row.get(18)?,
                 speed: row.get(19)?,
-                protected: row.get(20)?,
-                fork: row.get(21)?,
+                fork: row.get(20)?,
                 job: None,
             })
         })
@@ -578,7 +608,6 @@ pub fn finish(db: &Connection, run: &str, state: &str, error: Option<&str>) -> R
             [run],
         )?;
     }
-    approvals::revoke(db, run)?;
     followups::close(db, run, "undelivered")?;
     db.execute("DELETE FROM pending_uploads WHERE run=?", [run])?;
     db.execute(
@@ -674,7 +703,6 @@ fn refund(db: &Connection, run: &str) -> Result<()> {
 pub fn invalidate(db: &Connection, run: &str) -> Result<()> {
     inference::interrupt(db, Some(run), None)?;
     followups::close(db, run, "superseded")?;
-    approvals::revoke(db, run)?;
     db.execute("UPDATE runs SET revision=revision+1 WHERE id=?", [run])?;
     db.execute(
         "UPDATE questions SET status='obsolete' WHERE run=? AND status='open'",

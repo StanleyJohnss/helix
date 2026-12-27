@@ -632,20 +632,6 @@ async fn paths_stay_outside_helix_and_the_tool_stays_short() -> Result<()> {
             .map(|h| h.contains("changes")),
         Some(true)
     );
-    let hidden = Run {
-        protected: true,
-        ..r.clone()
-    };
-    assert!(
-        tools::definitions(&hidden)
-            .iter()
-            .all(|t| t["name"] != "document")
-    );
-    assert!(
-        ask(&app, &hidden, json!({"op":"read","path":"x"}))
-            .await
-            .is_err()
-    );
     Ok(())
 }
 

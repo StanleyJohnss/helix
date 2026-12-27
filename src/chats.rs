@@ -96,9 +96,7 @@ pub fn result(db: &Connection, thread: &str) -> Result<Value> {
               FROM inbox WHERE run=r.id AND kind='followup' AND consumed=0)),
           'questions',json((SELECT json_group_array(json_extract(item.value,'$.title'))
               FROM questions q JOIN runs a ON a.id=q.run JOIN json_each(q.items) item
-              WHERE a.thread=t.id AND q.status='open')),
-          'approvals',(SELECT count(*) FROM approvals p JOIN runs a ON a.id=p.run
-              WHERE a.thread=t.id AND p.status='pending'))
+              WHERE a.thread=t.id AND q.status='open')))
          FROM threads t LEFT JOIN runs r ON r.rowid=(
              SELECT rowid FROM runs WHERE thread=t.id AND parent IS NULL ORDER BY rowid DESC LIMIT 1
          ) WHERE t.id=?",

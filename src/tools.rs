@@ -66,9 +66,6 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         "op:'bash' takes command. op:'code' takes a QuickJS script. Sync bash(command) returns a string directly, patch(diff) an edit summary, tool(name,args) JSON. Return or print selected output. Long commands and downloads: background:true (no &). Use returned job in wait {for:'job:ID'}. Also patch, image, wait_file, fetch (Cargo), snapshot, fork. See help by topic.",
         json!({"op":text,"command":text,"script":text,"action":text,"fork":text,"folder":text,"background":{"type":"boolean"}}),
     ));
-    if r.protected {
-        return list;
-    }
     list.extend([
         tool("document", "Files: PDF, Office, text, images, 3D models. op: read, search, show, edit, create, image, check, simulate, export, comments, reply, versions, restore. See help.", json!({"op":text,"path":text})),
         tool("research", "Separate web search without chat history. Include context in query.", json!({"query":text})),
@@ -222,22 +219,7 @@ pub async fn execute_with_preview(
     cancel: &CancellationToken,
     selected: Option<&mut String>,
 ) -> Result<Value> {
-    let fresh;
-    let r = {
-        let db = app.db.lock();
-        r.check(&db)?;
-        // The owner may enable protected mode while a turn is running. Use
-        // the current setting so the remaining calls of that turn obey it.
-        if !r.protected && protected_mode(&db)? {
-            fresh = Run {
-                protected: true,
-                ..r.clone()
-            };
-            &fresh
-        } else {
-            r
-        }
-    };
+    r.check(&app.db.lock())?;
     // The timeline consumes this optional metadata. Never forward it to
     // strict argument decoders, MCP servers or external actions.
     let progress = status(&a);
@@ -294,33 +276,14 @@ pub async fn execute_with_preview(
         a["action"] = json!("type");
         a["text"] = a["value"].take();
     }
-    // Bind Cargo's approval digest and the worker to the very same folder.
     // Hold the lease until the command finishes or its job takes ownership.
     let selection = (name == "workspace" && !matches!(s(&a["op"]), "fork" | "snapshot"))
         .then(|| workspace::Selection::new(app, r, &a))
         .transpose()?;
     let r = selection.as_ref().map_or(r, |selected| &selected.run);
-    let mut prepared = policy::prepare(r, name, a);
-    let mut plan = None;
-    if prepared.class == policy::Class::Fetch {
-        ensure!(
-            prepared.args["tool"] == "cargo",
-            "Only cargo dependencies can be fetched"
-        );
-        // Read the manifests before asking, so the card lists packages and
-        // the decision holds only for exactly this state.
-        let (root, update) = (r.cwd.clone(), prepared.args["update"] == true);
-        let found =
-            tokio::task::spawn_blocking(move || helix_worker::fetch_plan(&root, update)).await??;
-        prepared.args["graph"] = json!(found.digest);
-        plan = Some(found);
-    }
+    let prepared = policy::prepare(name, a);
     let auth = match app.transaction(|db| policy::authorize(db, r, id, prepared))? {
         Decision::Allow(auth) => auth,
-        Decision::Ask(prepared) => {
-            let plan = plan.context("This action cannot be approved")?;
-            return approvals::request(app, r, id, prepared, &plan);
-        }
         Decision::Deny(reason) => bail!(reason),
     };
     ensure!(
@@ -336,18 +299,11 @@ pub async fn execute_with_preview(
                     "Long Bash or Code Mode output may show selected lines. Read the original with memory recall or read and source_id. Use # CCM_FULL in Bash or // CCM_FULL in Code Mode for the usual 8 KiB head/tail preview."
                 );
                 let topic = &a["topic"];
-                if r.protected {
-                    help["approval"] = json!(
-                        "Cargo fetch requires owner approval. If it returns a job, continue independent work then wait for job:ID."
-                    );
-                } else {
-                    help["code"]["screen"] = json!(
-                        "For dependent actions use screen(args). If it throws, check error.result and error.operation_id before retrying. In foreground Code Mode, print or return a screen snapshot object to see the image. For a known browser tab: return screen({surface:'browser',tab,action:'snapshot',resolution:'points'})"
-                    );
-                }
+                help["code"]["screen"] = json!(
+                    "For dependent actions use screen(args). If it throws, check error.result and error.operation_id before retrying. In foreground Code Mode, print or return a screen snapshot object to see the image. For a known browser tab: return screen({surface:'browser',tab,action:'snapshot',resolution:'points'})"
+                );
                 let shared: &[&str] = match s(topic) {
                     "bash" | "code" => &["background", "output", "preview"],
-                    "fetch" => &["approval"],
                     "image" | "wait_file" => &["paths"],
                     _ => &[],
                 };
@@ -534,11 +490,6 @@ pub async fn execute_with_preview(
             let sessions = {
                 let db = app.db.lock();
                 r.check_effect(&db)?;
-                // A mode switch can occur between authorization and pool admission.
-                ensure!(
-                    !protected_mode(&db)?,
-                    "Extensions unavailable in Protected Mode"
-                );
                 app.extensions
                     .lock()
                     .for_run_with_home(&r.id, &app.root, &r.cwd, &app.home)
@@ -794,33 +745,6 @@ fn start_job(
     Ok(receipt)
 }
 
-/// Run an owner-approved request as its already recorded job.
-pub fn start_approved(app: &App, id: &str) -> Result<()> {
-    let (selection, auth) = match (|| -> Result<_> {
-        let (run, auth) = app.transaction(|db| policy::approved(db, id, &app.root))?;
-        let selection = workspace::Selection::new(app, &run, auth.args())?;
-        Ok((selection, auth))
-    })() {
-        Ok(found) => found,
-        Err(e) => {
-            // Never leave the job queued without a runner.
-            app.transaction(|db| approvals::abandon(db, id, &e.to_string()))?;
-            return Err(e);
-        }
-    };
-    app.transaction(|db| {
-        event(
-            db,
-            &selection.run.id,
-            "job",
-            "Approved job started",
-            json!({"job":id,"tool":auth.args()["op"],"status":"running"}),
-        )
-    })?;
-    spawn_job(app, selection, id, auth);
-    Ok(())
-}
-
 fn spawn_job(app: &App, selection: workspace::Selection, id: &str, auth: Authorized) {
     let r = &selection.run;
     let token = app.shutdown.child_token();
@@ -914,17 +838,6 @@ async fn work(
     selected: Option<&mut String>,
 ) -> Result<Value> {
     let args = auth.into_args();
-    // A restored approval can enqueue a job before runtime dispatch starts.
-    if background
-        && let Some(ready) = app.worker_start.get()
-        && !ready.is_cancelled()
-    {
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => bail!("Cancelled"),
-            _ = ready.cancelled() => {}
-        }
-    }
     // Nested callbacks return their text directly to the calling script.
     // Only model-facing jobs have a separate preview selection.
     let mut job = code::Job::start(
@@ -971,32 +884,6 @@ async fn work(
         })
         .await??
     };
-    // Register before reading the setting: enabling protected mode commits
-    // first and then cancels every registered call, so an unconfined call
-    // either sees the new setting or is stopped.
-    struct Unregister<'a>(&'a App, &'a str);
-    impl Drop for Unregister<'_> {
-        fn drop(&mut self) {
-            self.0.unconfined.lock().remove(self.1);
-        }
-    }
-    let call_cancel = cancel.child_token();
-    app.unconfined
-        .lock()
-        .insert(id.to_owned(), call_cancel.clone());
-    let _unregister = Unregister(app, id);
-    let protected = r.protected || protected_mode(&app.db.lock())?;
-    if protected {
-        app.unconfined.lock().remove(id);
-    }
-    let cancel = &call_cancel;
-    // Protected mode confines every job. Turning it off restores the owner's
-    // full file, network and environment access.
-    let worker = if protected {
-        worker.with_sandbox(Some(helix_worker::Sandbox::default()))
-    } else {
-        worker.with_sandbox(None)
-    };
     let spool = app.root.join("spool");
     fs::create_dir_all(&spool)?;
     let path = spool.join(id);
@@ -1011,7 +898,6 @@ async fn work(
     let result = worker
         .execute_with_tools(id, &r.cwd, &path, args, cancel.clone(), Some(&mut job))
         .await;
-    app.unconfined.lock().remove(id);
     let mut data = result.unwrap_or_else(|e| json!({"error":e.to_string()}));
     job.finish(&mut data, cancel).await;
     if r.fork.is_some() {

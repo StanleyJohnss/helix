@@ -334,6 +334,37 @@ async fn a_paused_answer_survives_restart_exactly_once() -> Result<()> {
 }
 
 #[tokio::test]
+async fn offline_upgrade_never_resumes_work_with_broader_access() -> Result<()> {
+    let (tmp, app, r) = setup().await?;
+    let task = json!({"title":"Morning note","prompt":"Read the local notes.",
+        "date":chrono::Utc::now().date_naive().to_string(),"time":"09:00",
+        "zone":"Europe/Berlin","repeat":"daily","wake":false});
+    tools::execute(
+        &app,
+        &r,
+        &uuid(),
+        "schedule",
+        task,
+        &CancellationToken::new(),
+    )
+    .await?;
+    app.db
+        .lock()
+        .execute_batch(include_str!("migration_007.sql"))?;
+    app.db.lock().execute_batch("PRAGMA user_version=10")?;
+    drop(app);
+    let app = Service::open(tmp.path().canonicalize()?, true).await?;
+    let db = app.db.lock();
+    assert!(!db.table_exists(None, "service_settings")?);
+    assert_eq!(Run::get(&db, &r.id)?.status, "paused");
+    assert_eq!(
+        find(&db, "SELECT status FROM calendar_tasks", [])?.as_deref(),
+        Some("paused")
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn upgrade_retires_pending_downloads_and_wakes_the_waiter_once() -> Result<()> {
     let (tmp, app, r) = setup().await?;
     app.transaction(|db| {

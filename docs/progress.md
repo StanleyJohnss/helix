@@ -1,6 +1,6 @@
 # Helix implementation log
 
-Helix 0.3.4 is the current version of the [Rust service](../Cargo.toml) and the [Mac app](../macos/Info.plist). The checks below refer to the builds named in each entry.
+Helix 0.3.5 is the current version of the [Rust service](../Cargo.toml) and the [Mac app](../macos/Info.plist). The checks below refer to the builds named in each entry.
 
 20 December 2026 · Apple silicon · macOS 27.0.1 · Rust 1.98.0 · Swift 6.4 in Swift 5 language mode for the app.
 

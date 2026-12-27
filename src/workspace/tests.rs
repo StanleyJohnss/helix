@@ -817,7 +817,7 @@ async fn cancellation_leaves_the_project_queue_while_another_scan_is_running() -
 }
 
 #[test]
-fn workspace_upgrade_preserves_both_schema_sevens_and_existing_preferences() -> Result<()> {
+fn workspace_upgrade_preserves_both_schema_sevens_and_retires_old_settings() -> Result<()> {
     for source in ["workspace", "settings", "approvals"] {
         let home = tempfile::tempdir()?;
         let path = home.path().join("history.sqlite3");
@@ -852,9 +852,9 @@ fn workspace_upgrade_preserves_both_schema_sevens_and_existing_preferences() -> 
             store::init(&mut db, home.path())?.commit(&db, home.path())?;
             assert_eq!(
                 db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-                10
+                11
             );
-            assert_eq!(protected_mode(&db)?, source == "workspace");
+            assert!(!db.table_exists(None, "service_settings")?);
             assert!(db.table_exists(None, "approvals")?);
             assert_eq!(
                 find(&db, "SELECT tree FROM workspace_snapshots WHERE id='s'", [])?.as_deref(),

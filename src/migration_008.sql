@@ -1,7 +1,4 @@
--- Owner approvals for actions outside the protected sandbox. Each row keeps
--- the exact prepared arguments; execution uses these, never a later request.
--- A task-scoped approval also acts as a grant for its root task while that
--- task is active.
+-- Historical decisions are retained alongside the audit log.
 CREATE TABLE approvals (
     id TEXT PRIMARY KEY,
     run TEXT NOT NULL REFERENCES runs ON DELETE CASCADE,

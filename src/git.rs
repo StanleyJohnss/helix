@@ -64,13 +64,6 @@ impl Default for Tools {
 }
 
 pub async fn command(app: &App, op: &str, a: &Value) -> Result<Value> {
-    if protected_mode(&app.db.lock())? {
-        ensure!(
-            matches!(op, "status" | "worktree_status" | "worktree_list"),
-            "Git is off in Protected Mode"
-        );
-        return Ok(json!({"protected":true}));
-    }
     let tools = Tools {
         stop: app.shutdown.clone(),
         ..Default::default()

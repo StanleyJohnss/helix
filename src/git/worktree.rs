@@ -337,7 +337,6 @@ pub(crate) async fn changes(app: &App, command: &str, args: &Value) -> Result<Op
         let Some(tree) = selected(&db, args)? else {
             return Ok(None);
         };
-        ensure!(!protected_mode(&db)?, "Git is off in Protected Mode");
         tree
     };
     ensure!(
@@ -475,7 +474,6 @@ async fn create(app: &App, repo: &Repo<'_>, folder: &Path, a: &Value) -> Result<
     };
     app.transaction(|db| {
         ensure!(project_folder(db, project)? == folder, "The project folder changed");
-        ensure!(!protected_mode(db)?, "Git is off in Protected Mode");
         ensure!(
             !db.query_row("SELECT EXISTS(SELECT 1 FROM threads WHERE id=?1 AND project IS NOT ?2
                 UNION ALL SELECT 1 FROM runs WHERE thread=?1)", params![thread, project],
@@ -556,7 +554,6 @@ async fn remove(app: &App, tools: &Tools, a: &Value) -> Result<Value> {
     let state = status::describe(app, tools, &tree).await?;
     ensure!(state["removable"] == true, "{}", s(&state["reason"]));
     app.transaction(|db| {
-        ensure!(!protected_mode(db)?, "Git is off in Protected Mode");
         ensure!(
             !tree.busy(app, db)?,
             "Finish the chat's active work before removing its worktree."

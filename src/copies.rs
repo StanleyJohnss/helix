@@ -106,16 +106,6 @@ pub fn folder_cwd(
     Ok(layout.work.canonicalize()?)
 }
 
-/// The unmodified starting state of the working copy at `cwd`.
-pub fn base(app: &Service, cwd: &Path) -> Option<PathBuf> {
-    let dir = cwd.parent()?;
-    let base = dir.join("base");
-    (cwd.ends_with("workspace")
-        && dir.parent() == Some(&app.root.join("projects"))
-        && base.is_dir())
-    .then_some(base)
-}
-
 /// Snapshot fields for one project row.
 pub fn describe(app: &Service, project: &mut Value) {
     let id = s(&project["id"]).to_owned();
@@ -309,7 +299,6 @@ pub async fn command(app: &App, cmd: &str, a: &Value) -> Result<Value> {
             // the right folder. Without trust, stop tasks in the original.
             let mut cancel = vec![];
             let stopped = app.transaction(|db| {
-                approvals::revoke_project(db, &id)?;
                 if !on {
                     for run in rows(
                         db,

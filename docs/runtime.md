@@ -6,7 +6,7 @@ Helix runs its own Rust service. One process in the user’s session owns the st
 
 Helix runs as the Mac owner. Astra can use the available tools by default. The owner signs in to ChatGPT, connects Gmail, selects a Chrome tab and grants macOS permissions separately. Tools stay available across project switches, restarts, updates, follow-ups and interruptions with a new message. Explicit restrictions from the user still apply.
 
-**Upgrading to 0.3.5.** If your previous installation restricted commands to offline work, the update stops unfinished runs and pauses schedules. Review the instructions before starting work again or [resuming a schedule](schedules.md#managing-tasks). Commands now have access to the files and network available to your Mac account. The service closes outstanding dependency download requests without running them.
+**Upgrading to 0.3.5.** If your previous installation restricted commands to offline work, the update pauses unfinished runs and active schedules. Review the instructions before resuming work or [resuming a schedule](schedules.md#managing-tasks). Commands now have access to the files and network available to your Mac account. The service closes outstanding dependency download requests without running them.
 
 The service gives each chat outside a project its own working folder. Runs of the same schedule outside a project share `schedules/<id>/workspace`, including follow-ups in those chats. When a chat changes projects, the service moves memory for both the chat and its subagents. The same transaction ends shared access to previous materials. Files stay in place. Active runs and scheduled chats keep their original project.
 

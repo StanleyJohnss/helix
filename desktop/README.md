@@ -84,7 +84,7 @@ As in the app, tasks edit a [working copy](../macos/UI/README.md#working-copies-
 - Started below the project folder, the command names the subfolder in the task. It refuses to start in another repository or worktree nested in a project, because the task would run in the outer one.
 - Text on standard input must start arriving within three seconds when the task also has words. In a `while read` loop add `</dev/null`, or the first task takes the rest of the list.
 - `helix wait` never starts a stopped service. It carries on through a restart or update of Helix for up to a minute.
-- Exit code 0 means finished, 1 failed or stopped, 2 wrong usage and 3 that the task is paused or waits for your answer. Answer in the app: questions and approvals stay with a person.
+- Exit code 0 means finished, 1 failed or stopped, 2 wrong usage and 3 that the task is paused or waits for your answer. Answer questions in the app.
 - Put `--json` before or after the command. `helix --json status` lists active chats and `helix wait CHAT --json` prints the fields of `thread.result`. Use `helix --json -- status` to send the word “status” as a task.
 - Terminal control characters are removed from printed answers.
 - Inside a Helix task the command can read chats but not start tasks. Astra has the `agent` tool for that.

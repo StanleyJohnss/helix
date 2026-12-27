@@ -95,17 +95,15 @@ fn matching(app: &Service, r: &Run, name: &str, after: bool) -> Result<Vec<Hook>
         Ok(Some(hooks)) => hooks,
         Err(error) => {
             return app.transaction(|db| {
-                if !protected_mode(db)? {
-                    let text = format!("Hooks are off. {error:#}");
-                    event_once(
-                        db,
-                        &r.id,
-                        "activity",
-                        &text,
-                        details(),
-                        Some("hooks:invalid"),
-                    )?;
-                }
+                let text = format!("Hooks are off. {error:#}");
+                event_once(
+                    db,
+                    &r.id,
+                    "activity",
+                    &text,
+                    details(),
+                    Some("hooks:invalid"),
+                )?;
                 Ok(vec![])
             });
         }
@@ -123,9 +121,6 @@ fn matching(app: &Service, r: &Run, name: &str, after: bool) -> Result<Vec<Hook>
                 .is_none_or(|tools| tools.iter().any(|t| t == name))
         })
         .collect();
-    if list.is_empty() || protected_mode(&app.db.lock())? {
-        return Ok(vec![]);
-    }
     Ok(list)
 }
 
@@ -257,14 +252,7 @@ async fn run(
     input: &Value,
     cancel: &CancellationToken,
 ) -> Result<Output> {
-    // Protected Mode stops what is registered here.
-    let cancel = &cancel.child_token();
-    app.unconfined.lock().insert(id.to_owned(), cancel.clone());
-    if protected_mode(&app.db.lock())? {
-        cancel.cancel();
-    }
     let result = execute(hook, cwd, input, cancel).await;
-    app.unconfined.lock().remove(id);
     let problem = match &result {
         Ok(output) if output.code == Some(0) => None,
         Ok(output) if output.code == Some(2) && event == "before_tool" => None,
@@ -462,10 +450,10 @@ async fn lifecycle(app: &App) -> Result<()> {
     let since = file.mtime().max(file.ctime()).max(now() - 3600);
     // An update waits for hooks that have started.
     let _activity = app.updates.activity()?;
-    let (protected, found) = {
+    let found = {
         let db = app.db.lock();
         // The questions come first, or SQLite reads every event.
-        let found = rows(
+        rows(
             &db,
             "SELECT json_array('run_finished',id||':'||ended,id,json_object('status',status,'error',error))
                FROM runs WHERE parent IS NULL AND status IN ('completed','failed','cancelled') AND ended>=?1
@@ -475,8 +463,7 @@ async fn lifecycle(app: &App) -> Result<()> {
                CROSS JOIN events e ON e.run=q.run AND e.kind='ask' AND json_extract(e.data,'$.question')=q.id
                WHERE q.status='open' AND r.parent IS NULL AND e.at>=?1",
             [since],
-        )?;
-        (protected_mode(&db)?, found)
+        )?
     };
     for item in found {
         let event = s(&item[0]);
@@ -488,15 +475,7 @@ async fn lifecycle(app: &App) -> Result<()> {
         for (index, hook) in list.iter().enumerate() {
             let key = format!("{event}:{}:{index}", s(&item[1]));
             let r = Run::get(&app.db.lock(), s(&item[2]))?;
-            let first = app.transaction(|db| {
-                let first = start(db, &key, &r.id, None, event)?;
-                if first && protected {
-                    // It must not run later, when the mode is off again.
-                    db.execute("UPDATE hook_runs SET status='skipped' WHERE id=?", [&key])?;
-                }
-                Ok(first)
-            })?;
-            if !first || protected {
+            if !app.transaction(|db| start(db, &key, &r.id, None, event))? {
                 continue;
             }
             let mut input = context(&r, event);
@@ -642,32 +621,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn nothing_runs_without_the_file_or_in_protected_mode() -> Result<()> {
+    async fn missing_or_invalid_hooks_do_not_stop_work() -> Result<()> {
         let (_tmp, app) = service().await?;
         let script = json!([[bash("echo first")], ["Done."]]);
         play(&app, script.clone()).await?;
         assert!(statuses(&app)?.is_empty());
-        set(
-            &app,
-            json!({"before_tool":[{"command":"exit 2"}],"run_finished":[{"command":"true"}]}),
-        )?;
-        let (_tmp, _, r) = crate::tests::setup().await?;
-        app.db
-            .lock()
-            .execute("UPDATE service_settings SET protected=1", [])?;
-        assert!(matching(&app, &r, "workspace", false)?.is_empty());
-        play(&app, script.clone()).await?;
-        lifecycle(&app).await?;
-        let skipped = statuses(&app)?;
-        assert!(skipped.contains(&json!(["run_finished", "skipped"])));
-        assert!(skipped.iter().all(|row| row[1] == "skipped"));
-
-        // A broken file never stops work.
-        app.db
-            .lock()
-            .execute("UPDATE service_settings SET protected=0", [])?;
-        lifecycle(&app).await?;
-        assert_eq!(statuses(&app)?, skipped);
         set(
             &app,
             json!({"before_tool":[{"command":"exit 2","when":"always"}]}),
@@ -709,35 +667,6 @@ mod tests {
             stop.cancel();
         });
         assert!(result.is_err());
-        // The mode stops a hook that already runs, and it stays off.
-        let (result, set) = tokio::join!(
-            run(
-                &app,
-                ("x", &r.id, "after_tool"),
-                &slow,
-                &r.cwd,
-                &input,
-                &never
-            ),
-            async {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                commands::handle(&app, "protected.set", &json!({"enabled":true}), &uuid()).await
-            }
-        );
-        set?;
-        assert!(result.is_err() && !never.is_cancelled());
-        assert!(
-            run(
-                &app,
-                ("y", &r.id, "after_tool"),
-                &hook("true", 9),
-                &r.cwd,
-                &input,
-                &never
-            )
-            .await
-            .is_err()
-        );
         // Unread input, endless output and a process left behind
         let noisy = "sleep 5 & head -c 3000000 /dev/zero | tr '\\0' x; echo end >&2";
         let started = std::time::Instant::now();

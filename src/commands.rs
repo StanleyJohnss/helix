@@ -33,9 +33,6 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
     }
     availability::refresh_if_due(app);
     if cmd == "snapshot" {
-        if let Err(e) = approvals::sweep(app) {
-            app.diagnostics.error("approval.sweep", &e);
-        }
         if app.updates.draining() {
             app.updates.command(app, "poll").await?;
         }
@@ -80,7 +77,7 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
         "wake.refresh" => return calendar::refresh(app).await,
         "stop" => return Ok(json!({})),
         "claude.get" => return Ok(json!({"enabled":guidance::claude(&app.db.lock())?})),
-        "protected.get" => return Ok(json!({"enabled":protected_mode(&app.db.lock())?})),
+
         "tip.get" => return tips::command(app, "get", a).await,
         "tip.set" => return tips::command(app, "set", a).await,
         "tip.today" => return tips::command(app, "today", a).await,
@@ -103,7 +100,7 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
             return Ok(json!({}));
         }
         "command.full" | "source" => return sources::viewer(app, a, cmd == "command.full").await,
-        "approval.decide" => return approvals::decide(app, a).await,
+
         "project.changes" | "project.apply" | "project.discard" | "project.trust" => {
             return copies::command(app, cmd, a).await;
         }
@@ -226,9 +223,6 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
             if cmd == "claude.set" {
                 return Ok(json!({"enabled":guidance::claude(db)?}));
             }
-            if cmd == "protected.set" {
-                return Ok(json!({"enabled":protected_mode(db)?}));
-            }
             let receipt: Value = serde_json::from_str(&v)?;
             if cmd == "memory.edit" && receipt.get("conflict").is_some() {
                 return notes::replay_conflict(app, db, a);
@@ -249,11 +243,6 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
             "claude.set" => {
                 let enabled = a["enabled"].as_bool().context("Expected enabled as a boolean.")?;
                 db.execute("UPDATE instruction_settings SET claude=? WHERE singleton=1", [enabled])?;
-                json!({"enabled":enabled})
-            }
-            "protected.set" => {
-                let enabled = a["enabled"].as_bool().context("Expected enabled as a boolean.")?;
-                db.execute("UPDATE service_settings SET protected=? WHERE singleton=1", [enabled])?;
                 json!({"enabled":enabled})
             }
             "project.create" => change?.context("Missing project folder")?.create(db, a)?,
@@ -389,24 +378,6 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
             documents::context::mark(app, items, false).await;
         }
         _ => {}
-    }
-    if cmd == "protected.set" && a["enabled"] == true {
-        // Jobs and MCP servers started before the switch run unconfined.
-        // Stop them so no shell or server keeps access protected mode removes.
-        for job in app.jobs.lock().values() {
-            job.cancel();
-        }
-        for call in app.unconfined.lock().values() {
-            call.cancel();
-        }
-        let runs: Vec<String> = app.active.lock().keys().cloned().collect();
-        for run in runs {
-            app.broker.release(&run);
-        }
-        // Project servers can outlive every active run. Drain the whole pool
-        // without holding its lock while waiting for processes to exit.
-        let extensions = std::mem::take(&mut *app.extensions.lock());
-        extensions.shutdown().await;
     }
     if !retired.is_empty() {
         // Detach the original and its reviewed copy together. A new project
@@ -737,9 +708,7 @@ pub fn read_local(path: &Path, limit: u64) -> Result<Vec<u8>> {
 
 pub(super) fn project_guidance(file: &Path) -> String {
     const PREFIX: usize = 128 * 1024;
-    // Project files are writable by confined jobs, and this read runs in
-    // the unconfined service. Refuse a symlinked AGENTS.md so a job cannot
-    // point it at a secret and have the service send it to the model.
+    // Do not let a project redirect its guidance to an unrelated file.
     let read = || -> Result<Vec<u8>> {
         let input = fs::OpenOptions::new()
             .read(true)
@@ -1120,26 +1089,15 @@ fn control(
 async fn wait_for_change(app: &App, a: &Value) -> Result<Value> {
     let seen = a["cursor"].as_i64().context("Missing cursor")?;
     // The timeout stops while the Mac sleeps. A wake or a clock change ends
-    // the wait instead, so an expired approval or limit shows at once.
+    // the wait instead, so a reset usage limit shows at once.
     let mut clock = app.power.subscribe();
-    // Reading a snapshot also expires approvals and usage limits.
-    let expires: Option<i64> = app.db.lock().query_row(
-        "SELECT min(expires) FROM approvals WHERE status='pending'",
-        [],
-        |row| row.get(0),
-    )?;
-    let due = [expires, availability::next_reset(app)]
-        .into_iter()
-        .flatten()
-        .map(|at| at.saturating_sub(now()).max(2) as u64)
-        .min()
-        .unwrap_or(u64::MAX);
+    let due = availability::next_reset(app).map(|at| at.saturating_sub(now()).max(2) as u64);
     let hold = a["hold_ms"]
         .as_u64()
         .unwrap_or(25_000)
         .clamp(100, 3_600_000);
     let mut delay = Duration::from_millis(hold);
-    if due != u64::MAX {
+    if let Some(due) = due {
         delay = delay.min(Duration::from_secs(due.min(25)));
     }
     let timeout = tokio::time::sleep(delay);

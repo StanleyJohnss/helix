@@ -53,18 +53,14 @@ pub fn track(db: &Connection) -> Result<()> {
     // Each table needs only one trigger per operation, even when a run
     // invalidates several lists. Install them once after startup recovery.
     db.execute_batch(
-        "INSERT INTO dirty VALUES ('questions',0),('approvals',0),('followups',0),
+        "INSERT INTO dirty VALUES ('questions',0),('followups',0),
                                   ('jobs',0),('subagents',0),('schedules',0);",
     )?;
     for (table, lists) in [
         ("questions", "'questions'"),
-        ("approvals", "'approvals'"),
         ("inbox", "'followups'"),
         ("jobs", "'jobs'"),
-        (
-            "runs",
-            "'questions','approvals','followups','jobs','subagents'",
-        ),
+        ("runs", "'questions','followups','jobs','subagents'"),
         ("events", "'jobs','subagents'"),
         ("stream_overlay", "'subagents'"),
         ("calendar_tasks", "'schedules'"),
@@ -339,9 +335,6 @@ fn build(
     let schedules = lists.get(db, "schedules", None, at, || {
         helix_calendar::command(db, "list", json!({}), at)
     })?;
-    let approvals = lists.get(db, "approvals", None, 0, || {
-        Ok(Value::Array(approvals::pending(db)?))
-    })?;
     let bytes: i64 = db.query_row("SELECT bytes FROM archive_size", [], |r| r.get(0))?;
     let profiles = app.profiles.lock();
     let mut reply = json!({"cursor":cursor,"update":app.updates.state(),"events_after":after,
@@ -365,7 +358,6 @@ fn build(
     reply["followups"] = followups;
     reply["pending_pastes"] = Value::Array(pending_pastes);
     reply["questions"] = questions;
-    reply["approvals"] = approvals;
     reply["artifacts"] = Value::Array(page.artifacts);
     reply["schedules"] = schedules;
     Ok(reply)

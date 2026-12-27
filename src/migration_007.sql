@@ -1,5 +1,4 @@
--- An existing install starts with protected mode on. src/store.rs turns it off for a new one.
--- A missing row also reads as protected.
+-- Historical schema used by migration fixtures.
 CREATE TABLE service_settings (
     singleton INTEGER PRIMARY KEY CHECK (singleton=1),
     protected INTEGER NOT NULL DEFAULT 1 CHECK (protected IN (0,1))

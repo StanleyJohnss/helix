@@ -537,7 +537,6 @@ fn waiting_for_owner(result: &Value) -> bool {
     result["questions"]
         .as_array()
         .is_some_and(|q| !q.is_empty())
-        || result["approvals"].as_i64().unwrap_or_default() > 0
 }
 
 fn print(result: &Value, json: bool) -> i32 {

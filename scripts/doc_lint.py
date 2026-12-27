@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def protocol():
     source = (ROOT / "src/commands.rs").read_text()
-    dispatch = source.split("pub async fn dispatch(", 1)[1].split("\n}", 1)[0]
+    dispatch = source.split("async fn command(", 1)[1].split("\n}", 1)[0]
     # Match the dispatcher's literal arms (including grouped, multiline ones),
     # early returns and matches! guards. Other functions also match on strings.
     arms = re.findall(r'(?m)^\s*("[\w.-]+"(?:\s*\|\s*"[\w.-]+")*)\s*=>', dispatch)

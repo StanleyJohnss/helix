@@ -560,7 +560,7 @@ fn addresses_are_shown_without_secrets() {
 }
 
 #[tokio::test]
-async fn protected_mode_and_other_folders_are_refused() -> Result<()> {
+async fn git_refuses_other_folders() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let app = Service::open(tmp.path().canonicalize()?, true).await?;
     let project =
@@ -579,17 +579,6 @@ async fn protected_mode_and_other_folders_are_refused() -> Result<()> {
             .await
             .is_err()
     );
-    app.db
-        .lock()
-        .execute("UPDATE service_settings SET protected=1", [])?;
-    assert_eq!(
-        ask("git.status", json!({"project":id})).await?,
-        json!({"protected":true})
-    );
-    let error = ask("git.stage", json!({"project":id,"all":true}))
-        .await
-        .unwrap_err();
-    assert!(error.to_string().contains("Protected Mode"), "{error}");
     Ok(())
 }
 

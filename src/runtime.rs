@@ -10,11 +10,6 @@ pub async fn dispatch(app: App) {
         if app.shutdown.is_cancelled() {
             break;
         }
-        // Expire approval requests even while the app is closed, so a
-        // waiting task resumes with a failure instead of waiting forever.
-        if let Err(e) = approvals::sweep(&app) {
-            app.diagnostics.error("approval.sweep", &e);
-        }
         if let Err(e) = claim(&app) {
             app.diagnostics.error("run.claim", &e);
         }
