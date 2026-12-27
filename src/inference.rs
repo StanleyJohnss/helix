@@ -682,6 +682,7 @@ pub async fn respond(
             let started = chrono::Utc::now().timestamp_millis();
             db.execute("INSERT INTO requests(id,run,revision,kind,started_ms,status) VALUES(?,?,?,?,?,'pending')", params![turn, r.id, r.revision, if public { "search" } else { "model" }, started])?;
             if !public {
+                timing.memory_edit = change.changed_input();
                 context_samples::record(db, turn, base, change)?;
             }
             Ok(Some((body, recall, base, started)))
@@ -798,6 +799,7 @@ pub async fn respond(
     // A failed or incomplete turn may still have usage. The meter belongs to
     // this one call, so concurrent agents never charge the same counter twice.
     let usage = attempts.snapshot();
+    let route = context_samples::Transport::read(attempts.transport(), timing.memory_edit);
     let count = usage["requests"].as_i64().unwrap_or_default();
     let reported = |name: &str| {
         (usage[format!("missing_{name}")].as_i64()? < count)
@@ -849,6 +851,9 @@ pub async fn respond(
             fit::answered(db, r, size.load(std::sync::atomic::Ordering::Relaxed), response, input.filter(|_| count == 1))?;
         }
         db.execute("UPDATE requests SET stage=NULL,duration_ms=?,status=?,input=?,output=?,cached=?,attempts=? WHERE id=?", params![elapsed, status, input, output, cached, count, turn])?;
+        if let Some(route) = route {
+            route.record(db, turn)?;
+        }
         db.execute("UPDATE runs SET input=input+?,output=output+?,cached=cached+?,missing=missing+? WHERE id=?", params![input.unwrap_or(0), output.unwrap_or(0), cached.unwrap_or(0), missing, r.id])?;
         if result.is_err() || cancel.is_cancelled() {
             interrupt(db, Some(&r.id), Some(turn))?;

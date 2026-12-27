@@ -245,10 +245,11 @@ import SwiftUI
                 .font(.callout).foregroundStyle(.secondary)
         }
         Divider()
-        HelixUsageBreakdown(transport: session.transport) {
+        HelixUsageBreakdown(transport: session.transport, thread: session.threadID) {
             session.dialog = nil
             HelixWorkflowModel.shared.start(session)
         }
+        .id(session.threadID)
         Divider()
         LabeledContent("Local history", value: ByteCountFormatter.string(
             fromByteCount: session.snapshot.number("bytes"), countStyle: .file

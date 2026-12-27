@@ -1,6 +1,7 @@
 //! Local context measurements. Only counters and operation names survive a request.
 use crate::*;
 use rusqlite::OptionalExtension;
+use serde::{Deserialize, Serialize};
 
 pub fn init(db: &Connection) -> Result<()> {
     db.execute_batch(
@@ -12,7 +13,55 @@ pub fn init(db: &Connection) -> Result<()> {
             break_even_requests INTEGER
         );",
     )?;
+    // Additive and transactional, like the context samples themselves. Older
+    // requests (including fixtures) have no evidence of which route was used.
+    if !db.column_exists(None, "requests", "transport")? {
+        db.execute_batch(
+            "ALTER TABLE requests ADD COLUMN transport TEXT;
+             ALTER TABLE requests ADD COLUMN previous_response_id INTEGER;
+             ALTER TABLE requests ADD COLUMN matched_prefix_bytes INTEGER;
+             ALTER TABLE requests ADD COLUMN matched_prefix_ratio REAL;
+             ALTER TABLE requests ADD COLUMN replay_reason TEXT;",
+        )?;
+    }
     Ok(())
+}
+
+/// Only these counters and fixed labels can enter diagnostics and the ledger.
+/// The previous response ID itself never leaves the provider.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Transport {
+    transport: String,
+    previous_response_id: bool,
+    matched_prefix_bytes: Option<u64>,
+    matched_prefix_ratio: Option<f64>,
+    replay_reason: Option<String>,
+}
+
+impl Transport {
+    pub fn read(report: Value, memory_edit: bool) -> Option<Self> {
+        let mut route = serde_json::from_value::<Self>(report).ok()?;
+        if memory_edit && route.replay_reason.as_deref() == Some("prefix_mismatch") {
+            route.replay_reason = Some("memory_edit".into());
+        }
+        Some(route)
+    }
+
+    pub fn record(&self, db: &Connection, turn: &str) -> Result<()> {
+        db.prepare_cached(
+            "UPDATE requests SET transport=?, previous_response_id=?, matched_prefix_bytes=?,
+             matched_prefix_ratio=?, replay_reason=? WHERE id=?",
+        )?
+        .execute(params![
+            self.transport,
+            self.previous_response_id,
+            self.matched_prefix_bytes,
+            self.matched_prefix_ratio,
+            self.replay_reason,
+            turn
+        ])?;
+        Ok(())
+    }
 }
 
 /// One historical observation after all results of the producing request.
@@ -49,6 +98,13 @@ pub struct Change {
     operation: Option<String>,
     view: Option<(usize, usize, usize)>,
     preview: Value,
+}
+
+impl Change {
+    pub fn changed_input(&self) -> bool {
+        self.view
+            .is_some_and(|(before, after, matched)| before != after || before != matched)
+    }
 }
 
 /// Compare both revisions on identical history, before adding request-specific

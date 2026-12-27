@@ -69,7 +69,7 @@ pub fn measure(db: &Connection, runs: &mut [Value]) -> Result<()> {
 
 /// Tokens by day and by project or chat, and the tools with the largest
 /// results, over the last 30 local days. Nothing here reaches a provider.
-pub async fn breakdown(app: &App) -> Result<Value> {
+pub async fn breakdown(app: &App, thread: Option<String>) -> Result<Value> {
     let path = app.root.join("history.sqlite3");
     tokio::task::spawn_blocking(move || {
         // Reading old results must not hold the connection tasks write through.
@@ -88,6 +88,18 @@ pub async fn breakdown(app: &App) -> Result<Value> {
         let mut reply = tokens(&db, since)?;
         reply["days_covered"] = json!(DAYS);
         reply["tools"] = tools(&db, since)?;
+        if let Some(thread) = thread {
+            reply["requests"] = Value::Array(rows(&db,
+                "SELECT json_object('id',q.id,'started_ms',q.started_ms,'run',q.run,'kind',q.kind,
+                   'agent',json(iif(r.parent IS NULL,'false','true')),'status',q.status,'attempts',q.attempts,
+                   'transport',q.transport,'previous_response_id',json(iif(q.previous_response_id,'true','false')),
+                   'matched_prefix_bytes',q.matched_prefix_bytes,'matched_prefix_ratio',q.matched_prefix_ratio,
+                   'replay_reason',q.replay_reason,'input',q.input,'cached',q.cached)
+                 FROM requests q JOIN runs r ON r.id=q.run
+                 WHERE r.thread=? AND q.started_ms>=? AND q.transport IS NOT NULL
+                 ORDER BY q.started_ms DESC,q.rowid DESC",
+                params![thread, since*1000])?);
+        }
         Ok(reply)
     })
     .await?
@@ -330,4 +342,44 @@ fn tools(db: &Connection, since: i64) -> Result<Value> {
                 "images":tool.size.images})
         })
         .collect())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn request_details_preserve_cache_counts_and_distinguish_edits_from_reconnects() -> Result<()>
+{
+    let (_tmp, app, run) = crate::tests::setup().await?;
+    app.transaction(|db| {
+        let started = now() * 1000;
+        for (index, reason) in ["prefix_mismatch", "ws_reconnect"].iter().enumerate() {
+            let turn = uuid();
+            db.execute(
+                "INSERT INTO requests(id,run,revision,kind,started_ms,status,attempts,input,cached)
+                 VALUES(?,?,1,'model',?,'completed',1,14000,2048)",
+                params![turn, run.id, started + index as i64],
+            )?;
+            context_samples::Transport::read(
+                json!({
+                    "transport":"ws_full","previous_response_id":false,
+                    "matched_prefix_bytes":12000,"matched_prefix_ratio":0.25,"replay_reason":reason
+                }),
+                true,
+            )
+            .context("Missing transport")?
+            .record(db, &turn)?;
+        }
+        Ok(())
+    })?;
+    let report = breakdown(&app, Some(run.thread)).await?;
+    let requests = report["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["replay_reason"], "ws_reconnect");
+    let edit = &requests[1];
+    assert_eq!(edit["replay_reason"], "memory_edit");
+    assert_eq!(edit["matched_prefix_bytes"], 12000);
+    assert_eq!(edit["matched_prefix_ratio"], 0.25);
+    assert_eq!(edit["previous_response_id"], false);
+    assert_eq!(edit["cached"], 2048);
+    assert_eq!(report["days"][0]["input"], 28000);
+    Ok(())
 }

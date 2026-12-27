@@ -132,6 +132,7 @@ fn settle(
     status: &str,
     title: Option<&str>,
     usage: &Value,
+    route: Option<context_samples::Transport>,
 ) -> Result<()> {
     let count = usage["requests"].as_i64().unwrap_or(0);
     let reported = |name: &str| {
@@ -155,6 +156,9 @@ fn settle(
     )? == 0
     {
         return Ok(());
+    }
+    if let Some(route) = route {
+        route.record(db, &job.id)?;
     }
     db.execute(
         "UPDATE runs SET input=input+?,output=output+?,cached=cached+?,missing=missing+? WHERE id=?",
@@ -289,6 +293,7 @@ async fn run(app: &App, owner: &str) -> Result<()> {
             status,
             title.as_deref().filter(|_| allowed),
             &usage,
+            context_samples::Transport::read(attempts.transport(), false),
         )
     })
 }
