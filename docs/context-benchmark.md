@@ -25,6 +25,44 @@ Run `scripts/eval/eval.py run canary-rollout connector-migration --output /tmp/h
 
 Use `compare` on two independent runs of the same task versions. A fall in reported cached tokens is a measurement. The transport reason describes what Helix did on that request. It cannot establish which replica served a request or why the provider missed its cache. Count the next full input after a batch of rereads as an upper bound on extra input. A changed source can legitimately require reading again. The fixture provider supplies synthetic usage and no network route.
 
+## Live long sessions
+
+These are single runs on the owner’s separate evaluation profile on 28 December 2026. The catalog reported 272,000 tokens for GPT-6.3 Astra. The long tasks used medium effort and release builds. The service revisions below identify the actual binaries. The original runner stamped its checkout at report time, which sometimes differed from the binary. The runner now records it at launch.
+
+### Concurrent agents and follow-ups
+
+With service `05b155ae`, the two agents in `connector-migration` completed 150 file migrations with the late zero-override rule. The checker passed in 299.4 seconds, including 162 model requests across the task. The children made 153 requests on two distinct lanes. Their first two requests were full creates and all 151 subsequent requests linked the previous response. This includes steps 22, 42 and 62 on each lane. The provider reported 1,831,306 cached of 1,991,350 input tokens for the children (91.96%). The lead’s share was 76.64%. This run has no matched HTTP control.
+
+The original canary run on that build passed all 64 final decision checks and the final count. It failed the direct Bash requirement because Astra used the Bash helper in Code Mode for 64 calls. The task now explicitly requires direct Bash so each large report goes through Helix’s preview selection. The original run also exposed a compression hint sent on text-only HTTP recovery. The provider refused the hint before work. A second request without it succeeded. The service now omits that hint when no image is present. This avoids the redundant attempt but cannot prevent a WebSocket disconnect.
+
+### Working across windows
+
+The same `relay-audit` task (version `51cad28e9b99`) supplied twelve large numeric registers and changed the decision rule at the end. Both runs returned the full corrected list and boundary receipts. Neither used automatic compaction. The twelve large additions alone increased measured input by approximately 592,000 tokens in each run. A single request never exceeded the catalog window.
+
+| Service | Plan calls | Edits | Peak input | Total input | Uncached | Cache share | Seconds |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `05b155ae` | 1 | 11 | 61,912 | 1,076,663 | 669,328 | 37.83% | 118.6 |
+| `5d880ffb` | 5 | 5 | 114,498 | 1,666,930 | 659,752 | 60.42% | 111.4 |
+
+On the earlier build, Astra first used the index and removed individual results. The edited request lost its local prefix eleven times. On the updated build, Astra used five batches of two results and needed 27 requests instead of 29. Planning estimated about 99,559 tokens saved per pair. Actual input fell by 98,227–98,321 tokens after each edit, including new messages and receipts. On the earlier build the four-byte heuristic estimated about 31,600 tokens per selected result and the measured drop was about 49,000.
+
+Fewer replays reduced uncached input by 9,576 tokens (1.43%) while retaining more material raised total input by 54.8%. The second run shared the machine and plan with a canary task. These observations cannot establish a speedup or a billing saving. The much shorter active windows in the migration and original canary runs required no plan or edit calls. The larger task elicited both even before tuning, well before the first window reminder. Lack of calls in ordinary work alone cannot identify a discoverability issue. The new tool description distinguishes output IDs from source IDs and the input meter calls out large new returns before the next measurement.
+
+### Screenshot retention
+
+The [visual probe](../scripts/eval/README.md#screenshot-comparison) used live Astra at low effort, eight successive images per trial and synthetic browser tool messages or user attachments. The two images were the repository’s public document and gearbox examples. The classifier answered all 32 questions correctly. No actual browser or desktop interaction was measured.
+
+| Input and policy | Linked creates | Peak input | Total input | Cached | Uncached |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Browser, keep all | 7/8 | 12,451 | 56,319 | 43,448 | 12,871 |
+| Browser, keep two once at step six | 6/8 | 7,629 | 39,147 | 24,427 | 14,720 |
+| Browser, keep two after every capture | 1/8 | 4,125 | 26,521 | 1,748 | 24,773 |
+| User image follow-ups, keep all | 7/8 | 11,897 | 53,820 | 41,503 | 12,317 |
+
+All ordinary replies reported image compression enabled. Both explicit settings were refused and retried without the setting, so neither trial measures a forced compression mode. Helix leaves the setting to the provider on ordinary requests and retains images while they fit. When space is tight the model can use a single batched edit. Repeated rolling removal nearly doubled uncached input in this short trial. This does not predict performance on a long sequence of distinct screens or prove the cause of a cold steer successor.
+
+An independent storage fixture reduced `memory_blocks.items` for a 512 KiB upload and three 512 KiB screen appearances from 2,797,227 to 1,215 bytes while preserving the exact hydrated request. The figure excludes archive files, indexes and the WAL. Existing inline records are left intact.
+
 ## Live measurements on 26 December 2026
 
 The baseline service (the merge of `codex/astra-behavior-draft` in PR #88) and the integration build used GPT-6.3 Astra, medium effort, an isolated evaluation sign-in and the same worker and helpers. Both services were debug builds. The baseline ran first. The runner recorded the checkout at report time while development continued. The service source snapshots were `0b817b98` and `68e1a2ef`. Both used the same checker and tasks. Each row sums two attempts. No usage counts were missing.

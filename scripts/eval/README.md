@@ -42,7 +42,7 @@ scripts/build.sh --fixture --release
 scripts/eval/eval.py prove canary-rollout connector-migration
 ```
 
-The correct fixture scripts use 70 and 162 model decisions respectively. The first includes one report over 8 KiB per zone. The second splits the work across two children and the lead. Each task requires an in-run follow-up and leaves working memory choices to the model. The wrong solutions skip retroactive corrections or confuse a default zero with an explicit override.
+The correct fixture scripts use 70 and 162 model decisions respectively. Canary review specifically requires direct foreground Bash so Code Mode cannot prefilter a report before Helix selects the preview. The first includes one report over 8 KiB per zone. The second splits the work across two children and the lead. Each task requires an in-run follow-up and leaves working memory choices to the model. The wrong solutions skip retroactive corrections or confuse a default zero with an explicit override.
 
 ### Multiple context windows
 
@@ -56,6 +56,16 @@ The local relay MCP server returns twelve sequential manifests. Each includes 1,
 The fixture takes 13 model decisions and checks the delivery path. Its constant usage cannot demonstrate window pressure. In a live report, inspect `model_turns` in order. Compare each completed single-attempt `input` with `catalog_window`, allowing for a smaller configured limit. The sum of all inputs counts shared prefixes repeatedly. Even a million cumulative tokens can fit one active window. Look for drops in input after a `context_revision` change and check `context_operation` and `automatic_compactions` to distinguish edits from emergency recovery. The service can make room before sending a request that would exceed the window. When available, `text_bytes`, `image_count` and edit estimates accompany the same request.
 
 A live run without task names includes all three long sessions. Allow for at least 227 completed model turns per passing set, plus the shorter tasks. The manifest task alone can use substantial plan capacity. Specify individual task names to limit plan usage.
+
+### Screenshot comparison
+
+Build the live evaluation service and sign in as below. Close other evaluations using this state directory. From the checkout, run
+
+```sh
+HELIX_HOME="$HOME/helix-eval/data" target/eval/release/helix-service --eval-visual > visual.jsonl
+```
+
+This uses the selected evaluation profile’s ChatGPT plan and Astra at low effort. Pass one or more names after `--eval-visual` to select trials. Each has eight classification questions about the repository’s two gallery screenshots. `all`, `batch` and `rolling` supply simulated browser captures as tool results. They retain everything, keep two groups once on step six, or keep two groups on every step from step three. `followup` supplies the images as ordinary user messages. `enabled` and `disabled` probe explicit compression settings. A refusal followed by an unhinted retry ends that trial. Output is JSON Lines with reported token counts, routes, exact-answer checks and serialized replay sizes. The evaluation creates temporary history, never reads the physical screen and executes no model tools.
 
 ## Measure Astra
 
@@ -77,7 +87,7 @@ The run stops when the plan has no usage left, at an error or with Control-C. It
 
 An attempt passes when the run completes in time and the checker finds no problem. Nobody answers questions: they are skipped, counted, and Astra goes on. If the work ends before a planned change of goal arrives, the message starts a new turn unless the task requires mid-run delivery.
 
-A result holds, per attempt and in total, passes, requests, input, cached and output tokens, requests with missing usage, agents, questions and seconds. Subagents count. Interrupting a request can lose its token counts. Token sums and `cache_share`, cached input divided by input, hold only the attempts with all counts. `measured` says how many these are.
+The runner records the checkout at launch. Rebuild after edits so the executable matches it. A result holds, per attempt and in total, passes, requests, input, cached and output tokens, requests with missing usage, agents, questions and seconds. Subagents count. Interrupting a request can lose its token counts. Token sums and `cache_share`, cached input divided by input, hold only the attempts with all counts. `measured` says how many these are.
 
 `compare` uses the tasks that both results have in the same version, and each task weighs the same. A task's version covers its files, messages and checker. The comparison also pools individual attempts for median and p95 duration, cache share percentiles, tool counts and failure reasons. Attempts vary: with three per task, one pass more or less says little. Look for changes that hold across tasks and repeats.
 
@@ -108,6 +118,6 @@ Folder names and checkers are never shown to the model. Keep hints out of `files
 ## Limits
 
 - These tasks use synthetic data. The [live browser checks](../../macos/Browser/README.md#live-astra-checks) use the installed app and its ChatGPT sign-in separately. This suite doesn't cover Mac control, mail, media or work over days.
-- The [live context comparison](../../docs/context-benchmark.md#live-measurements-on-26-december-2026) covers `memory-handoff` and `long-trail` on Astra. The other tasks have only been checked with scripted answers here.
+- The [live context comparison](../../docs/context-benchmark.md#live-measurements-on-26-december-2026) covers `memory-handoff` and `long-trail` on Astra. See also the [long sessions and screenshot trials](../../docs/context-benchmark.md#live-long-sessions) on the isolated evaluation profile.
 - Separate folders prevent accidental reuse. Commands with normal Mac access can still look outside the project.
 - A live run needs the fixture bundle too, for the document reader, `rg` and the command worker.

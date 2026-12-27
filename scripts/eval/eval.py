@@ -566,6 +566,7 @@ def solutions(tasks, kind):
 
 def run(args):
     tasks = [load(name) for name in dict.fromkeys(args.tasks) or names()]
+    checkout = source()  # A long run can outlive the checkout that started it.
     began = datetime.datetime.now(datetime.timezone.utc)
     if args.no_keychain_ui and not args.live:
         raise SystemExit("--no-keychain-ui requires --live")
@@ -599,7 +600,7 @@ def run(args):
                 model = "fixture"
     result = report(tasks, attempts, live=args.live, model=model, effort=args.effort,
                     jobs=args.jobs, started=began.isoformat(timespec="seconds"),
-                    complete=not stopped, **source())
+                    complete=not stopped, **checkout)
     args.output.write_text(json.dumps(result, indent=1) + "\n")
     summary = result["total"]
     print(f"{summary['passed']} of {summary['attempts']} passed. Result: {args.output}")
