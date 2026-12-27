@@ -501,6 +501,11 @@ extension Transport: HelixDocumentService {}
     private var listCursor: Int64?
     private var selectionFile: URL { Transport.root.appendingPathComponent("selected-thread") }
 
+    deinit {
+        subscription?.cancel()
+        retry?.cancel()
+    }
+
     var provider: HelixObject { snapshot.object("provider") }
     var gmail: HelixObject { snapshot.object("gmail") }
     var connectedMailbox: String? {
@@ -630,7 +635,7 @@ extension Transport: HelixDocumentService {}
     }
 
     // The title bar or a pending question can create the draft before this
-    // chat's first snapshot. Later polls must preserve deliberate edits.
+    // chat's first snapshot. Later snapshots must preserve deliberate edits.
     private func loadSelection(_ draft: HelixDraft) {
         guard !draft.selectionLoaded else { return }
         draft.selectionLoaded = true
@@ -775,7 +780,9 @@ extension Transport: HelixDocumentService {}
         let requestGeneration = generation
         let args = snapshotArguments(force: force)
         do {
-            let value = try await transport.send("snapshot", args)
+            // A thread switch cancels its subscription, but this reply can
+            // carry the only install handoff. Finish the read independently.
+            let value = try await Task { try await transport.send("snapshot", args) }.value
             guard !stopped, let next = value as? HelixObject else { return }
             // A concurrent page switch can invalidate the transcript, but the
             // verified installer hands off to this process exactly once.
@@ -786,7 +793,7 @@ extension Transport: HelixDocumentService {}
             let wasConnected = connected
             guard requestGeneration == generation,
                   try take(next, args: args, force: force) else { return }
-            if !wasConnected { HelixIntents.sessionChanged.send() }
+            if !wasConnected || !updateHealthy { HelixIntents.sessionChanged.send() }
             if !updateHealthy, next["update"] != nil {
                 _ = try await transport.send("update.healthy")
                 updateHealthy = true
@@ -1068,7 +1075,7 @@ extension Transport: HelixDocumentService {}
         }
     }
 
-    /// A normal poll may have advanced the tail while this page was loading.
+    /// A snapshot may have advanced the tail while this page was loading.
     /// Always join against the current head, never a saved snapshot.
     @discardableResult
     func loadEarlier() async -> Bool {

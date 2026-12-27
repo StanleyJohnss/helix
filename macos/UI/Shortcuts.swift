@@ -100,6 +100,12 @@ struct HelixChatResultIntent: AppIntent {
             if session.restarting { throw HelixIntentError.restarting }
             let result: HelixObject
             do {
+                // A recovered wait can remain open for hours. Reset the
+                // outage deadline on contact, before waiting again.
+                if lost != nil {
+                    _ = try await session.transport.send("service.status")
+                    lost = nil
+                }
                 result = try await session.transport.send(wait ? "thread.wait" : "thread.result",
                                                           ["thread": chat.id]) as? HelixObject ?? [:]
             } catch where wait && Transport.lostContact(error) && !session.stopped {

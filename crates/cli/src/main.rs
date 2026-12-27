@@ -489,7 +489,15 @@ fn wait(link: &Link, thread: &str, json: bool) -> Result<i32> {
     let program = identity();
     let mut lost: Option<Instant> = None;
     loop {
-        match link.read("thread.wait", json!({"thread":thread})) {
+        // A restored wait can stay open for hours. Confirm reconnection once
+        // so a later outage gets its own recovery window.
+        let response = if lost.is_some() {
+            link.read("service.status", json!({}))
+        } else {
+            link.read("thread.wait", json!({"thread":thread}))
+        };
+        match response {
+            Ok(_) if lost.is_some() => lost = None,
             Ok(result) => return Ok(print(&result, json)),
             // Reading is safe to repeat while the service restarts.
             Err(error) if error.is::<Lost>() => {

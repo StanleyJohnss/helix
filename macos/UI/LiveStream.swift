@@ -18,26 +18,33 @@ import Foundation
 
         init(_ frames: [HelixPush], events: [HelixObject], cursor: Int64) {
             self.events = events
-            var changed = IndexSet()
+            // Copy a long answer once per frame, even if the socket delivered
+            // many small fragments while the main thread was busy.
+            var tails: [Int: String] = [:]
+            func length(_ index: Int) -> Int {
+                events[index].string("text").utf8.count + (tails[index]?.utf8.count ?? 0)
+            }
             for frame in frames {
                 switch frame {
                 case let .delta(id, run, offset, text):
-                    guard let index = self.events.lastIndex(where: { $0.number("id") == id }) else { continue }
-                    let event = self.events[index]
+                    guard let index = events.lastIndex(where: { $0.number("id") == id }) else { continue }
+                    let event = events[index]
                     guard event.string("run") == run, event.object("data").flag("streaming"),
-                          event.string("text").utf8.count == offset else { continue }
-                    self.events[index]["text"] = event.string("text") + text
-                    changed.insert(index)
+                          length(index) == offset else { continue }
+                    tails[index, default: ""].append(text)
                 case let .checkpoint(at, id?, bytes) where at > cursor:
                     // An unloaded event is fetched with its page.
-                    if let row = self.events.last(where: { $0.number("id") == id }),
-                       row.object("data").flag("streaming"), row.string("text").utf8.count < bytes {
+                    if let index = events.lastIndex(where: { $0.number("id") == id }),
+                       events[index].object("data").flag("streaming"), length(index) < bytes {
                         missing = true
                     }
                 default: break
                 }
             }
-            revised = changed.map { self.events[$0] }
+            for (index, tail) in tails.sorted(by: { $0.key < $1.key }) {
+                self.events[index]["text"] = events[index].string("text") + tail
+                revised.append(self.events[index])
+            }
         }
     }
 
