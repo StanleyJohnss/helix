@@ -71,9 +71,9 @@ private struct HelixSourceChip: View {
     var body: some View {
         Link(destination: source.url) {
             HStack(spacing: 8) {
-                if let icon {
+                if let icon = icon ?? HelixSourceIcons.shared.cachedImage(for: source.url) {
                     Image(decorative: icon, scale: 2)
-                        .resizable().scaledToFit()
+                        .resizable().interpolation(.high).scaledToFit()
                         .frame(width: 18, height: 18)
                         .clipShape(RoundedRectangle(cornerRadius: 3))
                 } else if let first = domainInitial, first.isLetter {

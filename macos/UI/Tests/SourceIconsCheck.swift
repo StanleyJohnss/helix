@@ -10,6 +10,7 @@ private final class IconProtocol: URLProtocol {
         Self.requests.append(request)
         let url = request.url!
         let png = url.pathExtension == "png"
+        if url.host == "slow.invalid", !png { return } // Never complete this ICO request.
         let response = HTTPURLResponse(url: url, statusCode: png ? 200 : 404, httpVersion: nil,
             headerFields: ["Set-Cookie": "sample=1; Path=/"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
@@ -29,6 +30,7 @@ private final class IconProtocol: URLProtocol {
         async let first = icons.image(for: page)
         async let second = icons.image(for: URL(string: "https://www.example.invalid/other")!)
         let results = await [first, second, icons.image(for: page)]
+        precondition(icons.cachedImage(for: page) === results[0])
         precondition(results.allSatisfy { $0?.width == 1 })
         precondition(IconProtocol.requests.compactMap { $0.url?.absoluteString } == [
             "https://www.example.invalid/favicon.ico", "https://www.example.invalid/favicon.png"
@@ -38,6 +40,10 @@ private final class IconProtocol: URLProtocol {
                 precondition(request.value(forHTTPHeaderField: field) == nil)
             }
         }
-        print("Search source icon privacy check passed")
+        // A stalled ICO must not block the PNG or delay its display until timeout.
+        let slow = URL(string: "https://slow.invalid/article")!
+        let image = await icons.image(for: slow)
+        precondition(image?.width == 1)
+        print("Search source icon checks passed")
     }
 }
