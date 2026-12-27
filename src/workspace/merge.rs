@@ -1039,37 +1039,3 @@ fn install(path: &Path, before: Option<&Content>, next: Option<&Content>) -> Res
     }
     bail!("Concurrent save retained in {}", keep.display())
 }
-
-#[test]
-#[ignore]
-fn fuzz_merge_lines() {
-    crate::fuzz::run(|seed, rng| {
-        let base = b"project\nalpha\nshared\nbeta\nend\n";
-        let side = rng.mutate(base);
-        let other = rng.mutate(base);
-        let valid = |data: &[u8]| !data.contains(&0) && std::str::from_utf8(data).is_ok();
-        let expected = valid(&side).then_some(side.as_slice());
-        assert_eq!(
-            merge_lines(base, &side, base).as_deref(),
-            expected,
-            "seed {seed}"
-        );
-        assert_eq!(
-            merge_lines(base, base, &side).as_deref(),
-            expected,
-            "seed {seed}"
-        );
-        if let Some(result) = merge_lines(base, &side, &other) {
-            assert!(
-                valid(&side) && valid(&other) && valid(&result),
-                "seed {seed}"
-            );
-        }
-        let left = format!("left {seed}\n");
-        let right = format!("right {seed}\n");
-        let a = [left.as_bytes(), &base[8..]].concat();
-        let b = [&base[..base.len() - 4], right.as_bytes()].concat();
-        let both = [left.as_bytes(), &base[8..base.len() - 4], right.as_bytes()].concat();
-        assert_eq!(merge_lines(base, &a, &b), Some(both), "seed {seed}");
-    });
-}

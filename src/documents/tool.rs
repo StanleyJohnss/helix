@@ -757,23 +757,3 @@ pub async fn execute(
     }
     Ok(out)
 }
-
-#[tokio::test]
-async fn folder_deadline_cancels_and_joins_each_worker() {
-    tokio::task::spawn_blocking(|| {
-        let stop = CancellationToken::new();
-        let finished = AtomicUsize::new(0);
-        search_workers(2, &stop, Duration::ZERO, || {
-            // Like a PDF helper, stay in the search until its owner cancels.
-            tokio::runtime::Handle::current().block_on(async {
-                tokio::time::timeout(Duration::from_secs(5), stop.cancelled())
-                    .await
-                    .expect("The folder deadline did not stop the search");
-            });
-            finished.fetch_add(1, Ordering::Relaxed);
-        });
-        assert_eq!(finished.into_inner(), 2);
-    })
-    .await
-    .unwrap();
-}

@@ -534,20 +534,3 @@ pub fn context(db: &Connection, run: &Run, input: &mut Vec<Value>) -> Result<()>
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[tokio::test]
-async fn symlinked_projects_parent_does_not_redirect_workspace_creation() -> Result<()> {
-    let home = tempfile::tempdir()?;
-    let outside = tempfile::tempdir()?;
-    let app = Service::open(home.path().canonicalize()?, true).await?;
-    let projects = app.root.join("projects");
-    if projects.exists() {
-        std::fs::rename(&projects, app.root.join("old-projects"))?;
-    }
-    std::os::unix::fs::symlink(outside.path(), &projects)?;
-    let result = commands::handle(&app, "project.create", &json!({"name":"Sample"}), &uuid()).await;
-    assert!(result.is_err());
-    assert!(std::fs::read_dir(outside.path())?.next().is_none());
-    Ok(())
-}

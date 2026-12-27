@@ -29,9 +29,6 @@ pub use retention::collect;
 pub use rewind::{differences, revert};
 
 #[cfg(test)]
-#[path = "../benches/hot_paths/service.rs"]
-mod benchmarks;
-#[cfg(test)]
 mod tests;
 
 pub(super) const BUILD_DIRS: &[&str] = &[

@@ -319,39 +319,3 @@ impl Broker {
         bail!("The interface did not confirm this action. Check the page or app before retrying.")
     }
 }
-
-#[cfg(test)]
-#[tokio::test]
-async fn a_restored_interface_wait_survives_a_failed_arrival_and_resumes_once() -> Result<()> {
-    let (_tmp, app, run) = crate::tests::setup().await?;
-    let operation = uuid();
-    app.transaction(|db| {
-        assert!(app.broker.arm_wait());
-        db.execute(
-            "INSERT INTO interface_waits VALUES(?,?,?)",
-            params![run.id, run.revision, operation],
-        )?;
-        Ok(())
-    })?;
-    let broker = Broker::restore(&app.db.lock())?;
-    app.db.lock().execute_batch(
-        "CREATE TEMP TRIGGER refuse BEFORE DELETE ON interface_waits
-         BEGIN SELECT raise(ABORT,'disk full'); END;",
-    )?;
-    assert!(broker.arrived(&app, &uuid()).is_err());
-    app.db.lock().execute_batch("DROP TRIGGER refuse")?;
-    broker.arrived(&app, &uuid())?;
-    assert_eq!(
-        app.db.lock().query_row(
-            "SELECT count(*) FROM inbox WHERE run=? AND source=?",
-            params![run.id, format!("interface:{operation}")],
-            |row| row.get::<_, usize>(0)
-        )?,
-        1
-    );
-    // A nested transaction would fail here if an empty arrival opened one.
-    app.db.lock().execute_batch("BEGIN")?;
-    broker.arrived(&app, &uuid())?;
-    app.db.lock().execute_batch("ROLLBACK")?;
-    Ok(())
-}

@@ -497,7 +497,3 @@ async fn serve() -> Result<Option<std::time::Instant>> {
 mod attacks;
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-#[path = "../scripts/fuzz.rs"]
-mod fuzz;

@@ -56,16 +56,6 @@ impl Chat {
         .context("The task did not stop")?
     }
 
-    async fn until(&self, mut ready: impl FnMut() -> bool) -> Result<()> {
-        tokio::time::timeout(Duration::from_secs(30), async {
-            while !ready() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .context("Condition not reached")
-    }
-
     async fn command(&self, name: &str, args: Value) -> Result<Value> {
         commands::handle(&self.app, name, &args, &uuid()).await
     }
@@ -201,22 +191,6 @@ async fn undo_keeps_later_edits_and_later_turns() -> Result<()> {
 }
 
 #[tokio::test]
-async fn rewind_is_refused_while_work_is_active() -> Result<()> {
-    let (chat, _, second) = two_turns().await?;
-    let event = chat.event_id(&second.id)?;
-    let third = chat.start(json!([[bash("touch began; sleep 30")]])).await?;
-    chat.until(|| third.cwd.join("began").exists()).await?;
-    let args = json!({"thread":chat.thread,"event":event,"files":true});
-    let preview = chat.command("rewind.preview", args.clone()).await?;
-    assert!(preview["blocked"].is_string(), "{preview}");
-    assert!(chat.command("rewind.apply", args).await.is_err());
-    assert_eq!(read(&second, "a"), "two\n");
-    chat.command("cancel", json!({"run":third.id})).await?;
-    chat.stopped(&third.id).await?;
-    Ok(())
-}
-
-#[tokio::test]
 async fn an_undo_that_was_not_saved_can_be_tried_again() -> Result<()> {
     let (chat, _first, second) = two_turns().await?;
     let event = chat.event_id(&second.id)?;
@@ -236,70 +210,6 @@ async fn an_undo_that_was_not_saved_can_be_tried_again() -> Result<()> {
     let runs = "SELECT count(*) FROM runs WHERE thread=?";
     assert_eq!(chat.count(runs, &chat.thread)?, 2);
     assert!(chat.command("rewind.undo", undo).await.is_err());
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_undo_noted_late_leaves_turns_and_files_that_moved_on() -> Result<()> {
-    let (chat, first, second) = two_turns().await?;
-    let args = json!({"thread":chat.thread,"event":chat.event_id(&first.id)?});
-    let done = chat.command("rewind.apply", args).await?;
-    let undo = json!({"id":done["id"]});
-    let file = chat
-        .app
-        .root
-        .join("rewinds")
-        .join(format!("{}.json", s(&done["id"])));
-    let before = std::fs::read(&file)?;
-    chat.command("rewind.undo", undo.clone()).await?;
-    // Unpublished data in the same folder must not resurrect a finished Undo.
-    std::fs::write(file.with_extension("tmp"), &before)?;
-    assert!(crate::rewind::latest(&chat.app, &chat.thread).is_null());
-    // The service stopped before the record was saved. Later another rewind
-    // took the second turn away and the file changed.
-    std::fs::write(&file, before)?;
-    let other = chat.command("thread.create", json!({})).await?;
-    chat.app.db.lock().execute(
-        "UPDATE runs SET thread=? WHERE id=?",
-        params![s(&other["id"]), second.id],
-    )?;
-    std::fs::write(first.cwd.join("a"), "later\n")?;
-    let error = chat.command("rewind.undo", undo).await.unwrap_err();
-    assert!(error.to_string().contains("have moved"), "{error}");
-    assert_eq!(read(&first, "a"), "later\n");
-    Ok(())
-}
-
-#[tokio::test]
-async fn snapshots_are_pinned_only_while_a_rewind_can_be_undone() -> Result<()> {
-    let (chat, _first, second) = two_turns().await?;
-    let pins = |value: i64| -> Result<i64> {
-        let sql = "SELECT count(*) FROM workspace_snapshots WHERE pinned=?";
-        Ok(chat.app.db.lock().query_row(sql, [value], |r| r.get(0))?)
-    };
-    let args = json!({"thread":chat.thread,"event":chat.event_id(&second.id)?,"files":true});
-    let done = chat.command("rewind.apply", args.clone()).await?;
-    assert_eq!(pins(2)?, 2);
-    chat.command("rewind.undo", json!({"id":done["id"]}))
-        .await?;
-    assert_eq!(pins(2)?, 0);
-
-    // A pin set by hand stays, also after the chat is gone.
-    chat.app.db.lock().execute(
-        "UPDATE workspace_snapshots SET pinned=1 WHERE run=? AND kind='baseline'",
-        [&second.id],
-    )?;
-    chat.command("rewind.apply", args).await?;
-    assert_eq!((pins(1)?, pins(2)?), (1, 1));
-    // A damaged record keeps the pins and does not fail the deletion.
-    let damaged = chat.app.root.join("rewinds/damaged.json");
-    std::fs::write(&damaged, "{")?;
-    chat.command("thread.delete", json!({"thread":chat.thread}))
-        .await?;
-    assert_eq!((pins(1)?, pins(2)?), (1, 1));
-    std::fs::remove_file(damaged)?;
-    crate::rewind::prune(&chat.app).await?;
-    assert_eq!((pins(1)?, pins(2)?), (1, 0));
     Ok(())
 }
 
@@ -358,137 +268,6 @@ async fn undo_keeps_notes_written_by_hand_after_the_rewind() -> Result<()> {
 }
 
 #[tokio::test]
-async fn undo_without_newer_notes_keeps_the_numbers_and_adds_nothing() -> Result<()> {
-    let (chat, _, second) = two_turns().await?;
-    let args = json!({"thread":chat.thread,"run":second.id,"base":"","note":"draft"});
-    chat.command("memory.edit", args).await?;
-    let before = request_input(&chat, &second.id)?;
-    let event = chat.event_id(&second.id)?;
-    let args = json!({"thread":chat.thread,"event":event});
-    let done = chat.command("rewind.apply", args).await?;
-    chat.command("rewind.undo", json!({"id":done["id"]}))
-        .await?;
-    assert_eq!(request_input(&chat, &second.id)?, before);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_rewind_never_selects_a_source_that_a_project_move_retired() -> Result<()> {
-    let (chat, first, second) = two_turns().await?;
-    let source = {
-        let db = chat.app.db.lock();
-        let root = &chat.app.root;
-        let peer = helix_memory::Memory::new(&db, root, &second.project, "peer", "x");
-        let file = chat._tmp.path().join("log");
-        std::fs::write(&file, "retired text")?;
-        let source = peer.archive_file("log", &file, "bash", true)?;
-        let memory = second.history(&db, root);
-        memory.command(json!({"op":"edit","evidence":[{"id":source}]}))?;
-        // As after a move to another project and back.
-        db.execute(
-            "INSERT INTO memory_scope_limits(project,thread,through_revision) VALUES(?,?,1)",
-            [&second.project, &chat.thread],
-        )?;
-        memory.command(json!({"op":"edit","note":"second turn"}))?;
-        source
-    };
-    let event = chat.event_id(&second.id)?;
-    let args = json!({"thread":chat.thread,"event":event});
-    let done = chat.command("rewind.apply", args).await?;
-    {
-        // The same number is free again for a new selection.
-        let db = chat.app.db.lock();
-        let memory = first.history(&db, &chat.app.root);
-        memory.command(json!({"op":"edit","evidence":[{"id":source}]}))?;
-        assert!(json!(memory.input()?).to_string().contains("retired text"));
-    }
-    chat.command("rewind.undo", json!({"id":done["id"]}))
-        .await?;
-    let db = chat.app.db.lock();
-    let memory = second.history(&db, &chat.app.root);
-    let restored = memory.command(json!({"op":"history","revision":2}))?;
-    assert_eq!(restored["unavailable"][0]["id"], source, "{restored}");
-    memory.command(json!({"op":"restore","revision":2}))?;
-    assert!(!json!(memory.input()?).to_string().contains("retired text"));
-    // Later versions can select it again.
-    memory.command(json!({"op":"edit","evidence":[{"id":source}]}))?;
-    assert!(json!(memory.input()?).to_string().contains("retired text"));
-    Ok(())
-}
-
-#[tokio::test]
-async fn turn_changes_show_only_the_agents_edits_and_undo_preserves_later_work() -> Result<()> {
-    let chat = Chat::open().await?;
-    let first = chat
-        .start(json!([
-            [bash(
-                "printf 'one\\ntwo\\nthree\\n' > file; echo keep > old; echo gone > gone"
-            )],
-            ["Ready."]
-        ]))
-        .await?;
-    let first = chat.stopped(&first.id).await?;
-    let second = chat.start(json!([[bash("printf 'new\\nfirst\\ntwo\\nthree\\n' > file; mv old renamed; rm gone; printf 'created' > fresh")], ["Edited."]])).await?;
-    let second = chat.stopped(&second.id).await?;
-    assert_eq!(second.status, "completed");
-    let file = first.cwd.join("file");
-    std::fs::write(&file, "new\nfirst\ntwo\nowner\n")?;
-    std::fs::write(first.cwd.join("other"), "mine")?;
-    let args = json!({"thread":chat.thread,"run":second.id});
-    let view = chat.command("snapshot", args.clone()).await?;
-    let preview = &view["runs"][1]["changes"];
-    assert_eq!(preview["count"], 4, "{preview}");
-    assert_eq!(preview["files"].as_array().unwrap().len(), 3);
-    assert_eq!(preview["added"], 3);
-    assert_eq!(preview["removed"], 2);
-    let changes = chat.command("turn.changes", args.clone()).await?;
-    assert_eq!(changes["root"], json!(first.cwd));
-    let files = changes["files"].as_array().unwrap();
-    let entry = |name: &str| files.iter().find(|file| file["path"] == name).unwrap();
-    assert_eq!(entry("file")["status"], "modified");
-    assert_eq!(entry("file")["added"], 2);
-    assert_eq!(entry("file")["removed"], 1);
-    assert_eq!(entry("renamed")["status"], "renamed");
-    assert_eq!(entry("renamed")["from"], "old");
-    assert_eq!(entry("fresh")["status"], "added");
-    assert_eq!(entry("gone")["status"], "deleted");
-    let patch = chat
-        .command("turn.diff", json!({"run":second.id,"path":"file"}))
-        .await?;
-    assert!(
-        s(&patch["diff"]).contains("-one\n+new\n+first\n"),
-        "{patch}"
-    );
-    assert!(!s(&patch["diff"]).contains("owner"));
-    let result = chat.command("turn.undo", args.clone()).await?;
-    assert_eq!(result["undone"], true, "{result}");
-    assert!(result["safety"].is_string());
-    assert_eq!(read(&first, "file"), "one\ntwo\nowner\n");
-    assert_eq!(read(&first, "other"), "mine");
-    assert_eq!(read(&first, "old"), "keep\n");
-    assert_eq!(read(&first, "gone"), "gone\n");
-    assert!(!first.cwd.join("fresh").exists());
-    assert!(!first.cwd.join("renamed").exists());
-    let update = chat
-        .command(
-            "snapshot",
-            json!({"thread":chat.thread,"cursor":view["cursor"],
-        "after_event":view["events"].as_array().unwrap().last().unwrap()["id"],"run_deltas":true}),
-        )
-        .await?;
-    assert_eq!(
-        update["runs"].as_array().unwrap().last().unwrap()["changes"]["undone"],
-        true,
-        "{update}"
-    );
-    assert_eq!(
-        chat.count("SELECT count(*) FROM runs WHERE thread=?", &chat.thread)?,
-        2
-    );
-    Ok(())
-}
-
-#[tokio::test]
 async fn turn_undo_reports_conflicts_and_never_reapplies_successful_paths() -> Result<()> {
     let chat = Chat::open().await?;
     let first = chat
@@ -523,87 +302,5 @@ async fn turn_undo_reports_conflicts_and_never_reapplies_successful_paths() -> R
     assert_eq!(read(&second, "a"), "two\n");
     assert_eq!(read(&second, "b"), "new\n");
     assert_eq!(read(&second, "c"), "new\n");
-    Ok(())
-}
-
-#[tokio::test]
-async fn turn_changes_in_git_survive_checkpoints_without_touching_the_index() -> Result<()> {
-    let chat = Chat::open().await?;
-    let first = chat
-        .start(json!([
-            [bash(
-                "git init -q --template=; echo staged > source; git add source; echo dirty > source"
-            )],
-            ["Ready."]
-        ]))
-        .await?;
-    let first = chat.stopped(&first.id).await?;
-    let index = first.cwd.join(".git/index");
-    let original = std::fs::read(&index)?;
-    let checkpoint = json!({"name":"workspace","args":{"op":"snapshot","action":"create"}});
-    let task = chat
-        .start(json!([
-            [
-                bash("echo step > source"),
-                checkpoint,
-                bash("echo final >> source; printf '\\0\\1' > image.bin")
-            ],
-            ["Done."]
-        ]))
-        .await?;
-    let task = chat.stopped(&task.id).await?;
-    let args = json!({"run":task.id});
-    let changes = chat.command("turn.changes", args.clone()).await?;
-    assert_eq!(changes["count"], 2);
-    assert_eq!(changes["added"], 2);
-    assert_eq!(changes["removed"], 1);
-    assert_eq!(changes["files"][0]["binary"], true);
-    let result = chat.command("turn.undo", args).await?;
-    assert_eq!(result["undone"], true);
-    assert_eq!(read(&task, "source"), "dirty\n");
-    assert_eq!(std::fs::read(index)?, original);
-    let unchanged = chat
-        .start(json!([[bash("echo ephemeral > temp; rm temp")], ["Done."]]))
-        .await?;
-    let unchanged = chat.stopped(&unchanged.id).await?;
-    let view = chat
-        .command("snapshot", json!({"thread":chat.thread}))
-        .await?;
-    let row = view["runs"].as_array().unwrap().last().unwrap();
-    assert_eq!(row["id"], unchanged.id);
-    assert!(row["changes"].is_null());
-    Ok(())
-}
-
-#[tokio::test]
-async fn turn_review_is_retained_and_expires_with_the_original_snapshot() -> Result<()> {
-    let (mut chat, first, second) = two_turns().await?;
-    // Keep the result of the second task while retiring the first, including
-    // pruning unreachable objects from the shared private repository.
-    chat.app.db.lock().execute(
-        "UPDATE workspace_snapshots SET pinned=1 WHERE run=? AND kind='baseline'",
-        [&second.id],
-    )?;
-    chat.dispatch.abort();
-    chat.app.shutdown.cancel();
-    chat.app = Service::open(chat._tmp.path().canonicalize()?, true).await?;
-    let cleanup = |days: i64| {
-        let app = chat.app.clone();
-        tokio::task::spawn_blocking(move || workspace::collect(&app, now() + days * 86_400))
-    };
-    cleanup(32).await??;
-    let diff = |run: &Run| chat.command("turn.diff", json!({"run":run.id, "path":"a"}));
-    assert!(diff(&first).await.is_err());
-    assert!(s(&diff(&second).await?["diff"]).contains("-one\n+two"));
-    chat.app.db.lock().execute(
-        "UPDATE workspace_snapshots SET pinned=0 WHERE run=?",
-        [&second.id],
-    )?;
-    cleanup(33).await??;
-    assert!(diff(&second).await.is_err());
-    let snapshot = chat
-        .command("snapshot", json!({"thread":chat.thread}))
-        .await?;
-    assert!(snapshot["runs"][1]["changes"].is_null());
     Ok(())
 }

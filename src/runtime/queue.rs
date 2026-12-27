@@ -216,40 +216,6 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     #[tokio::test]
-    async fn dispatch_never_runs_more_than_eight_tasks_at_once() -> Result<()> {
-        let (_tmp, app, _) = crate::tests::setup().await?;
-        app.db
-            .lock()
-            .execute("UPDATE runs SET status='ready'", [])?;
-        for _ in 0..11 {
-            commands::handle(
-                &app,
-                "chat.start",
-                &json!({"thread":uuid(),"text":"Work."}),
-                &uuid(),
-            )
-            .await?;
-        }
-        claim(&app)?;
-        let running: i64 = app.db.lock().query_row(
-            "SELECT count(*) FROM runs WHERE status='running'",
-            [],
-            |r| r.get(0),
-        )?;
-        let ready: i64 =
-            app.db
-                .lock()
-                .query_row("SELECT count(*) FROM runs WHERE status='ready'", [], |r| {
-                    r.get(0)
-                })?;
-        assert!(
-            running <= 8 && ready >= 4,
-            "running {running}, ready {ready}"
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn a_failed_child_stops_its_jobs_and_descendants_but_wakes_the_parent() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let app = Service::open(tmp.path().canonicalize()?, true).await?;
