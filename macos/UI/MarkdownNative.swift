@@ -269,9 +269,10 @@ struct MarkdownSegment {
         if result.length == 0 { result.append(NSAttributedString(string: " ", attributes: [.font: base])) }
         let all = NSRange(location: 0, length: result.length)
         result.addAttribute(.paragraphStyle, value: style, range: all)
-        // Without a text view nothing else gives a link its color.
+        // Both the row and its selectable overlay use the cell's link style.
         result.enumerateAttribute(.link, in: all) { link, range, _ in
-            if link != nil { result.addAttribute(.foregroundColor, value: NSColor.helixLink, range: range) }
+            guard link != nil else { return }
+            result.addAttributes([.foregroundColor: NSColor.helixLink, .underlineStyle: NSUnderlineStyle.single.rawValue], range: range)
         }
         return result
     }

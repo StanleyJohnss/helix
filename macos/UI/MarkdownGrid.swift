@@ -28,6 +28,12 @@ import SwiftUI
         }
     }
 
+    /// Keep the cell's link styling instead of applying the system link color
+    /// over it when there is no text view under the pointer.
+    private final class CellLayout: NSTextLayoutManager {
+        override func renderingAttributes(forLink link: Any, at location: NSTextLocation) -> [NSAttributedString.Key: Any] { [:] }
+    }
+
     @MainActor final class Cell {
         let content: AttributedString
         let align: MarkdownBlock.Table.Alignment
@@ -65,7 +71,7 @@ import SwiftUI
         private func lay(_ width: CGFloat) -> NSTextLayoutManager {
             let layout: NSTextLayoutManager
             if let known = self.layout { layout = known } else {
-                layout = NSTextLayoutManager()
+                layout = CellLayout()
                 layout.usesFontLeading = false
                 let container = NSTextContainer(size: .zero), storage = NSTextContentStorage()
                 container.lineFragmentPadding = 0
@@ -88,7 +94,12 @@ import SwiftUI
             defer { if ink != nil { layout.invalidateRenderingAttributes(for: layout.documentRange) } }
             layout.enumerateTextLayoutFragments(from: layout.documentRange.location, options: [.ensuresLayout]) { fragment in
                 let place = fragment.layoutFragmentFrame.origin
-                fragment.draw(at: CGPoint(x: origin.x + place.x, y: origin.y + place.y), in: context)
+                // TextKit draws whole-fragment backgrounds at the context origin
+                // even when draw(at:in:) offsets the glyphs.
+                context.saveGState()
+                context.translateBy(x: origin.x + place.x, y: origin.y + place.y)
+                fragment.draw(at: .zero, in: context)
+                context.restoreGState()
                 return true
             }
         }
@@ -166,6 +177,7 @@ import SwiftUI
     private(set) lazy var text: MarkdownTextView = {
         let text = MarkdownTextView.make()
         text.plain = true
+        text.linkTextAttributes = [.cursor: NSCursor.pointingHand]
         text.extras = { [weak self] in self?.items() ?? [] }
         return text
     }()
