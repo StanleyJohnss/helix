@@ -17,13 +17,16 @@ pub async fn dispatch(app: App) {
         if app.shutdown.is_cancelled() {
             break;
         }
-        if let Err(e) = claim(&app) {
-            app.diagnostics.error("run.claim", &e);
+        let claim = claim(&app);
+        if let Err(e) = &claim {
+            app.diagnostics.error("run.claim", e);
         }
         tokio::select! {
             _ = app.shutdown.cancelled() => break,
             _ = app.dispatch.notified() => {},
-            _ = tokio::time::sleep(Duration::from_secs(30)) => {},
+            // Enqueuing work and freeing slots both signal dispatch. Only
+            // a failed claim needs a retry without another transition.
+            _ = tokio::time::sleep(Duration::from_secs(30)), if claim.is_err() => {},
         }
     }
 }

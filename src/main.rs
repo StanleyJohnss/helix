@@ -461,9 +461,12 @@ async fn serve() -> Result<Option<std::time::Instant>> {
     let end = std::time::Instant::now() + STOP_WINDOW;
     let work = async {
         let _ = tokio::join!(calendar, runtime);
-        while !app.active.lock().is_empty() || !app.jobs.lock().is_empty() || git::writing() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        // Once the dispatcher exits, shutdown is the sole consumer of the
+        // permit left by each run or job after removing its active entry.
+        while !app.active.lock().is_empty() || !app.jobs.lock().is_empty() {
+            app.dispatch.notified().await;
         }
+        git::settle().await;
         let extensions = std::mem::take(&mut *app.extensions.lock());
         extensions.shutdown().await;
     };

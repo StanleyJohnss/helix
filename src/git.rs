@@ -26,9 +26,16 @@ const LISTED: usize = 1000;
 
 /// Commands that change something and must not be cut off by a normal exit.
 static WRITING: AtomicUsize = AtomicUsize::new(0);
+static WRITES_FINISHED: Notify = Notify::const_new();
 
-pub fn writing() -> bool {
-    WRITING.load(Ordering::Relaxed) > 0
+fn writing() -> bool {
+    WRITING.load(Ordering::Acquire) > 0
+}
+
+pub async fn settle() {
+    while writing() {
+        WRITES_FINISHED.notified().await;
+    }
 }
 
 struct Writing;
@@ -42,7 +49,9 @@ impl Writing {
 
 impl Drop for Writing {
     fn drop(&mut self) {
-        WRITING.fetch_sub(1, Ordering::Relaxed);
+        if WRITING.fetch_sub(1, Ordering::Release) == 1 {
+            WRITES_FINISHED.notify_one();
+        }
     }
 }
 
