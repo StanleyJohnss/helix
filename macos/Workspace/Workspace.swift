@@ -219,7 +219,7 @@ final class HelixCommentDraft {
         }()
         if select {
             waiting[tab.id] = nil
-            tab.go(to: address.location)
+            tab.go(to: address.location, fromLink: true)
             self.select(tab)
         } else {
             if !address.location.isEmpty { waiting[tab.id] = address.location }
@@ -239,7 +239,7 @@ final class HelixCommentDraft {
             touch(tab)
             fresh.remove(tab.id)
             tab.start()
-            if let at = waiting.removeValue(forKey: tab.id) { tab.go(to: at) }
+            if let at = waiting.removeValue(forKey: tab.id) { tab.go(to: at, fromLink: true) }
         }
         save()
     }

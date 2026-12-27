@@ -585,7 +585,7 @@ private struct Failure: LocalizedError {
         }
     }
 
-    fileprivate static func page(_ folder: URL, _ name: String, _ model: [String: Any]) async throws
+    fileprivate static func page(_ folder: URL, _ name: String, _ model: [String: Any], at: String = "") async throws
         -> (HelixDocumentTab, Service, NSWindow, WKWebView) {
         let file = folder.appendingPathComponent(name)
         try Data("x".utf8).write(to: file)
@@ -597,7 +597,7 @@ private struct Failure: LocalizedError {
         }
         let workspace = HelixWorkspace()
         workspace.service = service
-        let tab = workspace.open(HelixDocumentAddress(path: file.path))
+        let tab = workspace.open(HelixDocumentAddress(path: file.path, location: at))
         await tab.settled()
         // The fixtures below exercise the full CSV and text editors.
         if tab.dataStudio { await tab.showDataStudio(false) }
@@ -607,7 +607,41 @@ private struct Failure: LocalizedError {
         return (tab, service, window, web)
     }
 
+    private static func htmlSourceLink(_ folder: URL) async throws {
+        let file = folder.appendingPathComponent("linked-form.html")
+        let html = "<main>\n<input id='draft'>\n</main>"
+        try Data(html.utf8).write(to: file)
+        let workspace = HelixWorkspace(), service = Service()
+        service.reply = { _, _ in
+            ["document": ["id": "d", "version": "1", "editable": true],
+             "model": ["kind": "text", "language": "html", "html": true, "text": html]]
+        }
+        workspace.service = service
+        let tab = workspace.open(HelixDocumentAddress(path: file.path))
+        await tab.settled()
+        let window = host(HelixDocumentView(tab: tab, workspace: workspace, openLink: { _ in }))
+        defer { window.close(); tab.stop() }
+        try await wait("HTML form") {
+            guard let web = find(WKWebView.self, in: window.contentView!) else { return false }
+            return (try? await run(web, "return !!document.getElementById('draft')")) as? Bool == true
+        }
+        guard let live = find(WKWebView.self, in: window.contentView!) else { throw Failure(errorDescription: "Missing form") }
+        try await run(live, """
+            const field = document.getElementById('draft')
+            field.value = 'Keep this text'
+            field.dispatchEvent(new Event('input', { bubbles: true }))
+            """)
+        try require(workspace.open(HelixDocumentAddress(path: file.path, location: "line=2")) === tab, "duplicate HTML tab")
+        try await wait("HTML source") { tab.source && tab.canEditSource }
+        try require(await !tab.park(while: { true }), "evicted unsaved form input behind the source")
+        await tab.toggleHTMLSource()
+        try await wait("the source link discarded the form") { find(WKWebView.self, in: window.contentView!) === live }
+        try require(try await run(live, "return document.getElementById('draft').value") as? String == "Keep this text",
+                    "the HTML input was lost")
+    }
+
     static func viewer(_ folder: URL) async throws {
+        try await htmlSourceLink(folder)
         try await outsideTheBody(folder)
         // Code: edit one line, select it, find, and keep the network closed.
         let code = (1...300).map { "let value\($0) = \($0) // line" }.joined(separator: "\n")
@@ -658,8 +692,25 @@ private struct Failure: LocalizedError {
         try await wait("find scrolls") {
             (try? await run(web, "return document.getElementById('stage').scrollTop > 3000")) as? Bool == true
         }
-        tab.go(to: "line=290")
+        tab.go(to: "line=290-292", fromLink: true)
         try await wait("show") { (try? await run(web, "return document.getElementById('stage').scrollTop > 4600")) as? Bool == true }
+        try require(try await run(web, """
+            const rows = document.querySelectorAll('.code-sheet .row.here')
+            return rows.length === 3 && rows[0] === V.view.row(290) && rows[2] === V.view.row(292) &&
+                rows[0].querySelector('.k-keyword')?.textContent === 'let' &&
+                rows[0].dataset.line === '290' && rows[2].dataset.line === '292' &&
+                getComputedStyle(rows[0], '::before').content !== 'none' &&
+                !workspace.show('line=9007199254740992')
+            """) as? Bool == true, "source line numbers, highlighting or range")
+        try require(tab.canEditSource, "source editor unavailable")
+        (tab.viewer as? HelixPageViewer)?.focusSource()
+        try await wait("Edit source did not focus the linked line") {
+            (try? await run(web, """
+                const field = V.view.field
+                return document.activeElement === field && field.selectionStart === field.selectionEnd &&
+                    field.selectionStart === field.value.indexOf('let value290')
+                """)) as? Bool == true
+        }
         let network = try await run(web, """
             return await new Promise(done => {
                 const image = new Image();
@@ -697,6 +748,16 @@ private struct Failure: LocalizedError {
         window = host(HelixDocumentView(tab: tab, workspace: workspace, openLink: { _ in }))
         try await wait("web view reuse") { find(WKWebView.self, in: window.contentView!) === held }
         try require(try await run(held, "return document.getElementById('stage').scrollTop > 4600") as? Bool == true, "kept scroll")
+        try require(try await run(held, """
+            const field = V.view.field, original = field.value
+            const numbered = n => V.view.row(n).dataset.line === String(n) && V.view.row(n).textContent.includes('value290')
+            field.value = original.replace('\\n', '\\n\\n')
+            V.view.typed()
+            const moved = numbered(291)
+            field.value = original
+            V.view.typed()
+            return moved && numbered(290)
+            """) as? Bool == true, "line numbers after insertion and removal")
         window.close()
         tab.stop()
 
@@ -713,6 +774,27 @@ private struct Failure: LocalizedError {
             return y(block) > previous &&
                 ['.pin', '.change'].every(selector => Math.abs(y(document.querySelector(selector)) - y(block)) < 1);
             """) as? Bool == true, "the comment and change stayed behind when Markdown reflowed")
+        tab.go(to: "line=2-3", fromLink: true)
+        try await wait("a Markdown link did not switch the existing preview to the requested source lines") {
+            (try? await run(web, "return V.view.source && document.querySelectorAll('.code-sheet .row.here').length === 2"))
+                as? Bool == true
+        }
+        window.close()
+        tab.stop()
+
+        // HTML keeps its live preview by default. A line link opens the same
+        // editor as other source files. Leaving it must first save any edits.
+        (tab, service, window, web) = try await page(folder, "linked.html",
+            ["kind": "text", "language": "html", "html": true, "text": "<main>\nHello\n</main>"], at: "line=2")
+        try require(tab.source && tab.canEditSource, "HTML link opened the live page instead of the editor")
+        try await run(web, """
+            const field = V.view.field
+            field.value = field.value.replace('Hello', 'Welcome')
+            field.dispatchEvent(new Event('input'))
+            """)
+        await tab.toggleHTMLSource()
+        try require(!tab.source && service.changes.first?["at"] as? String == "line=2" &&
+                    service.changes.first?["text"] as? String == "Welcome", "switching to preview lost the HTML edit")
         window.close()
         tab.stop()
 
@@ -933,6 +1015,9 @@ private struct Failure: LocalizedError {
         try typed("file:///tmp/a b.pdf#page=2", "/tmp/a b.pdf", "page=2")
         try typed("file://localhost/tmp/a", "/tmp/a")
         try typed(named.path, named.path)
+        let code = HelixDocumentAddress.reference(named.path + ":3", code: true)
+        try require(code.flatMap { HelixDocumentAddress(url: $0) } == HelixDocumentAddress(path: named.path, location: "line=3"),
+                    "an inline path treated a literal number sign as a fragment")
         try typed(named.path + "#page=3", named.path, "page=3")
         try typed(named.path.replacingOccurrences(of: " ", with: "\\ "), named.path)
         for other in ["example.com/a", "what is /etc", "//host/x", "file://server/share", "/", "C++"] {

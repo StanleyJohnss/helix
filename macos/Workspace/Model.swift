@@ -171,7 +171,7 @@ typealias HelixEmbeddedPanel = (view: () -> AnyView, live: () -> Bool, wake: () 
 
 @MainActor final class HelixDocumentTab: ObservableObject, Identifiable {
     enum Load: Equatable { case loading, ready, missing, unreadable(String) }
-    struct Reveal: Equatable { let at: String; let token: Int }
+    struct Reveal: Equatable { let at: String; let token: Int; let source: Bool }
 
     let id = UUID().uuidString.lowercased()
     let path: String
@@ -207,7 +207,8 @@ typealias HelixEmbeddedPanel = (view: () -> AnyView, live: () -> Bool, wake: () 
     @Published private(set) var draft: HelixCommentDraft?
     @Published var finding = false { didSet { if !finding { query = "" } } }
     @Published private(set) var found = ""
-    @Published var source = false
+    @Published private(set) var source = false
+    @Published var canEditSource = false
     @Published var thumbnails = false
     @Published private(set) var dataStudio = false
     var hasDataEditor: Bool { HelixDocumentKind.dataEditorTypes.contains(url.pathExtension.lowercased()) }
@@ -217,6 +218,8 @@ typealias HelixEmbeddedPanel = (view: () -> AnyView, live: () -> Bool, wake: () 
     weak var viewer: HelixDocumentViewer?
     /// The tab's viewer, kept while another tab is shown.
     var page: HelixDocumentViewer?
+    /// A live HTML form can hold unsaved input while its source is visible.
+    var livePreview: HelixLiveHTML.Viewer?
     /// What an evicted viewer showed, for the next one.
     var kept: Any?
     /// Words in the find field.
@@ -292,6 +295,8 @@ typealias HelixEmbeddedPanel = (view: () -> AnyView, live: () -> Bool, wake: () 
         if case .terminal(let session) = embedded { session.close() }
         page?.close()
         page = nil
+        livePreview?.close()
+        livePreview = nil
         closeData()
         watcher?.stop()
         watcher = nil
@@ -312,11 +317,33 @@ typealias HelixEmbeddedPanel = (view: () -> AnyView, live: () -> Bool, wake: () 
         await edits?.value
     }
 
-    func go(to at: String) {
+    /// A file link requests the source lines. A comment or a saved scroll
+    /// position can refer to the same lines in Markdown preview.
+    func go(to at: String, fromLink: Bool = false) {
         guard !at.isEmpty else { return }
+        let lines = fromLink && HelixLocation(at).lines != nil
+        if kind == .html && lines { showHTMLSource(true) }
         location = at
         tokens += 1
-        reveal = Reveal(at: at, token: tokens)
+        reveal = Reveal(at: at, token: tokens, source: lines)
+    }
+
+    func toggleHTMLSource() async {
+        let showing = source
+        if showing {
+            await commit()
+            guard unsaved == nil, source == showing else { return }
+        }
+        showHTMLSource(!showing)
+    }
+
+    private func showHTMLSource(_ enabled: Bool) {
+        guard source != enabled else { return }
+        selection = nil
+        finding = false
+        position = ""
+        canEditSource = false
+        source = enabled
     }
 
     private var needsModel: Bool { kind == .page }

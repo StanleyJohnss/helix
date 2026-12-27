@@ -452,6 +452,7 @@ struct HelixPageContainer: NSViewRepresentable {
             }
             if let reveal = tab.reveal, reveal.token != token {
                 options["at"] = reveal.at
+                if reveal.source { options["source"] = true }
             } else if !loaded && options["saved"] == nil && !tab.location.isEmpty {
                 // A restored position is where the reader was, not a request for the source.
                 options["at"] = tab.location
@@ -486,7 +487,7 @@ struct HelixPageContainer: NSViewRepresentable {
         }
         if let reveal = tab.reveal, reveal.token != token {
             token = reveal.token
-            call("workspace.show(at)", ["at": reveal.at])
+            call("workspace.show(at, source)", ["at": reveal.at, "source": reveal.source])
         }
     }
 
@@ -570,6 +571,7 @@ struct HelixPageContainer: NSViewRepresentable {
         case "position":
             tab.location = message.string("at")
             tab.position = message.string("label")
+            tab.canEditSource = message.flag("canEditSource")
         case "link":
             guard let url = URL(string: message.string("url")) else { return }
             if tab.model?.flag("markdown") == true,
@@ -608,6 +610,12 @@ struct HelixPageContainer: NSViewRepresentable {
     func zoom(_ step: Int) {
         scale = step == 0 ? 1 : min(3, max(0.5, ((scale + Double(step) * 0.1) * 10).rounded() / 10))
         call("workspace.zoom(scale)", ["scale": scale])
+    }
+
+    func focusSource() {
+        guard ready, let web else { return }
+        web.window?.makeFirstResponder(web)
+        call("workspace.focusSource()", [:])
     }
 
     func focusDataFilter() {

@@ -140,8 +140,11 @@ struct HelixDocumentAddress: Equatable {
             return URL(string: text).flatMap(markdown)
         }
         guard !text.contains("://"), !text.hasPrefix("//"), !text.contains("\n"),
-              !text.prefix(while: { $0 != "/" }).contains(where: \.isWhitespace),
-              let url = URL(string: text), let address = Self(link: url) else { return nil }
+              !text.prefix(while: { $0 != "/" }).contains(where: \.isWhitespace) else { return nil }
+        // A path copied from Finder may contain a literal # or percent sequence.
+        // Inline code preserves the name as written, unlike a URL destination.
+        let literal = code && (text.hasPrefix("/") || text.hasPrefix("~/"))
+        guard let address = literal ? Self(text: text) : URL(string: text).flatMap(Self.init(link:)) else { return nil }
         let file = (address.path as NSString).lastPathComponent
         if address.path.contains("/") {
             guard !address.path.hasSuffix("/"), !address.path.hasPrefix(" "),
@@ -289,20 +292,21 @@ enum HelixDocumentKind: String {
         "yaml", "yml", "toml", "xml", "ini", "cfg", "conf", "plist", "swift", "rs", "py", "js", "mjs", "cjs", "ts",
         "tsx", "jsx", "c", "h", "cpp", "hpp", "cc", "m", "mm", "java", "kt", "go", "rb", "php", "pl", "lua", "sh",
         "zsh", "bash", "sql", "css", "scss", "less", "r", "scala", "cs", "dart", "ex", "exs", "clj", "hs", "tex",
-        "diff", "patch", "env", "gitignore", "lock", "vue", "svelte"
+        "diff", "patch", "env", "gitignore", "lock", "vue", "svelte", "mdx", "pyw", "mts", "xhtml",
+        "sass", "fish", "command", "cxx", "hh", "kts"
     ]
     static let solidTypes: Set<String> = ["hcad", "stl", "3mf", "obj", "glb", "gltf", "step", "stp"]
     static let imageTypes: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "heic", "tif", "tiff", "bmp", "svg"]
 
     init(path: String) {
-        let url = path as NSString
-        let type = url.pathExtension.lowercased()
+        let file = path as NSString
+        let type = file.pathExtension.lowercased()
         if type == "pdf" { self = .pdf }
         else if type == "html" || type == "htm" { self = .html }
         else if Self.imageTypes.contains(type) { self = .image }
         else if Self.solidTypes.contains(type) { self = .solid }
         else if Self.pageTypes.contains(type) || Self.dataTypes.contains(type)
-                    || ["Makefile", "Dockerfile", "LICENSE", "README", ".gitignore", ".env"].contains(url.lastPathComponent) {
+                    || ["Makefile", "Dockerfile", "LICENSE", "README", ".gitignore", ".env"].contains(file.lastPathComponent) {
             self = .page
         } else { self = .other }
     }

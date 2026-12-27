@@ -728,7 +728,11 @@ const V = {
 
 window.workspace = {
   load: (model, options) => V.load(model, options),
-  show: at => V.show(at),
+  show(at, source) {
+    if (source && V.model?.markdown) V.view.mode(true)
+    return V.show(at)
+  },
+  focusSource: () => V.view?.focusSource?.(),
   theme: theme => V.setTheme(theme),
   comments: list => { V.comments = list ?? []; V.mark() },
   changes: list => { V.differences = list ?? []; V.mark() },
