@@ -115,7 +115,7 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
          CREATE INDEX IF NOT EXISTS active_requests ON requests(run) WHERE status='pending';
          CREATE INDEX IF NOT EXISTS active_calls ON calls(run) WHERE status='executing';
          CREATE INDEX IF NOT EXISTS active_jobs ON jobs(run) WHERE status IN ('queued','running');
-         CREATE INDEX IF NOT EXISTS outstanding_jobs ON jobs(run) WHERE status IN ('queued','running','approval');
+         DROP INDEX IF EXISTS outstanding_jobs;
          CREATE INDEX IF NOT EXISTS active_questions ON questions(run) WHERE status='open';",
     )?;
     let archived = recover(&tx, root)?;
@@ -407,6 +407,7 @@ pub fn pending(db: &Connection, run: &str) -> Result<bool> {
 }
 
 pub fn pending_signal(db: &Connection, run: &str) -> Result<Option<String>> {
+    // Older inbox rows can still carry an owner's answer as "approval".
     find(
         db,
         "SELECT i.kind

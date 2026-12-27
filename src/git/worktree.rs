@@ -203,7 +203,7 @@ impl Tree {
         let jobs = app.jobs.lock();
         let mut statement = db.prepare(
             "SELECT id,status IN ('ready','running','paused','waiting') OR fork_pending OR EXISTS(
-                SELECT 1 FROM jobs WHERE run=r.id AND status IN ('queued','running','approval'))
+                SELECT 1 FROM jobs WHERE run=r.id AND status IN ('queued','running'))
              FROM runs r WHERE thread=?1",
         )?;
         let mut runs = statement.query([thread])?;

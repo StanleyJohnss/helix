@@ -98,7 +98,7 @@ A process that starts its own session with `setsid` outlives cancellation, as th
 - Real cache hits, token counts and the provider's prompt order. These need live requests.
 - Whether the plan route accepts `prompt_cache_key`. The original build omitted it. The live runs below used [per-chat cache keys](../crates/provider/README.md#service-contract).
 - Mac control capture on real windows. Only the simulated window checks ran, without Accessibility permission.
-- Remote MCP servers. Helix lists a server's tools before each call. That takes about a millisecond locally and one more round trip for a remote server.
+- Remote MCP latency. Helix now [caches tool lists per session](../crates/extensions/README.md#session-lifetime) over both stdio and HTTP. For protocol `2026-07-28`, the first page to expire determines when to refresh the list. If any page omits `ttlMs` or sets it to zero, each call still needs a fresh `tools/list` and at least one extra round trip. Legacy lists have no time limit. Explicit tool or schema lookups and change notices trigger a refresh. [Loopback tests](../crates/extensions/tests/cache.rs) check request counts without measuring a remote server.
 
 ## Live tool selection, 27 December 2026
 

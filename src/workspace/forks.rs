@@ -184,7 +184,7 @@ impl Workspace<'_> {
             "SELECT json_object('fork',f.id,'run',f.run,'agent',f.agent,'base_snapshot',f.base_snapshot,'created',f.created,
               'status',CASE WHEN EXISTS(SELECT 1 FROM runs r WHERE (r.fork=f.id OR r.id=coalesce(f.agent,f.run))
                   AND (r.status IN ('ready','running','waiting','paused') OR r.fork_pending))
-                  OR EXISTS(SELECT 1 FROM jobs WHERE fork=f.id AND status IN ('queued','running','approval'))
+                  OR EXISTS(SELECT 1 FROM jobs WHERE fork=f.id AND status IN ('queued','running'))
                   THEN 'active' ELSE 'completed' END)
              FROM workspace_forks f WHERE f.project=? AND f.discarded IS NULL AND f.pending IS NULL ORDER BY f.rowid",
              [self.project])?;
@@ -248,7 +248,7 @@ pub(super) fn remove(app: &App, id: &str, fork: &Fork) -> Result<()> {
         .context("Fork is in use by an active command or job")?;
     let busy: bool = app.db.lock().query_row(
         "SELECT EXISTS(SELECT 1 FROM runs WHERE fork=?1 AND (status IN ('running','waiting','ready','paused') OR fork_pending))
-             OR EXISTS(SELECT 1 FROM jobs WHERE fork=?1 AND status IN ('queued','running','approval'))
+             OR EXISTS(SELECT 1 FROM jobs WHERE fork=?1 AND status IN ('queued','running'))
              OR EXISTS(SELECT 1 FROM workspace_forks f JOIN runs r ON r.id=f.run
                  WHERE f.id=?1 AND f.agent IS NOT NULL AND r.status IN ('running','ready','waiting','paused')
                  AND NOT EXISTS(SELECT 1 FROM runs WHERE id=f.agent))", [id], |row| row.get(0))?;
