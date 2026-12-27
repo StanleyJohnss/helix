@@ -850,7 +850,8 @@ def chat_shortcuts_and_paste(home):
     tasks = [
         {"cmd": "show", "thread": thread}, {"cmd": "controls"}, {"cmd": "sidebarShortcut"}, shortcut("f"),
         {"cmd": "show", "page": "scheduled"}, shortcut("1"), view,
-        {"cmd": "toggleBrowser"}, shortcut("w"),
+        # Start with a single new tab, independent of documents restored from earlier scenarios.
+        {"cmd": "closePanels", "tabs": True}, {"cmd": "toggleBrowser"}, view, shortcut("w"),
     ]
     # The controls probe measures the title bar while the window is ordered out.
     if "--offscreen" in sys.argv:
@@ -871,8 +872,9 @@ def chat_shortcuts_and_paste(home):
     assert queued["runs"][-1]["status"] == "waiting"
     message, = queued["followups"]
     assert (message["delivery"], message["text"]) == ("after_turn", "After the timer.")
-    states = [row for row in report if "editor" in row]
-    assert len(states) == 1 and states[0]["thread"] == thread
+    chat, hub = [row for row in report if "editor" in row]
+    assert chat["thread"] == hub["thread"] == thread
+    assert hub["workspace_attached"] and hub["tabs"] == 1 and not hub["web_resident"]
     assert not list((home / "draft-images").glob("*/*.png"))
     with sqlite3.connect(home / "history.sqlite3") as db:
         assert db.execute("SELECT count(*) FROM memory_blocks WHERE label='Pasted image.png' AND binary=1").fetchone()[0] == 1
