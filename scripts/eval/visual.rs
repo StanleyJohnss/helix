@@ -29,7 +29,7 @@ async fn trial(provider: &Provider, account: &str, arm: &str) -> Result<()> {
         if arm == "followup" {
             memory.user_item(
                 &key,
-                &json!({"role":"user","content":[{"type":"input_text","text":QUESTION},picture]}),
+                &json!({"role":"user","content":[{"type":"input_text","text":QUESTION},{"type":"input_text","text":format!("[Screen 1] Image snapshot.png, source {id}")},picture]}),
             )?;
         } else {
             memory.user(&format!("question-{step}"), QUESTION)?;

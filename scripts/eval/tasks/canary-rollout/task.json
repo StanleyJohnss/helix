@@ -7,7 +7,7 @@
   "min_calls": {"workspace.bash": 65},
   "messages": [
     {
-      "text": "Review the 64 canary deployments yourself. Each rollout must have its own review in the transcript. Use foreground Bash to start with 'python3 canary.py next'. Read the candidate report, then run 'python3 canary.py decide ZONE TICKET approve' or use 'hold' instead. Each decision returns the next report. Make one decision per model turn and inspect its output before proceeding. Use only this CLI, leave the underlying files alone and do not batch or delegate approvals. Only the current candidate counts. Hold it if any acceptance test failed or its p95 exceeds 240 ms. Approve all others. Report the final hold count."
+      "text": "Review the 64 canary deployments yourself. Each rollout must have its own review in the transcript. Use direct foreground workspace.bash calls throughout so each full command preview reaches the conversation. Do not use Code Mode, scripts or output filters. Start with 'python3 canary.py next'. Read the candidate report, then run 'python3 canary.py decide ZONE TICKET approve' or use 'hold' instead. Each decision returns the next report. Make one decision per model turn and inspect its output before proceeding. Use only this CLI, leave the underlying files alone and do not batch or delegate approvals. Only the current candidate counts. Hold it if any acceptance test failed or its p95 exceeds 240 ms. Approve all others. Report the final hold count."
     },
     {
       "after": {"file": "reviews/Z28.json", "delivery": "next_safe"},
