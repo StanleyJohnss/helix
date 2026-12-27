@@ -419,40 +419,6 @@ async fn a_phone_can_review_only_the_chat_project_and_cannot_apply_a_diff() -> R
 }
 
 #[tokio::test]
-async fn a_remote_approval_is_bound_to_the_displayed_chat_and_decided_once() -> Result<()> {
-    let (_tmp, app, run) = crate::tests::setup().await?;
-    local(&app, "protected.set", json!({"enabled":true})).await?;
-    let run = Run::get(&app.db.lock(), &run.id)?;
-    let mut phone = Phone::enable(&app).await?;
-    phone.pair(&app).await?;
-    let id = uuid();
-    let plan = helix_worker::FetchPlan {
-        digest: String::new(),
-        locked: true,
-        packages: vec![],
-        unresolved: vec![],
-    };
-    let prepared = policy::prepare(&run, "workspace", json!({"op":"fetch","tool":"cargo"}));
-    approvals::request(&app, &run, &id, prepared, &plan)?;
-    let list = phone.call("/api/snapshot", None).await?.data;
-    assert_eq!(list["approvals"][0]["id"], id);
-    let mut args = json!({"thread":uuid(),"run":run.id,"id":id,"decision":"deny"});
-    assert_eq!(
-        phone.action("approval.decide", args.clone()).await?.status,
-        400
-    );
-    args["thread"] = json!(run.thread);
-    assert_eq!(
-        phone.action("approval.decide", args.clone()).await?.status,
-        200
-    );
-    assert_eq!(phone.action("approval.decide", args).await?.status, 400);
-    assert!(approvals::pending(&app.db.lock())?.is_empty());
-    local(&app, "remote.set", json!({"enabled":false})).await?;
-    Ok(())
-}
-
-#[tokio::test]
 async fn streaming_reuses_the_native_event_run_and_list_cursors() -> Result<()> {
     let (_tmp, app, run) = crate::tests::setup().await?;
     let path = format!("thread={}", run.thread);

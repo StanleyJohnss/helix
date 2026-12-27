@@ -5,7 +5,7 @@
 //! folder only through [`apply`], for files the owner reviewed, bound to the
 //! digest of the reviewed content.
 //!
-//! `work` is writable by confined jobs that may run while the owner reviews,
+//! `work` is writable by jobs that may run while the owner reviews,
 //! so every read inside it goes through directory descriptors opened with
 //! `O_NOFOLLOW`, never through a path that a job could swap for a symlink.
 

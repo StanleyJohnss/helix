@@ -70,7 +70,6 @@ button.soft { background: var(--pane) }
 button.danger, .error { color: var(--bad) }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px }
 .row { display: flex; align-items: center; gap: 8px; min-width: 0 }
-.wrap { flex-wrap: wrap }
 .stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px }
 .grow { flex: 1; min-width: 0 }
 .cut { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
@@ -150,7 +149,6 @@ footer { flex: none; border-top: 1px solid var(--line); padding: 6px 14px max(10
 #decisionBody .choice[aria-pressed=true] { color: var(--accent); border-color: var(--accent); background: var(--tint) }
 #decisionBody .row .choice { flex: none }
 #decisionBody .choice small { display: block; color: var(--muted); font-weight: 400 }
-#decisionBody pre { white-space: pre-wrap; overflow-wrap: anywhere }
 #destination { color: var(--attention); overflow-wrap: anywhere; padding: 4px 0; font-size: .88rem }
 #retarget { margin-top: 6px; text-align: left }
 #composer { align-items: flex-end; gap: 6px; padding: 6px 0 2px }
@@ -179,7 +177,7 @@ footer { flex: none; border-top: 1px solid var(--line); padding: 6px 14px max(10
       </label>
       <button class="primary" id="connect">Pair Device</button>
       <p class="error" role="alert" id="pairError"></p>
-      <small>This device can read chats, approve actions and start tasks with your Mac account’s access to files and apps.</small>
+      <small>This device can read chats, answer questions and start tasks with your Mac account’s access to files and apps.</small>
     </form>
   </section>
   <header id="header" class="row" hidden>
@@ -323,11 +321,8 @@ const thread = () => snapshot?.threads.find(item => item.id === route.thread);
 const root = () => snapshot?.runs?.findLast(run => !run.parent && run.thread === route.thread);
 const draftId = () => route.thread ?? "new";
 const projectName = id => snapshot?.projects.find(project => project.id === id)?.name || "Standalone";
-const requests = () => [
-  ...(snapshot?.questions ?? []).filter(q => q.status === "open"),
-  ...(snapshot?.approvals ?? []).filter(a => a.status === "pending")
-];
-const decisions = () => requests().filter(d => d.thread === route.thread);
+const questions = () => (snapshot?.questions ?? []).filter(q => q.status === "open");
+const chatQuestions = () => questions().filter(q => q.thread === route.thread);
 const nearEnd = () => ui.main.scrollHeight - ui.main.scrollTop - ui.main.clientHeight < 48;
 const scrollToEnd = () => { ui.main.scrollTop = ui.main.scrollHeight; };
 
@@ -651,7 +646,7 @@ function render() {
 }
 
 function showChats() {
-  const waiting = new Set(requests().map(d => d.thread));
+  const waiting = new Set(questions().map(q => q.thread));
   const project = ui.projectFilter.value;
   const rows = snapshot.threads.filter(t => (!project || t.project === project) &&
     (filter === 0 || (filter === 1 ? waiting.has(t.id) : active(t))));
@@ -916,7 +911,7 @@ ui.folder.onchange = ui.reloadDiff.onclick = loadChanges;
 // Keep a partially answered form in place as other tasks stream. A skip is
 // explicit. An unanswered item and a recommended answer carry no consent.
 function showDecision() {
-  const queue = decisions();
+  const queue = chatQuestions();
   const ticket = queue.find(d => d.id === decisionId) || queue[0];
   ui.decision.hidden = !ticket;
   if (!ticket) {
@@ -930,7 +925,7 @@ function showDecision() {
     collapsed = document.activeElement === ui.message || !!ui.message.value;
   }
   const index = queue.indexOf(ticket);
-  ui.questionLabel.textContent = (ticket.items ? "Question" : "Approval") +
+  ui.questionLabel.textContent = "Question" +
     (queue.length > 1 ? " " + (index + 1) + " of " + queue.length : "");
   ui.previous.hidden = ui.next.hidden = queue.length < 2;
   ui.previous.disabled = index === 0;
@@ -947,62 +942,49 @@ function showDecision() {
   decisionKey = key;
   ui.decisionBody.replaceChildren();
   const target = {thread: route.thread, run: ticket.run};
-  if (ticket.items) {
-    const draft = answers.get(ticket.id) || new Map();
-    answers.set(ticket.id, draft);
-    const submit = button("Send Answer", () => {
-      if (decisionKey !== key || !complete()) return;
-      action("answer", {...target, question: ticket.id, answers: Object.fromEntries(draft)},
-        () => answers.delete(ticket.id));
-    }, "primary");
-    const complete = () => ticket.items.every(item => draft.get(item.id) === null || draft.get(item.id)?.trim());
-    for (const item of ticket.items) {
-      const group = element("div", "stack");
-      group.setAttribute("role", "group");
-      group.setAttribute("aria-label", item.title);
-      const title = element("strong", "", item.title);
-      const input = element("textarea");
-      input.placeholder = item.options?.length ? "Something else" : "Your answer";
-      input.rows = 1;
-      input.setAttribute("aria-label", item.title);
-      const choices = new Map(), writeIn = element("div", "row");
-      writeIn.append(input);
-      const update = () => {
-        for (const [value, el] of choices) el.setAttribute("aria-pressed", String(draft.get(item.id) === value));
-        choices.get(null).disabled = !!input.value.trim();
-        submit.disabled = !complete();
-      };
-      group.append(title);
-      for (const value of [...(item.options ?? []), null]) {
-        const choice = button(value ?? "Skip", () => {
-          draft.set(item.id, value);
-          input.value = "";
-          update();
-        }, "choice");
-        if (value && value === item.recommended) choice.append(element("small", "", "Recommended"));
-        choices.set(value, choice);
-        (value == null ? writeIn : group).append(choice);
-      }
-      const saved = draft.get(item.id);
-      if (saved && !choices.has(saved)) input.value = saved;
-      input.oninput = () => { draft.set(item.id, input.value); update(); };
-      group.append(writeIn);
-      ui.decisionBody.append(group);
-      update();
+  const draft = answers.get(ticket.id) || new Map();
+  answers.set(ticket.id, draft);
+  const submit = button("Send Answer", () => {
+    if (decisionKey !== key || !complete()) return;
+    action("answer", {...target, question: ticket.id, answers: Object.fromEntries(draft)},
+      () => answers.delete(ticket.id));
+  }, "primary");
+  const complete = () => ticket.items.every(item => draft.get(item.id) === null || draft.get(item.id)?.trim());
+  for (const item of ticket.items) {
+    const group = element("div", "stack");
+    group.setAttribute("role", "group");
+    group.setAttribute("aria-label", item.title);
+    const title = element("strong", "", item.title);
+    const input = element("textarea");
+    input.placeholder = item.options?.length ? "Something else" : "Your answer";
+    input.rows = 1;
+    input.setAttribute("aria-label", item.title);
+    const choices = new Map(), writeIn = element("div", "row");
+    writeIn.append(input);
+    const update = () => {
+      for (const [value, el] of choices) el.setAttribute("aria-pressed", String(draft.get(item.id) === value));
+      choices.get(null).disabled = !!input.value.trim();
+      submit.disabled = !complete();
+    };
+    group.append(title);
+    for (const value of [...(item.options ?? []), null]) {
+      const choice = button(value ?? "Skip", () => {
+        draft.set(item.id, value);
+        input.value = "";
+        update();
+      }, "choice");
+      if (value && value === item.recommended) choice.append(element("small", "", "Recommended"));
+      choices.set(value, choice);
+      (value == null ? writeIn : group).append(choice);
     }
-    ui.decisionBody.append(submit);
-  } else {
-    ui.decisionBody.append(element("strong", "", ticket.title || "Approval needed"));
-    if (ticket.detail) ui.decisionBody.append(element("pre", "", ticket.detail));
-    const choices = element("div", "row wrap");
-    const decide = (label, decision, cls) => button(label, () => {
-      if (decisionKey === key) action("approval.decide", {...target, id: ticket.id, decision});
-    }, cls);
-    choices.append(decide("Deny", "deny", "danger"));
-    if (ticket.scopes?.includes("task")) choices.append(decide("Allow for this task", "task", "soft"));
-    choices.append(decide("Allow once", "once", "primary"));
-    ui.decisionBody.append(choices);
+    const saved = draft.get(item.id);
+    if (saved && !choices.has(saved)) input.value = saved;
+    input.oninput = () => { draft.set(item.id, input.value); update(); };
+    group.append(writeIn);
+    ui.decisionBody.append(group);
+    update();
   }
+  ui.decisionBody.append(submit);
 }
 
 function canWake(run) {
@@ -1014,7 +996,7 @@ function progress(run) {
   if (run.status === "paused") return "Paused";
   if (run.status === "ready" || run.stage === "queued") return "Queued";
   if (run.status === "waiting") {
-    if (decisions().length) return "Needs You";
+    if (chatQuestions().length) return "Needs You";
     return run.wake_at ? "Waiting until " + clock.format(new Date(run.wake_at * 1000)) : "Waiting";
   }
   if (run.stage === "streaming") return "Writing";

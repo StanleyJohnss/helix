@@ -248,11 +248,6 @@ fn events(app: App, expires: i64) -> Reply {
         if expires <= now() || app.shutdown.is_cancelled() {
             return None;
         }
-        if previous == Some(app.cursor.load(Ordering::Acquire)) {
-            // The native window may be closed. An expiring approval still
-            // needs to wake the task and disappear from the phone.
-            approvals::sweep(&app).ok()?;
-        }
         let cursor = app.cursor.load(Ordering::Acquire);
         let data = if Some(cursor) == previous {
             ": keep-alive\n\n".to_string()

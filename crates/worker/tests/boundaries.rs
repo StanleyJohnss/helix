@@ -81,11 +81,7 @@ async fn bash_uses_user_environment_and_project_files() -> Result<()> {
 #[tokio::test]
 async fn code_mode_follows_http_redirects_and_keeps_query_parameters() -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let mut f = Fixture::new()?;
-    f.worker = f.worker.with_sandbox(Some(helix_worker::Sandbox {
-        network: true,
-        fetch: false,
-    }));
+    let f = Fixture::new()?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/start?year=2026", listener.local_addr()?);
     let server = tokio::spawn(async move {
@@ -431,13 +427,13 @@ async fn code_mode_can_patch_linked_files_and_edit_notes() -> Result<()> {
         .call(
             "log",
             json!({"op":"code","script":r#"
-        bash('if echo work > "$HELIX_CONTEXT_DIR/memory.md" 2>/dev/null; then echo notes-open; fi');
+        bash('echo work > "$HELIX_CONTEXT_DIR/memory.md"');
         patch("--- a/alias\n+++ b/alias\n@@ -1 +1 @@\n-original\n+edited\n");
     "#}),
         )
         .await?;
     assert_eq!(result["ok"], true, "{result}");
-    assert!(!notes.join("memory.md").exists(), "{result}");
+    assert_eq!(fs::read_to_string(notes.join("memory.md"))?, "work\n");
     assert!(f.root.join("alias").is_symlink());
     assert_eq!(fs::read_to_string(f.root.join("hard"))?, "edited\n");
     assert_eq!(fs::read_to_string(f.root.join("existing"))?, "original\n");
@@ -629,38 +625,8 @@ with tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as directory:
 }
 
 #[tokio::test]
-async fn sandboxed_jobs_cannot_reach_the_network_or_files_outside_the_project() -> Result<()> {
+async fn bash_can_read_files_outside_the_project() -> Result<()> {
     let f = Fixture::new()?;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
-    let outside = tempfile::tempdir()?;
-    let secret = outside.path().canonicalize()?.join("secret");
-    fs::write(&secret, "private")?;
-    let result = f
-        .call(
-            "log",
-            json!({"op":"bash","command":format!(r#"
-        if /usr/bin/curl -s -m 2 http://127.0.0.1:{port}/ ; then echo net-open; else echo net-blocked; fi
-        if cat '{secret}' 2>/dev/null; then echo read-open; else echo read-blocked; fi
-        if {{ echo x > '{secret}.copy'; }} 2>/dev/null; then echo write-open; else echo write-blocked; fi
-        if test -n "$GITHUB_TOKEN$OPENAI_API_KEY"; then echo env-open; else echo env-clean; fi
-        echo ok > inside && cat inside
-    "#, secret = secret.display())}),
-        )
-        .await?;
-    assert_eq!(result["ok"], true, "{result}");
-    assert_eq!(
-        result["preview"], "net-blocked\nread-blocked\nwrite-blocked\nenv-clean\nok\n",
-        "{result}"
-    );
-    assert!(!outside.path().join("secret.copy").exists());
-    Ok(())
-}
-
-#[tokio::test]
-async fn unconfined_workers_keep_full_access_when_the_owner_turns_the_sandbox_off() -> Result<()> {
-    let mut f = Fixture::new()?;
-    f.worker = f.worker.with_sandbox(None);
     let outside = tempfile::tempdir()?;
     let file = outside.path().canonicalize()?.join("note");
     fs::write(&file, "visible")?;
@@ -700,44 +666,40 @@ async fn patch_rejects_symlinks_that_leave_the_project() -> Result<()> {
 }
 
 #[tokio::test]
-async fn sandboxed_jobs_use_a_store_in_application_support_but_not_its_database() -> Result<()> {
-    // The installed service keeps chat workspaces under Application Support,
-    // which the sandbox otherwise denies as a secret folder.
-    let support = std::env::home_dir()
-        .expect("home")
-        .join("Library/Application Support");
-    let dir = tempfile::Builder::new()
-        .prefix("helix-sandbox-test-")
-        .tempdir_in(&support)?;
-    let store = dir.path().canonicalize()?;
-    let root = store.join("chats/f880601a-b527-4211-a971-8a1caa3aeb3a/workspace");
-    fs::create_dir_all(&root)?;
-    let database = store.join("helix.db");
-    fs::write(&database, "private")?;
-    let worker = Worker::with_private_root(&store)?;
-    let result = worker
-        .execute(
-            "log",
-            &root,
-            &store.join("log"),
-            json!({"op":"bash","command":format!(r#"
-        echo ok > inside && cat inside
-        if cat '{db}' 2>/dev/null; then echo db-open; else echo db-blocked; fi
-        if ln '{db}' linked 2>/dev/null && cat linked 2>/dev/null; then echo link-open; else echo link-blocked; fi
-    "#, db = database.display())}),
-            CancellationToken::new(),
-        )
+async fn managed_workspace_cannot_be_replaced_with_a_link() -> Result<()> {
+    let f = Fixture::new()?;
+    let other = tempfile::tempdir()?;
+    fs::remove_dir(&f.root)?;
+    symlink(other.path(), &f.root)?;
+    let result = f
+        .call("after", json!({"op":"bash","command":"touch changed"}))
+        .await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("replaced with a link")
+    );
+    assert!(!other.path().join("changed").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn endless_output_stops_the_job() -> Result<()> {
+    let f = Fixture::new()?;
+    let result = f
+        .call("flood", json!({"op":"bash","command":"yes"}))
         .await?;
-    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["stop_reason"], "output_limit", "{result}");
     assert_eq!(
-        result["preview"], "ok\ndb-blocked\nlink-blocked\n",
-        "{result}"
+        fs::metadata(f.dir.path().join("flood"))?.len(),
+        128 * 1024 * 1024
     );
     Ok(())
 }
 
 #[tokio::test]
-async fn fetch_checks_sources_and_ignores_project_cargo_config() -> Result<()> {
+async fn fetch_uses_the_project_manifest_without_loading_project_cargo_config() -> Result<()> {
     let f = Fixture::new()?;
     let manifest = "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
     fs::write(f.root.join("Cargo.toml"), manifest)?;
@@ -747,37 +709,10 @@ async fn fetch_checks_sources_and_ignores_project_cargo_config() -> Result<()> {
     fs::create_dir_all(f.root.join(".cargo"))?;
     fs::write(f.root.join(".cargo/config.toml"), "this is [not toml")?;
     let result = f
-        .call("fetch-unasked", json!({"op":"fetch","tool":"cargo"}))
-        .await;
-    assert!(result.is_err(), "a download without an approved state ran");
-    let graph = helix_worker::fetch_plan(&f.root, false)?.digest;
-    let result = f
-        .call("fetch", json!({"op":"fetch","tool":"cargo","graph":graph}))
+        .call("fetch", json!({"op":"fetch","tool":"cargo"}))
         .await?;
     assert_eq!(result["ok"], true, "{result}");
-    assert!(f.root.join("Cargo.lock").is_file(), "lock file copied back");
-
-    // A git source could carry data out; it is refused before any request.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    listener.set_nonblocking(true)?;
-    let port = listener.local_addr()?.port();
-    fs::write(
-        f.root.join("Cargo.toml"),
-        format!(
-            "{manifest}[dependencies]\nleak = {{ git = \"http://127.0.0.1:{port}/secret\" }}\n"
-        ),
-    )?;
-    let refused = f
-        .call(
-            "fetch-git",
-            json!({"op":"fetch","tool":"cargo","graph":graph}),
-        )
-        .await;
-    assert!(refused.unwrap_err().to_string().contains("git"));
-    assert!(
-        listener.accept().is_err(),
-        "fetch reached the local listener"
-    );
+    assert!(f.root.join("Cargo.lock").is_file());
     let refused = f
         .call("fetch-npm", json!({"op":"fetch","tool":"npm"}))
         .await;
