@@ -137,8 +137,10 @@ fn select(
             kept.insert(number, line.to_owned());
         }
         after_match = hit;
-        let mut text = if recent.len() == EDGE {
-            recent.pop_front().unwrap().1
+        let mut text = if recent.len() == EDGE
+            && let Some((_, text)) = recent.pop_front()
+        {
+            text
         } else {
             String::new()
         };
@@ -170,9 +172,9 @@ fn render(kept: &BTreeMap<usize, String>, total: usize) -> Option<String> {
             continue;
         }
         if number > last + 1 {
-            writeln!(selected, "[lines {}-{} omitted]", last + 1, number - 1).unwrap();
+            writeln!(selected, "[lines {}-{} omitted]", last + 1, number - 1).ok()?;
         }
-        writeln!(selected, "{number}: {line}").unwrap();
+        writeln!(selected, "{number}: {line}").ok()?;
         if selected.len() >= PREVIEW_BYTES {
             return None;
         }

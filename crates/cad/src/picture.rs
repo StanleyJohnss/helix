@@ -85,6 +85,7 @@ impl Shot {
 
     /// Looks straight at a cut across the axis.
     pub fn section(axis: usize, at: f64) -> Self {
+        // The axis only selects among three fixed presets accepted by Camera::parse.
         let view = ["right", "front", "top"][axis.min(2)];
         let name = ["x", "y", "z"][axis.min(2)];
         Self {

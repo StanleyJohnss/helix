@@ -93,6 +93,43 @@ fn null_optional_fields_preserve_the_current_selection() -> Result<()> {
 }
 
 #[test]
+fn archived_replay_backfill_preserves_unrecognized_items() -> Result<()> {
+    let (dir, db) = setup()?;
+    let m = Memory::new(&db, dir.path(), "project", "chat", "run");
+    let owner = m.user("goal", "Keep the original.")?;
+    // An older store may have no projection for this item.
+    db.execute("DELETE FROM memory_views WHERE owner=?", [&owner])?;
+    db.execute(
+        "UPDATE memory_blocks SET items=json_array('Keep the original.') WHERE id=?",
+        [owner],
+    )?;
+    init(&db)?;
+    assert_eq!(m.input()?, vec![json!("Keep the original.")]);
+    Ok(())
+}
+
+#[test]
+fn archived_replay_rejects_a_stale_slot_without_losing_the_original() -> Result<()> {
+    let (dir, db) = setup()?;
+    let m = Memory::new(&db, dir.path(), "project", "chat", "run");
+    let call = |id| json!({"type":"function_call","name":"workspace","call_id":id});
+    let result =
+        |id| json!({"type":"function_call_output","call_id":id,"output":"Line\n".repeat(200)});
+    let owner = m.exchange("step", &[call("a"), call("b")], &[result("a"), result("b")])?;
+    let before = m.input()?;
+    let plan = m.command(json!({"op":"plan"}))?;
+    let id = plan["outputs"][0]["id"].as_str().unwrap();
+    m.command(json!({"op":"edit","hide":[id]}))?;
+    db.execute(
+        "UPDATE memory_views SET slots=json_set(slots,?,99) WHERE owner=?",
+        [format!(r#"$."{id}".position"#), owner],
+    )?;
+    assert!(m.input().is_err());
+    assert_eq!(m.input_at_revision(0)?, before);
+    Ok(())
+}
+
+#[test]
 fn replay_preserves_actual_roles_and_whole_pairs_across_restart() -> Result<()> {
     let (dir, db) = setup()?;
     let m = Memory::new(&db, dir.path(), "alpha", "a", "run");

@@ -71,7 +71,7 @@ pub struct Cache {
 
 impl Cache {
     fn get(&self, key: [u64; 2]) -> Option<Made> {
-        let mut kept = self.kept.lock().unwrap();
+        let mut kept = crate::lock_cache(&self.kept);
         kept.1 += 1;
         let now = kept.1;
         let entry = kept.0.get_mut(&key)?;
@@ -82,7 +82,7 @@ impl Cache {
 
     fn put(&self, key: [u64; 2], made: Made) {
         self.built.fetch_add(1, Ordering::Relaxed);
-        let mut kept = self.kept.lock().unwrap();
+        let mut kept = crate::lock_cache(&self.kept);
         let (map, used, weight) = &mut *kept;
         *weight += made.weight();
         if let Some(old) = map.insert(key, Kept { made, used: *used }) {
@@ -151,7 +151,10 @@ impl helix_cad_schema::Builder for Cache {
                                 "model.parts[{i}].shape: the geometry library failed on this shape."
                             ))
                         });
-                        slots.lock().unwrap()[i] = Some(built);
+                        // Each worker owns a distinct index. A failed write to a
+                        // different slot cannot invalidate this worker's result.
+                        let mut slots = slots.lock().unwrap_or_else(|e| e.into_inner());
+                        slots[i] = Some(built);
                     }
                 };
                 // Deep trees need more stack than a thread usually has.
@@ -1314,6 +1317,23 @@ mod tests {
         // Both boxes less their inside, 1 mm in from every wall.
         let inside = (18.0 * 8.0 * 2.0 - 64.0) * 9.0;
         assert!((left - (3000.0 - inside)).abs() < 25.0, "{left}");
+    }
+
+    #[test]
+    fn an_interrupted_cache_update_does_not_break_later_builds() -> Result<()> {
+        let cache = Cache::default();
+        let model = Model::parse(&source(json!({"op":"box", "size":[20, 30, 4]})))?;
+        // Simulate a part unwinding while updating the document's shared cache.
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = cache.kept.lock().unwrap();
+            panic!("interrupted geometry update");
+        });
+        assert!(cache.kept.is_poisoned());
+        let built = model.build(&cache)?;
+        close(built[0].mesh.solid().volume, 2400.0);
+        model.build(&cache)?;
+        assert_eq!(cache.reused.load(Ordering::Relaxed), 1);
+        Ok(())
     }
 
     #[test]

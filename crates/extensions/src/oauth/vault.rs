@@ -75,11 +75,19 @@ pub struct Memory(Mutex<Option<Vec<u8>>>);
 
 impl Vault for Memory {
     fn load(&self) -> Result<Option<Vec<u8>>> {
-        Ok(self.0.lock().unwrap().clone())
+        Ok(self
+            .0
+            .lock()
+            .map_err(|_| anyhow!("Could not read the in-memory MCP sign-ins."))?
+            .clone())
     }
 
     fn save(&self, data: Option<&[u8]>) -> Result<()> {
-        *self.0.lock().unwrap() = data.map(<[u8]>::to_vec);
+        *self
+            .0
+            .lock()
+            .map_err(|_| anyhow!("Could not update the in-memory MCP sign-ins."))? =
+            data.map(<[u8]>::to_vec);
         Ok(())
     }
 }

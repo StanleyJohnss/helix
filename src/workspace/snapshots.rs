@@ -223,7 +223,9 @@ impl Workspace<'_> {
         drop(db);
         if a["metadata"] != true {
             for node in &mut nodes {
-                node.as_object_mut().unwrap().remove("metadata");
+                node.as_object_mut()
+                    .context("Invalid workspace snapshot row")?
+                    .remove("metadata");
             }
         }
         if format == "json" {

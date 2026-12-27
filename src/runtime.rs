@@ -592,8 +592,11 @@ fn enqueue_calls(db: &Connection, r: &Run, turn: &str, output: &[Value]) -> Resu
                     "Expected a client video read"
                 );
                 let mut args = item.clone();
+                let fields = args
+                    .as_object_mut()
+                    .context("Expected a video call object")?;
                 for field in ["id", "call_id", "status"] {
-                    args.as_object_mut().unwrap().remove(field);
+                    fields.remove(field);
                 }
                 (kind, args.to_string())
             }
