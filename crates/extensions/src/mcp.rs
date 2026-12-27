@@ -35,26 +35,10 @@ use crate::{
 struct ServerProcess(Child);
 
 impl ServerProcess {
-    // Like the worker, observe exit without reaping. The leader's PID must
-    // stay reserved until we have stopped helpers in its process group.
     fn running(&self) -> bool {
-        let Some(pid) = self.0.id() else { return false };
-        // SAFETY: waitid inspects our direct child. A zero-initialized
-        // siginfo_t has a zero PID if WNOHANG finds no exit to report.
-        unsafe {
-            let mut info: libc::siginfo_t = std::mem::zeroed();
-            let status = libc::waitid(
-                libc::P_PID,
-                pid,
-                &mut info,
-                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
-            );
-            if status == 0 {
-                info.si_pid() == 0
-            } else {
-                std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-            }
-        }
+        self.0
+            .id()
+            .is_some_and(|pid| matches!(helix_worker::has_exited(pid), Ok(false)))
     }
 
     fn stop(&self) {
@@ -67,13 +51,8 @@ impl ServerProcess {
     }
 
     async fn finish(mut self, graceful: bool) -> Result<()> {
-        if graceful {
-            let _ = timeout(Duration::from_millis(500), async {
-                while self.running() {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await;
+        if graceful && let Some(pid) = self.0.id() {
+            let _ = timeout(Duration::from_millis(500), helix_worker::wait_for_exit(pid)).await;
         }
         self.stop();
         self.0.wait().await.context("Could not stop MCP server")?;
