@@ -1,15 +1,31 @@
 //! Connection-local Responses state. Durable history always comes from the
 //! service. A socket is checked out exclusively, so dropping a cancelled future
 //! can never leave the next request reading the tail of a cancelled response.
-use super::*;
-use futures_util::SinkExt;
+use super::{
+    MISSING_INPUT, ModeError, UNSUPPORTED, check_mode,
+    events::{Completed, Terminal, forward, send},
+    output,
+};
+use crate::{
+    Attempts, Provider,
+    net::SHORT,
+    state::{Account, Availability, Credentials, Model},
+};
+use anyhow::{Context, Result, bail, ensure};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
 };
 use tokio::{
-    sync::{mpsc, oneshot},
-    time::{sleep_until, timeout_at},
+    sync::{
+        mpsc::{self, Sender},
+        oneshot,
+    },
+    time::{Instant, sleep_until, timeout_at},
 };
 use tokio_tungstenite::{
     WebSocketStream,
@@ -19,6 +35,7 @@ use tokio_tungstenite::{
         protocol::Role,
     },
 };
+use tokio_util::sync::CancellationToken;
 
 pub struct Steering {
     pub run: String,

@@ -34,7 +34,7 @@ Each JSON line gives the operation, operations per batch (`batch`), sample count
 | [Capture](../src/workspace/shadow/capture.rs) | Scan 1,024 small files in 16 folders into a new private Git store or rescan the unchanged project after saving a baseline. Includes Git subprocesses. |
 | [Merge](../src/workspace/merge.rs) | Merge 2,048 lines in memory with 32 replacements on each side. Separate, adjacent and conflicting changes run independently. |
 | [History](../src/history.rs) | Read the latest 500 events or eight new events and one edit from 100,000 events over 1,000 runs in SQLite. |
-| [Archive](../crates/memory/src/archive.rs) | Copy, hash, sync and register a 1 MiB log in a fresh store, or verify and recall a match near its end. |
+| [Archive](../crates/memory/src/archive.rs) | [Copy, hash, sync and register](../crates/memory/src/archive/write.rs) a 1 MiB log in a fresh store, or [verify and recall](../crates/memory/src/archive/read.rs) a match near its end. |
 | [Replay](../crates/memory/src/replay.rs) | Rebuild input for 128 exchanges with 4 KiB previews, then repeat with 16 outputs hidden. |
 | [Sheets](../benches/hot_paths/sheets.rs) | Parse a weighted average formula, or evaluate the parsed expression over 1,024 rows. |
 
