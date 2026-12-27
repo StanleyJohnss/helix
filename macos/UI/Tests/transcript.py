@@ -319,6 +319,28 @@ def commentary(home):
     still(before, over)
 
 
+def agent_cards(home):
+    """Long agent titles leave a second line for status and adjacent cards stay together."""
+    thread = keyboard.chat(home, "Parallel checks")
+    child = smoothness.scripted([smoothness.tool("wait", **{"for": "timer", "seconds": 3600})])
+    titles = ["Review the sample", "Check " + "a long assignment " * 16]
+    agents = [smoothness.tool("agent", task=child, title=title, budget=3) for title in titles]
+    agents.append(smoothness.tool("wait", **{"for": "child"}))
+    run_id = smoothness.send(home, thread, smoothness.scripted(agents))
+    try:
+        wait_for(lambda: sum(a["status"] == "waiting" for a in call(home, "snapshot", thread=thread)["runs"]) == 3,
+                 "The sample agents did not reach their waits")
+        narrow = dict(WIDE, width=640, sidebar=False)
+        wide, small = interface(home, show(thread), WIDE, VIEW, narrow, VIEW)
+    finally:
+        call(home, "cancel", run=run_id)
+    for view in (wide, small):
+        cards = [(top, height) for part, top, height in view["shown"] if part.startswith("agent-")]
+        assert len(cards) == 2 and not view["wrong"], view["shown"]
+        (top, height), (next_top, next_height) = cards
+        assert height == next_height and height >= 48 and next_top - top - height == 6, cards
+
+
 def slash(home):
     """The list of commands of one chat does not act on another."""
     first, other = keyboard.chat(home, "First"), keyboard.chat(home, "Second")
@@ -449,7 +471,7 @@ def run(home, *commands):
 
 
 CHECKS = {item.__name__: item for item in (
-    returning, top, growing, streaming, restarting, resizing, sources, steps, disclosures, leaving, sending, scrollkeys, pinned, blocks, rows, bars, hover, commentary, slash, popovers,
+    returning, top, growing, streaming, restarting, resizing, sources, steps, disclosures, leaving, sending, scrollkeys, pinned, blocks, rows, bars, hover, commentary, agent_cards, slash, popovers,
     views, answers, paging, voiceover, composer)}
 
 if __name__ == "__main__":
