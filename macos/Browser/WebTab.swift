@@ -63,6 +63,8 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     }
     #endif
     private var navigation = UUID()
+    private var loadingPage: WKNavigation?
+    private var pageReady: ((Bool) -> Void)?
     private var bindings = UUID()
     private var pendingScript: String?
     private struct Viewport: Equatable {
@@ -219,6 +221,8 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         } else if !address.isEmpty {
             return false
         }
+        loadingPage = nil
+        resumeReveal(false)
         observers.removeAll()
         live.navigationDelegate = nil
         live.uiDelegate = nil
@@ -227,7 +231,33 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         return true
     }
 
+    /// Keep only the most recent place requested while this page loads.
+    func whenPageReady(_ continuation: @escaping (Bool) -> Void) {
+        resumeReveal(false)
+        guard loading else { continuation(failure == nil); return }
+        // A slow subresource can hold didFinish after the document is usable.
+        // Keep the existing ten-second fallback without waking in between.
+        let deadline = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(10)) } catch { return }
+            if !Task.isCancelled { self?.resumeReveal(true) }
+        }
+        pageReady = { ready in
+            deadline.cancel()
+            continuation(ready)
+        }
+    }
+
+    private func resumeReveal(_ ready: Bool) {
+        let continuation = pageReady
+        pageReady = nil
+        continuation?(ready)
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if loadingPage === navigation {
+            loadingPage = nil
+            resumeReveal(true)
+        }
         if !showing { loaded() }
     }
 
@@ -238,16 +268,20 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         if failure != nil { failure = nil }
         if failed != nil { failed = nil }
         if downloaded { downloaded = false }
-        web.load(URLRequest(url: url, timeoutInterval: 30))
+        resumeReveal(false)
+        loadingPage = web.load(URLRequest(url: url, timeoutInterval: 30))
     }
 
     func reload() {
-        if let failed { load(failed) } else { web.reload() }
+        if let failed { load(failed); return }
+        resumeReveal(false)
+        loadingPage = web.reload()
     }
 
     func dismissPicker() { picker?.cancel(nil) }
 
     func stop() {
+        resumeReveal(false)
         pointer?.dismiss()
         comparison = nil
         dismissPicker()
@@ -422,6 +456,8 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        if let loadingPage, loadingPage !== navigation { resumeReveal(false) }
+        loadingPage = navigation
         self.navigation = UUID()
         pointer?.dismiss()
         marks.reset()
@@ -435,14 +471,18 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        webViewDidFail(error)
+        webViewDidFail(navigation, error)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        webViewDidFail(error)
+        webViewDidFail(navigation, error)
     }
 
-    private func webViewDidFail(_ error: Error) {
+    private func webViewDidFail(_ navigation: WKNavigation?, _ error: Error) {
+        if loadingPage === navigation {
+            loadingPage = nil
+            resumeReveal(false)
+        }
         let error = error as NSError
         guard error.code != NSURLErrorCancelled else {
             if !web.isLoading { stayed() }
@@ -456,6 +496,8 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        loadingPage = nil
+        resumeReveal(false)
         navigation = UUID()
         pointer?.dismiss()
         failure = "The page stopped responding. Reload to continue."

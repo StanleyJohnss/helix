@@ -19,19 +19,37 @@ struct UsagePageTests {
         configuration.websiteDataStore = .nonPersistent()
         let web = WKWebView(frame: NSRect(x: 0, y: 0, width: 960, height: 700), configuration: configuration)
         let now = ISO8601DateFormatter().date(from: "2026-12-19T15:30:00Z")!
-        func read(_ cards: String) async throws -> [UsageSource.Window] {
+        func read(_ cards: String, hydrate: String? = nil) async throws -> [UsageSource.Window] {
             web.loadHTMLString("""
                 <!DOCTYPE html><meta http-equiv="Content-Security-Policy" content="default-src 'none'">
                 <aside>Weekly limit 4% remaining</aside>
                 <main><h2>Usage</h2>\(cards)</main>
                 """, baseURL: url)
-            let deadline = ContinuousClock.now.advanced(by: .seconds(10))
-            while web.isLoading {
-                guard ContinuousClock.now < deadline else { throw CancellationError() }
-                try await Task.sleep(for: .milliseconds(25))
+            let deadline = Task {
+                try await Task.sleep(for: .seconds(10))
+                preconditionFailure("Usage page did not report its limits")
             }
-            return try await UsagePage.read(web, observedAt: now)
+            defer { deadline.cancel() }
+            let (loaded, signal) = AsyncStream<Void>.makeStream()
+            let observer = web.observe(\.isLoading, options: [.initial, .new]) { page, _ in
+                if !page.isLoading { signal.finish() }
+            }
+            var load = loaded.makeAsyncIterator()
+            _ = await load.next()
+            observer.invalidate()
+            let (readings, updates) = AsyncStream<[UsageSource.Window]>.makeStream()
+            let page = UsagePage(web, observedAt: now) { updates.yield($0) }
+            defer { page.cancel() }
+            var iterator = readings.makeAsyncIterator()
+            let first = await iterator.next()!
+            guard let hydrate else { return first }
+            precondition(first.isEmpty)
+            _ = try await web.callAsyncJavaScript("document.querySelector('main').innerHTML = cards;",
+                                                  arguments: ["cards": hydrate], in: nil, contentWorld: .page)
+            return await iterator.next()!
         }
+        let hydrated = try await read("<section>Loading…</section>", hydrate: "<section>Weekly limit 45% left</section>")
+        precondition(hydrated.map(\.remaining) == [45], "The detached Usage page missed a DOM change")
         let weekly = try await read("""
             <section><div>Weekly limit</div><span><b>13</b>% left</span><p>Resets Dec 22, 8:00 AM UTC+02:00</p></section>
             <section hidden>Weekly limit 25% remaining</section>
