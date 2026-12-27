@@ -564,7 +564,7 @@ fn counter(damaged: &[u8]) -> u64 {
 
 /// Copy a damaged state beside itself, never over an earlier one.
 fn keep_aside(dir: &Path, damaged: &[u8]) -> Result<PathBuf> {
-    for number in 1.. {
+    for number in 1..=u64::MAX {
         let path = dir.join(match number {
             1 => "state.json.corrupt".to_owned(),
             n => format!("state.json.corrupt.{n}"),
@@ -582,7 +582,7 @@ fn keep_aside(dir: &Path, damaged: &[u8]) -> Result<PathBuf> {
         temp.persist_noclobber(&path)?;
         return Ok(path);
     }
-    unreachable!()
+    bail!("No available name for the damaged document history.")
 }
 
 /// A version for every whole copy in `blobs`, and how many copies are not

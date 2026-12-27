@@ -63,10 +63,12 @@ pub struct Solids(Mutex<VecDeque<(String, Arc<Entry>)>>);
 impl Solids {
     fn entry(&self, id: &str) -> Arc<Entry> {
         let mut kept = self.0.lock();
-        let entry = match kept.iter().position(|(known, _)| known == id) {
-            Some(at) => kept.remove(at).expect("just found").1,
-            None => Arc::default(),
-        };
+        let entry = kept
+            .iter()
+            .position(|(known, _)| known == id)
+            .and_then(|at| kept.remove(at))
+            .map(|(_, entry)| entry)
+            .unwrap_or_default();
         kept.push_front((id.to_owned(), entry.clone()));
         kept.truncate(KEPT);
         entry
@@ -440,8 +442,7 @@ fn brief(scene: &Scene, case: usize, found: &stress::Estimate) -> Value {
     json!({"case":case.name,"part":scene.model.parts[case.part].id,"safety":found.safety,
         "peak":{"stress":found.peak.stress,"at":found.peak.at,"face":found.peak.face},
         "deflection":found.deflection,"deflection_at":found.deflection_at,
-        "load":found.load,"cell":found.cell,"warnings":found.warnings,
-        "milliseconds":found.milliseconds})
+        "load":found.load,"cell":found.cell,"warnings":found.warnings})
 }
 
 /// `document.stress {path, case?, set?}`: a mesh that carries the stress and
@@ -456,6 +457,7 @@ pub fn strain(app: &Service, args: &Value) -> Result<Value> {
     let packed = Shaded::new(&found.mesh).pack(&found.mesh, Some(&extra));
     let mut files = Files::new(app, &path, &entry);
     let mut out = brief(&scene, case, &found);
+    out["milliseconds"] = json!(found.milliseconds);
     out["file"] = json!(files.add(&packed)?);
     out["folder"] = json!(files.done());
     Ok(out)
@@ -580,11 +582,7 @@ impl Ask<'_> {
                             "error":error.to_string()});
                     }
                 };
-                let mut out = brief(&scene, case, &found);
-                out.as_object_mut()
-                    .expect("an object")
-                    .remove("milliseconds");
-                out
+                brief(&scene, case, &found)
             })
             .collect::<Vec<_>>();
         let mut out = json!({"stress":stress,
@@ -696,12 +694,13 @@ impl Ask<'_> {
                         "stress {}: {:.1} MPa, safety {:.1}",
                         scene.model.stress[case].name, found.peak.stress, found.safety
                     );
-                    let mut shot = Shot::new(&title, Camera::parse("iso").expect("a camera"));
+                    let camera = Camera::parse("iso").context("Missing isometric view")?;
+                    let mut shot = Shot::new(&title, camera);
                     shot.paint = Paint::Heat { values, max: found.peak.stress, unit: "MPa".into() };
                     Ok(shot)
                 }
                 "overhangs" => {
-                    let camera = Camera::parse("30,-25").expect("a camera");
+                    let camera = Camera { az: 30.0, el: -25.0 };
                     let mut shot = Shot::new("overhangs and thin walls, from below", camera);
                     let marks = (scene.prints().into_iter().zip(&scene.built).enumerate())
                         .filter(|(i, _)| only.is_none_or(|only| only == *i))

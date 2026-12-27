@@ -198,9 +198,10 @@ async fn observe(
     shutdown: CancellationToken,
 ) {
     while !shutdown.is_cancelled() && leases.has_changed().is_ok() {
-        if let Ok(mut child) = helper(&program).arg("watch").stdin(Stdio::piped()).spawn() {
-            let mut output = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
-            let mut input = child.stdin.take().expect("piped stdin");
+        if let Ok(mut child) = helper(&program).arg("watch").stdin(Stdio::piped()).spawn()
+            && let (Some(output), Some(mut input)) = (child.stdout.take(), child.stdin.take())
+        {
+            let mut output = BufReader::new(output).lines();
             let initial = *leases.borrow_and_update();
             if send_lease(&mut input, initial).await.is_ok() {
                 loop {

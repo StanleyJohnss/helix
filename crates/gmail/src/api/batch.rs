@@ -103,8 +103,17 @@ impl Api<'_> {
         // so nested values cannot introduce a line break or a MIME boundary.
         let payload = body.map(Value::to_string).unwrap_or_default();
         let mut data = String::new();
+        // Both writes format only strings and integers into a String. Neither
+        // their Display implementations nor the destination can fail.
         for (index, id) in ids.iter().enumerate() {
-            write!(data,"--helix_batch\r\nContent-Type: application/http\r\nContent-ID: <item{index}@helix.invalid>\r\n\r\nPOST /gmail/v1/users/me/{kind}/{id}/{route}?fields=id HTTP/1.1\r\n").unwrap();
+            write!(
+                data,
+                "--helix_batch\r\n\
+                 Content-Type: application/http\r\n\
+                 Content-ID: <item{index}@helix.invalid>\r\n\r\n\
+                 POST /gmail/v1/users/me/{kind}/{id}/{route}?fields=id HTTP/1.1\r\n"
+            )
+            .expect("formatting a batch header");
             if !payload.is_empty() {
                 data.push_str("Content-Type: application/json\r\n");
             }
@@ -113,7 +122,7 @@ impl Api<'_> {
                 "Content-Length: {}\r\n\r\n{payload}\r\n",
                 payload.len()
             )
-            .unwrap();
+            .expect("formatting a batch body");
         }
         data.push_str("--helix_batch--\r\n");
         self.http

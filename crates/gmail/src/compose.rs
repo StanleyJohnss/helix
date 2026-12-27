@@ -75,6 +75,8 @@ pub fn delivery_key(args: &Value) -> String {
         attachments,
     );
     let mut digest = Sha256::new();
+    // All values are already JSON or strings, the maps have string keys,
+    // and the digest writer performs no fallible I/O.
     serde_json::to_writer(&mut digest, &fields).expect("Serializing Gmail JSON into a digest");
     format!("{:x}", digest.finalize())
 }

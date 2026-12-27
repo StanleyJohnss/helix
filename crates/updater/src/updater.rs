@@ -240,7 +240,7 @@ impl Updater {
             let dir = tempfile::Builder::new()
                 .prefix(".helix-update-")
                 .suffix(".noindex")
-                .tempdir_in(self.app.parent().unwrap())
+                .tempdir_in(self.app.parent().context("Application folder not found.")?)
                 .context("Helix needs a writable app folder. Move it to your Applications folder and reopen it.")?;
             std::fs::set_permissions(
                 dir.path(),
