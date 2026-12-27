@@ -28,6 +28,7 @@ struct HelixWait {
         switch condition {
         case "job":
             reason = stage == "wait_file" ? "Waiting for a file" : "Waiting for a command"
+        case "wake": reason = "Waiting for you to retry"
         case "child": reason = "Waiting for an agent"
         case "interface": reason = "Waiting for Helix"
         case "answer", "question": reason = "Waiting for an answer"
