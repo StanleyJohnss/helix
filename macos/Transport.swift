@@ -687,7 +687,7 @@ private final class LocalWire: @unchecked Sendable {
 enum HelixPush: Sendable {
     case ready(instance: Int64, cursor: Int64)
     case changed(Int64)
-    case checkpoint(cursor: Int64, event: Int64?, bytes: Int)
+    case checkpoint(cursor: Int64, event: Int64, bytes: Int)
     case delta(event: Int64, run: String, offset: Int, text: String)
     case clock
 }
@@ -716,10 +716,12 @@ private final class PushReader {
         var start = 0
         for end in buffer[..<count].indices where buffer[end] == 10 {
             line.append(contentsOf: buffer[start..<end])
-            guard line.count <= 64 * 1024, batch.count < 256 else { throw LinkError.size }
+            guard line.count <= 64 * 1024 else { throw LinkError.size }
             let frame = try decode(line)
             line.removeAll(keepingCapacity: true)
             start = end + 1
+            guard let frame else { continue }
+            guard batch.count < 256 else { throw LinkError.size }
             if batch.isEmpty {
                 // Coalesce a burst to one main-actor update per display frame.
                 // No display link or timer runs when there are no messages.
@@ -737,7 +739,7 @@ private final class PushReader {
         batch.removeAll(keepingCapacity: true)
     }
 
-    private func decode(_ line: Data) throws -> HelixPush {
+    private func decode(_ line: Data) throws -> HelixPush? {
         guard LocalWire.decodable(line), let row = try JSONSerialization.jsonObject(with: line) as? [String: Any],
               let type = row["type"] as? String else { throw LinkError.invalid }
         guard let cursor else {
@@ -759,7 +761,9 @@ private final class PushReader {
         self.cursor = next
         if type == "changed" { return .changed(next) }
         guard type == "checkpoint" else { throw LinkError.invalid }
-        if row["event"] == nil { return .checkpoint(cursor: next, event: nil, bytes: 0) }
+        // A text commit in another chat advances the wire cursor above.
+        // There is no open row to check, so leave the main actor asleep.
+        if row["event"] == nil { return nil }
         guard let event, let bytes = row["bytes"] as? Int, bytes >= 0 else { throw LinkError.invalid }
         return .checkpoint(cursor: next, event: event, bytes: bytes)
     }

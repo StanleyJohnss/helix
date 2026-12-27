@@ -17,7 +17,7 @@ After applying the initial snapshot and completing any update health handshake, 
 | `ready` | `instance, cursor` | Reconnect if the service instance changed. If only the cursor differs, read a full window while the subscription buffers changes. Registration and reading the initial cursor are atomic with respect to publication. |
 | `delta` | `event, run, offset, text` | Append only to the matching streaming event at the given UTF-8 byte offset. A snapshot may already contain this fragment. The first committed row supplies its ID and other metadata. |
 | `changed` | `cursor` | Fetch changes since the last applied snapshot. One read covers a burst of changes, including search sources, run state and final text. |
-| `checkpoint` | `cursor, event?, bytes?` | A text-only commit. If the streaming row is shorter than the committed byte count, fetch a full window. A commit in another chat omits the event and byte count. |
+| `checkpoint` | `cursor, event?, bytes?` | A text-only commit. If the streaming row is shorter than the committed byte count, fetch a full window. A commit in another chat omits the event and byte count. The Mac validates that cursor without waking the main thread. |
 | `clock` | None | Refresh time-dependent state after a system wake, clock change or quota reset. |
 
 Every `changed` or `checkpoint` advances the connection's cursor by one. A delta is a preview. It never advances the snapshot cursor. The client keeps a longer matching preview over an older streaming prefix, but always accepts the service's final or interrupted row. A cursor gap, malformed frame, socket loss, thread switch or service restart invalidates the subscription. Reconnect with a full snapshot, without replaying user commands.

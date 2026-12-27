@@ -157,7 +157,8 @@ private final class FakeService: @unchecked Sendable {
                 #"{"type":"delta","run":"r","event":5,"offset":1,"text":"🌏"}"#,
                 #"{"type":"delta","run":"r","event":5,"offset":5,"text":"!"}"#,
                 #"{"type":"checkpoint","cursor":12,"event":5,"bytes":6}"#,
-                gap ? #"{"type":"changed","cursor":14}"# : #"{"type":"changed","cursor":13}"#
+                #"{"type":"checkpoint","cursor":13}"#,
+                gap ? #"{"type":"changed","cursor":15}"# : #"{"type":"changed","cursor":14}"#
             ]
             // Split even the UTF-8 scalar. The client cancels on success or
             // rejects the skipped cursor before the server closes the socket.
@@ -243,7 +244,11 @@ private final class FakeService: @unchecked Sendable {
                     }
                 }
             } catch Finished.received {
-                precondition(!gap && frames.count == 5)
+                precondition(!gap)
+                guard frames.count == 5, case .changed(14) = frames.last else {
+                    print("transport: a checkpoint from another chat woke the window or broke its cursor")
+                    exit(3)
+                }
                 let edits = HelixStream.Edits(frames, events: [row], cursor: 11)
                 precondition(!edits.missing && edits.revised.count == 1)
                 let preview = edits.events[0]
