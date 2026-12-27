@@ -155,7 +155,7 @@ struct HelixActivityItem: Identifiable {
                     HelixStrand(state: .run, hue: agents ? .mint : .machine, animateRunning: false)
                     Text(String(count)).font(.system(size: 12, weight: .medium)).monospacedDigit()
                 }
-                Image(systemName: "sidebar.right")
+                Image(systemName: "sidebar.right").accessibilityHidden(true)
             }
             .padding(.horizontal, 7)
             .frame(minWidth: 30, minHeight: 30)
@@ -168,8 +168,10 @@ struct HelixActivityItem: Identifiable {
         .onChange(of: presented) { _, open in if !open { hover = false } }
         .onDisappear { hover = false }
         .accessibilityLabel(presented ? "Hide panel" : "Show panel")
-        .accessibilityValue("\(count) active")
+        .accessibilityIdentifier("helix.inspector.toggle")
+        .accessibilityValue((presented ? "Open" : "Closed") + ", \(count) active")
         .help(presented ? "Hide panel" : "Show activity, changes and memory")
+        .accessibilityHint(presented ? "Closes the panel beside the chat." : "Opens Activity, Changes or Memory.")
     }
 }
 
@@ -331,7 +333,8 @@ struct HelixActivityItem: Identifiable {
     }
 
     var body: some View {
-        HelixIconButton("stop.fill", item.kind == .subagent ? "Stop agent" : "Stop command", size: 26) {
+        HelixIconButton("stop.fill", item.kind == .subagent ? "Stop agent" : "Stop command", id: "activity.stop.\(item.id)",
+                        hint: "Stops this task. The chat stays open.", size: 26) {
             Self.stop(item, in: session)
         }
         .imageScale(.small)
@@ -345,6 +348,9 @@ struct HelixActivityItem: Identifiable {
     @ObservedObject var session: HelixSession
     let item: HelixActivityItem
     @State private var hover = false
+    @FocusState private var stopFocused: Bool
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    private var showStop: Bool { hover || stopFocused || voiceOver }
     var awaited = false
     let action: () -> Void
 
@@ -355,7 +361,7 @@ struct HelixActivityItem: Identifiable {
                 HelixStrand(state: item.glyph, hue: item.hue)
                 labels
                 Spacer(minLength: 0)
-                times.opacity(stoppable && hover ? 0 : 1)
+                times.opacity(stoppable && showStop ? 0 : 1)
             }
             .padding(.horizontal, 10).padding(.vertical, 5)
             .frame(minHeight: item.active ? 46 : 42)
@@ -363,8 +369,14 @@ struct HelixActivityItem: Identifiable {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("helix.activity.item." + item.id)
         .overlay(alignment: .trailing) {
-            if stoppable { HelixStopButton(session: session, item: item).padding(.trailing, 8).opacity(hover ? 1 : 0) }
+            if stoppable {
+                HelixStopButton(session: session, item: item)
+                    .padding(.trailing, 8)
+                    .focused($stopFocused)
+                    .opacity(showStop ? 1 : 0)
+            }
         }
         .onHover { hover = $0 }
         .onDisappear { hover = false }

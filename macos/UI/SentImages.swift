@@ -40,7 +40,7 @@ struct HelixSentContent: View {
                     // Old messages and images with a deleted marker still open.
                     if !tags.contains(where: { $0.number == screen.number }) { chip(screen) }
                 } else {
-                    original(files[index])
+                    original(files[index], index: index)
                 }
             }
             if !tags.isEmpty {
@@ -80,10 +80,10 @@ struct HelixSentContent: View {
     private func chip(_ screen: SentScreen) -> some View {
         Button { preview = screen } label: {
             HStack(spacing: 6) {
-                Image(systemName: "photo")
+                Image(systemName: "photo").accessibilityHidden(true)
                 Text(verbatim: screen.title).fontWeight(.semibold).fixedSize()
                 Text(verbatim: screen.file.name).foregroundStyle(Color.helixMuted).lineLimit(1).truncationMode(.middle)
-                Image(systemName: "arrow.up.left.and.arrow.down.right").imageScale(.small)
+                Image(systemName: "arrow.up.left.and.arrow.down.right").imageScale(.small).accessibilityHidden(true)
             }
             .font(type.regular(12)).foregroundStyle(Color.helixConversation)
             .padding(.vertical, 5).padding(.horizontal, 8)
@@ -91,9 +91,13 @@ struct HelixSentContent: View {
         }
         .buttonStyle(.plain)
         .help("Preview \(screen.file.name)")
+        .accessibilityIdentifier("helix.sent.screen.\(item.number("id")).\(screen.id)")
+        .accessibilityLabel("Preview " + screen.title)
+        .accessibilityValue(screen.file.name)
+        .accessibilityHint("Opens the saved image.")
     }
 
-    private func original(_ file: HelixSentFile) -> some View {
+    private func original(_ file: HelixSentFile, index: Int) -> some View {
         var folder: ObjCBool = false
         let there = file.path.map { FileManager.default.fileExists(atPath: $0, isDirectory: &folder) } == true
         return Button {
@@ -107,6 +111,8 @@ struct HelixSentContent: View {
         .buttonStyle(.plain)
         .disabled(!there)
         .help(file.path ?? file.name)
+        .accessibilityIdentifier("helix.sent.original.\(item.number("id")).\(index)")
+        .accessibilityLabel("Open " + file.name)
     }
 }
 
@@ -133,11 +139,15 @@ private struct SentScreenPreview: View {
                         dismiss()
                         HelixBrowserBroker.shared.openDocument(HelixDocumentAddress(path: path))
                     }.help(path)
+                        .accessibilityIdentifier("helix.image.original")
                 }
                 if image != nil {
                     Button(zoomed ? "Fit" : "Zoom In") { zoomed.toggle() }
+                        .accessibilityIdentifier("helix.image.zoom")
+                        .accessibilityValue(zoomed ? "Zoomed in" : "Fit to window")
                 }
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier("helix.image.done")
             }
             .padding(14)
             ZStack {
@@ -148,6 +158,8 @@ private struct SentScreenPreview: View {
                         let scale = zoomed ? max(1, fit * 2) : fit
                         ScrollView([.horizontal, .vertical]) {
                             Image(nsImage: image).resizable()
+                                .accessibilityLabel(screen.title + ", " + screen.file.name)
+                                .accessibilityIdentifier("helix.image.preview")
                                 .frame(width: image.size.width * scale, height: image.size.height * scale)
                                 .frame(minWidth: area.size.width, minHeight: area.size.height)
                                 .onTapGesture(count: 2) { zoomed.toggle() }
@@ -156,11 +168,15 @@ private struct SentScreenPreview: View {
                 } else if failed {
                     ContentUnavailableView("Couldn’t open the sent image", systemImage: "photo")
                 } else {
-                    ProgressView().controlSize(.small)
+                    ProgressView().helixStatus("image.loading", "Loading saved image").controlSize(.small)
                 }
             }
         }
         .frame(width: min(1100, bounds.width * 0.82), height: min(850, bounds.height * 0.8))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("helix.dialog.image")
+        .accessibilityLabel("Sent image")
+        .accessibilityAddTraits(.isModal)
         .task {
             do {
                 let reply = try await transport.send("attachment.image", ["run": run, "event": event, "index": screen.id])

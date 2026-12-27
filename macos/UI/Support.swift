@@ -125,10 +125,20 @@ extension View {
     }
 }
 
+extension View {
+    /// Give a status a stable identity while its description changes.
+    func helixStatus(_ id: String, _ label: String) -> some View {
+        accessibilityIdentifier("helix." + id).accessibilityLabel(Text(verbatim: label))
+    }
+}
+
 /// One consistent hit area for icon buttons, including the keyboard focus ring.
 struct HelixIconButton: View {
     let icon: String
     let label: String
+    let identifier: String
+    let hint: String
+    let value: String
     var size: CGFloat = 29
     let glyphSize: CGFloat
     var circular = false
@@ -137,10 +147,14 @@ struct HelixIconButton: View {
     @State private var hover = false
     @Environment(\.isEnabled) private var isEnabled
 
-    init(_ icon: String, _ label: String, size: CGFloat = 29, glyphSize: CGFloat? = nil,
+    init(_ icon: String, _ label: String, id: String, hint: String, value: String = "",
+         size: CGFloat = 29, glyphSize: CGFloat? = nil,
          circular: Bool = false, selected: Bool = false, action: @escaping () -> Void) {
         self.icon = icon
         self.label = label
+        self.identifier = "helix." + id
+        self.hint = hint
+        self.value = value
         self.size = size
         self.glyphSize = glyphSize ?? (size < 26 ? 14 : 16)
         self.circular = circular
@@ -167,7 +181,10 @@ struct HelixIconButton: View {
         }
         .buttonStyle(.plain)
         .help(label)
-        .accessibilityLabel(label)
+        .accessibilityLabel(Text(verbatim: label))
+        .accessibilityIdentifier(identifier)
+        .accessibilityHint(Text(verbatim: hint))
+        .accessibilityValue(Text(verbatim: value))
         .accessibilityAddTraits(selected ? .isSelected : [])
         .onHover { hover = $0 && isEnabled }
         .onChange(of: isEnabled) { _, enabled in if !enabled { hover = false } }
@@ -177,6 +194,7 @@ struct HelixIconButton: View {
 
 /// A row that leads somewhere, in either sidebar.
 struct HelixNavRow: View {
+    let id: String
     let title: String
     let icon: String
     let selected: Bool
@@ -185,7 +203,8 @@ struct HelixNavRow: View {
     @State private var hovering = false
     @Environment(\.isEnabled) private var isEnabled
 
-    init(_ title: String, _ icon: String, selected: Bool = false, hint: String = "", action: @escaping () -> Void) {
+    init(_ title: String, _ icon: String, id: String, selected: Bool = false, hint: String = "", action: @escaping () -> Void) {
+        self.id = id
         self.title = title
         self.icon = icon
         self.selected = selected
@@ -211,8 +230,9 @@ struct HelixNavRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("helix." + id)
         .accessibilityLabel(title)
-        .accessibilityValue(hint)
+        .accessibilityHint(hint)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .onHover { hovering = $0 && isEnabled }
         .onChange(of: isEnabled) { _, enabled in if !enabled { hovering = false } }

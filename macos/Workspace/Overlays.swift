@@ -137,7 +137,8 @@ struct HelixCommentThread: View {
                     Text(comment.draft ? "Draft" : comment.resolved ? "Resolved" : "Sent")
                         .font(.system(size: 11)).foregroundStyle(Color.helixMuted)
                     Spacer(minLength: 8)
-                    HelixIconButton("xmark", "Close comment", size: 22, glyphSize: 11, action: close)
+                    HelixIconButton("xmark", "Close comment", id: "comment.close",
+                                    hint: "Closes the comment editor.", size: 22, glyphSize: 11, action: close)
                 }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
@@ -210,7 +211,9 @@ struct HelixCommentTray: View {
                                     .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
-                                HelixIconButton("xmark", "Delete comment", size: 22, glyphSize: 11) { remove(comment) }
+                                HelixIconButton("xmark", "Delete comment", id: "comment.delete.\(comment.id)",
+                                                hint: "Removes this draft comment.",
+                                                size: 22, glyphSize: 11) { remove(comment) }
                             }
                             .padding(.horizontal, 10).padding(.vertical, 6)
                         }

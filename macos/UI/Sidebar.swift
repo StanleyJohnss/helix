@@ -275,12 +275,12 @@ private struct HelixListFrame: PreferenceKey {
         let rest = project.threads.count - shown.count
         if rest > 0 {
             let ids = Set(shown.map(\.recordID))
-            HelixMoreRow(title: "Show \(rest) More", compact: layout.compact,
+            HelixMoreRow(project: project.id, title: "Show \(rest) More", compact: layout.compact,
                          news: project.threads.contains { !ids.contains($0.recordID) && session.hasUnreadResult($0) }) {
                 whole.insert(project.id)
             }
         } else if !searching, whole.contains(project.id), project.threads.count > HelixSidebarContent.projectLimit + 1 {
-            HelixMoreRow(title: "Show Less", compact: layout.compact, news: false) { whole.remove(project.id) }
+            HelixMoreRow(project: project.id, title: "Show Less", compact: layout.compact, news: false) { whole.remove(project.id) }
         }
     }
 
@@ -288,7 +288,7 @@ private struct HelixListFrame: PreferenceKey {
     @ViewBuilder private func archived(_ content: HelixSidebarContent) -> some View {
         let id = "archived", open = !searching || !foldedMatches.contains(id)
         if searching {
-            HelixSectionHeader(title: "Archived", count: content.archived.count, counted: false, hidden: !open,
+            HelixSectionHeader(id: id, title: "Archived", count: content.archived.count, counted: false, hidden: !open,
                                icon: .archive, color: .helixMuted, compact: layout.compact, toggle: { toggle(id) },
                                trailing: EmptyView())
                 .padding(.top, layout.compact ? 7 : 10)
@@ -297,7 +297,8 @@ private struct HelixListFrame: PreferenceKey {
                 Text("Archived").font(.system(size: 12, weight: .semibold)).foregroundStyle(Color.helixOutput)
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 0)
-                HelixIconButton("xmark", "Back to chats (Esc)", size: 25) { archive.browsing = false }
+                HelixIconButton("xmark", "Back to chats (Esc)", id: "archive.back",
+                                hint: "Returns to the regular chat list.", size: 25) { archive.browsing = false }
                     .foregroundStyle(Color.helixMuted)
             }
             .padding(.leading, 9).padding(.trailing, 4).padding(.top, layout.compact ? 7 : 10)
@@ -425,8 +426,10 @@ private struct HelixListFrame: PreferenceKey {
                 }
             } else {
                 HStack(spacing: 2) {
-                    HelixAddRow(title: "Add Section") { addSection() }
-                    HelixIconButton("slider.horizontal.3", "Customize Sidebar", size: 26) { layout.editing = true }
+                    HelixAddRow(id: "addSection", title: "Add Section") { addSection() }
+                    HelixIconButton("slider.horizontal.3", "Customize Sidebar", id: "sidebar.customize",
+                                    hint: "Choose, reorder or hide groups in the sidebar.",
+                                    size: 26) { layout.editing = true }
                         .foregroundStyle(Color.helixMuted)
                 }
                 .padding(.trailing, 3)
@@ -450,7 +453,8 @@ private struct HelixListFrame: PreferenceKey {
         } else {
             header(section.name, section.id, count: section.threads.count,
                    icon: HelixSectionLook.icon(section.icon), color: HelixSectionLook.color(section.color), edit: { styling = section.id }) {
-                HelixIconButton("plus", "New Chat in " + section.name, size: 25) { createChat(nil, section.id) }
+                HelixIconButton("plus", "New Chat in " + section.name, id: "sidebar.newInSection.\(section.id)",
+                                hint: "Opens a draft in this section.", size: 25) { createChat(nil, section.id) }
                     .disabled(!session.connected)
             }
             .contextMenu {
@@ -472,7 +476,8 @@ private struct HelixListFrame: PreferenceKey {
         return header(title, id, count: count, counted: counted,
                       color: HelixSectionLook.color(marker), marked: marker != nil) {
             if id == "projects" {
-                HelixIconButton("plus", "New Project…", size: 25) { session.dialog = .newProject }
+                HelixIconButton("plus", "New Project…", id: "sidebar.newProject",
+                                hint: "Opens the project form.", size: 25) { session.dialog = .newProject }
                     .disabled(!session.connected)
             }
         }
@@ -490,7 +495,7 @@ private struct HelixListFrame: PreferenceKey {
     private func header<Trailing: View>(_ title: String, _ id: String, count: Int, counted: Bool = false,
                                         icon: HelixIcon? = nil, color: Color = .helixMuted,
                                         marked: Bool = false, edit: (() -> Void)? = nil, @ViewBuilder trailing: () -> Trailing) -> some View {
-        HelixSectionHeader(title: title, count: count, counted: counted, hidden: collapsed(id), icon: icon, color: color, marked: marked, edit: edit,
+        HelixSectionHeader(id: id, title: title, count: count, counted: counted, hidden: collapsed(id), icon: icon, color: color, marked: marked, edit: edit,
                            compact: layout.compact, toggle: { toggle(id) }, trailing: trailing())
             .padding(.top, layout.compact ? 7 : 10)
             .onDrag {

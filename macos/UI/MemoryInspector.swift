@@ -111,7 +111,8 @@ import SwiftUI
                 }
                 if let note, version == latest {
                     if mine {
-                        HelixIconButton("arrow.counterclockwise", "Undo your edit", size: 24) {
+                        HelixIconButton("arrow.counterclockwise", "Undo your edit", id: "memory.undo",
+                                        hint: "Restores the notes from before your edit.", size: 24) {
                             undoing = true
                             failure = nil
                             Task {
@@ -121,12 +122,14 @@ import SwiftUI
                         }
                         .disabled(undoing)
                     }
-                    HelixIconButton("pencil", "Edit notes", size: 24) { edit(note) }
+                    HelixIconButton("pencil", "Edit notes", id: "memory.edit",
+                                    hint: "Opens the working notes editor.", size: 24) { edit(note) }
                 }
                 if let note, !note.isEmpty {
                     HelixCopyButton(text: note, label: "Copy notes")
                     HelixIconButton(source ? "eye" : "chevron.left.forwardslash.chevron.right",
-                                    source ? "Preview Markdown" : "Show Markdown source", size: 24) {
+                                    source ? "Preview Markdown" : "Show Markdown source", id: "memory.source",
+                                    hint: "Switches between formatted notes and Markdown.", size: 24) {
                         source.toggle()
                     }
                 }
@@ -146,7 +149,7 @@ import SwiftUI
                 Text(failure).foregroundStyle(.secondary)
                 Button("Retry") { retry += 1 }
             } else {
-                ProgressView().controlSize(.small)
+                ProgressView().helixStatus("memory.loading", "Loading notes").controlSize(.small)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -192,7 +195,7 @@ import SwiftUI
                 Text(failure).foregroundStyle(.secondary).padding(.vertical, 12)
                 Button("Retry") { retry += 1 }
             } else if loading {
-                ProgressView().controlSize(.small).padding(.vertical, 12)
+                ProgressView().helixStatus("memory.history", "Loading note versions").controlSize(.small).padding(.vertical, 12)
             } else if let next {
                 Button("Show Earlier Versions") { before = next }
                     .buttonStyle(.link).padding(.vertical, 10)
@@ -250,6 +253,8 @@ import SwiftUI
         .buttonStyle(.plain)
         .padding(.horizontal, -10)
         .accessibilityAddTraits(shown == version ? .isSelected : [])
+        .accessibilityIdentifier("helix.memory.revision.\(version)")
+        .accessibilityHint("Shows this version of the working notes.")
         .onHover { inside in
             if inside { hovered = version }
             else if hovered == version { hovered = nil }

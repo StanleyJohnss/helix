@@ -281,7 +281,7 @@ import SwiftUI
                 VStack(spacing: 0) {
                     header(state)
                     Divider()
-                    HelixSegments(items: HelixGitPage.allCases.map { ($0, $0.rawValue, nil) }, selection: $page)
+                    HelixSegments(id: "git.page", label: "Git views", items: HelixGitPage.allCases.map { ($0, $0.rawValue, nil) }, selection: $page)
                         .padding(.horizontal, 10).padding(.vertical, 6)
                     if let error = model.error {
                         let message = Text(verbatim: error).font(.callout).foregroundStyle(Color.helixBad)
@@ -334,7 +334,7 @@ import SwiftUI
             Text(verbatim: error).font(.callout).foregroundStyle(Color.helixBad).textSelection(.enabled)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).padding(12)
         } else {
-            ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+            ProgressView().helixStatus("git.loading", "Loading Git status").controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
@@ -353,8 +353,11 @@ import SwiftUI
                     .help(gone ? "\(state.string("upstream")) no longer exists" : "\(ahead) ahead of and \(behind) behind \(state.string("upstream")), as of the last fetch")
                     .accessibilityLabel(gone ? "Upstream gone" : "\(ahead) ahead, \(behind) behind \(state.string("upstream"))")
             }
-            if model.busy != nil || model.readingHub { ProgressView().controlSize(.small) }
-            HelixIconButton("arrow.clockwise", "Refresh", size: 25) {
+            if model.busy != nil || model.readingHub {
+                ProgressView().helixStatus("git.progress", "Updating Git status").controlSize(.small)
+            }
+            HelixIconButton("arrow.clockwise", "Refresh", id: "git.refresh",
+                            hint: "Reads the latest status from Git.", size: 25) {
                 Task {
                     model.error = nil
                     model.notice = nil
@@ -411,10 +414,12 @@ import SwiftUI
             .contentShape(Rectangle())
             .onTapGesture(count: 2) { open(path) }
             .onTapGesture { detail = .file(path: path, staged: staged) }
-            HelixIconButton("doc.text.magnifyingglass", "Review changes to " + path, size: 22) {
+            HelixIconButton("doc.text.magnifyingglass", "Review changes to " + path, id: "git.review.\(staged).\(path)",
+                            hint: "Opens this file’s diff.", size: 22) {
                 detail = .file(path: path, staged: staged)
             }
-            HelixIconButton(staged ? "minus" : "plus", "\(staged ? "Unstage" : "Stage") \(path)", size: 22) {
+            HelixIconButton(staged ? "minus" : "plus", "\(staged ? "Unstage" : "Stage") \(path)", id: "git.stage.\(staged).\(path)",
+                            hint: "Changes which edits are included in the next commit.", size: 22) {
                 Task { await model.stage(!staged, [file]) }
             }
             .disabled(locked)
@@ -588,7 +593,8 @@ import SwiftUI
 
     @ViewBuilder private func external(_ address: String, _ label: String) -> some View {
         if let url = HelixFormat.webURL(address) {
-            HelixIconButton("arrow.up.right", label, size: 22) { NSWorkspace.shared.open(url) }
+            HelixIconButton("arrow.up.right", label, id: "git.openRemote",
+                            hint: "Opens the link in the default browser.", size: 22) { NSWorkspace.shared.open(url) }
         }
     }
 

@@ -313,7 +313,8 @@ struct ScheduledTasksView: View {
                     .accessibilityLabel("More task actions")
                 }
                 if split {
-                    HelixIconButton("xmark", "Close task details") { state.selected = nil }
+                    HelixIconButton("xmark", "Close task details", id: "schedule.closeDetails",
+                                    hint: "Returns to the task list.") { state.selected = nil }
                 }
             }
             .disabled(changing)
@@ -471,7 +472,8 @@ private struct PlannerInstructions: View {
             HStack {
                 Text("Instructions").font(.headline).accessibilityAddTraits(.isHeader)
                 Spacer()
-                HelixIconButton(copied ? "checkmark" : "doc.on.doc", copied ? "Copied" : "Copy instructions", size: 23) {
+                HelixIconButton(copied ? "checkmark" : "doc.on.doc", copied ? "Copied" : "Copy instructions", id: "schedule.copyInstructions",
+                                hint: "Copies the task instructions to the clipboard.", size: 23) {
                     HelixFormat.copy(prompt)
                     copied = true
                 }

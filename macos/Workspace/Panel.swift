@@ -4,6 +4,7 @@ import WebKit
 
 /// One tab of the shared strip.
 struct HelixTabLabel: View {
+    let id: String
     let title: String
     let icon: String
     let help: String
@@ -12,6 +13,8 @@ struct HelixTabLabel: View {
     let choose: () -> Void
     let close: () -> Void
     @State private var hover = false
+    @FocusState private var closeFocused: Bool
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
 
     var body: some View {
         HStack(spacing: 4) {
@@ -26,11 +29,17 @@ struct HelixTabLabel: View {
                 .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }
             .help(help)
-            .accessibilityLabel(fresh ? title + ", new" : title)
+            .accessibilityLabel(Text(verbatim: title))
+            .accessibilityIdentifier("helix.tab.select.\(id)")
+            .accessibilityValue(fresh ? "New" : "")
+            .accessibilityHint("Shows this tab in the panel.")
             .accessibilityAddTraits(selected ? [.isSelected] : [])
             .accessibilityAction(named: "Close Tab", close)
-            HelixIconButton("xmark", "Close Tab", size: 20, glyphSize: 11, action: close)
-                .opacity(hover || selected ? 1 : 0)
+            HelixIconButton("xmark", "Close " + title, id: "tab.close.\(id)",
+                            hint: "Closes this tab and keeps the panel open if other tabs remain.",
+                            size: 20, glyphSize: 11, action: close)
+                .focused($closeFocused)
+                .opacity(hover || selected || closeFocused || voiceOver ? 1 : 0)
         }
         .font(.system(size: 12.5)).buttonStyle(.plain)
         .padding(.leading, 10).padding(.trailing, 4).frame(width: 148, height: 30)
@@ -149,7 +158,7 @@ struct HelixStartPage: View {
                         Text("Recent").font(.system(size: 11, weight: .medium)).foregroundStyle(Color.helixMuted)
                             .padding(.horizontal, 9).padding(.bottom, 4).accessibilityAddTraits(.isHeader)
                         ForEach(workspace.recents.prefix(8)) { item in
-                            HelixNavRow(item.name, HelixDocumentKind.icon(item.path)) { open(item.path) }
+                            HelixNavRow(item.name, HelixDocumentKind.icon(item.path), id: "workspace.recent.\(item.id)") { open(item.path) }
                                 .help(item.path)
                         }
                     }

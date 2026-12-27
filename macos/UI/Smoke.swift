@@ -35,8 +35,9 @@ import WebKit
                 output = root.appendingPathComponent("smoke-before.json")
             }
             window.alphaValue = 0
-            if steps.contains(where: { ["pressQuestion", "sendOption", "shortcut", "escape", "controls", "quickOpen", "keys", "click"].contains($0.string("cmd")) }) {
-                // AppKit routes local mouse events only after the window has a number.
+            if steps.contains(where: { $0.flag("accessibility") || ["pressQuestion", "sendOption", "shortcut", "escape",
+                                                        "controls", "quickOpen", "keys", "click"].contains($0.string("cmd")) }) {
+                // AppKit needs a window number for local events and the AX window list.
                 window.orderBack(nil)
             }
             session.exitForUpdate = {}

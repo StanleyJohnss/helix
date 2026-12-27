@@ -37,6 +37,7 @@ import SwiftUI
                         }
                         .buttonStyle(.plain)
                         .accessibilityValue(open ? "Expanded" : "Collapsed")
+                        .accessibilityIdentifier("helix.usage.breakdown")
                         if open {
                             VStack(alignment: .leading, spacing: 12) {
                                 ForEach(place.rows("chats"), id: \.recordID) { chat in
@@ -71,7 +72,7 @@ import SwiftUI
         } else if let failure {
             note("Could not read the usage history. \(failure)")
         } else {
-            ProgressView().controlSize(.small)
+            ProgressView().helixStatus("usage.loading", "Loading usage details").controlSize(.small)
                 .task { await load() }
         }
     }

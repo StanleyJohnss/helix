@@ -183,6 +183,8 @@ private struct HelixSweep: NSViewRepresentable {
 
 /// A segmented control with a thumb that slides between its choices.
 struct HelixSegments<Value: Hashable>: View {
+    let id: String
+    let label: String
     let items: [(value: Value, title: String, icon: HelixIcon?)]
     @Binding var selection: Value
     /// Only the chosen segment shows its title.
@@ -216,11 +218,16 @@ struct HelixSegments<Value: Hashable>: View {
                 .buttonStyle(.plain)
                 .help(tight && !on ? item.title : "")
                 .accessibilityLabel(item.title)
+                .accessibilityIdentifier("helix.\(id).\(item.value)")
+                .accessibilityHint("Shows \(item.title).")
                 .accessibilityAddTraits(on ? .isSelected : [])
             }
         }
         .padding(2)
         .background(Color.helixTint, in: HelixShape(9, .continuous))
         .helixMotion(HelixMotion.spring, value: selection)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(label)
+        .accessibilityValue(items.first { $0.value == selection }?.title ?? "")
     }
 }

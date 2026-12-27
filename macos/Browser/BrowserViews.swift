@@ -41,7 +41,9 @@ private struct HelixPanelContent: View {
                 if let expanded {
                     let full = expanded.wrappedValue
                     HelixIconButton(full ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-                                    full ? "Restore Panel" : "Expand Panel") {
+                                    full ? "Restore Panel" : "Expand Panel", id: "browser.expand",
+                                    hint: "Switches between the split view and the full window.",
+                                    value: full ? "Full window" : "Split view") {
                         // Typing must not go to the composer behind the panel.
                         if !full, let window = workspace.anchor?.window, !workspace.hasFocus(in: window) {
                             window.makeFirstResponder(nil)
@@ -49,7 +51,8 @@ private struct HelixPanelContent: View {
                         expanded.wrappedValue.toggle()
                     }
                 }
-                HelixIconButton("sidebar.right", "Hide Panel", action: broker.hideBrowser)
+                HelixIconButton("sidebar.right", "Hide Panel", id: "browser.hide",
+                                hint: "Hides the panel and keeps its tabs.", action: broker.hideBrowser)
             }
             .padding(.leading, expanded?.wrappedValue == true ? controlsInset : 0)
             .padding(.horizontal, 10)
@@ -152,7 +155,7 @@ private struct HelixPanelContent: View {
     private static let drag = "helix-tab:"
 
     private func documentTab(_ document: HelixDocumentTab) -> some View {
-        HelixTabLabel(title: document.name, icon: HelixDocumentKind.icon(document.path), help: document.path,
+        HelixTabLabel(id: document.id, title: document.name, icon: HelixDocumentKind.icon(document.path), help: document.path,
                       selected: workspace.selected === document, fresh: workspace.fresh.contains(document.id)) {
             workspace.select(document)
         } close: {
@@ -335,12 +338,18 @@ private struct BrowserAddressBar: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 2) {
-                HelixIconButton("chevron.left", "Back", size: 25) { broker.manual(tab); tab.web.goBack() }
+                HelixIconButton("chevron.left", "Back", id: "browser.back",
+                                hint: "Returns to the previous page in this tab.",
+                                size: 25) { broker.manual(tab); tab.web.goBack() }
                     .disabled(!tab.back).keyboardShortcut("[", modifiers: .command)
-                HelixIconButton("chevron.right", "Forward", size: 25) { broker.manual(tab); tab.web.goForward() }
+                HelixIconButton("chevron.right", "Forward", id: "browser.forward",
+                                hint: "Moves to the next page in this tab’s history.",
+                                size: 25) { broker.manual(tab); tab.web.goForward() }
                     .disabled(!tab.forward).keyboardShortcut("]", modifiers: .command)
                 HelixIconButton(tab.loading ? "xmark" : "arrow.clockwise",
-                                tab.loading ? "Stop loading" : "Reload", size: 25) {
+                                tab.loading ? "Stop loading" : "Reload", id: "browser.reload",
+                                hint: "Reloads the page or stops the current load.",
+                                value: tab.loading ? "Loading" : "", size: 25) {
                     broker.manual(tab)
                     if tab.loading { tab.stop() } else { tab.reload() }
                 }
@@ -417,7 +426,7 @@ private struct BrowserTabLabel: View {
     let choose: () -> Void
     let close: () -> Void
     var body: some View {
-        HelixTabLabel(title: tab.title, icon: "globe", help: tab.address, selected: selected, fresh: fresh,
+        HelixTabLabel(id: tab.id, title: tab.title, icon: "globe", help: tab.address, selected: selected, fresh: fresh,
                       choose: choose, close: close)
     }
 }

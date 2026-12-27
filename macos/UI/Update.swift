@@ -81,7 +81,8 @@ struct HelixRestartState: Codable {
     var body: some View {
         if session.connected && session.update.string("status") == "ready" {
             let label = session.hasActiveWork ? "Update When Ready" : "Update & Restart"
-            HelixIconButton("arrow.up.circle.fill", label, size: size, glyphSize: glyphSize) {
+            HelixIconButton("arrow.up.circle.fill", label, id: "update.start",
+                            hint: "Restarts Helix when active work can pause safely.", size: size, glyphSize: glyphSize) {
                 session.startUpdate()
             }
             .foregroundStyle(Color.helixMint)
@@ -108,17 +109,20 @@ struct HelixRestartState: Codable {
                     }
                 }
                 Spacer(minLength: 4)
-                HelixIconButton("xmark", "Cancel queued update", size: 24) { session.cancelUpdate() }
+                HelixIconButton("xmark", "Cancel queued update", id: "update.cancel",
+                                hint: "Keeps this version running.", size: 24) { session.cancelUpdate() }
             }
             .help("Helix will restart when active work can pause safely.")
             .padding(.leading, 9)
         case "downloading", "installing":
             HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
+                ProgressView().controlSize(.small).accessibilityHidden(true)
                 Text(status == "installing" ? "Restarting Helix…" : "Downloading update…")
             }
             .foregroundStyle(.secondary)
             .padding(.vertical, 4)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("helix.update.progress")
         case "error":
             Button { session.checkUpdates() } label: {
                 Label("Review update issue", systemImage: "exclamationmark.circle")
@@ -126,6 +130,7 @@ struct HelixRestartState: Codable {
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
             .padding(.vertical, 5)
+            .accessibilityIdentifier("helix.update.issue")
         default: EmptyView()
         }
     }
@@ -154,6 +159,9 @@ struct HelixRestartState: Codable {
             HelixMark(size: 54)
             VStack(alignment: .leading, spacing: 9) {
                 Text(heading).font(.title3.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("helix.update.heading")
+                    .onChange(of: status) { AccessibilityNotification.Announcement(heading).post() }
                 if let version = update["version"] as? String {
                     let build = max(update.number("build"), update.number("available"))
                     Text(build > 0 ? "Helix " + version + " · Build " + String(build) : "Helix " + version)
@@ -172,9 +180,9 @@ struct HelixRestartState: Codable {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if status == "downloading", let progress = update["progress"] as? Double {
-                    ProgressView(value: min(1, max(0, progress)))
+                    ProgressView(value: min(1, max(0, progress))).accessibilityLabel("Update download")
                 } else if ["checking", "downloading", "installing"].contains(status) {
-                    ProgressView().controlSize(.small)
+                    ProgressView().controlSize(.small).accessibilityHidden(true)
                 }
             }
         }
@@ -182,11 +190,14 @@ struct HelixRestartState: Codable {
         HStack {
             Spacer()
             Button("Done") { session.dialog = nil }.keyboardShortcut(.cancelAction)
+                .accessibilityIdentifier("helix.update.done")
             switch status {
             case "ready":
                 Button(session.hasActiveWork ? "Update When Ready" : "Update & Restart") {
                     session.startUpdate()
                 }
+                .accessibilityIdentifier("helix.update.confirm")
+                .accessibilityHint("Restarts Helix when active work can pause safely.")
                 .keyboardShortcut(.defaultAction)
                 .disabled(session.working.contains("update"))
             case "deferred":

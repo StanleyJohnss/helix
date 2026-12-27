@@ -90,6 +90,8 @@ import SwiftUI
         automaticallyAdjustsContentInsets = false
         document.owner = self
         documentView = document
+        setAccessibilityLabel("Conversation")
+        setAccessibilityIdentifier("helix.chat.transcript")
         contentView.postsBoundsChangedNotifications = true
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(scrolled), name: NSView.boundsDidChangeNotification, object: contentView)

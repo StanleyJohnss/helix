@@ -32,6 +32,7 @@ import SwiftUI
                         Text(verbatim: file.path.name).font(type.code(12)).lineLimit(1).truncationMode(.middle)
                         Spacer()
                         Button("Done") { expanded = false }.buttonStyle(.helixSoft).keyboardShortcut(.cancelAction)
+                            .accessibilityIdentifier("helix.diff.close")
                     }
                     .padding(.horizontal, 14).padding(.vertical, 9)
                     page(large: true)
@@ -40,6 +41,10 @@ import SwiftUI
                 .frame(minWidth: 500, idealWidth: 980, maxWidth: .infinity,
                        minHeight: 340, idealHeight: 680, maxHeight: .infinity)
                 .background(Color.helixSidebar)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("helix.dialog.diff")
+                .accessibilityLabel("Changes to " + file.path.name)
+                .accessibilityAddTraits(.isModal)
             }
     }
 
@@ -74,7 +79,7 @@ import SwiftUI
 
     private func toolbar(fits: Bool, split: Bool, large: Bool) -> some View {
         HStack(spacing: 4) {
-            HelixSegments(items: [(false, "Unified", nil), (true, "Side by Side", nil)],
+            HelixSegments(id: "git.layout", label: "Diff layout", items: [(false, "Unified", nil), (true, "Side by Side", nil)],
                           selection: Binding(get: { split }, set: { wantColumns = $0 }))
                 .disabled(!fits)
                 .help(fits ? "Compare old and new lines" : "Expand the diff or widen the panel to compare side by side")
@@ -84,16 +89,21 @@ import SwiftUI
                 Text("−\(file.removals)").foregroundStyle(HelixStyle.current.colors.syntaxRemoved)
             }
             if !file.hunks.isEmpty {
-                HelixIconButton("info.circle", showHeaders ? "Hide patch headers" : "Show patch headers",
+                HelixIconButton("info.circle", showHeaders ? "Hide patch headers" : "Show patch headers", id: "diff.headers",
+                                hint: "Shows or hides file and patch details.",
+                                value: showHeaders ? "Visible" : "Hidden",
                                 size: 24, selected: showHeaders) { showHeaders.toggle() }
             }
-            HelixIconButton("arrow.up.and.down.text.horizontal", folded ? "Show unchanged lines" : "Hide unchanged lines",
+            HelixIconButton("arrow.up.and.down.text.horizontal", folded ? "Show unchanged lines" : "Hide unchanged lines", id: "diff.unchanged",
+                            hint: "Changes how much surrounding code is shown.",
+                            value: folded ? "Collapsed" : "Expanded",
                             size: 24, selected: folded) {
                 folded.toggle()
                 editing = nil
             }
             if !large {
-                HelixIconButton("arrow.up.left.and.arrow.down.right", "Expand diff", size: 24) { expanded = true }
+                HelixIconButton("arrow.up.left.and.arrow.down.right", "Expand diff", id: "diff.expand",
+                                hint: "Opens a larger view of the changes.", size: 24) { expanded = true }
             }
         }
         .font(type.code(11)).foregroundStyle(Color.helixMuted)
@@ -140,7 +150,10 @@ import SwiftUI
     @ViewBuilder private func hunk(_ number: Int, at index: Int) -> some View {
         let title = file.lines[index].text
         HStack(spacing: 4) {
-            HelixIconButton("plus", "Ask Astra about this hunk", size: 22, selected: hasNote(index)) { edit(index) }
+            HelixIconButton("plus", "Ask Astra about this hunk", id: "diff.ask.\(number)",
+                            hint: "Opens a review note for this hunk.",
+                            value: hasNote(index) ? "Has a review note" : "",
+                            size: 22, selected: hasNote(index)) { edit(index) }
             Text(verbatim: title).font(type.code(11)).foregroundStyle(HelixStyle.current.colors.syntaxName)
                 .lineLimit(1).help(title).textSelection(.enabled)
             Spacer(minLength: 2)
@@ -148,7 +161,8 @@ import SwiftUI
                 Button(actions.staged ? "Unstage Hunk" : "Stage Hunk") { actions.apply(.hunk(number)) }
                     .buttonStyle(.helixSoft).fixedSize().disabled(actions.disabled || !selected.isEmpty)
                 if !actions.staged {
-                    HelixIconButton("trash", "Discard hunk…", size: 23) { confirming = number }
+                    HelixIconButton("trash", "Discard hunk…", id: "diff.discard.\(number)",
+                                    hint: "Asks before discarding this hunk.", size: 23) { confirming = number }
                         .disabled(actions.disabled || !selected.isEmpty)
                 }
             }
@@ -198,6 +212,7 @@ import SwiftUI
                         Text("Select \(line.kind == .added ? "added" : "removed") line \(line.new ?? line.old ?? 0)")
                     }
                     .toggleStyle(.checkbox).labelsHidden().controlSize(.small)
+                    .accessibilityIdentifier("helix.diff.select.\(line.offset)")
                     .frame(width: 22, height: 19).disabled(actions.disabled)
                 } else {
                     Color.clear.frame(width: 22, height: 19)
@@ -214,6 +229,9 @@ import SwiftUI
             .buttonStyle(.plain).foregroundStyle(hasNote(index) ? Color.helixAccentText : .helixMuted)
             .help("Ask Astra about this line")
             .accessibilityLabel("Ask Astra about \(line.kind == .removed ? "old" : "new") line \(line.new ?? line.old ?? 0)")
+            .accessibilityIdentifier("helix.diff.line.\(line.offset)")
+            .accessibilityValue(hasNote(index) ? "Has a review note" : "")
+            .accessibilityHint("Opens a note for this line.")
             VStack(alignment: .leading, spacing: 0) {
                 HelixDiffCode(text: line.text, language: file.path.language, emphasis: line.emphasis)
                     .equatable()
@@ -262,7 +280,7 @@ import SwiftUI
         return VStack(alignment: .leading, spacing: 6) {
             Text(verbatim: point.label).font(type.code(11)).foregroundStyle(Color.helixMuted)
                 .lineLimit(1).truncationMode(.middle)
-            HelixDiffComment(text: text)
+            HelixDiffComment(text: text).onExitCommand { editing = nil }
             HStack {
                 Button("Remove", role: .destructive) {
                     notes.items.removeAll { $0.id == point.key }
@@ -307,6 +325,8 @@ private struct HelixDiffComment: View {
 
     var body: some View {
         TextField("Ask Astra about this change…", text: $text, axis: .vertical)
+            .accessibilityIdentifier("helix.diff.comment")
+            .accessibilityLabel("Review note")
             .textFieldStyle(.plain).lineLimit(1...6).focused($focused)
             .padding(8).background(Color.helixWell, in: HelixShape(7, .continuous))
             .overlay(HelixShape(7, .continuous).strokeBorder(Color.helixComposerLine))

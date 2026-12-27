@@ -9,6 +9,7 @@ import SwiftUI
     }
     private struct Presentation: Equatable {
         let id, title, status: String
+        let shortcut: Bool
         let projectName: String?
         let prompt: String?
         let sections: [Destination]
@@ -26,6 +27,11 @@ import SwiftUI
     private let presentation: Presentation
     @State private var hover = false
     @State private var renaming = false
+    private enum Part { case row, menu, archive }
+    @FocusState private var focus: Part?
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    private var showActions: Bool { hover || focus != nil || voiceOver }
+    private var rowID: String { (presentation.shortcut ? "running." : "chat.") + thread.recordID }
     @State private var name = ""
 
     init(session: HelixSession, thread: HelixObject, projectName: String?, nested: Bool, shortcut: Bool = false, archived: Bool = false,
@@ -44,7 +50,7 @@ import SwiftUI
             prompt = nil
         }
         presentation = Presentation(
-            id: id, title: thread.string("title", "New Chat"), status: thread.string("status"),
+            id: id, title: thread.string("title", "New Chat"), status: thread.string("status"), shortcut: shortcut,
             projectName: projectName, prompt: prompt, sections: sections, nested: nested, compact: compact, pinned: thread.flag("pinned"),
             archived: archived,
             // Only the chat's own place is marked as open.
@@ -145,8 +151,7 @@ import SwiftUI
             .disabled(thread.isActive)
     }
 
-    /// Shown under the pointer. The keyboard and VoiceOver have the menu and
-    /// the named actions instead.
+    /// Keep the menu mounted as keyboard focus moves off the title onto its actions.
     private var buttons: some View {
         HStack(spacing: 0) {
             Menu { actions } label: {
@@ -154,13 +159,56 @@ import SwiftUI
             }
             .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
             .help("Pin, move, rename or delete")
+            .focused($focus, equals: .menu)
             .accessibilityLabel("More for " + presentation.title)
+            .accessibilityIdentifier("helix.sidebar.more." + rowID)
+            .accessibilityHint("Opens actions for this chat.")
             if canArchive {
-                HelixIconButton(presentation.archived ? "arrow.up.to.line" : "archivebox", archiveLabel, size: 24, action: toggleArchive)
+                HelixIconButton(presentation.archived ? "arrow.up.to.line" : "archivebox", archiveLabel, id: "sidebar.archive." + rowID,
+                                hint: "Moves the chat into or out of Archived Chats.", size: 24, action: toggleArchive)
+                    .focused($focus, equals: .archive)
             }
         }
         .foregroundStyle(presentation.selected ? Color.helixRowSelectionMark : .helixMuted)
         .padding(.trailing, 4)
+    }
+
+    private var rowLabel: some View {
+        let selected = presentation.selected
+        return HStack(spacing: 6) {
+            // The column stays when there is nothing to report.
+            ZStack { mark }.frame(width: 20).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(verbatim: presentation.title)
+                    .lineLimit(1)
+                    .fontWeight(presentation.question || selected || presentation.unread ? .medium : .regular)
+                if let prompt = presentation.prompt {
+                    Text(verbatim: prompt).font(.system(size: 11))
+                        .foregroundStyle(selected ? Color.helixRowSelectionMark : .helixMuted)
+                        .lineLimit(presentation.compact ? 1 : 2).multilineTextAlignment(.leading)
+                }
+            }
+            .padding(.vertical, presentation.prompt == nil ? 0 : presentation.compact ? 4 : 6)
+            Spacer(minLength: 0)
+            if let project = presentation.projectName, !showActions {
+                Text(verbatim: project)
+                    .font(.system(size: 11)).foregroundStyle(selected ? Color.helixRowSelectionMark : .helixMuted)
+                    .lineLimit(1).truncationMode(.middle)
+                    .frame(maxWidth: 72).fixedSize(horizontal: true, vertical: false)
+                    .accessibilityHidden(true)
+            }
+            // The buttons take the place of the details.
+            if showActions { Color.clear.frame(width: canArchive ? 46 : 22, height: 1) }
+            else { detail.fixedSize().layoutPriority(1).accessibilityHidden(true) }
+        }
+        .helixMotion(value: presentation.agents)
+        .padding(.leading, presentation.nested ? 21 : 9).padding(.trailing, 9)
+        .frame(maxWidth: .infinity, minHeight: presentation.compact ? 25 : 30, alignment: .leading)
+        .foregroundStyle(selected ? Color.helixRowSelectionInk : .helixConversation)
+        .environment(\.helixOnSelection, selected && HelixStyle.current.inks ? .helixRowSelectionInk : nil)
+        .background(selected ? Color.helixRowSelection : hover ? .helixHover : .clear,
+                    in: HelixShape(7, .continuous))
+        .contentShape(Rectangle())
     }
 
     var body: some View {
@@ -168,61 +216,35 @@ import SwiftUI
         let selected = presentation.selected
         let question = presentation.question
         let unread = presentation.unread
-        let state = question ? "Question pending" : thread.isActive ? "Active" : unread ? "New result" : nil
+        let active = presentation.status == "paused" ? "Paused" : HelixState(presentation.status).label
+        let state = question ? "Question pending" : thread.isActive ? active : unread ? "New result" : nil
+        let wake: String? = thread.isActive && !question ? wakeLabel.map { "Wakes at " + $0 } : nil
         let context = [presentation.projectName, state, presentation.prompt].compactMap { $0 }.joined(separator: " · ")
+        let value = [context, pinned ? "Pinned" : "", wake ?? ""].filter { !$0.isEmpty }.joined(separator: ", ")
         Button {
             if let open = session.preferredQuestion(in: thread.recordID) { session.showQuestion(open) }
             else { session.show(.chat(thread.recordID)) }
         } label: {
-            HStack(spacing: 6) {
-                // The column stays when there is nothing to report.
-                ZStack { mark }.frame(width: 20)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(verbatim: title)
-                        .lineLimit(1)
-                        .fontWeight(question || selected || unread ? .medium : .regular)
-                    if let prompt = presentation.prompt {
-                        Text(verbatim: prompt).font(.system(size: 11))
-                            .foregroundStyle(selected ? Color.helixRowSelectionMark : .helixMuted)
-                            .lineLimit(presentation.compact ? 1 : 2).multilineTextAlignment(.leading)
-                    }
-                }
-                .padding(.vertical, presentation.prompt == nil ? 0 : presentation.compact ? 4 : 6)
-                Spacer(minLength: 0)
-                if let project = presentation.projectName, !hover {
-                    Text(verbatim: project)
-                        .font(.system(size: 11)).foregroundStyle(selected ? Color.helixRowSelectionMark : .helixMuted)
-                        .lineLimit(1).truncationMode(.middle)
-                        .frame(maxWidth: 72).fixedSize(horizontal: true, vertical: false)
-                        .accessibilityHidden(true)
-                }
-                // The buttons take the place of the details.
-                if hover { Color.clear.frame(width: canArchive ? 46 : 22, height: 1) }
-                else { detail.fixedSize().layoutPriority(1).accessibilityHidden(true) }
-            }
-                .helixMotion(value: presentation.agents)
-                .padding(.leading, presentation.nested ? 21 : 9).padding(.trailing, 9)
-                .frame(maxWidth: .infinity, minHeight: presentation.compact ? 25 : 30, alignment: .leading)
-                .foregroundStyle(selected ? Color.helixRowSelectionInk : .helixConversation)
-                .environment(\.helixOnSelection, selected && HelixStyle.current.inks ? .helixRowSelectionInk : nil)
-                .background(selected ? Color.helixRowSelection : hover ? .helixHover : .clear,
-                            in: HelixShape(7, .continuous))
-                .contentShape(Rectangle())
+            rowLabel
         }
         .buttonStyle(.plain)
         .help(context.isEmpty ? title : title + "\n" + context)
-        .accessibilityLabel(title)
-        .accessibilityValue(context)
+        .focused($focus, equals: .row)
+        .accessibilityIdentifier("helix.sidebar." + rowID)
+        .accessibilityLabel(Text(verbatim: title))
+        .accessibilityValue(value)
+        .accessibilityHint(question ? "Opens the pending question." : "Opens this chat.")
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityActions {
-            if !presentation.archived { Button(pinLabel, action: togglePin) }
+            if question { Button("Open Chat") { session.show(.chat(thread.recordID)) } }
+            if !presentation.archived && canPin { Button(pinLabel, action: togglePin) }
             if canArchive { Button(archiveLabel, action: toggleArchive) }
         }
         .contextMenu { actions }
-        .overlay(alignment: .trailing) { if hover { buttons } }
+        .overlay(alignment: .trailing) { if showActions { buttons } }
         .onHover { hover = $0 }
         .alert("Rename Chat", isPresented: $renaming) {
-            TextField("Chat name", text: $name)
+            TextField("Chat name", text: $name).accessibilityIdentifier("helix.sidebar.rename")
             Button("Cancel", role: .cancel) {}
             Button("Rename") {
                 session.request("thread.rename", ["thread": thread.recordID, "title": name], key: "rename-" + thread.recordID)
@@ -241,6 +263,8 @@ import SwiftUI
     let create: () -> Void
     @State private var hover = false
     @State private var confirmTrust = false
+    @FocusState private var createFocused: Bool
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
 
     var body: some View {
         HStack(spacing: 2) {
@@ -261,12 +285,17 @@ import SwiftUI
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityValue(collapsed ? "Collapsed" : "Expanded")
             .help(project.folderHint)
+            .accessibilityIdentifier("helix.sidebar.project." + project.recordID)
+            .accessibilityLabel(project.string("name"))
+            .accessibilityValue(collapsed ? "Collapsed" : "Expanded")
+            .accessibilityHint(collapsed ? "Shows chats in this project." : "Hides chats in this project.")
             .accessibilityAction(named: "New Chat in Project") { if session.connected { create() } }
-            HelixIconButton("plus", "New Chat in " + project.string("name"), size: 25, action: create)
+            HelixIconButton("plus", "New Chat in " + project.string("name"), id: "sidebar.newInProject.\(project.recordID)",
+                            hint: "Opens a draft in this project.", size: 25, action: create)
                 .foregroundStyle(Color.helixMuted)
-                .opacity(hover ? 1 : 0)
+                .focused($createFocused)
+                .opacity(hover || createFocused || voiceOver ? 1 : 0)
                 .disabled(!session.connected)
         }
         .background(hover ? Color.helixHover : .clear, in: HelixShape(7, .continuous))

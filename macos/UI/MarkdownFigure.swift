@@ -42,7 +42,8 @@ struct MarkdownFigure: View {
     }
 
     private var toggle: some View {
-        HelixIconButton(code ? "chart.xyaxis.line" : "chevron.left.forwardslash.chevron.right", code ? "Show drawing" : "Show source", size: 24) {
+        HelixIconButton(code ? "chart.xyaxis.line" : "chevron.left.forwardslash.chevron.right", code ? "Show drawing" : "Show source", id: "markdown.figureSource",
+                        hint: "Switches between the figure and its source.", size: 24) {
             code.toggle()
         }
             .foregroundStyle(Color.helixOutput)

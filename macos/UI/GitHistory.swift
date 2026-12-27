@@ -175,7 +175,7 @@ enum HelixGitTarget: Hashable {
         if let error = list.error {
             Text(verbatim: error).font(.callout).foregroundStyle(Color.helixBad).textSelection(.enabled)
         } else if list.loading {
-            ProgressView().controlSize(.small).frame(maxWidth: .infinity)
+            ProgressView().helixStatus("git.history", "Loading commit history").controlSize(.small).frame(maxWidth: .infinity)
         } else if list.entries.isEmpty {
             Text(list.page == .history ? "No commits yet." : "No open pull requests.")
                 .font(.callout).foregroundStyle(Color.helixMuted)

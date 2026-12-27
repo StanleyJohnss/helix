@@ -182,7 +182,8 @@ struct PlannerList<Create: View>: View {
                     .foregroundStyle(Color.helixConversation)
                     .onExitCommand { query.search = "" }
                 if !query.search.isEmpty {
-                    HelixIconButton("xmark.circle.fill", "Clear search", size: 21) { query.search = "" }
+                    HelixIconButton("xmark.circle.fill", "Clear search", id: "schedule.clearSearch",
+                                    hint: "Removes the text filter from the task list.", size: 21) { query.search = "" }
                 }
             }
             .frame(height: 31)

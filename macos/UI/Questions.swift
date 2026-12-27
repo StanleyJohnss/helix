@@ -34,11 +34,12 @@ enum HelixReply: Codable, Equatable {
 }
 
 extension View {
-    @MainActor func questionControl(_ id: String) -> some View {
+    @MainActor func questionControl(_ id: String, in scope: String = "ask") -> some View {
+        let control = accessibilityIdentifier("helix.\(scope).\(id)")
         #if HELIX_UI_TESTING
-        background(HelixControlProbe(id: id).id(id))
+        return control.background(HelixControlProbe(id: id).id(id))
         #else
-        self
+        return control
         #endif
     }
 }
@@ -103,6 +104,9 @@ extension View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Answer question")
+                        .accessibilityValue(item.string("title"))
+                        .accessibilityHint("Opens the question and keeps your message draft.")
                         .questionControl("expand")
                         if child { HelixQuestionAgent(session: session, question: question) }
                         Spacer(minLength: 0)
@@ -168,6 +172,10 @@ extension View {
                 .focusable().focused($headerFocused)
                 .accessibilityElement(children: .combine)
                 .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("helix.ask.header")
+                .accessibilityLabel("Question \(page + 1) of \(items.count)")
+                .accessibilityHint(item.strings("options").isEmpty ? "Enter your answer below."
+                                   : "Use the numbered keys to select an option, then confirm your answer.")
                 // Scope shortcuts to the header. Neither an incoming request
                 // nor typing a digit in a text field should pick an option.
                 .onKeyPress(phases: .down) { key in
@@ -194,10 +202,10 @@ extension View {
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 6) {
                             Text(draft.hasMessage ? "Show draft" : "Write message").font(type.regular(12))
-                            Image(systemName: "chevron.down")
+                            Image(systemName: "chevron.down").accessibilityHidden(true)
                         }
                         .fixedSize()
-                        Image(systemName: "chevron.down")
+                        Image(systemName: "chevron.down").accessibilityHidden(true)
                     }
                     .font(.system(size: 11, weight: .medium))
                     .frame(minWidth: 22, minHeight: 24)
@@ -262,13 +270,15 @@ extension View {
         let queue = session.pendingQuestions
         if queue.count > 1, let index = queue.firstIndex(where: { $0.recordID == question.recordID }) {
             HStack(spacing: 2) {
-                HelixIconButton("chevron.left", "Previous request", size: 23) {
+                HelixIconButton("chevron.left", "Previous request", id: "ask.previousRequest",
+                                hint: "Shows the previous pending request in this chat.", size: 23) {
                     draft.questionID = queue[index - 1].recordID
                 }
                 .disabled(index == 0)
                 Text("\(index + 1) / \(queue.count)").font(.callout.monospacedDigit())
                     .accessibilityLabel("Request \(index + 1) of \(queue.count)")
-                HelixIconButton("chevron.right", "Next request", size: 23) {
+                HelixIconButton("chevron.right", "Next request", id: "ask.nextRequest",
+                                hint: "Shows the next pending request in this chat.", size: 23) {
                     draft.questionID = queue[index + 1].recordID
                 }
                 .disabled(index == queue.count - 1)
@@ -292,6 +302,9 @@ extension View {
                                 shortcut: index < 9 ? index + 1 : nil, showsShortcut: headerFocused, font: promptType.body)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(Text(verbatim: option))
+                .accessibilityValue(item["recommended"] as? String == option ? "Recommended" : "")
+                .accessibilityHint(last ? "Selects this answer. Choose Send to confirm." : "Selects this answer. Choose Next to continue.")
                 .accessibilityAddTraits(chosen ? .isSelected : [])
                 .questionControl("option-\(index)")
             }
@@ -317,6 +330,7 @@ extension View {
         .lineLimit(1...(answerHeight < 180 ? 2 : 4))
         .foregroundStyle(Color.helixConversation)
         .accessibilityLabel(item.string("title"))
+        .accessibilityHint(last ? "Return submits your answer." : "Return advances to the next question.")
         .focused($activeReply, equals: item.recordID)
         .task(id: activeReply) {
             guard activeReply == item.recordID, let range = replySelection else { return }
@@ -345,20 +359,24 @@ extension View {
             Button(last && page > 0 ? "Skip and send" : "Skip") { advance(item, skipping: true) }
                 .disabled(!canAdvance || hasOwnText(item))
                 .questionControl(last && page > 0 ? "skip-last" : "skip")
+                .accessibilityHint(last && page > 0 ? "Skips this question and sends your other answers." : "Leaves this question unanswered.")
                 .help(hasOwnText(item) ? "Clear the reply to skip this question" : "Skip this question without choosing an answer")
             if page > 0 {
                 Button("Back") { go(to: page - 1) }
                     .disabled(sending)
+                    .accessibilityHint("Returns to the previous question.")
                     .questionControl("back")
             }
             Button { advance(item) } label: {
                 HStack(spacing: 5) {
-                    if sending { ProgressView().controlSize(.mini) }
+                    if sending { ProgressView().controlSize(.mini).accessibilityHidden(true) }
                     Text(last ? "Send" : "Next")
                 }
             }
             .buttonStyle(.helixPrimary)
             .disabled(!canAdvance || !hasText(item))
+            .accessibilityLabel(last ? "Send answer" : "Next question")
+            .accessibilityHint(last ? "Sends your answers to Astra." : "Keeps this answer and moves to the next question.")
             .questionControl("submit")
         }
         .buttonStyle(HelixTextButtonStyle())

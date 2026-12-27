@@ -116,7 +116,11 @@ private struct HelixChatLoading: View {
     @State private var late = false
 
     var body: some View {
-        ZStack { if late { ProgressView() } }
+        ZStack {
+            if late {
+                ProgressView().helixStatus("chat.loading", "Loading chat")
+            }
+        }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .task {
                 try? await Task.sleep(for: .milliseconds(250))

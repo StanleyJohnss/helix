@@ -111,8 +111,12 @@ private struct HelixSolidBar: View {
                 .menuStyle(.borderlessButton).fixedSize()
                 .padding(.horizontal, 6)
                 .help("Look from a side")
-            HelixIconButton("arrow.up.left.and.down.right.magnifyingglass", "Fit (F)", size: 26) { model.fit() }
-            HelixIconButton("ruler", "Measure between two points", size: 26, selected: model.measuring) {
+            HelixIconButton("arrow.up.left.and.down.right.magnifyingglass", "Fit (F)", id: "solid.fit",
+                            hint: "Frames the entire model.", size: 26) { model.fit() }
+            HelixIconButton("ruler", "Measure between two points", id: "solid.measure",
+                            hint: "Choose two points in the model to measure their distance.",
+                            value: model.measuring ? "Measuring" : "Off",
+                            size: 26, selected: model.measuring) {
                 model.measuring.toggle()
                 if model.measuring { model.choose(nil) }
             }
@@ -138,7 +142,9 @@ private struct HelixSolidBar: View {
             model.refreshMode()
         }
         if narrow {
-            HelixIconButton(icon, drawer.rawValue, size: 26, selected: model.drawer == drawer, action: action)
+            HelixIconButton(icon, drawer.rawValue, id: "solid.drawer.\(drawer.rawValue)",
+                            hint: "Shows or hides this panel of model controls.",
+                            size: 26, selected: model.drawer == drawer, action: action)
         } else {
             Button(action: action) {
                 Text(drawer.rawValue).padding(.horizontal, 8).frame(height: 26)
@@ -164,7 +170,8 @@ private struct HelixSolidCard: View {
                 HStack(spacing: 6) {
                     Text(verbatim: part.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
                     Spacer(minLength: 0)
-                    HelixIconButton("xmark", "Clear selection", size: 20, glyphSize: 10) { model.choose(nil) }
+                    HelixIconButton("xmark", "Clear selection", id: "solid.clearSelection",
+                                    hint: "Clears the selected part.", size: 20, glyphSize: 10) { model.choose(nil) }
                 }
                 if part.faces.indices.contains(hit.face) {
                     Text(verbatim: part.faces[hit.face]).foregroundStyle(Color.helixMuted).lineLimit(1).truncationMode(.middle)
@@ -265,7 +272,9 @@ private struct HelixSolidStrip: View {
             .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
             Slider(value: $model.cut.at, in: model.reach).controlSize(.small).frame(maxWidth: 240).accessibilityLabel("Place of the cut")
             Text(HelixSolidFormat.number(Double(model.cut.at), 1) + " mm").frame(width: 62, alignment: .trailing)
-            HelixIconButton("arrow.left.and.right", "Show the other half", size: 22, glyphSize: 12) { model.cut.flipped.toggle() }
+            HelixIconButton("arrow.left.and.right", "Show the other half", id: "solid.reverseCut",
+                            hint: "Switches which side of the cut is visible.",
+                            size: 22, glyphSize: 12) { model.cut.flipped.toggle() }
         }
     }
 
@@ -321,10 +330,14 @@ private struct HelixSolidStrip: View {
 
     private var physics: some View {
         HStack(spacing: 6) {
-            HelixIconButton(model.playing ? "pause.fill" : "play.fill", model.playing ? "Pause" : "Play", size: 24, glyphSize: 12) {
+            HelixIconButton(model.playing ? "pause.fill" : "play.fill", model.playing ? "Pause" : "Play", id: "solid.play",
+                            hint: "Starts or pauses motion in the model.",
+                            value: model.playing ? "Playing" : "Paused", size: 24, glyphSize: 12) {
                 model.togglePlay()
             }
-            HelixIconButton("arrow.counterclockwise", "Reset", size: 24, glyphSize: 12) { model.resetMotion() }
+            HelixIconButton("arrow.counterclockwise", "Reset", id: "solid.reset",
+                            hint: "Returns the motion to its starting position.",
+                            size: 24, glyphSize: 12) { model.resetMotion() }
             VStack(alignment: .leading, spacing: 1) {
                 if !model.motion.isEmpty { Text(model.motion) }
                 Text("Click a part to push it, drag to pull").foregroundStyle(Color.helixMuted)
@@ -404,7 +417,9 @@ private struct HelixSolidDrawer: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(chosen ? .isSelected : [])
-                HelixIconButton(hidden ? "eye.slash" : "eye", (hidden ? "Show " : "Hide ") + part.name, size: 22, glyphSize: 12) {
+                HelixIconButton(hidden ? "eye.slash" : "eye", (hidden ? "Show " : "Hide ") + part.name, id: "solid.visibility.\(part.id)",
+                                hint: "Changes whether this part is visible in the model.",
+                                value: hidden ? "Hidden" : "Visible", size: 22, glyphSize: 12) {
                     model.toggle(part.id)
                 }
             }

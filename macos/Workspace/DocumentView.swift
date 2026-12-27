@@ -78,9 +78,12 @@ private struct HelixFindBar: View {
                 }
                 .onExitCommand(perform: close)
             Text(tab.found).font(.system(size: 11)).foregroundStyle(Color.helixMuted)
-            HelixIconButton("chevron.up", "Previous match", size: 24) { tab.find(query, step: -1) }
-            HelixIconButton("chevron.down", "Next match", size: 24) { tab.find(query, step: 1) }
-            HelixIconButton("xmark", "Close find", size: 24, action: close)
+            HelixIconButton("chevron.up", "Previous match", id: "document.previousMatch",
+                            hint: "Moves to the preceding search result.", size: 24) { tab.find(query, step: -1) }
+            HelixIconButton("chevron.down", "Next match", id: "document.nextMatch",
+                            hint: "Moves to the following search result.", size: 24) { tab.find(query, step: 1) }
+            HelixIconButton("xmark", "Close find", id: "document.closeFind",
+                            hint: "Closes search in this document.", size: 24, action: close)
         }
         .font(.system(size: 13))
         .padding(.leading, 14).padding(.trailing, 8).frame(height: 36)
@@ -137,12 +140,17 @@ struct HelixDocumentView: View {
             Spacer(minLength: 6)
             Group {
                 if tab.kind == .pdf {
-                    HelixIconButton("sidebar.squares.left", "Page thumbnails", size: 26, selected: tab.thumbnails) {
+                    HelixIconButton("sidebar.squares.left", "Page thumbnails", id: "document.thumbnails",
+                                    hint: "Shows or hides the page list.",
+                                    value: tab.thumbnails ? "Visible" : "Hidden", size: 26, selected: tab.thumbnails) {
                         tab.thumbnails.toggle()
                     }
                 }
                 if tab.kind == .html {
-                    HelixIconButton("chevron.left.forwardslash.chevron.right", "Source", size: 26, selected: tab.source) {
+                    HelixIconButton("chevron.left.forwardslash.chevron.right", "Source", id: "document.source",
+                                    hint: "Switches between the source and the preview.",
+                                    value: tab.source ? "Source" : "Preview",
+                                    size: 26, selected: tab.source) {
                         tab.selection = nil
                         tab.source.toggle()
                     }
@@ -156,14 +164,22 @@ struct HelixDocumentView: View {
                 }
                 if tab.kind != .other {
                     if !tab.dataStudio {
-                        HelixIconButton("magnifyingglass", "Find (⌘F)", size: 26, selected: tab.finding) { tab.finding.toggle() }
+                        HelixIconButton("magnifyingglass", "Find (⌘F)", id: "document.find",
+                                        hint: "Searches this document.",
+                                        value: tab.finding ? "Open" : "Closed",
+                                        size: 26, selected: tab.finding) { tab.finding.toggle() }
                     }
-                    HelixIconButton("minus.magnifyingglass", "Zoom out", size: 26) { tab.viewer?.zoom(-1) }
-                    HelixIconButton("plus.magnifyingglass", "Zoom in", size: 26) { tab.viewer?.zoom(1) }
+                    HelixIconButton("minus.magnifyingglass", "Zoom out", id: "document.zoomOut",
+                                    hint: "Decreases the document scale.", size: 26) { tab.viewer?.zoom(-1) }
+                    HelixIconButton("plus.magnifyingglass", "Zoom in", id: "document.zoomIn",
+                                    hint: "Increases the document scale.", size: 26) { tab.viewer?.zoom(1) }
                 }
                 if !tab.dataStudio {
                     comments
-                    HelixIconButton("clock.arrow.circlepath", "Versions", size: 26, selected: versions) { versions = true }
+                    HelixIconButton("clock.arrow.circlepath", "Versions", id: "document.versions",
+                                    hint: "Shows earlier versions of this file.",
+                                    value: versions ? "Open" : "Closed",
+                                    size: 26, selected: versions) { versions = true }
                         .popover(isPresented: $versions, arrowEdge: .bottom) {
                             HelixVersionList(versions: tab.versions, compare: { version in
                                 versions = false
@@ -264,11 +280,13 @@ struct HelixDocumentView: View {
             : review.mixed ? "\(places) changed since Astra started, not all by Astra" : "Astra changed \(places)"
         return HelixBar(text: text) {
             HStack(spacing: 2) {
-                HelixIconButton("chevron.left", "Previous change", size: 24) { tab.showChange(review.index - 1) }
+                HelixIconButton("chevron.left", "Previous change", id: "document.previousChange",
+                                hint: "Shows the preceding edit.", size: 24) { tab.showChange(review.index - 1) }
                 Text("\(review.index + 1) of \(count)").font(.system(size: 11)).foregroundStyle(Color.helixMuted)
                     .lineLimit(1).fixedSize()
                     .help(current["label"] as? String ?? "")
-                HelixIconButton("chevron.right", "Next change", size: 24) { tab.showChange(review.index + 1) }
+                HelixIconButton("chevron.right", "Next change", id: "document.nextChange",
+                                hint: "Shows the following edit.", size: 24) { tab.showChange(review.index + 1) }
             }
             if current["revert"] != nil {
                 Button("Undo This") { Task { await tab.revertChange() } }

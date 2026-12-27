@@ -39,7 +39,7 @@ struct HelixReviewFields: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HelixSegments(items: HelixReviewScope.allCases.map { ($0, $0.title, nil) }, selection: Binding(
+            HelixSegments(id: "review.scope", label: "Review scope", items: HelixReviewScope.allCases.map { ($0, $0.title, nil) }, selection: Binding(
                 get: { scope }, set: { draft.stepValues["scope"] = $0.rawValue; draft.stepValues["revision"] = nil }
             ), fill: true)
             if scope != .uncommitted {
@@ -79,6 +79,7 @@ struct HelixReviewFields: View {
             .textFieldStyle(.plain).font(type.regular(13))
             .focused($focused, equals: id)
             .accessibilityLabel(label)
+            .accessibilityIdentifier("helix.review.field.\(id)")
             .padding(.horizontal, 10).frame(height: 30)
             .background(Color.helixTint, in: HelixShape(8, .continuous))
             .onSubmit { start() }

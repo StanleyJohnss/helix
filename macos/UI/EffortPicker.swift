@@ -195,11 +195,13 @@ struct HelixEffortPicker: View {
             HStack(spacing: 4) {
                 modelMenu(ink: ink).padding(.leading, -3)
                 Spacer(minLength: 0)
-                HelixIconButton("arrow.counterclockwise", "Reset to model default", size: 26) { choose(""); speed.wrappedValue = "" }
+                HelixIconButton("arrow.counterclockwise", "Reset to model default", id: "effort.reset",
+                                hint: "Restores the model’s default effort and speed.",
+                                size: 26) { choose(""); speed.wrappedValue = "" }
                     .foregroundStyle(secondary)
                     .disabled(!enabled || selection.isEmpty && speed.wrappedValue.isEmpty)
                     .opacity(selection.isEmpty && speed.wrappedValue.isEmpty ? 0 : 1)
-                    .focusEffectDisabled()
+                    .accessibilityHidden(selection.isEmpty && speed.wrappedValue.isEmpty)
                     .padding(.trailing, -6)
             }
             .frame(height: 28)
@@ -314,8 +316,9 @@ struct HelixEffortPicker: View {
                                 .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .focusEffectDisabled()
                         .accessibilityLabel(item.name + " speed")
+                        .accessibilityIdentifier("helix.effort.speed.\(item.id)")
+                        .accessibilityHint(item.hint(model: slug))
                         .accessibilityAddTraits(on ? .isSelected : [])
                         .help(item.hint(model: slug))
                     }
@@ -356,7 +359,11 @@ struct HelixEffortPicker: View {
                         isOn: Binding<Bool>, allowed: Bool, night: Bool) -> some View {
         HStack(spacing: 10) {
             heading(title, icon: icon, tint: tint, note: note, doubleBolt: doubleBolt, on: isOn.wrappedValue, night: night)
+                .accessibilityHidden(true)
             Toggle(title, isOn: isOn).labelsHidden().toggleStyle(.switch).controlSize(.small).tint(tint)
+                .accessibilityIdentifier("helix.effort.\(title.lowercased())")
+                .accessibilityLabel(title)
+                .accessibilityHint(note)
                 .disabled(!enabled || !allowed)
         }
         .frame(height: 40)
@@ -378,6 +385,8 @@ struct HelixEffortPicker: View {
         .disabled(!canChange || models.isEmpty)
         .accessibilityLabel("Model")
         .accessibilityValue(modelName)
+        .accessibilityIdentifier("helix.effort.model")
+        .accessibilityHint("Choose from the models on your ChatGPT plan.")
         .help("Choose a model from your ChatGPT plan")
     }
 
@@ -424,7 +433,6 @@ struct HelixEffortPicker: View {
         .contentShape(Rectangle())
         .focusable(enabled)
         .focused($focused)
-        .focusEffectDisabled()
         .gesture(DragGesture(minimumDistance: 0)
             .updating($drag) { event, state, _ in
                 state = scale.position(event, stretched: state?.value == "persistent")
@@ -454,6 +462,8 @@ struct HelixEffortPicker: View {
                 Text("Reasoning effort")
             }
             .accessibilityValue(Self.label(point.value))
+            .accessibilityIdentifier("helix.effort.level")
+            .accessibilityHint("Use the arrow keys to change effort.")
             .disabled(!enabled || scale.options.count < 2)
         }
         .help(scale.persistent == false ? "Drag or use the arrow keys to change effort."

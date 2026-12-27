@@ -271,12 +271,12 @@ struct HelixSettingsSidebar: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 1) {
-            HelixNavRow("Back", "chevron.left", hint: "esc", action: onBack)
+            HelixNavRow("Back", "chevron.left", id: "settings.back", hint: "esc", action: onBack)
                 .padding(.bottom, 8)
             ForEach(SettingsPane.allCases, id: \.self) { pane in
                 if pane == .appearance { heading("Preferences") }
                 if pane == .chatgpt { heading("Accounts") }
-                HelixNavRow(pane.title, pane.symbol, selected: pane == model.pane) {
+                HelixNavRow(pane.title, pane.symbol, id: "settings.pane.\(pane.rawValue)", selected: pane == model.pane) {
                     model.select(pane)
                     onSelect()
                 }

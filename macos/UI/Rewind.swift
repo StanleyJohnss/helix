@@ -43,6 +43,8 @@ struct HelixRewindButton: View {
             .focused($focused)
             .opacity(visible || focused || voiceOver ? 1 : 0)
             .help("Return the chat to before this message")
+            .accessibilityIdentifier("helix.chat.rewind")
+            .accessibilityHint("Opens a preview before you rewind.")
     }
 }
 
@@ -60,6 +62,7 @@ struct HelixRewindSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(result == nil ? "Rewind this chat?" : "Rewound").font(type.heading(18))
+                .accessibilityAddTraits(.isHeader)
             if let result {
                 report(result)
             } else if let preview {
@@ -68,20 +71,28 @@ struct HelixRewindSheet: View {
                     .frame(maxHeight: 380)
             } else if error == nil {
                 ProgressView().controlSize(.small).frame(maxWidth: .infinity, minHeight: 60)
+                    .accessibilityLabel("Loading rewind preview")
             }
             if let error {
                 Text(verbatim: error).font(.callout).foregroundStyle(Color.helixBad)
                     .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             }
             HStack {
-                if working && preview != nil { ProgressView().controlSize(.small) }
+                if working && preview != nil {
+                    ProgressView().helixStatus("rewind.applying", "Rewinding chat").controlSize(.small)
+                }
                 Spacer()
                 if result != nil {
                     Button("Done") { dismiss() }.buttonStyle(.helixPrimary).keyboardShortcut(.defaultAction)
+                        .accessibilityIdentifier("helix.rewind.done")
+                        .background(HelixEscapeKey(enabled: true) { dismiss() })
                 } else {
                     Button("Cancel") { dismiss() }.buttonStyle(.helixSoft).keyboardShortcut(.cancelAction)
+                        .accessibilityIdentifier("helix.rewind.cancel")
                         .disabled(working)
                     Button("Rewind") { apply() }.buttonStyle(.helixPrimary)
+                        .accessibilityIdentifier("helix.rewind.apply")
+                        .accessibilityHint("Applies the changes listed in the preview.")
                         .disabled(working || preview == nil || preview?["blocked"] is String || !session.connected)
                 }
             }
@@ -89,6 +100,9 @@ struct HelixRewindSheet: View {
         .foregroundStyle(Color.helixConversation)
         .padding(20)
         .frame(width: 460)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("helix.dialog.rewind")
+        .accessibilityAddTraits(.isModal)
         .interactiveDismissDisabled(working && preview != nil)
         .task { await load() }
     }
@@ -258,10 +272,13 @@ struct HelixRewindBanner: View {
                     .foregroundStyle(Color.helixAmber).fixedSize()
             }
             Spacer(minLength: 4)
-            if working { ProgressView().controlSize(.mini) }
+            if working {
+                ProgressView().helixStatus("rewind.undoing", "Undoing rewind").controlSize(.mini)
+            }
             Button("Undo") { undo(rewind.recordID) }.buttonStyle(.helixSoft)
                 .disabled(working || !session.connected)
-            HelixIconButton("xmark", "Dismiss", size: 22) {
+            HelixIconButton("xmark", "Dismiss", id: "rewind.dismiss",
+                            hint: "Closes the rewind notice.", size: 22) {
                 dismissed += (dismissed.isEmpty ? "" : ",") + rewind.recordID + "@" + threadID
             }
         }

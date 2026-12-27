@@ -18,7 +18,8 @@ struct PlannerHistory: View {
                 Text("Run history").font(.headline).accessibilityAddTraits(.isHeader)
                 Spacer()
                 if task.last != nil {
-                    HelixIconButton("arrow.clockwise", "Refresh run history", size: 23) {
+                    HelixIconButton("arrow.clockwise", "Refresh run history", id: "schedule.refresh",
+                                    hint: "Loads the latest runs of this task.", size: 23) {
                         Task { await load(reload: true) }
                     }
                     .disabled(loading)

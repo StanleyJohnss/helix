@@ -47,6 +47,7 @@ import SwiftUI
                     .focused($focused)
                     .opacity(hover || pinned || focused || voiceOver ? 1 : 0)
                     .accessibilityLabel("Unlink project")
+                    .accessibilityIdentifier("helix.project.unlink")
                     .help("Unlink this chat from the project")
                 }
                 Spacer(minLength: 0)
@@ -91,9 +92,12 @@ import SwiftUI
         .buttonStyle(.plain)
         .keyboardShortcut("p", modifiers: [.command, .shift])
         .accessibilityLabel(taskID != nil ? hint : project == nil ? "Choose project" : "Project, " + title)
-        .popover(isPresented: $pinned, arrowEdge: inHeader ? .top : .bottom) { choices }
+        .accessibilityIdentifier("helix.project.choose")
+        .accessibilityValue(taskID == nil && project == nil ? "No project" : "")
+        .popover(isPresented: $pinned, arrowEdge: inHeader ? .top : .bottom) { choices.helixDismissiblePopover() }
         .disabled(!available && taskID == nil && !(inHeader && project != nil))
         .help(inHeader && project != nil ? project?.folderHint ?? hint : hint)
+        .accessibilityHint(taskID != nil ? "Opens the task folder in Finder." : "Shows the available project actions.")
         .onChange(of: available) { _, enabled in if !enabled { dismiss() } }
     }
 
@@ -190,6 +194,7 @@ import SwiftUI
                 }
                 .buttonStyle(.plain)
                 .help("Start this chat in a separate checkout on a new branch")
+                .accessibilityIdentifier("helix.worktree.new")
             }
         }
         .task(id: key) {
@@ -223,7 +228,7 @@ import SwiftUI
                 Text(verbatim: branch).font(type.code(11)).lineLimit(1).truncationMode(.middle)
                 if let status {
                     if !status.error.isEmpty {
-                        Image(systemName: "exclamationmark.triangle").foregroundStyle(Color.helixAmber)
+                        Image(systemName: "exclamationmark.triangle").foregroundStyle(Color.helixAmber).accessibilityHidden(true)
                     } else {
                         if status.dirty { Circle().fill(Color.helixAmber).frame(width: 6, height: 6) }
                         if status.ahead > 0 { Text("↑\(status.ahead)").monospacedDigit().fixedSize() }
@@ -236,7 +241,10 @@ import SwiftUI
         }
         .buttonStyle(.plain)
         .help(label + "\n" + tree.path)
-        .accessibilityLabel("Manage worktree, \(label)")
+        .accessibilityLabel("Manage worktree")
+        .accessibilityIdentifier("helix.worktree.manage")
+        .accessibilityValue(label)
+        .accessibilityHint("Shows the branch, folder and worktree actions.")
         .disabled(!session.connected)
         .task(id: [tree.id, session.thread?.string("last_run") ?? "", session.thread?.string("status") ?? "",
                    String(session.connected), String(revision)]) {
@@ -280,5 +288,7 @@ private struct HelixProjectChoice: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
         .onHover { hover = $0 }
         .help(item.folderHint)
+        .accessibilityIdentifier("helix.project.choice." + item.recordID)
+        .accessibilityHint("Uses this project for the chat.")
     }
 }

@@ -127,6 +127,8 @@ struct HelixComposer: View {
         .help(canChange ? "Choose a model and reasoning effort" : "Model and effort are fixed for this task.")
         .accessibilityLabel("Model and reasoning effort")
         .accessibilityValue(modelSummary)
+        .accessibilityIdentifier("helix.composer.model")
+        .accessibilityHint(canChange ? "Choose the model and effort with Shift-Command-E." : "View the settings for this task.")
         .keyboardShortcut("e", modifiers: [.command, .shift])
         .overlay(alignment: .trailing) {
             Color.clear.frame(width: HelixEffortLabel.anchorWidth).allowsHitTesting(false).accessibilityHidden(true)
@@ -303,6 +305,7 @@ struct HelixComposer: View {
                             .font(type.body)
                             .foregroundStyle(Color.helixPlaceholder)
                             .allowsHitTesting(false)
+                            .accessibilityHidden(true)
                     }
                     HelixMessageEditor(draft: draft, slash: slash, height: $editorHeight, writing: Binding { writingMessage } set: { writingMessage = $0 },
                                        focused: $focused, returning: settled,
@@ -425,7 +428,8 @@ struct HelixComposer: View {
         let stopButton = answering || (active != nil && !hasMessage && draft.pendingPaste == 0)
         let canChange = active == nil && !session.otherAccount
         return HStack(spacing: 0) {
-            HelixIconButton("plus", "Attach files or folders", size: 28) {
+            HelixIconButton("plus", "Attach files or folders", id: "composer.attach",
+                            hint: "Opens a file picker. You can select more than one item.", size: 28) {
                 let panel = NSOpenPanel()
                 panel.canChooseDirectories = true
                 panel.canChooseFiles = true
@@ -459,7 +463,8 @@ struct HelixComposer: View {
                 .disabled(session.working.contains("control-" + run.recordID) || !session.connected)
                 .help("Stop task")
                 .accessibilityLabel("Stop task")
-                .questionControl("stop")
+                .accessibilityHint("Stops the current task and its subagents.")
+                .questionControl("stop", in: "composer")
                 .padding(.trailing, 7)
                 .transition(.opacity)
 
@@ -473,7 +478,8 @@ struct HelixComposer: View {
                     .disabled(!canSend)
                     .help("Choose when to send")
                     .accessibilityLabel("Send options")
-                    .questionControl("send-options")
+                    .accessibilityHint("Choose whether to queue, interrupt or send at the next opportunity.")
+                    .questionControl("send-options", in: "composer")
                 }
             }
             if active != nil || !stopButton { mainButton(stops: stopButton) }
@@ -519,7 +525,9 @@ struct HelixComposer: View {
         .help(stops ? "Stop task" : active == nil ? "Return to send. Shift-Return for a new line." : sendingWakesRun
               ? "Return wakes this task and sends your message. Running commands keep going."
               : "Return sends at the next safe moment without stopping work.")
-        .questionControl(stops ? "stop" : "send")
+        .accessibilityHint(stops ? "Stops the current task and its subagents." : active == nil ? "Press Return to send."
+                           : sendingWakesRun ? "Resumes the waiting task with this message." : "Sends at the next safe moment.")
+        .questionControl(stops ? "stop" : "send", in: "composer")
         .contextMenu {
             if !stops, let run = active { sendOptions(run) }
         }
@@ -592,7 +600,8 @@ struct HelixComposer: View {
                                     .buttonStyle(.link).fixedSize()
                                     .help("Send at the next safe moment without stopping work.")
                             }
-                            HelixIconButton("arrow.uturn.backward", "Return to draft", size: 23) {
+                            HelixIconButton("arrow.uturn.backward", "Return to draft", id: "composer.retract.\(item.recordID)",
+                                            hint: "Moves this follow-up back into the message field.", size: 23) {
                                 session.retract(item)
                             }.disabled(draft.sending)
                         }

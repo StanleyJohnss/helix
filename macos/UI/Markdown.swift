@@ -490,7 +490,8 @@ struct HelixCodeBlock: View {
                 Spacer()
                 if overflow {
                     HelixIconButton(wrap ? "arrow.left.and.right" : "return",
-                                    wrap ? "Scroll long lines" : "Wrap long lines", size: 24) {
+                                    wrap ? "Scroll long lines" : "Wrap long lines", id: "markdown.wrap",
+                                    hint: "Switches between wrapped lines and horizontal scrolling.", size: 24) {
                         wrap.toggle()
                     }
                 }
@@ -514,7 +515,8 @@ struct HelixCopyButton: View {
     @State private var copied = false
 
     var body: some View {
-        HelixIconButton(copied ? "checkmark" : "doc.on.doc", copied ? "Copied" : label, size: size) {
+        HelixIconButton(copied ? "checkmark" : "doc.on.doc", copied ? "Copied" : label, id: "markdown.copy",
+                        hint: "Copies this text to the clipboard.", size: size) {
             HelixFormat.copy(text)
             copied = true
         }

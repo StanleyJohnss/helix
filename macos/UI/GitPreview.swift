@@ -30,11 +30,14 @@ import SwiftUI
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 5) {
-                HelixIconButton("chevron.left", "Back to " + target.page.rawValue, size: 23, action: back)
+                HelixIconButton("chevron.left", "Back to " + target.page.rawValue, id: "git.back",
+                                hint: "Returns to the previous Git view.", size: 23, action: back)
                 Text(verbatim: target.label).font(type.medium(12.5))
                     .lineLimit(2).truncationMode(.middle).help(target.label)
                 Spacer(minLength: 4)
-                if reading { ProgressView().controlSize(.small) }
+                if reading {
+                    ProgressView().helixStatus("git.preview", "Loading changes").controlSize(.small)
+                }
                 if case .file(_, let staged) = target {
                     Text(staged ? "Staged" : "Not staged").font(type.regular(11)).foregroundStyle(Color.helixMuted)
                 }
@@ -102,8 +105,12 @@ import SwiftUI
                 if data.paths.count > 1 {
                     Text("\(index + 1)/\(data.paths.count)").font(.caption.monospacedDigit())
                         .foregroundStyle(Color.helixMuted)
-                    HelixIconButton("chevron.left", "Previous file", size: 22) { index -= 1 }.disabled(index == 0)
-                    HelixIconButton("chevron.right", "Next file", size: 22) { index += 1 }.disabled(index + 1 == data.paths.count)
+                    HelixIconButton("chevron.left", "Previous file", id: "git.previousFile",
+                                    hint: "Shows the preceding file in this review.",
+                                    size: 22) { index -= 1 }.disabled(index == 0)
+                    HelixIconButton("chevron.right", "Next file", id: "git.nextFile",
+                                    hint: "Shows the following file in this review.",
+                                    size: 22) { index += 1 }.disabled(index + 1 == data.paths.count)
                 }
             }
             .padding(.horizontal, 10).padding(.vertical, 4)

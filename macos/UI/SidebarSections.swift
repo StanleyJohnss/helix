@@ -41,6 +41,8 @@ struct HelixSectionField: View {
 
     var body: some View {
         TextField("Section name", text: $name)
+            .accessibilityIdentifier("helix.sidebar.sectionName")
+            .accessibilityHint("Return saves the name. Escape cancels.")
             .textFieldStyle(.plain)
             .font(.system(size: 12, weight: .semibold))
             .focused($focused)
@@ -65,6 +67,7 @@ struct HelixSectionField: View {
 }
 
 struct HelixSectionHeader<Trailing: View>: View {
+    let id: String
     let title: String
     let count: Int
     /// The number matters even while the rows are shown.
@@ -86,7 +89,9 @@ struct HelixSectionHeader<Trailing: View>: View {
                     HelixSectionMark(icon: icon, color: color).frame(width: 20, height: 22).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Name, icon and color of " + title)
+                .accessibilityIdentifier("helix.sidebar.editSection." + id)
+                .accessibilityLabel("Edit " + title)
+                .accessibilityHint("Change the section’s name, icon or color.")
                 .padding(.leading, 9)
             }
             Button(action: toggle) {
@@ -115,10 +120,12 @@ struct HelixSectionHeader<Trailing: View>: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(counted ? "\(title), \(count)" : title)
+            .accessibilityIdentifier("helix.sidebar.section." + id)
+            .accessibilityLabel(counted || hidden && count > 0 ? "\(title), \(count)" : title)
             .accessibilityValue(hidden ? "Collapsed" : "Expanded")
             .accessibilityAddTraits(.isHeader)
             .help((hidden ? "Show " : "Hide ") + title)
+            .accessibilityHint(hidden ? "Expands this group." : "Collapses this group.")
             trailing.foregroundStyle(Color.helixMuted)
         }
         .padding(.trailing, 4)
@@ -135,7 +142,7 @@ struct HelixHiddenRow: View {
     let action: () -> Void
 
     var body: some View {
-        HelixAddRow(title: "\(count) hidden \(count == 1 ? "group" : "groups")", icon: .lid, help: "Show or hide groups", action: action)
+        HelixAddRow(id: "hidden", title: "\(count) hidden \(count == 1 ? "group" : "groups")", icon: .lid, help: "Show or hide groups", action: action)
             .overlay(alignment: .trailing) {
                 if news { Circle().fill(Color.helixMint).frame(width: 7, height: 7).padding(.trailing, 13).allowsHitTesting(false) }
             }
@@ -145,6 +152,7 @@ struct HelixHiddenRow: View {
 
 /// A quiet row that makes something new in the list.
 struct HelixAddRow: View {
+    let id: String
     let title: String
     var icon = HelixIcon.plus
     var help = "Group chats by what they are about"
@@ -167,11 +175,14 @@ struct HelixAddRow: View {
         .buttonStyle(.plain)
         .onHover { hover = $0 }
         .help(help)
+        .accessibilityIdentifier("helix.sidebar." + id)
+        .accessibilityHint(help)
     }
 }
 
 /// Shows or folds the rest of a project's chats.
 struct HelixMoreRow: View {
+    let project: String
     let title: String
     let compact: Bool
     let news: Bool
@@ -194,6 +205,8 @@ struct HelixMoreRow: View {
         }
         .buttonStyle(.plain)
         .onHover { hover = $0 }
+        .accessibilityIdentifier("helix.sidebar.moreChats." + project)
+        .accessibilityLabel(title)
         .accessibilityValue(news ? "New result" : "")
     }
 }
@@ -221,6 +234,9 @@ struct HelixMoreRow: View {
             Text(verbatim: title).lineLimit(1).truncationMode(.middle)
             Spacer(minLength: 0)
             Button("Undo") { session.unarchive(recent.chats, open: recent.open) }
+                .accessibilityIdentifier("helix.sidebar.undoArchive")
+                .accessibilityLabel("Undo archive")
+                .accessibilityHint("Returns the archived chats to their previous groups.")
                 .buttonStyle(.plain).fontWeight(.semibold).foregroundStyle(Color.helixMint)
                 .padding(.vertical, 6).contentShape(Rectangle())
         }

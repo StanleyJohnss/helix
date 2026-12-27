@@ -97,37 +97,37 @@ private struct HelixQuickItem: Identifiable {
 
     private var commands: [HelixQuickItem] {
         var items: [HelixQuickItem] = []
-        func add(_ title: String, _ hint: String, _ icon: HelixIcon, _ action: @escaping () -> Void) {
-            items.append(HelixQuickItem(id: title, section: "Commands", title: title, hint: hint, icon: icon, action: action))
+        func add(_ id: String, _ title: String, _ hint: String, _ icon: HelixIcon, _ action: @escaping () -> Void) {
+            items.append(HelixQuickItem(id: "command." + id, section: "Commands", title: title, hint: hint, icon: icon, action: action))
         }
         if session.connected {
-            add("New Chat", "⌘N", .compose) { session.newChat() }
-            add("Manage Prompts", "", .edit) { session.openSettings("prompts") }
-            add("Schedules", "⌘2", .clock) { session.show(.scheduled) }
+            add("newChat", "New Chat", "⌘N", .compose) { session.newChat() }
+            add("prompts", "Manage Prompts", "", .edit) { session.openSettings("prompts") }
+            add("schedules", "Schedules", "⌘2", .clock) { session.show(.scheduled) }
         }
-        add("Settings", "⌘,", .gear) { session.openSettings() }
+        add("settings", "Settings", "⌘,", .gear) { session.openSettings() }
         if session.current {
             let shown = session.activityPresented
-            add(shown ? "Hide Activity" : "Show Activity", "⌥⌘I", .panel) {
+            add("activity", shown ? "Hide Activity" : "Show Activity", "⌥⌘I", .panel) {
                 if shown { session.closeActivity() } else { session.showActivity() }
             }
-            if session.panelTabs.contains(.changes) { add("Review Changes", "", .merge) { session.openTab(.changes) } }
-            add("Working Memory", "", .memory) { session.openTab(.memory) }
-            add("Usage Details", "⇧⌘U", .gauge) { session.showUsage() }
+            if session.panelTabs.contains(.changes) { add("changes", "Review Changes", "", .merge) { session.openTab(.changes) } }
+            add("memory", "Working Memory", "", .memory) { session.openTab(.memory) }
+            add("usage", "Usage Details", "⇧⌘U", .gauge) { session.showUsage() }
         }
         if let thread = session.thread, !session.composingNewChat, !thread.isActive {
             if HelixArchive.shared.contains(thread) {
-                add("Unarchive Chat", "", .resume) { session.unarchive([thread.recordID]) }
+                add("archive", "Unarchive Chat", "", .resume) { session.unarchive([thread.recordID]) }
             } else {
-                add("Archive Chat", "", .archive) { session.archive(thread) }
+                add("archive", "Archive Chat", "", .archive) { session.archive(thread) }
             }
         }
-        add("Archived Chats", "⌘4", .archive) { session.showSidebar(.archive) }
-        add("Customize Sidebar", "", .tune) { session.customizeSidebar() }
-        if !session.settingsOpen { add("Toggle Sidebar", "⌘B", .sidebar) { session.sidebar.toggle() } }
-        add("Toggle Browser", "⇧⌘B", .globe) { HelixBrowserBroker.shared.toggle() }
-        add("Open File…", "⌘O", .file) { HelixBrowserBroker.shared.chooseFile() }
-        add("Find Chats", "⌘K", .search) { session.showSidebar(.search) }
+        add("archived", "Archived Chats", "⌘4", .archive) { session.showSidebar(.archive) }
+        add("customize", "Customize Sidebar", "", .tune) { session.customizeSidebar() }
+        if !session.settingsOpen { add("sidebar", "Toggle Sidebar", "⌘B", .sidebar) { session.sidebar.toggle() } }
+        add("browser", "Toggle Browser", "⇧⌘B", .globe) { HelixBrowserBroker.shared.toggle() }
+        add("file", "Open File…", "⌘O", .file) { HelixBrowserBroker.shared.chooseFile() }
+        add("find", "Find Chats", "⌘K", .search) { session.showSidebar(.search) }
         if !text.isEmpty {
             for style in HelixStyle.all {
                 items.append(HelixQuickItem(id: "theme-" + style.id, section: "Commands",
@@ -268,6 +268,7 @@ private struct HelixQuickItem: Identifiable {
             .padding(.top, top)
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Quick open")
+            .accessibilityIdentifier("helix.quickOpen")
             .accessibilityAddTraits(.isModal)
             .accessibilityAction(.escape) { state.close() }
         }
@@ -289,6 +290,8 @@ private struct HelixQuickItem: Identifiable {
                 .font(.system(size: 16))
                 .focused($focused)
                 .accessibilityLabel("Search chats, messages and commands")
+                .accessibilityIdentifier("helix.quickOpen.search")
+                .accessibilityHint("Use the arrow keys to choose a result. Return opens it. Escape goes back.")
                 .onSubmit { if let chosen { run(chosen) } }
                 .onKeyPress(keys: [.return]) { press in
                     press.modifiers.contains(.command) && session.mainWindow?.helixComposing != true ? edit() : .ignored
@@ -363,7 +366,9 @@ private struct HelixQuickItem: Identifiable {
         .buttonStyle(.plain)
         .focusable(false)
         .id(item.id)
+        .accessibilityIdentifier("helix.quickOpen.result." + item.id)
         .accessibilityLabel(item.title)
+        .accessibilityHint(item.hint.isEmpty ? "Return opens the selected result." : item.hint)
         .accessibilityValue([item.detail, item.excerpt.map { String($0.characters) } ?? ""].filter { !$0.isEmpty }.joined(separator: ", "))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
@@ -374,9 +379,12 @@ private struct HelixQuickItem: Identifiable {
         guard !items.isEmpty else { return .handled }
         index = (min(index, items.count - 1) + step + items.count) % items.count
         // Focus stays in the field, so say which row is chosen.
-        if let window = NSApp.mainWindow {
+        if let window = session.mainWindow {
+            let item = items[index]
+            let message = [item.title, item.detail, item.excerpt.map { String($0.characters) } ?? "", item.hint]
+                .filter { !$0.isEmpty }.joined(separator: ", ")
             NSAccessibility.post(element: window, notification: .announcementRequested, userInfo: [
-                .announcement: items[index].title, .priority: NSAccessibilityPriorityLevel.high.rawValue
+                .announcement: message, .priority: NSAccessibilityPriorityLevel.high.rawValue
             ])
         }
         return .handled

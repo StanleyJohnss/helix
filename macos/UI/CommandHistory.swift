@@ -236,7 +236,7 @@ struct HelixOperationGroup {
 
 extension HelixOperationGroup {
     @MainActor func button(prefix: String = "", toggle: @escaping () -> Void) -> some View {
-        HelixLogButton(kind: kind, title: prefix + heading, open: open, active: running && !open,
+        HelixLogButton(id: "group." + id, kind: kind, title: prefix + heading, open: open, active: running && !open,
                        group: self, toggle: toggle)
     }
 }
@@ -250,6 +250,7 @@ struct HelixStepGuide: View {
 /// The disclosure button is separate from selectable command text so that
 /// a drag to copy output never folds the history.
 struct HelixLogButton: View {
+    let id: String
     @Environment(\.helixType) private var type
     let kind: HelixStepKind
     let title: String
@@ -276,9 +277,22 @@ struct HelixLogButton: View {
             .focusEffectDisabled()
             .onHover { hover = $0 }
             .onDisappear { hover = false }
+            .accessibilityIdentifier("helix.command." + id)
             .accessibilityLabel(accessibilityTitle)
-            .accessibilityValue((open ? "Expanded" : "Collapsed") + (active ? ", running" : "") + (failed || groupFailures > 0 ? ", " + failure : ""))
+            .accessibilityValue(statusDescription)
             .accessibilityHint(open ? "Collapse details" : "Expand details")
+    }
+
+    private var statusDescription: String {
+        var words = [open ? "Expanded" : "Collapsed"]
+        if active { words.append("Running") }
+        if failed || groupFailures > 0 {
+            words.append(failure)
+        } else {
+            if succeeded { words.append("Succeeded") }
+            if !time.isEmpty { words.append(time) }
+        }
+        return words.joined(separator: ", ")
     }
 
     private var accessibilityTitle: String {
@@ -362,7 +376,7 @@ struct HelixLogButton: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: operation.isWeb ? 1 : open ? 12 : 6) {
-            HelixLogButton(kind: operation.kind, title: operation.label, open: open,
+            HelixLogButton(id: operation.id, kind: operation.kind, title: operation.label, open: open,
                            failed: operation.status == "failed", active: operation.status == "running",
                            succeeded: operation.status == "success",
                            command: operation.showsCommand, detail: open ? "" : operation.lastLine,
@@ -424,16 +438,20 @@ struct HelixLogButton: View {
                 Spacer(minLength: 4)
                 Group {
                     if !command.isEmpty {
-                        HelixIconButton("doc.on.doc", "Copy command", size: 22) { HelixFormat.copy(command) }
+                        HelixIconButton("doc.on.doc", "Copy command", id: "command.copy.\(operation.id)",
+                                        hint: "Copies the command to the clipboard.",
+                                        size: 22) { HelixFormat.copy(command) }
                             .disabled(!full)
                             .focused($focusedAction, equals: "copy")
                     }
                     if !output.isEmpty {
-                        HelixIconButton("doc.text", "Copy visible output", size: 22) { HelixFormat.copy(output) }
+                        HelixIconButton("doc.text", "Copy visible output", id: "command.copyOutput.\(operation.id)",
+                                        hint: "Copies the text shown here.", size: 22) { HelixFormat.copy(output) }
                             .focused($focusedAction, equals: "output")
                     }
                     if hasDetails {
-                        HelixIconButton(more ? "chevron.up" : "ellipsis", more ? "Hide details" : "Show process and saved output", size: 22) {
+                        HelixIconButton(more ? "chevron.up" : "ellipsis", more ? "Hide details" : "Show process and saved output", id: "command.details.\(operation.id)",
+                                        hint: "Shows or hides process information and saved output.", size: 22) {
                             more.toggle()
                         }
                         .focused($focusedAction, equals: "details")
@@ -442,7 +460,8 @@ struct HelixLogButton: View {
                 .opacity(showActions ? 1 : 0)
                 if operation.title == "Shell" {
                     HelixIconButton(pinned ? "pin.fill" : "pin",
-                                    pinned ? "Unpin Shell" : "Pin Shell in inspector", size: 22,
+                                    pinned ? "Unpin Shell" : "Pin Shell in inspector", id: "command.pin.\(operation.id)",
+                                    hint: "Keeps the shell visible beside the chat or returns to the panel.", size: 22,
                                     action: toggleInspector)
                         .focused($focusedAction, equals: "pin")
                 }

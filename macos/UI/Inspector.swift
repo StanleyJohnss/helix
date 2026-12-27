@@ -31,7 +31,8 @@ import SwiftUI
                 .clipped()
                 .helixMotion(HelixMotion.navigation, value: selected != nil)
                 if selected?.kind != .subagent {
-                    HelixIconButton("xmark", session.panelTab == nil ? "Close Details" : "Hide panel", size: 26) {
+                    HelixIconButton("xmark", session.panelTab == nil ? "Close Details" : "Hide panel", id: "inspector.close",
+                                    hint: "Returns to the chat or the panel underneath.", size: 26) {
                         // A command or another project's changes cover the panel.
                         if session.panelTab == nil { session.inspector = nil } else { session.closePanel() }
                     }
@@ -66,7 +67,10 @@ import SwiftUI
             else { title("Changes") }
             Spacer(minLength: 0)
             if session.panelTab != nil {
-                HelixIconButton("slider.horizontal.3", "Customize Tabs", size: 26, selected: arranging) { arranging.toggle() }
+                HelixIconButton("slider.horizontal.3", "Customize Tabs", id: "inspector.customize",
+                                hint: "Choose which tabs to show and change their order.",
+                                value: arranging ? "Open" : "Closed",
+                                size: 26, selected: arranging) { arranging.toggle() }
                     .foregroundStyle(Color.helixMuted)
                     .popover(isPresented: $arranging, arrowEdge: .bottom) { HelixTabEditor(session: session) }
             }
@@ -80,7 +84,7 @@ import SwiftUI
         case .changes(let project): HelixChangesPanel(session: session, project: project).id(project)
         // Until the chat has loaded, empty notes and zeros would be wrong.
         case .memory where loading:
-            ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+            ProgressView().helixStatus("inspector.loading", "Loading panel").controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
         case .memory(let page):
             HelixMemoryInspector(session: session, page: page)
                 .id(session.threadID)
@@ -98,8 +102,8 @@ import SwiftUI
         let items = shown.map { (value: $0, title: $0.title, icon: Optional($0.icon)) }
         let selection = Binding { open } set: { session.openTab($0) }
         return ViewThatFits(in: .horizontal) {
-            HelixSegments(items: items, selection: selection).fixedSize()
-            HelixSegments(items: items, selection: selection, tight: true).fixedSize()
+            HelixSegments(id: "inspector.tab", label: "Inspector tabs", items: items, selection: selection).fixedSize()
+            HelixSegments(id: "inspector.tab", label: "Inspector tabs", items: items, selection: selection, tight: true).fixedSize()
         }
     }
 
@@ -116,10 +120,14 @@ import SwiftUI
         .foregroundStyle(Color.helixOutput)
         .help("Back to activity (Esc)")
         .accessibilityLabel("Back to activity")
+        .accessibilityIdentifier("helix.inspector.back")
+        .accessibilityHint("Returns to the task list. Escape also goes back.")
         Spacer(minLength: 0)
         if selected?.kind != .subagent {
-            HelixIconButton("chevron.up", "Previous task (⌥↑)", size: 26) { step(-1) }
-            HelixIconButton("chevron.down", "Next task (⌥↓)", size: 26) { step(1) }
+            HelixIconButton("chevron.up", "Previous task (⌥↑)", id: "inspector.previous",
+                            hint: "Shows the previous task in Activity.", size: 26) { step(-1) }
+            HelixIconButton("chevron.down", "Next task (⌥↓)", id: "inspector.next",
+                            hint: "Shows the next task in Activity.", size: 26) { step(1) }
         }
     }
 
@@ -531,7 +539,7 @@ private struct HelixFigure: LabeledContentStyle {
         let label = data.string("tool") == "help" ? data.documentationTitle(status: status)
             : data.actionTitle ?? title
         VStack(alignment: .leading, spacing: 9) {
-            HelixLogButton(kind: HelixStepKind.of(event), title: label,
+            HelixLogButton(id: "event.\(event.number("id"))", kind: HelixStepKind.of(event), title: label,
                            open: expanded, failed: status == "failed", active: running,
                            succeeded: status == "success",
                            time: status == "cancelled" ? "stopped" : "", showsChevron: !readOnly, toggle: toggle)
@@ -578,7 +586,8 @@ private struct HelixOutputBlock: View {
                 case "Input": "Copy input"
                 default: "Copy output"
                 }
-                HelixIconButton(copied ? "checkmark" : "doc.on.doc", copied ? "Copied" : copyLabel, size: 22) {
+                HelixIconButton(copied ? "checkmark" : "doc.on.doc", copied ? "Copied" : copyLabel, id: "inspector.copy.\(label)",
+                                hint: "Copies the displayed text to the clipboard.", size: 22) {
                     HelixFormat.copy(text)
                     copied = true
                 }

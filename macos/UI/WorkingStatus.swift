@@ -172,7 +172,7 @@ private struct HelixCountdown: View {
         let timed = wait.timerOnly || (wait.wake != nil && run.string("wait_for") == "any")
         return Button { details.toggle() } label: {
             HStack(spacing: 7) {
-                Image(systemName: "moon.zzz")
+                Image(systemName: "moon.zzz").accessibilityHidden(true)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(Color.helixOutput)
                 Text(timed ? "Sleeping" : wait.reason).lineLimit(1)
@@ -191,6 +191,9 @@ private struct HelixCountdown: View {
         }
         .buttonStyle(HelixPressStyle())
         .help("Show wait details or wake Helix")
+        .accessibilityIdentifier("helix.task.wait")
+        .accessibilityLabel(wait.reason)
+        .accessibilityValue(wait.wake.map { "Wakes " + $0.formatted(date: .abbreviated, time: .shortened) } ?? "Waiting")
         .accessibilityHint("Show wait details or wake Helix")
         .popover(isPresented: $details, arrowEdge: .top) {
             summary(wait, progress: status.progress)
@@ -225,6 +228,10 @@ private struct HelixCountdown: View {
             .onHover { hover = $0 }
             .help(status.progress.detail.isEmpty ? open == nil ? "Show task status" : open == true ? "Hide activity" : "Show activity"
                   : status.progress.detail)
+            .accessibilityIdentifier("helix.task.status")
+            .accessibilityLabel(status.progress.label)
+            .accessibilityValue([status.quiet ? "No model requests" : "", open.map { $0 ? "Expanded" : "Collapsed" } ?? ""]
+                .filter { !$0.isEmpty }.joined(separator: ", "))
             .accessibilityHint(open == nil ? "Show task status" : open == true ? "Hide activity" : "Show activity")
             // A click opens the steps, so the status keeps another way in.
             .accessibilityAction(named: "Show Task Status") { details = true }
@@ -243,6 +250,7 @@ private struct HelixCountdown: View {
             .buttonStyle(HelixSoftButtonStyle(ink: .helixAccentText))
             .fixedSize()
             .disabled(session.working.contains("control-" + run.recordID))
+            .accessibilityIdentifier("helix.task.wake")
             .help(paused ? "Resume this task" : "Continue now without stopping background work")
     }
 
@@ -260,6 +268,7 @@ private struct HelixCountdown: View {
             }
             .buttonStyle(HelixSoftButtonStyle(ink: .helixOutput))
             .fixedSize()
+            .accessibilityIdentifier("helix.task.activity")
             .help("Show activity")
             .accessibilityLabel("Show activity, \(items.count) running")
         }
@@ -307,6 +316,7 @@ private struct HelixCountdown: View {
         }
         .font(type.regular(13))
         .padding(16).frame(width: 326)
+        .helixDismissiblePopover()
     }
 }
 
@@ -334,6 +344,9 @@ private struct HelixWorkChip: View {
         .onHover { hover = $0 }
         .modifier(HelixEntrance(active: true))
         .help(item.title)
-        .accessibilityLabel(item.title + ", working")
+        .accessibilityLabel(Text(verbatim: item.title))
+        .accessibilityIdentifier("helix.task.work." + item.id)
+        .accessibilityValue(item.state)
+        .accessibilityHint("Opens task details.")
     }
 }

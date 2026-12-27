@@ -71,14 +71,22 @@ import SwiftUI
     @FocusState private var editing: Bool
     @Environment(\.helixType) private var type
 
+    private func cancel() {
+        if draft.changed { discarding = true } else { close() }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Text("Edit notes").font(.system(size: 12, weight: .semibold)).accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 4)
-                Button("Cancel") { if draft.changed { discarding = true } else { close() } }
+                Button("Cancel", action: cancel)
+                    .accessibilityIdentifier("helix.memory.cancel")
+                    .accessibilityHint("Asks before discarding unsaved notes.")
                     .buttonStyle(.helixSoft)
                 Button("Save", action: save)
+                    .accessibilityIdentifier("helix.memory.save")
+                    .accessibilityHint(draft.conflict ? "Replaces Helix’s version with your notes." : "Updates working notes for this chat.")
                     .buttonStyle(.helixPrimary).controlSize(.small)
                     .disabled(!draft.changed)
             }
@@ -98,8 +106,12 @@ import SwiftUI
                 .autocorrectionDisabled()
                 .scrollContentBackground(.hidden)
                 .focused($editing)
-                .focusEffectDisabled()
                 .accessibilityLabel("Working notes")
+                .accessibilityIdentifier("helix.memory.text")
+                .accessibilityHint("Escape cancels editing. Unsaved changes require confirmation.")
+                .onExitCommand {
+                    if (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true { cancel() }
+                }
                 .padding(.vertical, 10).padding(.horizontal, 6)
                 .containerRelativeFrame(.vertical) { height, _ in max(180, height * (draft.conflict ? 0.4 : 0.6)) }
                 .background(Color.helixPanel, in: HelixShape(12))

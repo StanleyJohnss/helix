@@ -43,6 +43,8 @@ import SwiftUI
                     HelixRunHeader(run: item, open: open)
                 }
                 .buttonStyle(.plain)
+                .accessibilityIdentifier("helix.run.disclosure." + row.id)
+                .accessibilityValue(open ? "Expanded" : "Collapsed")
                 .accessibilityHint(open ? "Hide activity" : "Show activity")
             } else {
                 HelixRunHeader(run: item)
@@ -116,9 +118,10 @@ import SwiftUI
             Label {
                 Text(verbatim: prefix(child && !item.string("run").isEmpty, item) + item.string("text")).textSelection(.enabled)
             } icon: {
-                Image(systemName: "exclamationmark.triangle")
+                Image(systemName: "exclamationmark.triangle").accessibilityHidden(true)
             }
             .foregroundStyle(Color.helixBad)
+            .accessibilityIdentifier("helix.chat.error." + row.id)
         }
     }
 }
@@ -156,6 +159,8 @@ private struct HelixAgentRow: View {
     let agent: HelixActivityItem
     let action: () -> Void
     @State private var hover = false
+    @FocusState private var stopFocused: Bool
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
 
     private var detail: String {
         switch agent.status {
@@ -210,6 +215,7 @@ private struct HelixAgentRow: View {
         }
         .buttonStyle(.plain)
         .help("View agent activity")
+        .accessibilityIdentifier("helix.chat.agent." + agent.id)
         .accessibilityLabel("Agent · " + agent.title + (role.isEmpty ? "" : " · " + role))
         .accessibilityValue(Text(verbatim: progress.isEmpty ? detail : progress))
         .accessibilityActions {
@@ -218,7 +224,9 @@ private struct HelixAgentRow: View {
         .overlay(alignment: .bottomTrailing) {
             if stoppable {
                 HelixStopButton(session: session, item: agent)
-                    .opacity(hover ? 1 : 0).allowsHitTesting(hover)
+                    .focused($stopFocused)
+                    .opacity(hover || stopFocused || voiceOver ? 1 : 0)
+                    .allowsHitTesting(hover || stopFocused || voiceOver)
                     .padding(.trailing, 5).padding(.bottom, 4)
             }
         }
@@ -277,6 +285,7 @@ private struct HelixReturnRow: View {
         .onHover { hover = $0 }
         .helixMotion(HelixMotion.quick, value: hover)
         .help("View agent activity")
+        .accessibilityIdentifier("helix.chat.agentResult." + agent.id)
         .accessibilityLabel("Result of " + agent.title)
         .accessibilityValue(Text(verbatim: preview))
     }
@@ -368,7 +377,7 @@ struct HelixReasoningSummary: View {
         let data = event.object("data")
         let streaming = data.flag("streaming")
         VStack(alignment: .leading, spacing: 7) {
-            HelixLogButton(kind: .reasoning, title: expanded ? "Reasoning summary" : Self.heading(event),
+            HelixLogButton(id: "summary.\(event.number("id"))", kind: .reasoning, title: expanded ? "Reasoning summary" : Self.heading(event),
                            open: expanded, failed: data.flag("interrupted"), active: streaming, toggle: toggle)
             if expanded {
                 HelixMarkdown(text: text, citations: [], streaming: streaming, showsCopyButton: false)
@@ -390,7 +399,7 @@ struct HelixWakeEvent: View {
         let offline = data.string("phase") == "offline"
         if waiting && !note.isEmpty {
             HStack(alignment: .top, spacing: 9) {
-                Image(systemName: "arrow.turn.up.right").frame(height: 21)
+                Image(systemName: "arrow.turn.up.right").frame(height: 21).accessibilityHidden(true)
                 Text(verbatim: note).lineSpacing(3).fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
             }

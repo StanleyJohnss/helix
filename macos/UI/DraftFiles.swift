@@ -16,11 +16,12 @@ struct HelixDraftFiles: View {
                 ForEach(draft.attachments) { item in
                     if let path = item.path {
                         let number = screens.firstIndex { $0.id == item.id }.map { $0 + 1 }
-                        HelixDraftAttachment(path: path, number: number, preview: $preview) { remove(path) }
+                        HelixDraftAttachment(id: item.id, path: path, number: number, preview: $preview) { remove(path) }
                     }
                 }
                 if draft.pendingPaste > 0 {
                     ProgressView().controlSize(.small).accessibilityLabel("Attaching image")
+                        .accessibilityIdentifier("helix.attachment.progress")
                 }
             }
             .padding(.horizontal, 4)
@@ -31,6 +32,7 @@ struct HelixDraftFiles: View {
 }
 
 private struct HelixDraftAttachment: View {
+    let id: UUID
     let path: String
     let number: Int?
     @Binding var preview: URL?
@@ -51,7 +53,7 @@ private struct HelixDraftAttachment: View {
                                 if let thumbnail {
                                     Image(decorative: thumbnail, scale: 1).resizable().scaledToFill()
                                 } else {
-                                    Image(systemName: "photo").foregroundStyle(Color.helixControl)
+                                    Image(systemName: "photo").foregroundStyle(Color.helixControl).accessibilityHidden(true)
                                 }
                             }
                             .frame(width: 42, height: 32)
@@ -61,11 +63,15 @@ private struct HelixDraftAttachment: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .help(path)
                     .accessibilityLabel("Preview " + label)
+                    .accessibilityIdentifier("helix.attachment.preview.\(id)")
+                    .accessibilityHint("Opens the image in Quick Look.")
                     .contextMenu {
                         Button("Open in Helix") { HelixBrowserBroker.shared.openDocument(HelixDocumentAddress(path: path)) }
                     }
-                    HelixIconButton("xmark", "Remove " + label, size: 24, action: remove)
+                    HelixIconButton("xmark", "Remove " + label, id: "attachment.remove.\(id)",
+                                    hint: "Removes the attachment from this draft.", size: 24, action: remove)
                 }
                 .padding(4)
                 .background(Color.helixTint, in: HelixShape(10))
@@ -76,21 +82,24 @@ private struct HelixDraftAttachment: View {
                         else { HelixBrowserBroker.shared.openDocument(HelixDocumentAddress(path: path)) }
                     } label: {
                         HStack(spacing: 6) {
-                            Image(systemName: folder ? "folder" : "doc")
+                            Image(systemName: folder ? "folder" : "doc").accessibilityHidden(true)
                             Text(verbatim: name)
                                 .lineLimit(1).truncationMode(.middle).frame(maxWidth: 180)
                         }
                     }
                     .buttonStyle(.plain)
+                    .help(path)
                     .accessibilityLabel("Open " + name)
-                    HelixIconButton("xmark", "Remove " + name, size: 24, action: remove)
+                    .accessibilityIdentifier("helix.attachment.open.\(id)")
+                    .accessibilityHint(folder ? "Opens the folder in Finder." : "Opens the file beside the chat.")
+                    HelixIconButton("xmark", "Remove " + name, id: "attachment.remove.\(id)",
+                                    hint: "Removes the attachment from this draft.", size: 24, action: remove)
                 }
                 .font(.callout)
                 .padding(.leading, 9).padding(.trailing, 2).frame(height: 28)
                 .background(Color.helixTint, in: HelixShape(8))
             }
         }
-        .help(path)
         .task(id: path) {
             let path = path
             let image = number != nil

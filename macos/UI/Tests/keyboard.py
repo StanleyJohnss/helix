@@ -13,6 +13,7 @@ from load import call, launch, wait_for
 
 WIDE = {"cmd": "capture", "name": "window", "width": 1280, "height": 820, "dark": False, "sidebar": True}
 LOOK = {"cmd": "keys", "keys": []}
+AX = {"cmd": "inspect", "accessibility": True}
 
 
 def keys(*names):
@@ -54,6 +55,62 @@ def asking(home, title="Ask"):
 def expect(state, **wanted):
     found = {key: state.get(key) for key in wanted}
     assert found == wanted, f"expected {wanted}, found {found}"
+
+
+def control(state, name):
+    """Match an actual accessible control, independent of position and translated titles."""
+    found = [item for item in state["ax"] if item["id"] == "helix." + name]
+    assert len(found) == 1, (name, found, [item["id"] for item in state["ax"]])
+    return found[0]
+
+
+def accessible_editor(home):
+    """Read the editor, model, attachment and send actions through the process AX tree."""
+    rows = interface(home, WIDE, {"cmd": "newChat"},
+                     {"cmd": "editor", "text": "Draft", "keepCaret": True, "focus": True}, AX,
+                     {"cmd": "pasteImage"}, AX, accessibility=True)
+    draft, paste = rows[3], rows[5]
+    expect(control(draft, "composer.message"), label="Message Helix", value="Draft")
+    expect(control(draft, "composer.attach"), label="Attach files or folders", role="AXButton")
+    expect(control(draft, "composer.send"), label="Send message", enabled="1")
+    assert control(draft, "composer.model")["value"]
+    assert control(draft, "composer.attach")["help"]
+    remove, = [item for item in paste["ax"] if item["id"].startswith("helix.attachment.remove.")]
+    expect(remove, role="AXButton", label="Remove Screen 1")
+    assert "draft" in remove["help"], remove
+
+
+def accessible_navigation(home):
+    """The existing row and tab keep their identity. Modal overlays hide covered controls."""
+    thread = chat(home, "Orbit")
+    rows = interface(home, WIDE, {"cmd": "show", "thread": thread}, AX,
+                     {"cmd": "show", "page": "activity"}, AX, keys("cmd+f", "a"), AX,
+                     keys("cmd+shift+K"), AX, keys("escape", "escape"),
+                     dict(WIDE, width=640, height=580, sidebar=False), AX, accessibility=True)
+    expect(control(rows[2], "sidebar.chat." + thread), label="Orbit", selected="1")
+    expect(control(rows[2], "sidebar.section.chats"), label="Chats", value="Expanded")
+    expect(control(rows[4], "inspector.tab.activity"), label="Activity", selected="1")
+    expect(control(rows[4], "inspector.tab.memory"), label="Memory")
+    expect(control(rows[6], "sidebar.searchField"), role="AXTextField", value="a")
+    expect(control(rows[8], "quickOpen.search"), role="AXTextField")
+    expect(control(rows[8], "quickOpen.result.command.newChat"), label="New Chat")
+    assert all(item["id"].startswith("helix.quickOpen") for item in rows[8]["ax"]), rows[8]["ax"]
+    expect(control(rows[-1], "inspector.close"), label="Hide panel")
+    assert not any(item["id"].startswith("helix.composer.") for item in rows[-1]["ax"]), [item["id"] for item in rows[-1]["ax"]]
+
+
+def accessible_question(home):
+    """The selected option and enabled Next action change together without a submission."""
+    rows = interface(home, WIDE, {"cmd": "show", "thread": asking(home)}, AX,
+                     {"cmd": "pressQuestion", "control": "option-0"}, AX, accessibility=True)
+    before, after = rows[2], rows[4]
+    expect(control(before, "ask.header"), label="Question 1 of 2", role="AXHeading")
+    expect(control(before, "ask.collapse"), label="Collapse question")
+    assert control(before, "ask.collapse")["help"]
+    expect(control(before, "ask.submit"), enabled="0")
+    expect(control(after, "ask.option-0"), label="Last 7 days", selected="1")
+    expect(control(after, "ask.submit"), label="Next question", enabled="1")
+    assert after["pending"] == 1
 
 
 def quick_open(home):
@@ -111,9 +168,11 @@ def composer_traversal(home):
 def model_popover(home):
     """Navigate the model popover without editing the message. Escape resumes typing."""
     rows = interface(home, WIDE, {"cmd": "newChat"}, {"cmd": "editor", "text": "Draft", "focus": True, "keepCaret": True},
-                     keys("cmd+shift+e", "tab", "shift+tab"), keys("escape"), keys("x"))
+                     keys("cmd+shift+e", "tab", "shift+tab"), AX, keys("escape"), keys("x"), accessibility=True)
     expect(rows[3], window="popover", draft="Draft")
-    expect(rows[5], window="main", composer=True, draft="Draftx")
+    expect(control(rows[4], "effort.level"), role="AXSlider")
+    assert control(rows[4], "effort.model")["value"]
+    expect(rows[-1], window="main", composer=True, draft="Draftx")
 
 
 def sheet_traversal(home):
@@ -150,9 +209,11 @@ def project_sheet(home):
     """An asynchronous update failure cannot replace a partially filled form."""
     rows = interface(home, WIDE, {"cmd": "newChat"}, {"cmd": "editor", "text": "Notes", "focus": True, "keepCaret": True},
                      {"cmd": "show", "page": "newProject"}, WIDE, keys("a", "b", "cmd+b"),
-                     {"cmd": "show", "page": "updateError"}, LOOK, keys("escape"), LOOK, keys("x"))
+                     {"cmd": "show", "page": "updateError"}, LOOK, AX, keys("escape"), LOOK, keys("x"), accessibility=True)
     expect(rows[5], window="sheet", text="ab", sidebar=True)
     expect(rows[7], window="sheet", text="ab", dialog="new")
+    expect(control(rows[8], "dialog.new"), label="New Project")
+    expect(control(rows[8], "project.name"), label="Project name", value="ab")
     expect(rows[-1], window="main", draft="Notesx", composer=True)
 
 
@@ -329,10 +390,13 @@ def browser_resize(home):
     assert full == 1280 and restored == wider, (full, restored)
 
 
-CHECKS = {item.__name__: item for item in (quick_open, overlay_focus, quick_draft, question_focus, composer_traversal, model_popover, sheet_traversal, composition, project_sheet, usage_sheet,
-                                          prompt_fields, prompt_text, prompt_sent, prompt_edit, schedule_sheet,
-                                          theme_sheet, theme_editor, send_options,
-                                          question_escape, question_search, question_write, question_reply, narrow_sidebar, inspector_resize, browser_resize)}
+CHECKS = {item.__name__: item for item in (
+    accessible_editor, accessible_navigation, accessible_question, quick_open, overlay_focus, quick_draft,
+    question_focus, composer_traversal, model_popover, sheet_traversal, composition, project_sheet,
+    usage_sheet, prompt_fields, prompt_text, prompt_sent, prompt_edit, schedule_sheet,
+    theme_sheet, theme_editor, send_options, question_escape, question_search, question_write,
+    question_reply, narrow_sidebar, inspector_resize, browser_resize,
+)}
 
 
 def main():

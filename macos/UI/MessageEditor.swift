@@ -13,6 +13,7 @@ struct HelixMessageEditor: NSViewRepresentable {
     @Binding var writing: Bool
     @Binding var focused: Bool
     var returning = false
+    var scope = "composer"
     let attach: ([URL]) -> Void
     let paste: (Data) -> Void
     let send: () -> Void
@@ -59,6 +60,8 @@ struct HelixMessageEditor: NSViewRepresentable {
             text.setSelectedRange(selection)
         }
         text.setAccessibilityLabel("Message Helix")
+        text.setAccessibilityIdentifier("helix.\(scope).message")
+        text.setAccessibilityHelp("Return sends the message. Shift-Return starts a new line.")
         text.delegate = context.coordinator
         draft.messageEditor = text
         context.coordinator.highlightScreens(in: text)
