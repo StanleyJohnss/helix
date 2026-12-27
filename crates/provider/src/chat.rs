@@ -24,10 +24,12 @@ const UNSUPPORTED: &str = "subscription_sharing_unsupported_capability";
 const EXCEEDED: &str = "subscription_sharing_usage_limit_exceeded";
 const SOURCES: &str = "web_search_call.action.sources";
 const CACHE_KEY: &str = "prompt_cache_key";
+const MISSING_INPUT: &str = "ChatGPT needs a complete input array.";
 
 /// A stable key for one registration and replay history. No message or path is involved.
 pub fn prompt_cache_key(account: &str, scope: &str) -> String {
-    let pair = serde_json::to_vec(&("helix-prompt-v1", account, scope)).expect("Strings");
+    // A tuple of UTF-8 strings always encodes as JSON and Vec has no I/O failure.
+    let pair = serde_json::to_vec(&("helix-prompt-v1", account, scope)).expect("JSON string tuple");
     format!("{:x}", Sha256::digest(pair))
 }
 
@@ -117,9 +119,7 @@ fn speeds(tiers: &Value) -> Vec<SpeedTier> {
 }
 
 fn prepare(mut body: Value, model: &Model) -> Result<Value> {
-    let input = body["input"]
-        .as_array()
-        .context("ChatGPT needs a complete input array.")?;
+    let input = body["input"].as_array().context(MISSING_INPUT)?;
     ensure!(
         !input.iter().any(|item| item["role"] == "system"),
         "Use developer instructions for ChatGPT."
@@ -155,14 +155,6 @@ fn prepare(mut body: Value, model: &Model) -> Result<Value> {
             "Native Persistent requires a 24h deadline and no effort setting."
         );
     }
-    // A model that lost the tier continues at its normal speed. Only a tier
-    // from the catalog is ever sent.
-    if let Some(tier) = body.get("service_tier") {
-        ensure!(!persistent, "Persistent has no speed setting.");
-        if !model.speeds().any(|t| tier == t.id.as_str()) {
-            body.as_object_mut().unwrap().remove("service_tier");
-        }
-    }
     // Use the same catalog choice for routing and self-identification, on every request.
     let name = &model.display_name;
     let slug = &model.slug;
@@ -175,9 +167,23 @@ fn prepare(mut body: Value, model: &Model) -> Result<Value> {
     body["model"] = json!(slug);
     body["store"] = json!(false);
     body["stream"] = json!(true);
-    let include = body
+    // HTTP recovery can add context_compression to the image settings from a socket turn.
+    ensure!(
+        body["image"].is_null() || body["image"].is_object(),
+        "Expected a ChatGPT image settings object."
+    );
+    let fields = body
         .as_object_mut()
-        .unwrap()
+        .context("Expected a ChatGPT request object.")?;
+    // A model that lost the tier continues at its normal speed. Only a tier
+    // from the catalog is ever sent.
+    if let Some(tier) = fields.get("service_tier") {
+        ensure!(!persistent, "Persistent has no speed setting.");
+        if !model.speeds().any(|t| tier == t.id.as_str()) {
+            fields.remove("service_tier");
+        }
+    }
+    let include = fields
         .entry("include")
         .or_insert_with(|| json!([]))
         .as_array_mut()
@@ -278,41 +284,47 @@ impl OptionalFeature {
     // A dedicated research request would be useless without search. Only a
     // regular agent turn has a local tool namespace it can continue with.
     fn omit(self, body: &mut Value) -> bool {
+        let Some(fields) = body.as_object_mut() else {
+            return false;
+        };
         match self {
             Self::Summary => {
-                if body["reasoning"]["summary"] != "auto" {
+                let Some(reasoning) = fields.get_mut("reasoning").and_then(Value::as_object_mut)
+                else {
+                    return false;
+                };
+                if reasoning.get("summary").and_then(Value::as_str) != Some("auto") {
                     return false;
                 }
-                let reasoning = body["reasoning"].as_object_mut().unwrap();
                 reasoning.remove("summary");
                 if reasoning.is_empty() {
-                    body.as_object_mut().unwrap().remove("reasoning");
+                    fields.remove("reasoning");
                 }
             }
             Self::Search => {
-                if !has_tool(body, "namespace") || !has_tool(body, "web_search") {
+                let Some(tools) = fields.get_mut("tools").and_then(Value::as_array_mut) else {
+                    return false;
+                };
+                if !tools.iter().any(|t| t["type"] == "namespace") {
                     return false;
                 }
-                body["tools"]
-                    .as_array_mut()
-                    .unwrap()
-                    .retain(|t| t["type"] != "web_search");
+                let count = tools.len();
+                tools.retain(|t| t["type"] != "web_search");
+                if count == tools.len() {
+                    return false;
+                }
                 Self::Sources.omit(body);
             }
             Self::Sources => {
-                let include = body["include"].as_array_mut().unwrap();
+                let Some(include) = fields.get_mut("include").and_then(Value::as_array_mut) else {
+                    return false;
+                };
                 let count = include.len();
                 include.retain(|v| v != SOURCES);
                 return count != include.len();
             }
-            Self::Speed => {
-                return body
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("service_tier")
-                    .is_some();
-            }
-            Self::CacheKey => return body.as_object_mut().unwrap().remove(CACHE_KEY).is_some(),
+            Self::Speed => return fields.remove("service_tier").is_some(),
+            Self::CacheKey => return fields.remove(CACHE_KEY).is_some(),
         }
         true
     }
@@ -1413,7 +1425,7 @@ impl Provider {
                 )
                 .await?
             };
-            replay.finish(&mut terminal);
+            replay.finish(&mut terminal)?;
             let response = &terminal.event["response"];
             attempts.settle(&terminal.usage);
             if let Some(error) = &mut terminal.failure {
