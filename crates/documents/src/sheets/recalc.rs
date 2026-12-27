@@ -78,8 +78,8 @@ fn spill(book: &Book, key: Key) -> impl Iterator<Item = Key> {
 }
 
 /// Formulas reached from the changed cells, plus those already without a value.
-fn reached(book: &Book, changed: &HashSet<Key>) -> HashSet<Key> {
-    let mut engine = Engine::new(book, HashSet::new());
+fn reached(engine: &mut Engine, changed: &HashSet<Key>) -> HashSet<Key> {
+    let book = engine.book;
     let mut index = Index {
         cells: HashMap::new(),
         columns: HashMap::new(),
@@ -88,7 +88,7 @@ fn reached(book: &Book, changed: &HashSet<Key>) -> HashSet<Key> {
     let mut dirty = HashSet::new();
     let mut queue: Vec<Key> = changed.iter().copied().collect();
     for (key, cell) in formulas(book) {
-        let found = reads(&mut engine, key, cell);
+        let found = reads(engine, key, cell);
         let volatile = match &cell.formula {
             Some(Formula::Own(text) | Formula::Array(text, _)) => volatile(text),
             Some(Formula::Shared(si)) => book.sheets[key.0]
@@ -163,13 +163,17 @@ fn reached(book: &Book, changed: &HashSet<Key>) -> HashSet<Key> {
 /// Brings the book up to date after `changed` cells. Returns the formula cells
 /// that were considered, so that a writer can store what they now hold.
 pub fn run(book: &mut Book, changed: &HashSet<Key>) -> Vec<Key> {
-    let dirty = reached(book, changed);
+    // Dependency discovery already parses the formulas we are about to run.
+    let mut engine = Engine::new(book, HashSet::new());
+    let dirty = reached(&mut engine, changed);
     if dirty.is_empty() {
         return Vec::new();
     }
     // What an array formula fills has no current value once it is dirty.
     let spilled: Vec<Key> = dirty.iter().flat_map(|&key| spill(book, key)).collect();
-    let mut engine = Engine::new(book, dirty);
+    engine.dirty = dirty;
+    // NOW and TODAY share the time at the start of evaluation.
+    engine.now = chrono::Local::now().naive_local();
     for key in spilled {
         engine.dirty.insert(key);
         engine.results.insert(key, None);
