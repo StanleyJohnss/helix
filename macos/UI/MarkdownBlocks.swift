@@ -259,6 +259,7 @@ extension HelixMarkdown {
         var listed = Set<Int>()
         var markerDigits: [Int: Int] = [:]
         var table: (id: Int, nesting: MarkdownBlock.Nesting, data: MarkdownBlock.Table)?
+        var boundary: (start: String.Index, count: Int)?
 
         func finishTable() {
             guard let current = table else { return }
@@ -304,15 +305,11 @@ extension HelixMarkdown {
 
             // A plain top-level paragraph starting on a fresh line after a
             // blank line cannot still be part of the preceding list or fence.
-            if let checkpoint, components.count == 1, case .paragraph = kind,
+            if checkpoint != nil, components.count == 1, case .paragraph = kind,
                let position = parsed[range].runs.first?.markdownSourcePosition,
                let raw = lines.range(position),
                source[raw].first?.isLetter == true, source[..<raw.lowerBound].hasSuffix("\n\n") {
-                // A formula and its placeholder have the same number of scalars.
-                let before = source[..<raw.lowerBound]
-                let text = formulas.isEmpty && !replaced ? String(before) : String(String.UnicodeScalarView(
-                    original.unicodeScalars.prefix(before.unicodeScalars.count)))
-                checkpoint(text.utf8.count, result.count)
+                boundary = (raw.lowerBound, result.count)
             }
             var inline = references.consume(range, in: parsed)
             if !formulas.isEmpty, let display = MarkdownMath.insert(formulas, next: &formula, in: &inline), case .paragraph = kind {
@@ -343,6 +340,18 @@ extension HelixMarkdown {
             result.append(MarkdownBlock(kind: kind, content: inline, nesting: nesting))
         }
         finishTable()
+        // Resolve just the last safe boundary. Recounting the scalars before
+        // every paragraph is quadratic. A formula and its placeholder, like
+        // a NUL and its replacement, have the same number of scalars.
+        if let checkpoint, let boundary {
+            let before = source[..<boundary.start]
+            if formulas.isEmpty && !replaced {
+                checkpoint(before.utf8.count, boundary.count)
+            } else {
+                let end = original.unicodeScalars.prefix(before.unicodeScalars.count).endIndex
+                checkpoint(original.utf8.distance(from: original.startIndex, to: end), boundary.count)
+            }
+        }
         MarkdownCallout.mark(&result)
         for i in result.indices {
             if let id = result[i].nesting.orderedListID, let digits = markerDigits[id] {

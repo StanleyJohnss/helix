@@ -54,7 +54,9 @@ struct MarkdownTail {
         // Spans can cross the soft breaks within this paragraph.
         var text = line.isEmpty ? lastLine(source.dropLast()) : line
         for run in block.runs where run.inlinePresentationIntent?.contains(.softBreak) == true {
-            let previous = lastLine(source[..<text.startIndex].dropLast())
+            // Substring.dropLast() counts the entire prefix on every line.
+            guard text.startIndex > source.startIndex else { break }
+            let previous = lastLine(source[..<source.index(before: text.startIndex)])
             guard !previous.isEmpty else { break }
             text = source[previous.startIndex..<text.endIndex]
         }

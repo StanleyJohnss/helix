@@ -213,6 +213,13 @@ import SwiftUI
         }
         let listCode = HelixMarkdown.parse("- ~~~text\n  [x] literal\n  ~~~")
         guard listCode.first?.text == "[x] literal" else { fail("Task formatting changed a code sample.") }
+
+        // Recover the byte offset in the original text only once. Rebuilding
+        // every earlier prefix makes a stream of short formulas quadratic.
+        let prefix = String(repeating: "Вычислите $x^2$ 👩‍💻.\n\n", count: 64)
+        var offsets: [Int] = []
+        _ = HelixMarkdown.parse(prefix + "Next **part", streaming: true) { offset, _ in offsets.append(offset) }
+        guard offsets == [prefix.utf8.count] else { fail("A stream needs only the last safe source offset.") }
     }
 
     static func verifyBreaks() {
@@ -263,7 +270,8 @@ import SwiftUI
         func finished(_ text: String) -> [MarkdownBlock] { MarkdownParsed.of(text, sources: []).blocks }
 
         for (start, closing) in [("Итог **приве́т 👩🏽‍💻", "**"), ("## *Заголовок", "*"), ("См. `a_b **x** $z", "`"),
-                                 ("Площадь $x^2", "$"), ("$$x^2", "$$"), ("```swift\nlet x = \"**текст\"\n", "```")] {
+                                 ("**Начало\nсередина\nконец", "**"), ("Площадь $x^2", "$"), ("$$x^2", "$$"),
+                                 ("```swift\nlet x = \"**текст\"\n", "```")] {
             let expected = finished(start + closing)
             for count in 0...closing.count {
                 let source = start + closing.prefix(count)
