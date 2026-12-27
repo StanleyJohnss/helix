@@ -11,8 +11,11 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{
-    Client, Response, StatusCode, Url,
-    header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
+    Client, Request, RequestBuilder, Response, StatusCode, Url,
+    header::{
+        ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_TYPE, HOST, HeaderMap, HeaderName,
+        HeaderValue, PROXY_AUTHORIZATION, REFERER,
+    },
 };
 use serde_json::{Value, json};
 
@@ -25,6 +28,8 @@ use crate::{
 #[cfg(target_os = "macos")]
 mod macos;
 
+const TOO_MANY_HEADERS: &str = "Too many MCP headers";
+
 pub fn route(builder: reqwest::ClientBuilder, endpoint: &Url) -> reqwest::ClientBuilder {
     #[cfg(target_os = "macos")]
     let builder = macos::route(builder, endpoint);
@@ -33,6 +38,7 @@ pub fn route(builder: reqwest::ClientBuilder, endpoint: &Url) -> reqwest::Client
 
 pub struct Http {
     client: Client,
+    defaults: HeaderMap,
     endpoint: Url,
     session: Option<HeaderValue>,
     incoming: Option<Incoming>,
@@ -80,7 +86,9 @@ impl Http {
         for (key, value) in headers {
             let mut item = HeaderValue::from_str(&expand(value).await?)?;
             item.set_sensitive(true);
-            defaults.insert(HeaderName::from_bytes(key.as_bytes())?, item);
+            defaults
+                .try_insert(HeaderName::from_bytes(key.as_bytes())?, item)
+                .context(TOO_MANY_HEADERS)?;
         }
         let stay = Arc::new(AtomicBool::new(false));
         let pinned = stay.clone();
@@ -92,11 +100,11 @@ impl Http {
                     reqwest::redirect::Policy::default().redirect(attempt)
                 }
             }))
-            .default_headers(defaults)
             .retry(reqwest::retry::never())
             .build()?;
         Ok(Self {
             client,
+            defaults,
             endpoint,
             session: None,
             incoming: None,
@@ -126,6 +134,34 @@ impl Http {
         self.unread
     }
 
+    // Reqwest merges defaults using infallible HeaderMap::entry. Merge here
+    // so a large set of parameter headers plus defaults can fail before I/O.
+    fn request(&self, builder: RequestBuilder, fields: &HeaderMap) -> Result<Request> {
+        let mut request = builder.build().map_err(reqwest::Error::without_url)?;
+        let headers = request.headers_mut();
+        for (name, value) in fields.iter().chain(&self.defaults) {
+            if !headers.contains_key(name) {
+                headers
+                    .try_insert(name, value.clone())
+                    .context(TOO_MANY_HEADERS)?;
+            }
+        }
+        // Only missing transport fields need space. The final slot is for
+        // Content-Length or an entry lookup, which also reserves on a hit.
+        let mut extra = [ACCEPT, ACCEPT_ENCODING, HOST]
+            .iter()
+            .filter(|name| !headers.contains_key(*name))
+            .count();
+        if self.endpoint.scheme() == "http" && !headers.contains_key(PROXY_AUTHORIZATION) {
+            extra += 1;
+        }
+        if !self.stay.load(Ordering::Relaxed) && !headers.contains_key(REFERER) {
+            extra += 1;
+        }
+        headers.try_reserve(extra + 1).context(TOO_MANY_HEADERS)?;
+        Ok(request)
+    }
+
     /// Post once, with the owner's sign-in if there is one. A 401 means that
     /// the server refused to run the request, so it is sent again once with a
     /// renewed token. No other outcome is ever repeated.
@@ -149,19 +185,17 @@ impl Http {
                 },
                 _ => None,
             };
-            let mut request = self
-                .client
-                .post(self.endpoint.clone())
-                .headers(headers.clone());
+            let mut request = self.client.post(self.endpoint.clone());
             if let Some((token, _)) = &token {
                 self.stay();
                 let value = bearer(token)?;
                 self.token = Some(value.clone());
                 request = request.header(AUTHORIZATION, value);
             }
-            let response = request
-                .json(message)
-                .send()
+            let request = self.request(request.json(message), headers)?;
+            let response = self
+                .client
+                .execute(request)
                 .await
                 .map_err(reqwest::Error::without_url)?;
             let asked = match response.status() {
@@ -350,7 +384,9 @@ impl Http {
             if let Some(token) = self.token.take() {
                 request = request.header(AUTHORIZATION, token);
             }
-            let _ = request.send().await;
+            if let Ok(request) = self.request(request, &HeaderMap::new()) {
+                let _ = self.client.execute(request).await;
+            }
         }
     }
 }
@@ -455,7 +491,9 @@ fn parameters(
                     }
                     _ => bail!("Invalid MCP header value"),
                 };
-                headers.insert(key, encoded(&text)?);
+                headers
+                    .try_insert(key, encoded(&text)?)
+                    .context(TOO_MANY_HEADERS)?;
             }
         }
         parameters(property, value, seen, headers)?;
@@ -476,5 +514,34 @@ mod tests {
         let result = Http::new("http://127.0.0.1/", &headers, Authorization::None).await;
         let error = result.err().expect("Oversized header map was accepted");
         assert!(error.to_string().contains("Too many MCP headers"));
+    }
+
+    #[tokio::test]
+    async fn parameter_headers_replace_defaults_before_the_capacity_check() -> Result<()> {
+        let mut http = Http::new(
+            "https://example.invalid/",
+            &BTreeMap::new(),
+            Authorization::None,
+        )
+        .await?;
+        let mut parameters = HeaderMap::new();
+        for n in 0..16_384 {
+            let key = HeaderName::from_bytes(format!("mcp-param-{n}").as_bytes())?;
+            http.defaults
+                .try_insert(&key, HeaderValue::from_static("default"))?;
+            parameters.try_insert(key, HeaderValue::from_static("argument"))?;
+        }
+        let post = || http.client.post(http.endpoint.clone()).json(&json!({}));
+        let request = http.request(post(), &parameters)?;
+        assert_eq!(request.headers()["mcp-param-0"], "argument");
+
+        // Each map still fits by itself, but these names no longer overlap.
+        parameters.clear();
+        for n in 0..16_384 {
+            let key = HeaderName::from_bytes(format!("mcp-param-other-{n}").as_bytes())?;
+            parameters.try_insert(key, HeaderValue::from_static("argument"))?;
+        }
+        assert!(http.request(post(), &parameters).is_err());
+        Ok(())
     }
 }
