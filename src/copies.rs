@@ -57,7 +57,9 @@ fn uses_copy(app: &Service, path: &Path, trusted: bool) -> bool {
 pub fn active(db: &Connection, id: &str) -> Result<bool> {
     Ok(find(
         db,
-        "SELECT r.id FROM runs r JOIN threads t ON t.id=r.thread WHERE t.project=? AND r.status NOT IN ('completed','cancelled','failed') LIMIT 1",
+        "SELECT r.id FROM runs r JOIN threads t ON t.id=r.thread WHERE t.project=?
+         AND (r.status NOT IN ('completed','cancelled','failed') OR EXISTS(
+            SELECT 1 FROM jobs j WHERE j.run=r.id AND j.status IN ('queued','running'))) LIMIT 1",
         [id],
     )?
     .is_some())

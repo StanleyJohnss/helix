@@ -205,10 +205,14 @@ pub(super) async fn work(
             let state = Run::get(db, &r.id)?;
             ensure!(
                 state.revision == r.revision
-                    && matches!(state.status.as_str(), "running" | "waiting" | "ready"),
+                    && (matches!(state.status.as_str(), "running" | "waiting" | "ready")
+                        || (state.status == "completed" && state.can_leave_shell_running() && args["op"] == "bash")),
                 "Job is no longer current"
             );
-            db.execute("UPDATE jobs SET status='running' WHERE id=?", [id])?;
+            ensure!(db.execute(
+                "UPDATE jobs SET status='running' WHERE id=? AND run=? AND revision=? AND status='queued'",
+                params![id, r.id, r.revision],
+            )? == 1, "Job is no longer queued");
         } else {
             r.check(db)?;
         }

@@ -47,8 +47,11 @@ fn active(db: &Connection, run: &str) -> Result<()> {
     ensure!(
         db.query_row(
             "SELECT EXISTS(SELECT 1 FROM runs r JOIN runs owner ON owner.id=r.root_run
-         WHERE r.id=? AND r.status IN ('running','ready','waiting')
-          AND owner.status IN ('running','ready','waiting'))",
+         WHERE r.id=? AND ((r.status IN ('running','ready','waiting')
+          AND owner.status IN ('running','ready','waiting'))
+          OR (r.status='completed' AND r.parent IS NULL AND NOT r.scheduled AND EXISTS(
+              SELECT 1 FROM jobs j WHERE j.run=r.id AND j.revision=r.revision
+              AND j.status='running' AND json_extract(j.args,'$.op')='bash'))))",
             [run],
             |row| row.get::<_, bool>(0)
         )?,

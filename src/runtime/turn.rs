@@ -265,12 +265,13 @@ pub(super) async fn execute_turn(
                 }
             };
         }
-        // A running background job alone can outlive an answered lead turn
-        // (such as `caffeinate` or a dev server) unless the model asked to wait
-        // or has not given a final answer yet. Subagents and open questions
-        // still keep the run open.
-        let implicit_wait = if r.parent.is_none() && answered(output) {
+        // Code Mode can call more tools and needs a live run. Only a shell
+        // command can continue independently after an interactive answer.
+        let implicit_wait = if r.can_leave_shell_running() && answered(output) {
             waits::outstanding(db, r, "child")? || waits::outstanding(db, r, "answer")?
+                || db.query_row("SELECT EXISTS(SELECT 1 FROM jobs WHERE run=? AND revision=?
+                    AND status IN ('queued','running') AND json_extract(args,'$.op') IS NOT 'bash')",
+                    params![r.id, r.revision], |row| row.get::<_,bool>(0))?
         } else {
             waits::outstanding(db, r, "any")?
         };

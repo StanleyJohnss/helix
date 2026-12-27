@@ -454,6 +454,11 @@ pub struct Run {
 }
 
 impl Run {
+    /// Scheduled tasks and subagents must settle their work with their owner.
+    pub fn can_leave_shell_running(&self) -> bool {
+        self.parent.is_none() && !self.scheduled
+    }
+
     pub fn get(db: &Connection, id: &str) -> Result<Self> {
         // Instructions can be long and are needed intact, including newlines.
         // Avoid JSON encoding and decoding the whole record on each state check.

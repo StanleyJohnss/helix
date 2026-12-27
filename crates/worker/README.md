@@ -19,7 +19,7 @@ All six operations accept an optional `fork` ID. The service selects the corresp
 
 For `image` and `wait_file`, use a project path or a run file such as `$HELIX_SCRATCH/plot.png`. You can also reach other files through absolute paths, `..`, `$TMPDIR/plot.png`, `~/Desktop/plot.png` or `$HOME/Desktop/plot.png`. Helix expands these directory prefixes without interpreting filenames as shell commands. It resolves links and checks the destination before reading.
 
-Use `background: true` to create a separate service job. Interactive Bash and `wait_file` always start jobs. With the returned `job` ID, call `wait` with `{"for":"job:ID"}` to resume on completion. Use `jobs` with `{"job":"ID"}` to retrieve a result later. A shell process detached with `&` cannot be relied on after that job ends.
+Use `background: true` to create a separate service job. Interactive Bash and `wait_file` always start jobs. With the returned `job` ID, call `wait` with `{"for":"job:ID"}` to resume on completion. Use `jobs` with `{"job":"ID"}` to retrieve a result later. An interactive lead task can answer without waiting for a long-lived Bash job. The job remains in **Activity** until it finishes or you stop it. A shell process detached with `&` cannot be relied on after that job ends.
 
 Set `timeout_secs` to a positive integer to request a wall-clock timeout. Without one, a command can run until it finishes, fails or is cancelled. Optional JSON fields set to `null` behave like omitted fields. When provided, `HELIX_CONTEXT_DIR` contains the current checkout of `memory.md` and `context.json`. The service validates and versions edits separately.
 

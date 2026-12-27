@@ -2861,6 +2861,32 @@ async fn a_missing_final_answer_gets_exactly_one_more_turn() -> Result<()> {
 }
 
 #[tokio::test]
+async fn queued_bash_job_keeps_its_working_copy_after_an_answer() -> Result<()> {
+    let (_tmp, app, run) = setup().await?;
+    let slots = app
+        .background_processes
+        .acquire_many(app.background_processes.available_permits() as u32)
+        .await?;
+    let receipt = tools::execute(
+        &app,
+        &run,
+        &uuid(),
+        "workspace",
+        json!({"op":"bash", "command":"echo ready", "background":true}),
+        &CancellationToken::new(),
+    )
+    .await?;
+    app.transaction(|db| finish(db, &run.id, "completed", None))?;
+    let busy = copies::active(&app.db.lock(), &run.project)?;
+    drop(slots);
+    let (status, result) = job_done(&app, &receipt).await;
+    assert_eq!(status, "completed", "{result}");
+    assert!(busy);
+    assert!(!copies::active(&app.db.lock(), &run.project)?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_final_answer_without_wait_finishes_even_with_a_background_job() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let app = Service::open(tmp.path().canonicalize()?, true).await?;
