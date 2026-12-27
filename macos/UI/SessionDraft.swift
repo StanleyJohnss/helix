@@ -180,8 +180,26 @@ extension HelixDraft {
         if text != updated { text = updated }
     }
 
-    /// A queued follow-up can come back to a draft with its own attachments.
-    func retractedText(_ text: String, from paths: [String]) -> String {
-        HelixScreenTags.retracted(text, paths: paths, screens: screens.map(\.path))
+    /// Both withdrawn and undelivered messages may join a nonempty draft.
+    func appendFollowup(_ message: String, files: [HelixSentFile], places: [HelixContext]) -> [String] {
+        var missing: [String] = []
+        var numbers: [Int?] = []
+        for file in files {
+            guard let path = file.path, FileManager.default.isReadableFile(atPath: path) else {
+                missing.append(file.name)
+                if Attachment.imageName(file.name) { numbers.append(nil) }
+                continue
+            }
+            let url = URL(fileURLWithPath: path)
+            attach([url])
+            if let index = screens.firstIndex(where: { $0.path == url.path }) { numbers.append(index + 1) }
+        }
+        let addition = HelixScreenTags.retracted(message, numbers: numbers)
+        if !text.isEmpty && !addition.isEmpty { text += "\n" }
+        text += addition
+        // Keep every selection even when combining drafts exceeds the send limit.
+        context += places
+        focus += 1
+        return missing
     }
 }

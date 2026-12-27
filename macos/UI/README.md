@@ -49,6 +49,8 @@ Choose **Follow-ups during a task** in **Settings → Overview → Chat**. Retur
 
 The queue above the editor shows when each message will go out. Click the return arrow to bring the text, files and selections back into your draft. If an attached file has changed or disappeared, the draft gets a copy of the version you sent. Once **Steering Astra…** appears or Helix starts building the next request, you can no longer withdraw that message.
 
+If the task ends or changes before a follow-up is included, click **Add to Draft** under the message. Helix appends the text and selections to your current draft without sending it. Attachments use the current files on your Mac. Helix lists any it couldn’t attach so you can add them again.
+
 ## Audio and video
 
 Use **+** to attach WAV, MP3, M4A, Ogg or WebM audio, or a self-contained MP4, MOV or M4V video. Helix saves a local snapshot on send. Audio goes directly into the request. For video, Astra can request metadata, frames and audio from specific intervals. Helix decodes those intervals on your Mac. Codec support depends on AVFoundation.

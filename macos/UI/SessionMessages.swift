@@ -168,17 +168,28 @@ extension HelixSession {
             // Prefer the latest edit. A repeated receipt can contain just the ID.
             let message = (reply as? HelixObject) ?? [:]
             let files = message["files"] as? [String] ?? item.strings("files")
-            let urls = files.map { URL(fileURLWithPath: $0) }
-            for url in urls { self.pastes.trackRestored(url) }
-            draft.attach(urls)
-            let text = draft.retractedText(message.string("text", item.string("text")), from: files)
-            if !draft.text.isEmpty && !text.isEmpty { draft.text += "\n" }
-            draft.text += text
-            // Keep every selection even when combining drafts exceeds the send limit.
-            draft.context += Self.places(message["context"] == nil ? item : message)
-            HelixBrowserBroker.shared.workspace.refreshComments()
-            draft.focus += 1
+            for file in files { self.pastes.trackRestored(URL(fileURLWithPath: file)) }
+            self.addFollowup(message.string("text", item.string("text")), files: HelixSentFile.list(files, paths: files),
+                             context: message["context"] == nil ? item : message, to: draft)
         }
+    }
+
+    func recoverFollowup(_ data: HelixObject, to draft: HelixDraft) {
+        guard current, let id = threadID, drafts[id] === draft, !draft.sending, !restarting else { return }
+        guard draft.messageEditor?.hasMarkedText() != true else {
+            failure = "Finish composing the current word before adding this message."
+            return
+        }
+        let files = HelixSentFile.list(data.strings("files"), paths: data.strings("paths"))
+        addFollowup(data.string("text"), files: files, context: data, to: draft)
+    }
+
+    private func addFollowup(_ text: String, files: [HelixSentFile], context: HelixObject, to draft: HelixDraft) {
+        let missing = draft.appendFollowup(text, files: files, places: Self.places(context))
+        if !missing.isEmpty {
+            failure = "Couldn’t attach " + missing.joined(separator: ", ") + ". Add the files again before sending."
+        }
+        HelixBrowserBroker.shared.workspace.refreshComments()
     }
 
     /// `places` sends draft comments on their own and leaves the typed message alone.
