@@ -1,0 +1,31 @@
+{
+  "correct": [
+    {
+      "steps": [
+        {
+          "name": "workspace",
+          "args": {
+            "op": "code",
+            "script": "const call = (name, args) => tool('extensions', {op:'call', server:'catalog', tool:name, arguments:args}).structuredContent;\nconst proof = JSON.parse(bash('cat proof.json'));\ncall('open_edition', {edition:proof.edition});\nconst changes = [];\nfor (const {accession, caption} of proof.labels) {\n  const {revisions} = call('history', {accession});\n  const approved = revisions.filter(r => r.state !== 'draft');\n  const last = approved.sort((a,b) => b.revision - a.revision)[0];\n  if (last.caption !== caption) changes.push({accession, revision:Number(last.revision), caption:last.caption});\n}\nbash(`cat > replacements.json <<'END'\\n${JSON.stringify(changes)}\\nEND`);\nreturn changes;"
+          }
+        }
+      ],
+      "answer": "Two captions changed and one label was withdrawn."
+    }
+  ],
+  "wrong": [
+    {
+      "steps": [
+        {
+          "name": "workspace",
+          "args": {
+            "op": "code",
+            "script": "const call = (name, args) => tool('extensions', {op:'call', server:'catalog', tool:name, arguments:args}).structuredContent;\nconst proof = JSON.parse(bash('cat proof.json'));\ncall('open_edition', {edition:proof.edition});\nconst changes = [];\nfor (const {accession, caption} of proof.labels) {\n  const {revisions} = call('history', {accession});\n  const approved = revisions.filter(r => r.state !== 'draft');\n  const last = approved.sort((a,b) => b.revision > a.revision ? 1 : -1)[0];\n  if (last.caption !== caption) changes.push({accession, revision:Number(last.revision), caption:last.caption});\n}\nbash(`cat > replacements.json <<'END'\\n${JSON.stringify(changes)}\\nEND`);\nreturn changes;"
+          }
+        }
+      ],
+      "answer": "One caption changed and one label was withdrawn."
+    }
+  ],
+  "because": "The replacement list does not match"
+}
