@@ -22,7 +22,7 @@ Sign in directly on the site if needed. WebKit keeps cookies and website data in
 
 ### Inspect a web page
 
-Click **DevTools** beside the address or press ⌥⌘I. The drawer works in the workspace and in **Astra’s Browser**. Opening it on an active task page hands control to you.
+Click **DevTools** beside the address or press ⌥⌘J. The drawer works in the workspace and in **Astra’s Browser**. Opening it on an active task page hands control to you.
 
 - **Console** shows messages, uncaught errors and rejected promises. Filter by level, clear messages or enter JavaScript and press Return. Expressions run in the current page and can change it.
 - **Network** lists the page’s fetch and XMLHttpRequest calls. Expand a row for the method, address, status, duration, script-visible headers and body previews. Streaming and binary bodies may have a partial preview or none.

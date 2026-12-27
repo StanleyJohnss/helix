@@ -7,6 +7,7 @@
 | I want to… | Start here |
 | --- | --- |
 | Sign in, choose a model or check plan limits | [ChatGPT](../crates/provider/README.md) · [Settings](../macos/Settings/README.md) |
+| Find a file, open a shell or preview a local site | [Workspace](../macos/Workspace/README.md) · [Terminal](../macos/Workspace/README.md#use-a-terminal) · [DevTools](../macos/Browser/README.md#inspect-a-web-page) |
 | Work with a folder and review edits | [Project folders](../macos/UI/README.md#choosing-a-project) · [Changes and rewind](../macos/UI/README.md#working-copies-and-changes) |
 | Review a diff, commit and open a pull request | [Code review](../macos/UI/README.md#review-changes) · [Git panel](git.md) |
 | Edit working notes or inspect usage by agent | [Memory and usage](../macos/UI/README.md#sidebar-and-activity) · [Agent types](../macos/UI/README.md#agent-types) |

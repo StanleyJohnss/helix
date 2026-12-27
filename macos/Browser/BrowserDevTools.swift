@@ -12,8 +12,8 @@ struct BrowserDevToolsButton: View {
             broker.manual(tab)
             tab.devToolsVisible.toggle()
         }
-        .keyboardShortcut("i", modifiers: [.command, .option])
-        .help("Toggle DevTools (⌥⌘I)")
+        .keyboardShortcut("j", modifiers: [.command, .option])
+        .help("Toggle DevTools (⌥⌘J)")
         .disabled(tab.address.isEmpty || tab.pdf || tab.failure != nil)
     }
 }
