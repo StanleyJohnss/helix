@@ -497,6 +497,10 @@ private struct HelixFigure: LabeledContentStyle {
         workspace("schedules", id)
     }
 
+    static func project(_ id: String) -> URL? {
+        workspace("projects", id)
+    }
+
     private static func workspace(_ category: String, _ id: String) -> URL? {
         guard let uuid = UUID(uuidString: id), uuid.uuidString.lowercased() == id else { return nil }
         return existing(Transport.root.appending(path: "\(category)/\(id)/workspace").path)

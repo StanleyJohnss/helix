@@ -340,6 +340,7 @@ def scenario(home):
     agent_history(home, first[0])
     agent_steps(home, first[0])
     changes_view(home)
+    task_edits(home)
 
 
 def stop_during_question(home):
@@ -589,16 +590,19 @@ def live_update(home, project):
               "content": [{"type": "output_text", "text": "I found the files.", "annotations": []}]}
     code = {"name": "workspace", "args": {"op": "code", "script": "return 42", "status": "Calculate total"}}
     memory = {"name": "memory", "args": {"op": "search", "query": "total", "status": "Check stored totals"}}
-    script = [[code, memory, command("true")], [update, command("exit 1"),
-               command("while test ! -f checked; do sleep 0.1; done")], ["Done."]]
+    # The fixture signal must stay outside the observed project. This turn
+    # exercises a command with no file edits.
+    checked = home / "checked"
+    wait = f'while test ! -f "{checked}"; do sleep 0.1; done'
+    script = [[code, memory, command("true")], [update, command("exit 1"), command(wait)], ["Done."]]
     call(home, "send", thread=thread, text="fixture:" + json.dumps(script))
-    wait_for(lambda: any("test ! -f checked" in (e["data"].get("command") or "")
+    wait_for(lambda: any(wait in (e["data"].get("command") or "")
                          for e in call(home, "snapshot", thread=thread)["events"] if e["kind"] == "tool"),
              "The last command did not start")
     show, view = {"cmd": "show", "thread": thread}, {"cmd": "inspect"}
     group = {"cmd": "history", "level": "group", "align": False}
     result = interface(home, [show, view, group, dict(group, index=1), view,
-                              {"cmd": "touch", "path": str(Path(project["path"]) / "checked")},
+                              {"cmd": "touch", "path": str(checked)},
                               {"cmd": "wait", "status": "completed"}, view,
                               {"cmd": "history", "level": "turn", "align": False}, view, group, view,
                               {"cmd": "history", "level": "command", "align": False, "open": False}])
@@ -724,6 +728,50 @@ def changes_view(home):
             labels = report[-2]["labels"]
             assert ("Commit" in labels) == trusted and ("Review…" in labels) != trusted, labels
     print("Passed Git in trusted folders and Review with a working copy")
+
+
+def task_edits(home):
+    """A file click follows this task, even in a plain folder edited again after the reply."""
+    with tempfile.TemporaryDirectory(prefix="helix-turn-", dir="/tmp") as directory:
+        folder = Path(directory).resolve()
+        original = "let before = 1\nlet a = 1\nlet b = 2\nlet c = 3\n"
+        source = folder / "B.swift"
+        source.write_text(original)
+        project = call(home, "project.create", name="Task edits", path=str(folder))["id"]
+        call(home, "project.trust", project=project, trusted=True)
+        thread = call(home, "thread.create", project=project, title="Task edits")["id"]
+        command = ("printf 'let after = 1\\nlet extra = 2\\nlet a = 1\\nlet b = 2\\nlet c = 3\\n' > B.swift; "
+                   "for file in A C D; do echo 'let value = 1' > \"$file.swift\"; done")
+        script = [[{"name": "workspace", "args": {"op": "bash", "command": command}}], ["Updated."]]
+        call(home, "send", thread=thread, text="fixture:" + json.dumps(script))
+
+        def run():
+            return call(home, "snapshot", thread=thread)["runs"][0]
+
+        wait_for(lambda: run()["status"] == "completed", "No reply")
+        summary = run()["changes"]
+        assert (summary["count"], summary["added"], summary["removed"]) == (4, 5, 1), summary
+        later = "// A later edit\n"
+        source.write_text(source.read_text() + later)
+        view = {"cmd": "inspect"}
+        settle = {"cmd": "probe", "seconds": 1}
+        rows = interface(home, [
+            # Attach the accessibility client before presenting the transcript's hosted views.
+            view, {"cmd": "show", "thread": thread}, {"cmd": "resize", "width": 1420, "height": 880}, view,
+            {"cmd": "layout", "action": "tab", "args": {"group": "changes"}}, settle, view,
+            {"cmd": "closePanels"}, {"cmd": "pressQuestion", "control": "turn-file-B.swift"}, settle, view,
+            {"cmd": "pressQuestion", "control": "task-undo"}, settle, view,
+        ], accessibility=True)
+        card, inspector, wide, undone = [row for row in rows[1:] if "row_kinds" in row]
+        assert card["row_kinds"][-2:] == ["answer", "edits"], card["row_kinds"]
+        assert {"Edited 4 files", "5 lines added, 1 line removed", "Show 1 more file"} <= set(card["labels"]), card["labels"]
+        assert inspector["tab"] == "changes" and "Unified" in inspector["labels"], inspector["labels"]
+        assert "Added D.swift, 1 line added, 0 lines removed" in inspector["labels"], inspector["labels"]
+        assert wide["browser"] and "Ask Astra about old line 1" in wide["labels"], wide["labels"]
+        assert "Undo file edits" not in undone["labels"], undone["labels"]
+        assert run()["changes"]["undone"] and source.read_text() == original + later
+        assert not any((folder / name).exists() for name in ("A.swift", "C.swift", "D.swift"))
+    print("Passed task edit totals, non-Git inspector, selected workspace diff and file-only undo")
 
 
 def job_history(home, project):

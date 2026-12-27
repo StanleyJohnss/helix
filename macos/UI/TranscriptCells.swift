@@ -492,6 +492,9 @@ private struct TranscriptHost: NSViewRepresentable {
                 return total + MarkdownBlock.height(item.string("title")) + reply + 10
             }
             if row.record.string("run") != row.owner { estimate += 26 }
+        case .edits(let turn):
+            tag += "edits"
+            estimate = 61 + 26 * CGFloat(turn.preview.count + (turn.more > 0 ? 1 : 0))
         case .artifact: tag += "artifact"; estimate = 320; kept = true
         case .error: tag += "error"
         case .wake: tag += "wake"

@@ -1,6 +1,6 @@
 # Git panel
 
-Open **Changes** in the side panel and choose **Git**. The path at the top tells you which checkout you’re looking at. For a regular chat this is the project’s original folder. If tasks edit a working copy, apply their changes in **Review** before you commit.
+Open **Changes** in the side panel or the Workspace and choose **Git**. The path at the top tells you which checkout you’re looking at. For a regular chat this is the project’s original folder. If tasks edit a working copy, apply their changes in **Review** before you commit.
 
 ## Give a chat its own branch
 
@@ -8,6 +8,7 @@ In a new chat, choose a project whose primary folder is in a Git repository. Cli
 
 The branch badge shows a dot for local edits and an up arrow for commits ahead of the base. Astra’s commands and subagents start in this checkout. A project rooted in a subfolder opens at the same subfolder in the new tree. Additional linked folders keep their existing working-copy or trust settings.
 
+- **Task** shows [edits from one task](../macos/UI/README.md#working-copies-and-changes) in the project folder. Choose **Undo** to reverse those file edits. The index and branch history stay intact.
 - **Review** shows changes since the starting commit, including later commits, staged and unstaged edits and untracked files. There is no copy-back step.
 - **Git** stages, commits and pushes this chat’s branch. A new pull request targets the base branch when one was selected. Check the base field if you started from a tag or commit.
 - Click the badge or open **Project Folders… → Git Worktrees…** to find a checkout, open its chat or draft, show the folder in Finder or copy the path. Starting another project chat leaves isolated drafts available here.
@@ -18,7 +19,7 @@ Deleting the project also leaves the checkouts and branches on disk. Use `git wo
 
 ## Review a change
 
-Click a file in **Files** for its diff. Double-click to open it in the workspace. **Review** uses the same diff viewer for the working copy. Opening a file or asking about it there uses the reviewed copy, including files you haven’t applied. A deleted file opens from the original folder. **Unified** shows old and new line numbers together. **Side by Side** aligns replacements and highlights the part of each line that changed. A narrow panel falls back to Unified. Widen the panel or choose **Expand diff** to see both columns. Use **Hide unchanged lines** to focus on edits or **Show patch headers** to inspect the original file metadata.
+**Files** shows added and removed line counts where Git has a text diff. Click a file for its diff. Double-click to open it in the workspace. **Review** uses the same diff viewer for the working copy. Opening a file or asking about it there uses the reviewed copy, including files you haven’t applied. A deleted file opens from the original folder. **Unified** shows old and new line numbers together. **Side by Side** aligns replacements and highlights the part of each line that changed. A narrow panel falls back to Unified. Widen the panel or choose **Expand diff** to see both columns. Use **Hide unchanged lines** to focus on edits or **Show patch headers** to inspect the original file metadata.
 
 In a local Git diff, **Stage Hunk** moves one block into the index. Select changed lines with the checkboxes to stage just those lines, even across blocks. To stage a replacement, select both the removed line and its replacement. **Unstage** moves changes out of the index and leaves the file on disk alone. Refresh if the file or index changed since you opened it. Helix rejects overlapping stage, unstage, discard and commit operations in the same checkout. Separate worktrees can change independently.
 

@@ -70,7 +70,7 @@ struct HelixDiffScope: Hashable {
         account = session.provider.string("account")
         self.project = project
         self.folder = folder
-        let linked = session.project?.recordID == project
+        let linked = (session.project?.recordID ?? "") == project
         thread = linked ? session.threadID : nil
         primary = linked && session.project?.string("path") == folder
         worktree = primary ? session.worktree : nil
@@ -147,8 +147,8 @@ struct HelixDiffScope: Hashable {
             places = next
         }
         error = nil
-        if scope.thread == nil { session.newChat(in: scope.project) }
-        guard let id = session.threadID, session.project?.recordID == scope.project,
+        if scope.thread == nil, !scope.project.isEmpty { session.newChat(in: scope.project) }
+        guard let id = session.threadID, (session.project?.recordID ?? "") == scope.project,
               scope.thread == nil || scope.thread == id, session.current,
               !session.otherAccount, session.provider.string("account") == scope.account else {
             error = "Open a chat in this project with the connected account to send your notes."
