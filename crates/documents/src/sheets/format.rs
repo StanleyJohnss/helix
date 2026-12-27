@@ -366,10 +366,15 @@ pub fn is_percent(code: &str) -> bool {
         .is_some_and(|s| s.tokens.contains(&Token::Percent))
 }
 
+/// The day after December 31, 9999 in the workbook's date system.
+fn date_limit(date1904: bool) -> i64 {
+    if date1904 { 2_957_004 } else { 2_958_466 }
+}
+
 /// Year, month, day and weekday (0 is Sunday) of a serial date.
 pub fn date(serial: f64, date1904: bool) -> Option<(i32, u32, u32, u32)> {
     use chrono::{Datelike, Duration, NaiveDate};
-    if !(0.0..2_958_466.0).contains(&serial) {
+    if !(0.0..date_limit(date1904) as f64).contains(&serial) {
         return None;
     }
     let mut days = serial.floor() as i64;
@@ -411,7 +416,9 @@ pub fn serial(year: i64, month: i64, day: i64, date1904: bool) -> Option<f64> {
         start -= 1;
     }
     let out = start.checked_add(day.checked_sub(1)?)?;
-    (0..2_958_466).contains(&out).then_some(out as f64)
+    (0..date_limit(date1904))
+        .contains(&out)
+        .then_some(out as f64)
 }
 
 fn format_date(x: f64, tokens: &[Token], date1904: bool) -> Option<String> {
@@ -423,7 +430,7 @@ fn format_date(x: f64, tokens: &[Token], date1904: bool) -> Option<String> {
         })
         .unwrap_or(0);
     let scale = 10i64.pow(places);
-    if !(0.0..2_958_466.0).contains(&x) {
+    if !(0.0..date_limit(date1904) as f64).contains(&x) {
         return None;
     }
     let ticks = (x * 86_400.0 * scale as f64).round() as i64;

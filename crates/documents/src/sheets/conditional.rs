@@ -345,7 +345,8 @@ fn scale(
     for stop in stops {
         let mut given = || {
             let node = stop.value.as_ref()?;
-            funcs::to_number(&evaluate(engine, node, sheet, rule, rule.anchor)?).ok()
+            let value = evaluate(engine, node, sheet, rule, rule.anchor)?;
+            funcs::to_number(&value, engine.book.date1904).ok()
         };
         let point = match stop.kind.as_str() {
             "min" => Some(low),

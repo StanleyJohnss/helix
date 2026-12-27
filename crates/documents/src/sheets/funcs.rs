@@ -54,12 +54,12 @@ pub fn parse_number(text: &str, date1904: bool) -> Option<f64> {
     book::parse_date(text.trim(), date1904)
 }
 
-pub fn to_number(v: &Val) -> Check<f64> {
+pub fn to_number(v: &Val, date1904: bool) -> Check<f64> {
     match v {
         Val::Empty => Ok(0.0),
         Val::Num(n) => Ok(*n),
         Val::Bool(b) => Ok(f64::from(u8::from(*b))),
-        Val::Str(s) => parse_number(s, false).ok_or_else(|| "#VALUE!".into()),
+        Val::Str(s) => parse_number(s, date1904).ok_or_else(|| "#VALUE!".into()),
         Val::Err(e) => Err(e.clone()),
     }
 }
@@ -79,7 +79,10 @@ fn to_bool(v: &Val) -> Check<bool> {
         Val::Str(s) if s.eq_ignore_ascii_case("true") => Ok(true),
         Val::Str(s) if s.eq_ignore_ascii_case("false") => Ok(false),
         Val::Str(_) => Err("#VALUE!".into()),
-        other => to_number(other).map(|n| n != 0.0),
+        Val::Empty => Ok(false),
+        Val::Num(n) => Ok(*n != 0.0),
+        Val::Bool(b) => Ok(*b),
+        Val::Err(e) => Err(e.clone()),
     }
 }
 
@@ -155,6 +158,7 @@ fn wildcard(pattern: &str, text: &str) -> bool {
 struct Criterion {
     op: &'static str,
     value: Val,
+    date1904: bool,
 }
 
 impl Criterion {
@@ -165,7 +169,11 @@ impl Criterion {
             } else {
                 v.clone()
             };
-            return Self { op: "=", value };
+            return Self {
+                op: "=",
+                value,
+                date1904,
+            };
         };
         let (op, rest) = ["<=", ">=", "<>", "<", ">", "="]
             .iter()
@@ -182,7 +190,11 @@ impl Criterion {
         } else {
             string(rest)
         };
-        Self { op, value }
+        Self {
+            op,
+            value,
+            date1904,
+        }
     }
 
     fn matches(&self, v: &Val) -> bool {
@@ -190,7 +202,9 @@ impl Criterion {
             (Val::Empty, v) => matches!(v, Val::Empty) || matches!(v, Val::Str(s) if s.is_empty()),
             (Val::Str(p), Val::Str(s)) => wildcard(p, s),
             (Val::Num(n), Val::Num(v)) => compare(&Val::Num(*n), &Val::Num(*v)).is_eq(),
-            (Val::Num(n), Val::Str(s)) => self.op != "<>" && parse_number(s, false) == Some(*n),
+            (Val::Num(n), Val::Str(s)) => {
+                self.op != "<>" && parse_number(s, self.date1904) == Some(*n)
+            }
             (a, b) => a == b,
         };
         match self.op {
@@ -223,7 +237,7 @@ fn numbers(e: &mut Engine, args: &[Node], cx: Context) -> Eval<Check<Vec<f64>>> 
         let inside: Vec<Val> = match &value {
             V::Area(sheet, area) => e.filled(*sheet, *area)?.into_iter().map(|c| c.2).collect(),
             V::Array(a) => e.unroll(a)?.data.clone(),
-            V::Val(v) => match to_number(v) {
+            V::Val(v) => match to_number(v, e.book.date1904) {
                 Ok(n) => {
                     out.push(n);
                     continue;
@@ -529,7 +543,7 @@ fn lookup(e: &mut Engine, name: &str, args: &[Node], cx: Context) -> Eval<V> {
     let arg = |e: &mut Engine, i: usize, default: f64| -> Eval<Check<f64>> {
         match args.get(i) {
             None | Some(Node::Missing) => Ok(Ok(default)),
-            Some(node) => Ok(to_number(&scalar(e, node, cx)?)),
+            Some(node) => Ok(to_number(&scalar(e, node, cx)?, e.book.date1904)),
         }
     };
     let need = if name == "INDEX" || name == "MATCH" {
@@ -774,8 +788,7 @@ fn single(e: &Engine, name: &str, v: &[Val]) -> Eval<Val> {
     let n = |i: usize, default: f64| -> Check<f64> {
         match v.get(i) {
             None => Ok(default),
-            Some(Val::Str(s)) => parse_number(s, date1904).ok_or_else(|| "#VALUE!".into()),
-            Some(v) => to_number(v),
+            Some(v) => to_number(v, date1904),
         }
     };
     let value_error = || error("#VALUE!");
@@ -959,8 +972,7 @@ fn single(e: &Engine, name: &str, v: &[Val]) -> Eval<Val> {
             args(1, 1)?;
             match &v[0] {
                 Val::Bool(_) => value_error(),
-                Val::Str(s) => parse_number(s, date1904).map_or_else(value_error, number),
-                other => number(get!(to_number(other))),
+                other => number(get!(to_number(other, date1904))),
             }
         }
         "TEXT" => {
@@ -972,7 +984,7 @@ fn single(e: &Engine, name: &str, v: &[Val]) -> Eval<Val> {
                     Some(x) => get!(shown(x, &code, date1904)),
                     None => format::text(s, &code),
                 },
-                other => get!(shown(get!(to_number(other)), &code, date1904)),
+                other => get!(shown(get!(to_number(other, date1904)), &code, date1904)),
             })
         }
         "DATE" => {
@@ -981,7 +993,7 @@ fn single(e: &Engine, name: &str, v: &[Val]) -> Eval<Val> {
             if (0.0..1900.0).contains(&y) {
                 y += 1900.0;
             }
-            if y.abs() > 10_000.0 || m.abs() > 1e6 || d.abs() > 1e7 {
+            if !(0.0..10_000.0).contains(&y) || m.abs() > 1e6 || d.abs() > 1e7 {
                 return Ok(error("#NUM!"));
             }
             let serial = format::serial(y as i64, m.floor() as i64, d.floor() as i64, date1904);
@@ -1061,7 +1073,7 @@ fn offset(e: &mut Engine, args: &[Node], cx: Context) -> Eval<V> {
     let mut n = [0, 0, own[0], own[1]];
     for (slot, node) in n.iter_mut().zip(&args[1..]) {
         if !matches!(node, Node::Missing) {
-            *slot = check!(to_number(&one(e, node, cx)?))
+            *slot = check!(to_number(&one(e, node, cx)?, e.book.date1904))
                 .clamp(-2e9, 2e9)
                 .trunc() as i64;
         }
@@ -1089,7 +1101,7 @@ fn subtotal(e: &mut Engine, args: &[Node], cx: Context) -> Eval<V> {
     let [code, ranges @ ..] = args else {
         return Err(Stop::Unsupported);
     };
-    let code = check!(to_number(&one(e, code, cx)?)) as i64;
+    let code = check!(to_number(&one(e, code, cx)?, e.book.date1904)) as i64;
     let (kind, visible) = (code % 100, code > 100);
     if ranges.is_empty() || !(1..=11).contains(&kind) || !matches!(code - kind, 0 | 100) {
         return Ok(V::err("#VALUE!"));
@@ -1223,7 +1235,7 @@ pub fn call(e: &mut Engine, name: &str, args: &[Node], cx: Context) -> Eval<V> {
                     .filter(|(v, direct)| match v {
                         Val::Num(_) => true,
                         Val::Bool(_) => *direct,
-                        Val::Str(s) => *direct && parse_number(s, false).is_some(),
+                        Val::Str(s) => *direct && parse_number(s, e.book.date1904).is_some(),
                         _ => false,
                     })
                     .count() as f64,
@@ -1346,7 +1358,11 @@ pub fn call(e: &mut Engine, name: &str, args: &[Node], cx: Context) -> Eval<V> {
                 let [d, ignore, tail @ ..] = args else {
                     return Err(Stop::Unsupported);
                 };
-                delimiter = to_text(&scalar(e, d, cx)?);
+                let separator = scalar(e, d, cx)?;
+                if matches!(separator, Val::Err(_)) {
+                    return Ok(V::Val(separator));
+                }
+                delimiter = to_text(&separator);
                 skip = check!(to_bool(&scalar(e, ignore, cx)?));
                 rest = tail;
             }
@@ -1379,7 +1395,7 @@ pub fn call(e: &mut Engine, name: &str, args: &[Node], cx: Context) -> Eval<V> {
                 return Err(Stop::Unsupported);
             };
             let mut all = check!(numbers(e, std::slice::from_ref(range), cx)?);
-            let k = check!(to_number(&scalar(e, k, cx)?)).ceil();
+            let k = check!(to_number(&scalar(e, k, cx)?, e.book.date1904)).ceil();
             if k < 1.0 || k > all.len() as f64 {
                 return Ok(V::err("#NUM!"));
             }
@@ -1393,10 +1409,10 @@ pub fn call(e: &mut Engine, name: &str, args: &[Node], cx: Context) -> Eval<V> {
             if !(2..=3).contains(&args.len()) {
                 return Err(Stop::Unsupported);
             }
-            let x = check!(to_number(&scalar(e, &args[0], cx)?));
+            let x = check!(to_number(&scalar(e, &args[0], cx)?, e.book.date1904));
             let all = check!(numbers(e, &args[1..2], cx)?);
             let ascending = match args.get(2) {
-                Some(node) => check!(to_number(&scalar(e, node, cx)?)) != 0.0,
+                Some(node) => check!(to_number(&scalar(e, node, cx)?, e.book.date1904)) != 0.0,
                 None => false,
             };
             if !all.contains(&x) {
@@ -1412,7 +1428,7 @@ pub fn call(e: &mut Engine, name: &str, args: &[Node], cx: Context) -> Eval<V> {
             let Some((rate, flows)) = args.split_first() else {
                 return Err(Stop::Unsupported);
             };
-            let rate = check!(to_number(&scalar(e, rate, cx)?));
+            let rate = check!(to_number(&scalar(e, rate, cx)?, e.book.date1904));
             let flows = check!(numbers(e, flows, cx)?);
             let mut factor = 1.0;
             let total = flows.iter().fold(0.0, |total, flow| {

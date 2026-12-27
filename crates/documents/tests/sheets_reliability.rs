@@ -139,6 +139,86 @@ fn dates_as_text_follow_the_workbook_and_reject_negatives() {
 }
 
 #[test]
+fn text_dates_and_serials_use_the_same_calendar_after_editing() {
+    let path = Path::new("a.xlsx");
+    let bytes = made("a.xlsx", json!({"sheets":[{"rows":[["'1904-01-02"]]}]}));
+    for (date1904, jan_2_1904, day_sixty, last) in [
+        (false, 1463, "1900-02-29", 2_958_465),
+        (true, 1, "1904-03-01", 2_957_003),
+    ] {
+        let bytes = with_part(&bytes, "xl/workbook.xml", |x| {
+            x.replace(
+                "<bookViews>",
+                &format!(r#"<workbookPr date1904="{date1904}"/><bookViews>"#),
+            )
+        });
+        let cases = [
+            ("=DATE(1904,1,2)", json!(jan_2_1904)),
+            ("=--A1", json!(jan_2_1904)),
+            ("=SUM(\"1904-01-02\")", json!(jan_2_1904)),
+            ("=COUNTIF(A1:A1,DATE(1904,1,2))", json!(1)),
+            ("=TEXT(60,\"yyyy-mm-dd\")", json!(day_sixty)),
+            ("=DATE(9999,12,31)", json!(last)),
+            ("=YEAR(DATE(9999,12,31)+1)", json!("#NUM!")),
+            ("=DATE(9999,12,32)", json!("#NUM!")),
+            ("=DATE(10000,0,1)", json!("#NUM!")),
+        ];
+        let formulas: Vec<_> = cases.iter().map(|(f, _)| json!([f])).collect();
+        let insert = change(json!({"at":"cells=B1","values":formulas}));
+        let out = edit(path, &bytes, &[insert]).unwrap();
+        let shown = cells(path, &out, "Sheet1", 1, cases.len()).unwrap();
+        for (i, (formula, expected)) in cases.iter().enumerate() {
+            assert_eq!(
+                &shown["cells"][format!("B{}", i + 1)]["v"],
+                expected,
+                "{formula}, date1904={date1904}"
+            );
+        }
+    }
+}
+
+#[test]
+fn formula_errors_keep_their_type_through_recalculation() {
+    let path = Path::new("a.xlsx");
+    let errors = ["#REF!", "#VALUE!", "#DIV/0!", "#N/A", "#NAME?"];
+    let rows: Vec<_> = (1..=errors.len())
+        .map(|i| {
+            json!([
+                1,
+                format!("=SUM(A{i}:A{i})+1"),
+                format!("=IFNA(B{i},7)"),
+                format!("=IFERROR(B{i},9)"),
+                format!("=TEXTJOIN(A{i},TRUE,\"a\",\"b\")")
+            ])
+        })
+        .collect();
+    let bytes = made("a.xlsx", json!({"sheets":[{"rows":rows}]}));
+    let values: Vec<_> = errors.iter().map(|e| json!([e])).collect();
+    let out = edit(
+        path,
+        &bytes,
+        &[change(json!({"at":"cells=A1:A5","values":values}))],
+    )
+    .unwrap();
+    let shown = cells(path, &out, "Sheet1", 1, 5).unwrap();
+    for (i, error) in errors.iter().enumerate() {
+        let row = i + 1;
+        for column in ["B", "E"] {
+            let cell = &shown["cells"][format!("{column}{row}")];
+            assert_eq!(cell["t"], "e", "{column}{row}: {cell}");
+            assert_eq!(&cell["v"], error);
+        }
+        let expected = if *error == "#N/A" {
+            json!(7)
+        } else {
+            json!(error)
+        };
+        assert_eq!(shown["cells"][format!("C{row}")]["v"], expected);
+        assert_eq!(shown["cells"][format!("D{row}")]["v"], 9);
+    }
+}
+
+#[test]
 fn undo_targets_the_same_sheet_when_its_name_contains_two_apostrophes() {
     let path = Path::new("a.xlsx");
     let before = made(
