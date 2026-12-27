@@ -35,7 +35,3 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["NSS
 
 [features]
 fixture = []
-
-[dev-dependencies]
-rsa = "0.9"
-rand = "0.8"

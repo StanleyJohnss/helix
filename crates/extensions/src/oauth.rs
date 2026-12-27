@@ -985,32 +985,6 @@ impl Access {
 }
 
 #[cfg(test)]
-pub(super) fn check_fuzzed_options(server: &Server, port: u64, rng: &mut crate::fuzz::Rng) {
-    use reqwest::header::{HeaderMap, HeaderValue, WWW_AUTHENTICATE};
-    let options = Options::read(server);
-    if let Ok(port) = u16::try_from(port) {
-        let options = options.unwrap();
-        assert_eq!(options.callback_port, Some(port));
-        assert_eq!(scopes(options.scope.as_deref()), ["read", "list"]);
-    } else {
-        assert!(options.is_err());
-    }
-
-    let raw = br#"Basic realm="a,b", Bearer error="insufficient_scope", scope="read list""#;
-    let bytes = rng.mutate(raw);
-    let mut headers = HeaderMap::new();
-    if let Ok(value) = HeaderValue::from_bytes(&bytes) {
-        headers.insert(WWW_AUTHENTICATE, value);
-    }
-    let parsed = challenge(&headers);
-    if bytes == raw {
-        let parsed = parsed.unwrap();
-        assert!(parsed.insufficient);
-        assert_eq!(parsed.scope.as_deref(), Some("read list"));
-    }
-}
-
-#[cfg(test)]
 #[tokio::test]
 async fn sign_out_still_cancels_existing_sessions_after_a_registry_panic() -> Result<()> {
     let root = tempfile::tempdir()?;
