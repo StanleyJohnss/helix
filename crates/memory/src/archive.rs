@@ -17,6 +17,7 @@ use uuid::Uuid;
 #[path = "auto_recall.rs"]
 mod auto_recall;
 
+pub(crate) mod images;
 #[path = "preview.rs"]
 mod preview;
 mod query;

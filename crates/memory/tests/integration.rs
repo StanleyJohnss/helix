@@ -358,3 +358,89 @@ fn a_chat_split_by_a_rewind_can_still_edit_its_memory() -> Result<()> {
     assert!(hidden.contains(&json!(first)) && hidden.contains(&json!(second)));
     Ok(())
 }
+
+#[test]
+fn archived_images_replay_exactly_across_restart_and_selection() -> Result<()> {
+    use helix_memory::{Excerpts, RecordSync, media};
+    let (dir, mut db) = setup()?;
+    let tx = db.transaction()?;
+    let m = Memory::new(&tx, dir.path(), "project", "chat", "run").defer_record_sync();
+    let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+    bytes.resize(512 * 1024, 77);
+    let upload = m.archive_bytes("upload:question:0", &bytes, "view.png", true)?;
+    let part = media::part("image/png", &bytes, &upload)?;
+    let question = json!({"role":"user","content":[
+        {"type":"input_text","text":"Compare."},
+        {"type":"input_text","text":format!("[Screen 1] Image view.png, source {upload}")},
+        part
+    ]});
+    m.user_item("question", &question)?;
+    let capture = m.archive_bytes("screen", &bytes, "Screen capture", true)?;
+    let frame = json!({"ok":true,"source_id":capture,"mime_type":"image/png"});
+    let calls = [
+        json!({"type":"function_call","call_id":"s","name":"screen"}),
+        json!({"type":"function_call","call_id":"c","name":"workspace"}),
+    ];
+    let results = [
+        json!({"type":"function_call_output","call_id":"s","output":[{"type":"input_text","text":frame.to_string()},part]}),
+        json!({"type":"function_call_output","call_id":"c","output":[{"type":"input_text","text":json!({"ok":true,"frames":[frame,frame]}).to_string()},part,part]}),
+    ];
+    m.exchange("step", &calls, &results)?;
+    let stored: i64 = tx.query_row("SELECT sum(length(items)) FROM memory_blocks", [], |r| {
+        r.get(0)
+    })?;
+    assert!(stored < 4096, "Stored {stored} bytes of replay JSON");
+    let expected = [vec![question], calls.to_vec(), results.to_vec()].concat();
+    assert!(m.input()? == expected);
+    assert!(m.stats()?["history_bytes"].as_u64().unwrap() > 2_000_000);
+    tx.commit()?;
+    drop(db);
+    let db = Connection::open(dir.path().join("service.sqlite"))?;
+    init(&db)?;
+    RecordSync::recover(&db, dir.path())?;
+    let m = Memory::new(&db, dir.path(), "project", "chat", "run");
+    let reads = Excerpts::default();
+    assert!(
+        Memory::new(&db, dir.path(), "project", "chat", "next")
+            .with_excerpts(&reads)
+            .input_after(|| panic!("Early inbox mutation"))?
+            .is_none()
+    );
+    let reads = reads.read(|| false)?;
+    // Repeated appearances share the verified bytes loaded off the writer.
+    let path = dir.path().join("evidence").join(&capture);
+    fs::write(&path, vec![78; bytes.len()])?;
+    assert!(
+        Memory::new(&db, dir.path(), "project", "chat", "next")
+            .with_excerpts(&reads)
+            .input()?
+            == expected
+    );
+    fs::write(&path, &bytes)?;
+    m.command(json!({"op":"edit","keep_screen_groups":1}))?;
+    let hidden = m.input()?;
+    assert!(hidden[3]["output"].is_string());
+    assert!(hidden[4] == results[1]);
+    m.command(json!({"op":"undo"}))?;
+    assert!(m.input()? == expected);
+    fs::write(&path, vec![78; bytes.len()])?;
+    let missing = m.input()?;
+    assert!(
+        missing[3]["output"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&capture)
+    );
+    assert!(missing[0] == expected[0]);
+    fs::write(&path, &bytes)?;
+    assert!(m.input()? == expected);
+    // Replay an older inline row in a mixed store. No file is needed for it.
+    db.execute(
+        "UPDATE memory_blocks SET items=? WHERE event_key='question'",
+        [serde_json::to_string(&expected[..1])?],
+    )?;
+    m.user_item("question", &expected[0])?;
+    fs::remove_file(dir.path().join("evidence").join(&upload))?;
+    assert!(m.input()? == expected);
+    Ok(())
+}

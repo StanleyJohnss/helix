@@ -83,10 +83,19 @@ pub(super) fn register(db: &Connection, id: &str) -> Result<()> {
         [id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let mut items: Vec<Value> = serde_json::from_str(&raw)?;
+    register_items(db, id, &kind, serde_json::from_str(&raw)?, raw.len())
+}
+
+pub(crate) fn register_items(
+    db: &Connection,
+    id: &str,
+    kind: &str,
+    mut items: Vec<Value>,
+    size: usize,
+) -> Result<()> {
     let mut slots = Slots::new();
-    match kind.as_str() {
-        "exchange" => return exchange_view(db, id, &items.iter().collect::<Vec<_>>(), raw.len()),
+    match kind {
+        "exchange" => return exchange_view(db, id, &items.iter().collect::<Vec<_>>(), size),
         "user" => {
             let item = items.first_mut().context("Missing archived message.")?;
             if let Some(parts) = item.get_mut("content").and_then(Value::as_array_mut) {
@@ -97,7 +106,7 @@ pub(super) fn register(db: &Connection, id: &str) -> Result<()> {
             let item = items.first_mut().context("Missing archived event.")?;
             if let Some(job) = trim_job(id, item)? {
                 *item = job;
-                let saved = raw.len() as i64 - serde_json::to_vec(&items)?.len() as i64;
+                let saved = size as i64 - serde_json::to_vec(&items)?.len() as i64;
                 slots.insert(
                     id.to_owned(),
                     Slot {
@@ -114,7 +123,7 @@ pub(super) fn register(db: &Connection, id: &str) -> Result<()> {
     let reduced = (!slots.is_empty())
         .then(|| serde_json::to_string(&items))
         .transpose()?;
-    insert_view(db, id, raw.len(), reduced, slots)
+    insert_view(db, id, size, reduced, slots)
 }
 
 fn insert_view(
@@ -185,7 +194,7 @@ impl io::Write for ByteCount {
         Ok(())
     }
 }
-fn encoded_len(item: &impl Serialize) -> Result<u64> {
+pub(crate) fn encoded_len(item: &impl Serialize) -> Result<u64> {
     let mut count = ByteCount::default();
     serde_json::to_writer(&mut count, item)?;
     Ok(count.0)
@@ -640,7 +649,9 @@ impl Memory<'_> {
                     });
                 }
             }
-            visit(row.get(4)?, row.get_ref(3)?.as_str()?, block);
+            let owner = row.get_ref(3)?.as_str()?;
+            self.hydrate_images(owner, &mut block)?;
+            visit(row.get(4)?, owner, block);
         }
         Ok(())
     }

@@ -67,6 +67,7 @@ pub(super) struct Revision {
 /// compare the ordered ranges as well as the revision before using the bytes.
 #[derive(Default)]
 pub struct Excerpts {
+    pub(crate) images: RefCell<super::archive::images::ImageReads>,
     pending: RefCell<Option<SelectionRead<ReadPlan>>>,
     ready: RefCell<Option<SelectionRead<PreparedExcerpt>>>,
 }
@@ -84,10 +85,11 @@ struct SelectionRead<T> {
 
 impl Excerpts {
     pub fn pending(&self) -> bool {
-        self.pending.borrow().is_some()
+        self.pending.borrow().is_some() || self.images.borrow().pending()
     }
 
     pub fn read(mut self, cancelled: impl Fn() -> bool) -> Result<Self> {
+        self.images.get_mut().read(&cancelled)?;
         if let Some(plan) = self.pending.take() {
             let mut reads = Vec::with_capacity(plan.reads.len());
             let mut total = 0;
@@ -422,7 +424,9 @@ impl Memory<'_> {
         receive: impl FnOnce() -> Result<bool>,
     ) -> Result<Option<Vec<Value>>> {
         let rev = self.current()?;
-        if !self.selection_ready(rev.number, &rev.state)? || !receive()? {
+        let excerpts = self.selection_ready(rev.number, &rev.state)?;
+        let images = self.images_ready(&rev.state.hidden)?;
+        if !excerpts || !images || !receive()? {
             return Ok(None);
         }
         self.project_input(rev, true).map(Some)

@@ -76,3 +76,13 @@ CREATE TABLE IF NOT EXISTS memory_scope_limits (
     through_revision INTEGER NOT NULL,
     PRIMARY KEY(project, thread)
 );
+
+-- Visible image bodies can be prepared without scanning full replay records.
+CREATE TABLE IF NOT EXISTS memory_images (
+    owner TEXT NOT NULL REFERENCES memory_blocks(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    slot TEXT NOT NULL,
+    PRIMARY KEY(owner,position)
+) WITHOUT ROWID;
