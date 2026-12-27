@@ -376,10 +376,15 @@ async fn missing_connection_state_restarts_from_the_exact_local_prefix() -> Resu
         "websocket_connection_limit_reached",
     ] {
         let fx = Fixture::open().await?;
-        let full = json!([initial(), message("Progress"), update()]);
+        let role = json!({"role":"developer","content":"Check the requested work."});
+        let start = json!([role, initial()]);
+        let full = json!([role, initial(), message("Progress"), update()]);
         let server = async {
             let mut ws = fx.peer().await?;
-            read(&mut ws).await?;
+            let first = read(&mut ws).await?;
+            assert_eq!(first["input"], start);
+            let instructions = first["instructions"].as_str().unwrap();
+            assert!(!instructions.contains(role["content"].as_str().unwrap()));
             emit(&mut ws, created("a")).await?;
             emit(&mut ws, completed("a", json!([message("Progress")]))).await?;
             let delta = read(&mut ws).await?;
@@ -397,7 +402,7 @@ async fn missing_connection_state_restarts_from_the_exact_local_prefix() -> Resu
             emit(&mut next, completed("b", json!([]))).await
         };
         let client = async {
-            fx.call(json!([initial()]), None).await?;
+            fx.call(start.clone(), None).await?;
             let attempts = Attempts::default();
             fx.tracked(full.clone(), None, attempts.clone()).await?;
             assert_eq!(attempts.transport()["replay_reason"], "ws_reconnect");

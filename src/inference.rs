@@ -120,8 +120,7 @@ fn reminders(
     source: &str,
     error: Option<anyhow::Error>,
 ) -> Result<()> {
-    // Put changing guidance after replay. A changing instructions field
-    // invalidates the prefix even when the model hasn't edited any outputs.
+    // Keep changing hints out of the stable developer message.
     let mut notes = Vec::new();
     if r.turns > 0 && (r.turns % 20 == 0 || r.budget - r.turns < 6) {
         notes.push(format!("Remaining local request budget: {}. Check history and task status with memory and jobs.", r.budget - r.turns));
@@ -289,6 +288,9 @@ fn assemble(
     instructions.push_str(&format!(
         "\nYour context window is {window} tokens. Monitor growth across large tool results. When space matters, memory plan gives output IDs and replay costs. Preserve facts needed later, then batch related removals in one memory edit. Each edit can invalidate cached work. Read originals by source ID when needed."
     ));
+    // The plan route accounts for top-level instructions again on each
+    // continuation. Put Helix's role in the prefix, outside editable memory.
+    input.insert(0, json!({"role":"developer","content":instructions}));
     // Only the suffix added here and by auto_recall is absent from local replay.
     let durable_items = input.len();
     reminders(db, r, &mut input, window, source, settings.err())?;
@@ -297,7 +299,6 @@ fn assemble(
         "model":r.model,
         "prompt_cache_key":helix_provider::prompt_cache_key(&r.account, r.history_scope())
     });
-    body["instructions"] = Value::String(instructions);
     // Hosted web search sends queries from outside the service's view.
     tools.push(json!({"type":"web_search"}));
     body["include"] = json!(["web_search_call.action.sources"]);
@@ -1034,6 +1035,7 @@ mod tests {
     #[tokio::test]
     async fn replay_boundary_precedes_both_budget_notes_and_recalled_excerpts() -> Result<()> {
         let (_tmp, app, mut r) = crate::tests::setup().await?;
+        r.instructions = "Use the project style guide.".into();
         r.turns = 20;
         r.context_window = Some(272_000);
         let ((mut request, boundary), recall, _) = app.transaction(|db| {
@@ -1070,6 +1072,12 @@ mod tests {
         .await?;
         let input = request["input"].as_array().unwrap();
         assert_eq!(input.len(), boundary + 2);
+        // Role instructions must travel in the reusable prefix. Project
+        // guidance stays user-authored and changes independently of Helix.
+        assert_eq!(input[0]["role"], "developer");
+        assert!(s(&input[0]["content"]).contains(include_str!("behavior.md").trim()));
+        assert!(request.get("instructions").is_none());
+        assert_eq!(input[1], guidance::frame(&r.cwd, &r.instructions));
         assert_eq!(input[boundary - 1]["role"], "user");
         let notes = s(&input[boundary]["content"]);
         assert!(
