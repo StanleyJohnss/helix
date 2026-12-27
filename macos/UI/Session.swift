@@ -231,11 +231,19 @@ extension Transport: HelixDocumentService {}
     let transport = Transport()
     /// The last snapshot changed nothing but events.
     private var streamed = false
+    /// A preview only appends text to rows the transcript already has.
+    private var appendingText = false
     /// What a reply says has not changed, so that nothing compares it, and the only
     /// records that did. For the next snapshot.
     private var carried: Set<String> = [], revised: [HelixObject]?
     private(set) var snapshot: HelixObject = [:] {
         willSet {
+            // Inspectors and status labels observe event metadata. Only the
+            // transcript needs an update while the same row grows.
+            if appendingText && !HelixPerf.publishAll {
+                streamed = true
+                return
+            }
             streamed = Self.onlyEvents(change: snapshot, to: newValue, besides: carried)
             if streamed { HelixStream.shared.objectWillChange.send() } else { objectWillChange.send() }
         }
@@ -244,7 +252,7 @@ extension Transport: HelixDocumentService {}
             defer {
                 HelixPerf.end("derive", began)
                 let revised = revised
-                (carried, self.revised) = ([], nil)
+                (carried, self.revised, appendingText) = ([], nil, false)
                 if streamed { HelixStream.shared.changed.send(revised) }
             }
             if streamed {
@@ -734,7 +742,7 @@ extension Transport: HelixDocumentService {}
         let edits = HelixStream.Edits(frames, events: events, cursor: cursor)
         if edits.missing { return await refresh(force: true) }
         guard !edits.revised.isEmpty else { return }
-        carried = Set(snapshot.keys)
+        appendingText = true
         revised = edits.revised
         snapshot["events"] = edits.events
     }
