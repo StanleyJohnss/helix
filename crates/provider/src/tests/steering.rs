@@ -558,3 +558,40 @@ async fn simultaneous_children_keep_their_deltas_across_runtime_hints() -> Resul
     })
     .await
 }
+
+#[tokio::test]
+async fn text_only_recovery_does_not_offer_an_image_setting() -> Result<()> {
+    let fx = Fixture::open().await?;
+    fx.http
+        .events(&[completed("http", json!([message("Done")]))]);
+    let server = async {
+        let mut ws = fx.peer().await?;
+        read(&mut ws).await?;
+        emit(&mut ws, created("a")).await?;
+        emit(&mut ws, completed("a", json!([message("Ready")]))).await?;
+        let next = read(&mut ws).await?;
+        assert_eq!(next["previous_response_id"], "a");
+        emit(&mut ws, created("b")).await?;
+        drop(ws);
+        let mut reconnected = fx.peer().await?;
+        read(&mut reconnected).await?;
+        emit(&mut reconnected, created("c")).await?;
+        emit(&mut reconnected, completed("c", json!([]))).await
+    };
+    let client = async {
+        fx.call(json!([initial()]), None).await?;
+        let mut items = json!([initial(), message("Ready"), initial()]);
+        fx.call(items.clone(), None).await?;
+        let post = fx.http.calls.lock().unwrap().last().unwrap().json();
+        assert!(post.get("image").is_none());
+        items
+            .as_array_mut()
+            .unwrap()
+            .extend([message("Done"), initial()]);
+        let attempts = Attempts::default();
+        fx.tracked(items, None, attempts.clone()).await?;
+        assert_eq!(attempts.transport()["replay_reason"], "ws_reconnect");
+        Ok(())
+    };
+    paired(server, client).await
+}
