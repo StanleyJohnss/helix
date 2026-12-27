@@ -423,6 +423,21 @@ mod tests {
             (cost * 38).div_ceil(saving * 21)
         );
         assert!(cost > 2200 && cost < 2600);
+        // The list should expose the cost of each candidate without
+        // separate round trips. A batch pays for the shared suffix once.
+        assert_eq!(
+            early["alone"],
+            json!([saving, cost, preview["break_even_requests"]])
+        );
+        let late = &measured["outputs"][0];
+        assert_eq!(late["call_id"], "late");
+        assert!(late["alone"][1].as_u64().unwrap() < cost);
+        assert!(
+            measured["preview"]["estimated_reprocessed_tokens"]
+                .as_u64()
+                .unwrap()
+                < cost
+        );
         Ok(())
     }
 }

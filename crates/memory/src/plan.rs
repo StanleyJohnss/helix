@@ -69,6 +69,14 @@ struct Batch {
     tail: Payload,
 }
 
+struct Impact {
+    saved: u64,
+    lost: u64,
+    warm: u64,
+    retained: Option<u64>,
+    cold: Option<u64>,
+}
+
 impl Batch {
     fn add(&mut self, saved: u64, tail: Payload, images: usize) {
         self.count += 1;
@@ -79,16 +87,7 @@ impl Batch {
         }
     }
 
-    fn estimate(
-        &self,
-        input: Option<u64>,
-        steps: Option<u64>,
-        horizon: Option<u64>,
-        scale: &Calibration,
-    ) -> Value {
-        if self.count == 0 {
-            return Value::Null;
-        }
+    fn impact(&self, input: Option<u64>, scale: &Calibration) -> Impact {
         let saved = self.saved.tokens_after(Payload::default(), scale);
         let retained = input.and_then(|n| n.checked_sub(saved));
         let suffix = self
@@ -101,18 +100,37 @@ impl Batch {
         let lost = (suffix as f64 * scale.prefix_reuse).round() as u64;
         let saving = saved as f64 * (1.0 + penalty * (1.0 - scale.prefix_reuse));
         let payback = |tokens: u64| (tokens as f64 * penalty / saving).ceil().max(1.0) as u64;
-        let warm = payback(lost);
+        Impact {
+            saved,
+            lost,
+            warm: payback(lost),
+            retained,
+            cold: retained.map(payback),
+        }
+    }
+
+    fn preview(
+        &self,
+        input: Option<u64>,
+        steps: Option<u64>,
+        horizon: Option<u64>,
+        scale: &Calibration,
+    ) -> Value {
+        if self.count == 0 {
+            return Value::Null;
+        }
+        let cost = self.impact(input, scale);
         // A comparison with unchanged history cannot predict what the model
         // will do when it reaches the reserve, including whether it will compact.
-        let before_reserve = horizon.map(|n| warm < n);
+        let before_reserve = horizon.map(|n| cost.warm < n);
         let pays_off = steps
-            .filter(|&n| n < warm || before_reserve != Some(false))
-            .map(|n| n >= warm);
+            .filter(|&n| n < cost.warm || before_reserve != Some(false))
+            .map(|n| n >= cost.warm);
         json!({
-            "count":self.count, "saved_bytes":self.saved.bytes, "estimated_saved_tokens":saved,
-            "estimated_reprocessed_tokens":lost, "break_even_requests":warm,
-            "estimated_input_after":retained,
-            "cold_break_even_requests":retained.map(payback),
+            "count":self.count, "saved_bytes":self.saved.bytes, "estimated_saved_tokens":cost.saved,
+            "estimated_reprocessed_tokens":cost.lost, "break_even_requests":cost.warm,
+            "estimated_input_after":cost.retained,
+            "cold_break_even_requests":cost.cold,
             "pays_off_in_steps":pays_off, "pays_off_before_reserve":before_reserve,
         })
     }
@@ -184,6 +202,7 @@ impl Memory<'_> {
         let mut rows = q.query(params![self.project, self.thread])?;
         let mut page = Vec::new();
         let mut more = false;
+        let input = last["input_tokens"].as_u64();
         let mut batch = Batch::default();
         let parts = rev.state.fragments()?;
         let mut suffix = if parts.is_empty() {
@@ -276,11 +295,15 @@ impl Memory<'_> {
                         before = None;
                     }
                 } else if page.len() < PAGE {
-                    if !masked {
-                        batch.add(slot.saved as u64, tail, images.len());
-                    }
                     let mut entry = json!({"id":id,"tool":tool,"call_id":call,"source_id":source,
                         "hidden":masked,"saved_bytes":slot.saved});
+                    if !masked {
+                        let mut single = Batch::default();
+                        single.add(slot.saved as u64, tail, images.len());
+                        let cost = single.impact(input, &self.calibration);
+                        entry["alone"] = json!([cost.saved, cost.lost, cost.warm]);
+                        batch.add(slot.saved as u64, tail, images.len());
+                    }
                     if !images.is_empty() {
                         entry["image_source_ids"] = json!(images);
                     }
@@ -310,13 +333,19 @@ impl Memory<'_> {
                     .map(|rate| left.div_ceil(rate))
             }
         });
-        Ok(json!({
+        let mut result = json!({
             "revision":rev.number,"outputs":page,"next":next,"last_request":last,
             "growth_tokens_per_request":growth,"estimated_requests_to_reserve":horizon,
             "selection":if explicit {"hide"} else {"visible on this page"},
-            "steps":steps,"preview":batch.estimate(last["input_tokens"].as_u64(),steps,horizon,&self.calibration),
+            "steps":steps,"preview":batch.preview(input,steps,horizon,&self.calibration),
             "calibration":self.calibration,
             "basis":"No changes. Fewer than 3 comparable pairs use defaults for text, images or prefix reuse. The cold/warm input ratio is illustrative. A cold replay loses the whole prefix. Payback beyond the reserve is uncertain."
-        }))
+        });
+        if !explicit && batch.count > 0 {
+            result["alone_basis"] = json!(
+                "Each alone estimates [saved_tokens, lost_cached_tokens, break_even_requests]. Costs overlap. Preview a batch with hide."
+            );
+        }
+        Ok(result)
     }
 }
