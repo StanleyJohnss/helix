@@ -93,15 +93,14 @@ struct MarkdownSegment {
         return result
     }
 
-    static func segment(_ blocks: [MarkdownBlock], _ range: Range<Int>, native: Bool, type: HelixTypography,
-                        commentary: Bool) -> MarkdownSegment {
+    static func segment(_ blocks: [MarkdownBlock], _ range: Range<Int>, native: Bool, type: HelixTypography) -> MarkdownSegment {
         let first = range.lowerBound, previous = first > 0 ? blocks[first - 1] : nil
         var text: NSMutableAttributedString?
         if native {
             for index in range {
                 let block = blocks[index], above = index > 0 ? blocks[index - 1] : nil
                 let gap = index == first ? 0 : block.gap(after: above, type: type)
-                let next = paragraph(block, previous: above, gap: gap, type: type, commentary: commentary)
+                let next = paragraph(block, previous: above, gap: gap, type: type)
                 if let text {
                     text.append(NSAttributedString(string: "\n", attributes: text.attributes(at: text.length - 1, effectiveRange: nil)))
                     text.append(next)
@@ -117,7 +116,6 @@ struct MarkdownSegment {
             height += block.height
         }
         hasher.combine(type)
-        hasher.combine(commentary)
         hasher.combine(blocks[first].gap(after: previous, type: type))
         hasher.combine(blocks[first].continuedQuotes(from: previous))
         return MarkdownSegment(blocks: range, text: text,
@@ -166,23 +164,21 @@ struct MarkdownSegment {
         return result
     }
 
-    static func ink(_ block: MarkdownBlock, commentary: Bool) -> NSColor {
-        let plain = commentary ? Color.helixOutput : .helixConversation
-        if case .paragraph = block.kind, !commentary, !block.nesting.quoteIDs.isEmpty { return color(.helixOutput) }
-        return color(plain)
+    static func ink(_ block: MarkdownBlock) -> NSColor {
+        if case .paragraph = block.kind, !block.nesting.quoteIDs.isEmpty { return color(.helixOutput) }
+        return color(.helixConversation)
     }
 
     /// One block as a TextKit paragraph. Its own line breaks become line
     /// separators, so the room above applies once.
-    static func paragraph(_ block: MarkdownBlock, previous: MarkdownBlock?, gap: CGFloat, type: HelixTypography,
-                          commentary: Bool) -> NSMutableAttributedString {
+    static func paragraph(_ block: MarkdownBlock, previous: MarkdownBlock?, gap: CGFloat, type: HelixTypography) -> NSMutableAttributedString {
         var points = type.size
         var heading = false
         if case .heading(let level) = block.kind {
             heading = true
             points += [6, 4, 2, 1, 0, 0][min(5, max(0, level - 1))]
         }
-        let text = ink(block, commentary: commentary)
+        let text = ink(block)
         let base = face(type, points, heading: heading)
         let style = NSMutableParagraphStyle()
         style.lineSpacing = heading ? 3 : type.leading
@@ -304,10 +300,9 @@ struct MarkdownSegment {
     private var blocks: [MarkdownBlock] = []
     private var segments: [MarkdownSegment] = []
     private var type: HelixTypography?
-    private var commentary = false
 
-    func segments(_ next: [MarkdownBlock], type: HelixTypography, commentary: Bool) -> [MarkdownSegment] {
-        let same = type == self.type && commentary == self.commentary
+    func segments(_ next: [MarkdownBlock], type: HelixTypography) -> [MarkdownSegment] {
+        let same = type == self.type
         var old = 0
         let result = MarkdownNative.ranges(next, type: type).map { range, native in
             while old < segments.count, segments[old].blocks.lowerBound < range.lowerBound { old += 1 }
@@ -316,10 +311,10 @@ struct MarkdownSegment {
                 if alike(next, from: max(0, range.lowerBound - 1), to: range.upperBound) { return segments[old] }
             }
             return HelixPerf.time("convert") {
-                MarkdownNative.segment(next, range, native: native, type: type, commentary: commentary)
+                MarkdownNative.segment(next, range, native: native, type: type)
             }
         }
-        (blocks, segments, self.type, self.commentary) = (next, result, type, commentary)
+        (blocks, segments, self.type) = (next, result, type)
         return result
     }
 
@@ -370,14 +365,13 @@ struct MarkdownSegment {
         return parsed
     }
 
-    func segments(type: HelixTypography, commentary: Bool, memo: MarkdownNativeMemo) -> [MarkdownSegment] {
+    func segments(type: HelixTypography, memo: MarkdownNativeMemo) -> [MarkdownSegment] {
         var hasher = Hasher()
         hasher.combine(type)
-        hasher.combine(commentary)
         hasher.combine(HelixStyle.current.renderID)
         let key = hasher.finalize()
         if let known = segments[key] { return known }
-        let made = memo.segments(blocks, type: type, commentary: commentary)
+        let made = memo.segments(blocks, type: type)
         segments[key] = made
         return made
     }

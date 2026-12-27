@@ -537,7 +537,7 @@ struct TranscriptPart {
                 _ = cell.height(width: 600)
                 self?.keep(cell)
             }, {
-                let formula = MarkdownFormula(source: "\\int_0^1 x^2 = \\frac{1}{3}", commentary: false).environment(\.helixType, type)
+                let formula = MarkdownFormula(source: "\\int_0^1 x^2 = \\frac{1}{3}").environment(\.helixType, type)
                 _ = NSHostingController(rootView: formula).sizeThatFits(in: CGSize(width: 600, height: 1_000))
             },
         ]

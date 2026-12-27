@@ -72,7 +72,14 @@ struct HelixActivityItem: Identifiable {
         // push it out of the recent list. Keep it only while the chat owns it.
         guard kind == .subagent, let row = session.run(id: run),
               row.string("thread") == thread, !row.string("parent").isEmpty else { return nil }
-        return Self(kind: kind, record: row, thread: thread).updated(in: session)
+        // The run has fresh status and timing, but no assignment or result preview.
+        var saved = record.merging(row) { _, current in current }
+        if active, row.string("status") == "completed", let answer = session.events.last(where: {
+            $0.string("run") == run && $0.string("kind") == "assistant"
+        }) {
+            saved["summary"] = String(answer.string("text").prefix(1025))
+        }
+        return Self(kind: kind, record: saved, thread: thread).updated(in: session)
     }
 
     var glyph: HelixState { HelixState(status) }

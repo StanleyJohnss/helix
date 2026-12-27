@@ -6,6 +6,9 @@ use std::time::Instant;
 
 mod code;
 
+const AGENT_TITLE: &str =
+    "Optional subtask title for display in the chat. Use 3–6 words in the chat’s language.";
+
 // Declare common arguments, leaving each operation's other fields open.
 // The same dispatcher accepts calls from the model and from Code Mode.
 fn tool(name: &str, description: &str, properties: Value) -> Value {
@@ -58,7 +61,8 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         list.push(tool(
             "agent",
             "Delegate in the shared folder by default. Set workspace:'fork' for an independent APFS copy. Returns child ID.",
-            json!({"task":text,"workspace":{"type":["string","object"]}}),
+            json!({"task":text,"title":{"type":"string","description":AGENT_TITLE},
+                   "workspace":{"type":["string","object"]}}),
         ));
     }
     list.push(tool(
@@ -373,7 +377,8 @@ pub async fn execute_with_preview(
             "screen" => screen_help(&a["topic"])?,
             "extensions" => helix_extensions::help(),
             "agent" => {
-                let mut help = json!({"task":"Give the subagent a concrete assignment, including the user’s constraints.","files":"Optional array of relevant file paths. They guide the subagent in the shared workspace.","budget":"Optional positive number of model decisions, taken from your remaining budget. Defaults to half of what you can share; you keep one request to read results. Unused requests return to you when the agent ends.","workspace":"shared (default) edits the caller’s directory directly. Use fork or {mode:'fork',from?:snapshotOrForkId} for an independent APFS copy. Omitting from copies the current directory.",
+                let mut help = json!({"task":"Give the subagent a concrete assignment, including the user’s constraints.",
+                       "title":AGENT_TITLE,"files":"Optional array of relevant file paths. They guide the subagent in the shared workspace.","budget":"Optional positive number of model decisions, taken from your remaining budget. Defaults to half of what you can share; you keep one request to read results. Unused requests return to you when the agent ends.","workspace":"shared (default) edits the caller’s directory directly. Use fork or {mode:'fork',from?:snapshotOrForkId} for an independent APFS copy. Omitting from copies the current directory.",
                        "results":"Wait for child:ID. A fork receipt gives fork, path and base_snapshot. The child event adds result_snapshot and changes. Inspect workspace fork diff, then apply selected files or discard when idle."});
                 agents::help(app, r, &mut help).await?;
                 help
@@ -644,6 +649,12 @@ async fn spawn_child(
         let (app, parent, id, cancel) =
             (app.clone(), parent.clone(), id.to_owned(), cancel.clone());
         let (task, files) = (task.to_owned(), files.to_vec());
+        let title = args["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(str::to_owned)
+            .or(progress);
         move |db: &Connection, mut receipt: Value, limit: usize| {
             ensure!(!cancel.is_cancelled(), "Cancelled");
             parent.check(db)?;
@@ -687,7 +698,7 @@ async fn spawn_child(
                 id,
                 "activity",
                 &task,
-                json!({"tool":"agent","parent":parent.id,"title":progress,"fork":child.fork,"type":receipt["type"]}),
+                json!({"tool":"agent","parent":parent.id,"title":title,"fork":child.fork,"type":receipt["type"]}),
             )?;
             receipt["child"] = json!(id);
             receipt["budget"] = json!(budget);

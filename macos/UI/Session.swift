@@ -494,7 +494,7 @@ extension Transport: HelixDocumentService {}
     private var savingStates = Set<String>()
     private var poller: Task<Void, Never>?
     /// Ends when the service has something new. Cancel it to poll sooner.
-    private var idleWait: Task<Void, Error>?
+    private var snapshotWait: Task<Void, Error>?
     private var generation = 0
     private var fetched = false
     private var pollInFlight = false
@@ -664,27 +664,29 @@ extension Transport: HelixDocumentService {}
         refreshMenu()
         transport.start()
         poller?.cancel()
-        idleWait?.cancel()
+        snapshotWait?.cancel()
         poller = Task { [weak self] in
             while let self, !Task.isCancelled && !self.stopped {
-                // Bounds the rate when an idle service reports many changes.
-                let earliest = ContinuousClock.now.advanced(by: .milliseconds(300))
+                let started = ContinuousClock.now
                 await self.refresh()
                 let updating = ["checking", "downloading", "deferred"].contains(self.update.string("status"))
+                let searching = self.active?.string("stage") == "search"
                 if self.offline != nil {
                     try? await Task.sleep(for: .seconds(2))
-                } else if !self.hasActiveWork, !updating, let cursor = self.cursor {
-                    // Nothing is running, so the service says when to look again.
+                } else if searching || (!self.hasActiveWork && !updating), let cursor = self.cursor {
+                    // Wake on sources instead of sleeping through the result. Keep
+                    // the usual active refresh deadline for time-based changes.
                     let wait = Task { [transport = self.transport] in
-                        _ = try await transport.send("snapshot.wait", ["cursor": cursor, "hold_ms": 3_600_000])
+                        _ = try await transport.send("snapshot.wait", ["cursor": cursor, "hold_ms": searching ? 300 : 3_600_000])
                     }
-                    self.idleWait = wait
+                    self.snapshotWait = wait
                     do {
                         try await wait.value
-                        try? await Task.sleep(for: .milliseconds(50))
-                        try? await Task.sleep(until: earliest)
+                        // Bound refreshes even when unrelated jobs write constantly.
+                        if !searching { try? await Task.sleep(for: .milliseconds(50)) }
+                        try? await Task.sleep(until: started.advanced(by: .milliseconds(searching ? 33 : 300)))
                     } catch {
-                        try? await Task.sleep(for: .seconds(2))
+                        try? await Task.sleep(for: .milliseconds(searching ? 300 : 2_000))
                     }
                 } else {
                     try? await Task.sleep(for: .milliseconds(300))
@@ -755,7 +757,7 @@ extension Transport: HelixDocumentService {}
             cursor = nil
             listCursor = nil
             // Another request failed while the poller was idle. Retry soon.
-            idleWait?.cancel()
+            snapshotWait?.cancel()
             offline = error.localizedDescription
             refreshMenu()
         }
@@ -1929,7 +1931,7 @@ extension Transport: HelixDocumentService {}
         Task {
             defer { working.remove("stop"); refreshMenu() }
             poller?.cancel()
-            idleWait?.cancel()
+            snapshotWait?.cancel()
             generation += 1
             transport.suspend()
             do {
@@ -2057,7 +2059,7 @@ extension HelixSession {
         restarting = true
         generation += 1
         poller?.cancel()
-        idleWait?.cancel()
+        snapshotWait?.cancel()
     }
 
     func resumeAfterFailedRestart() -> Bool {

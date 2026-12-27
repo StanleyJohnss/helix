@@ -30,9 +30,11 @@ import SwiftUI
                 }
                 .clipped()
                 .helixMotion(HelixMotion.navigation, value: selected != nil)
-                HelixIconButton("xmark", session.panelTab == nil ? "Close Details" : "Hide panel", size: 26) {
-                    // A command or another project's changes cover the panel.
-                    if session.panelTab == nil { session.inspector = nil } else { session.closePanel() }
+                if selected?.kind != .subagent {
+                    HelixIconButton("xmark", session.panelTab == nil ? "Close Details" : "Hide panel", size: 26) {
+                        // A command or another project's changes cover the panel.
+                        if session.panelTab == nil { session.inspector = nil } else { session.closePanel() }
+                    }
                 }
             }
             .foregroundStyle(Color.helixConversation)
@@ -105,7 +107,7 @@ import SwiftUI
     @ViewBuilder private var detailHeader: some View {
         Button { session.showActivity() } label: {
             HStack(spacing: 4) {
-                if selected?.kind != .subagent { HelixGlyph(.chevl, size: 14) }
+                HelixGlyph(.chevl, size: 14)
                 Text("Activity").font(.system(size: 13, weight: .medium))
             }
             .padding(.leading, 6).padding(.trailing, 10).frame(height: 28)

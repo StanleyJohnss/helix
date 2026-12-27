@@ -55,8 +55,7 @@ struct HelixAgentHistory {
             if kind == "ask" || kind == "answer", !event.questionID.isEmpty,
                !questions.insert(event.questionID).inserted { continue }
             if kind == "activity" && event.object("data").string("tool") == "agent" { continue }
-            // Keep live commands and messages in place between completed groups.
-            if let operation = HelixOperation(event, runStatus: item.status), operation.status != "running" {
+            if let operation = HelixOperation(event, runStatus: item.status) {
                 if entries.last?.operations.last == nil { entries.append(Entry(event: event)) }
                 entries[entries.count - 1].operations.append(operation)
             } else {
@@ -228,10 +227,13 @@ struct HelixAgentHistory {
                     open.toggle()
                 }
                 if open {
-                    ForEach(entry.operations) { operation in
-                        HelixAgentMessage(session: session, event: operation.event, item: item, onInspect: onInspect)
-                            .padding(.leading, 18)
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(entry.operations) { operation in
+                            HelixAgentMessage(session: session, event: operation.event, item: item, onInspect: onInspect)
+                        }
                     }
+                    .padding(.leading, 18)
+                    .overlay(alignment: .leading) { HelixStepGuide().padding(.leading, 9) }
                 }
             }
         } else {

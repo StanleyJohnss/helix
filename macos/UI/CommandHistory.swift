@@ -56,6 +56,8 @@ struct HelixOperation: Identifiable {
             status = state
         } else if let exit = data["exit_code"] as? NSNumber {
             status = exit.intValue == 0 ? "success" : "failed"
+        } else if state == "completed" && data.string("error").isEmpty {
+            status = "success"
         } else if !data.string("error").isEmpty || runStatus == "failed" {
             status = "failed"
         } else if runStatus == "cancelled" || runStatus == "completed" {
@@ -186,16 +188,14 @@ struct HelixOperationGroup {
     let count: String
     var title: String { heading + count }
     let failures: Int
-    var failed: Bool { failures > 0 }
     let running: Bool
     let open: Bool
 
     @MainActor init(first: HelixOperation, operations: [HelixOperation], choice: (String) -> Bool?) {
         id = "group-" + first.id
-        let current = operations.last { $0.status == "running" }
-        kind = current?.kind ?? first.kind
+        kind = first.kind
         failures = operations.lazy.filter { $0.status == "failed" }.count
-        running = current != nil
+        running = operations.contains { $0.status == "running" }
         open = choice(id) ?? operations.contains { choice($0.id) == true }
         count = operations.count > 1 ? " · \(operations.count) steps" : ""
         if operations.count == 1 {
@@ -209,10 +209,6 @@ struct HelixOperationGroup {
         }
         if let summary = operations.last(where: { $0.activity == "summary" }) {
             heading = summary.label
-            return
-        }
-        if let current {
-            heading = current.label
             return
         }
         var seen = Set<String>()
@@ -240,9 +236,14 @@ struct HelixOperationGroup {
 
 extension HelixOperationGroup {
     @MainActor func button(prefix: String = "", toggle: @escaping () -> Void) -> some View {
-        HelixLogButton(kind: kind, title: prefix + heading, open: open, failed: failed,
-                       active: running && !open, count: count,
-                       time: failed ? "\(failures) failed" : "", toggle: toggle)
+        HelixLogButton(kind: kind, title: prefix + heading, open: open, active: running && !open,
+                       group: self, toggle: toggle)
+    }
+}
+
+struct HelixStepGuide: View {
+    var body: some View {
+        Color.helixGuide.frame(width: 1).allowsHitTesting(false).accessibilityHidden(true)
     }
 }
 
@@ -253,11 +254,13 @@ struct HelixLogButton: View {
     let kind: HelixStepKind
     let title: String
     let open: Bool
-    let failed: Bool
+    var failed = false
     var active = false
     var succeeded = false
     var command = false
-    var count = ""
+    var group: HelixOperationGroup?
+    private var count: String { group?.count ?? "" }
+    private var groupFailures: Int { group?.failures ?? 0 }
     var detail = ""
     var time = ""
     var started: Int64 = 0
@@ -274,7 +277,7 @@ struct HelixLogButton: View {
             .onHover { hover = $0 }
             .onDisappear { hover = false }
             .accessibilityLabel(accessibilityTitle)
-            .accessibilityValue((open ? "Expanded" : "Collapsed") + (active ? ", running" : "") + (failed ? ", " + failure : ""))
+            .accessibilityValue((open ? "Expanded" : "Collapsed") + (active ? ", running" : "") + (failed || groupFailures > 0 ? ", " + failure : ""))
             .accessibilityHint(open ? "Collapse details" : "Expand details")
     }
 
@@ -282,10 +285,16 @@ struct HelixLogButton: View {
         command ? "Command " + title : title + count
     }
 
+    private var ink: Color {
+        if hover || focused { return .helixConversation }
+        // A collapsed group reports activity through its icon's motion.
+        return active && group == nil ? .helixOutput : .helixMuted
+    }
+
     private var row: some View {
         HStack(spacing: 0) {
             HelixStepIcon(kind: kind, state: active ? .running : failed ? .failed : succeeded ? .success : .idle,
-                          color: hover || focused ? .helixConversation : active ? .helixOutput : .helixMuted)
+                          color: ink)
                 .frame(width: 18, height: 18)
             heading
             if showsChevron {
@@ -303,7 +312,7 @@ struct HelixLogButton: View {
             outcome
         }
         .frame(height: max(20, type.monoSize + 6))
-        .foregroundStyle(hover || focused ? Color.helixConversation : active ? .helixOutput : .helixMuted)
+        .foregroundStyle(ink)
         .helixRowHover(hover || focused)
     }
 
@@ -320,7 +329,10 @@ struct HelixLogButton: View {
         }
     }
 
-    private var failure: String { time.isEmpty ? "failed" : time }
+    private var failure: String {
+        if groupFailures > 0 { return "\(groupFailures) failed" }
+        return time.isEmpty ? "failed" : time
+    }
 
     @ViewBuilder private var outcome: some View {
         if failed {
@@ -328,9 +340,10 @@ struct HelixLogButton: View {
                 .foregroundStyle(Color.helixBad)
                 .padding(.horizontal, 6).padding(.vertical, 2)
                 .background(Color.helixBad.opacity(0.09), in: HelixShape(5))
-        } else if time == "stopped" || hover || focused || open {
+        } else if groupFailures > 0 || time == "stopped" || hover || focused || open {
             Group {
-                if !time.isEmpty { Text(time).monospacedDigit().fixedSize() }
+                if groupFailures > 0 { Text(failure).monospacedDigit().fixedSize() }
+                else if !time.isEmpty { Text(time).monospacedDigit().fixedSize() }
                 else if active && started > 0 { HelixElapsed(started: started) }
             }
             .font(type.regular(12))

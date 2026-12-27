@@ -298,18 +298,47 @@ def hover(home):
 
 
 def commentary(home):
-    """A completed progress update has its own hover actions and stays put under the pointer."""
+    """A progress update sits evenly between steps, with no action row even on hover."""
     thread = keyboard.chat(home, "Progress")
     note = {"type": "message", "role": "assistant", "phase": "commentary",
             "content": [{"type": "output_text", "text": "Sample checked.", "annotations": []}]}
-    smoothness.send(home, thread, smoothness.scripted([note, smoothness.tool("workspace", op="bash", command="true")], ["Done."]))
+    command = smoothness.tool("workspace", op="bash", command="true")
+    smoothness.send(home, thread, smoothness.scripted([command, command], [note, command, command], ["Done."]))
     smoothness.settled(home, thread)
     event = next(e for e in call(home, "snapshot", thread=thread)["events"] if e["kind"] == "commentary")
     row = f"event-{event['run']}-{event['id']}"
     before, over = interface(home, show(thread), WIDE, {"cmd": "clickTurn"}, VIEW, dict(cmd="pointAt", row=row))
-    assert row + "#actions" in [part for part, *_ in before["shown"]], before["shown"]
+    for view in (before, over):
+        shown = view["shown"]
+        parts = [part for part, *_ in shown]
+        assert row + "#actions" not in parts and sum(part.endswith("#actions") for part in parts) == 1, shown
+        index = parts.index(row + "#0")
+        (_, above, height), (_, top, size), (_, below, _) = shown[index - 1:index + 2]
+        assert top - (above + height) == below - (top + size), shown
     assert row in over["hovering"] and not over["wrong"], over
     still(before, over)
+
+
+def agent_cards(home):
+    """Long agent titles leave a second line for status and adjacent cards stay together."""
+    thread = keyboard.chat(home, "Parallel checks")
+    child = smoothness.scripted([smoothness.tool("wait", **{"for": "timer", "seconds": 3600})])
+    titles = ["Review the sample", "Check " + "a long assignment " * 16]
+    agents = [smoothness.tool("agent", task=child, title=title, budget=3) for title in titles]
+    agents.append(smoothness.tool("wait", **{"for": "child"}))
+    run_id = smoothness.send(home, thread, smoothness.scripted(agents))
+    try:
+        wait_for(lambda: sum(a["status"] == "waiting" for a in call(home, "snapshot", thread=thread)["runs"]) == 3,
+                 "The sample agents did not reach their waits")
+        narrow = dict(WIDE, width=640, sidebar=False)
+        wide, small = interface(home, show(thread), WIDE, VIEW, narrow, VIEW)
+    finally:
+        call(home, "cancel", run=run_id)
+    for view in (wide, small):
+        cards = [(top, height) for part, top, height in view["shown"] if part.startswith("agent-")]
+        assert len(cards) == 2 and not view["wrong"], view["shown"]
+        (top, height), (next_top, next_height) = cards
+        assert height == next_height and height >= 48 and next_top - top - height == 6, cards
 
 
 def slash(home):
@@ -442,7 +471,7 @@ def run(home, *commands):
 
 
 CHECKS = {item.__name__: item for item in (
-    returning, top, growing, streaming, restarting, resizing, sources, steps, disclosures, leaving, sending, scrollkeys, pinned, blocks, rows, bars, hover, commentary, slash, popovers,
+    returning, top, growing, streaming, restarting, resizing, sources, steps, disclosures, leaving, sending, scrollkeys, pinned, blocks, rows, bars, hover, commentary, agent_cards, slash, popovers,
     views, answers, paging, voiceover, composer)}
 
 if __name__ == "__main__":
