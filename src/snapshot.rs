@@ -260,8 +260,13 @@ fn build(
     } else {
         "thread=?1"
     };
+    // A child result can outlive both its assignment page and the recent activity list.
     let query = format!(
         "SELECT json_object('id',id,'thread',thread,'parent',parent,'root_run',root_run,'status',status,'revision',revision,
+        'name',CASE WHEN parent IS NOT NULL THEN (
+            SELECT json_extract(e.data,'$.name') FROM events e WHERE e.run=runs.id AND e.kind='activity'
+            AND json_extract(e.data,'$.tool')='agent' ORDER BY e.id LIMIT 1
+        ) END,
         'model',model,'context_window',context_window,
         'started',started,'ended',ended,'mode',mode,'effort',effort,
         'speed',(SELECT coalesce(json_extract(e.data,'$.speed'),if(json_extract(e.data,'$.fast'),'priority')) FROM events e

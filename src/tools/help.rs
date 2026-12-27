@@ -1,5 +1,5 @@
 //! Detailed tool references, optionally narrowed to one operation or surface.
-use super::{AGENT_TITLE, definitions};
+use super::{AGENT_NAME, AGENT_TITLE, definitions};
 use crate::{App, Result, Run, Value, agents, artifact, config, documents, json, required, s};
 
 // Keep the full reference for callers without a topic or with an unknown one.
@@ -110,6 +110,7 @@ pub(super) async fn lookup(app: &App, r: &Run, a: &Value) -> Result<Value> {
         "extensions" => helix_extensions::help(),
         "agent" => {
             let mut help = json!({"task":"Give the subagent a concrete assignment, including the user’s constraints.",
+               "name":format!("{AGENT_NAME} Optional, up to 32 characters. Examples include Scout and Beacon."),
                "title":AGENT_TITLE,"files":"Optional array of relevant file paths. They guide the subagent in the shared workspace.","budget":"Optional positive number of model decisions, taken from your remaining budget. Defaults to half of what you can share; you keep one request to read results. Unused requests return to you when the agent ends.","workspace":"shared (default) edits the caller’s directory directly. Use fork or {mode:'fork',from?:snapshotOrForkId} for an independent APFS copy. Omitting from copies the current directory.",
                "results":"Wait for child:ID. A fork receipt gives fork, path and base_snapshot. The child event adds result_snapshot and changes. Inspect workspace fork diff, then apply selected files or discard when idle."});
             agents::help(app, r, &mut help).await?;
