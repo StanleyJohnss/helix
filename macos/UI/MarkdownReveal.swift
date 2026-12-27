@@ -55,11 +55,14 @@ struct MarkdownPace {
         let duration = min(Self.window, Double(count) * 0.02)
         let remaining = max(0, (spans.last?.start ?? now) - now)
         let scale = min(1, Self.window / (remaining + duration))
+        // While catching up, group nearby starts to draw fewer color runs.
+        // Each fade still advances on every refresh, including at 120 Hz.
+        let startsPerSecond = scale < 1 ? 60.0 : 120.0
         if scale < 1, let first = spans.firstIndex(where: { $0.start > now }) {
             var write = first
             for i in first..<spans.count {
                 let start = now + (spans[i].start - now) * scale
-                if write > first, start - spans[write - 1].start < 1.0 / 120 {
+                if write > first, start - spans[write - 1].start < 1 / startsPerSecond {
                     spans[write - 1].range.length += spans[i].range.length
                 } else {
                     spans[write] = Span(start: start, range: spans[i].range)
@@ -68,8 +71,7 @@ struct MarkdownPace {
             }
             spans.removeSubrange(write...)
         }
-        // At most one group per frame on a 120 Hz display.
-        let groups = min(count, Int(ceil(duration * scale * 120)))
+        let groups = min(count, Int(ceil(duration * scale * startsPerSecond)))
         let step = duration * scale / Double(groups)
         let first = remaining == 0 ? now : now + remaining * scale + step
         var index = text.startIndex
