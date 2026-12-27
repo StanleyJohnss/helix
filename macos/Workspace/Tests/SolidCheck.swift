@@ -257,11 +257,21 @@ private struct Failure: LocalizedError {
     @MainActor private final class MotionProbe: HelixDocumentService {
         let service: HelixDocumentService
         var steps = 0
+        var starts = 0
+        var holdStart = false
+        var held: CheckedContinuation<Void, Never>?
 
         init(_ service: HelixDocumentService) { self.service = service }
 
         func send(_ cmd: String, _ args: [String: Any]) async throws -> Any {
             if cmd == "document.motion", args.string("op") == "step" { steps += 1 }
+            if cmd == "document.motion", args.string("op") == "start" {
+                starts += 1
+                if holdStart {
+                    holdStart = false
+                    await withCheckedContinuation { held = $0 }
+                }
+            }
             return try await service.send(cmd, args)
         }
     }
@@ -294,15 +304,22 @@ private struct Failure: LocalizedError {
         try require(simd_distance(rest.columns.3, pulled.columns.3) > 1, "the hand does not pull")
         model.letGo()
         try await wait("the stand does not rest again") { !model.playing }
-        // A run that is stopped in the middle of a request has nothing to say about it.
-        for pause in [1, 5, 15, 40] {
-            model.set(.shaded)
-            model.set(.physics)
-            try await Task.sleep(for: .milliseconds(pause))
-            model.resetMotion()
-            try await wait("no start after a reset") { model.renderer?.look.poses != nil }
-            try require(model.note == nil, "a reset after \(pause) ms says \(model.note ?? "")")
-        }
+        // Hold the request instead of guessing when a fast Mac will process it.
+        model.set(.shaded)
+        probe.holdStart = true
+        model.set(.physics)
+        try await wait("missing start request") { probe.held != nil }
+        let starts = probe.starts
+        model.resetMotion()
+        // Let any start that Reset queued on the main actor run first.
+        await Task { @MainActor in }.value
+        let overlapped = probe.starts != starts
+        probe.held?.resume()
+        probe.held = nil
+        try require(!overlapped, "A reset overtook a pending simulation request")
+        try await wait("no start after a reset") { model.renderer?.look.poses != nil || model.note != nil }
+        try require(probe.starts == starts + 1 && !model.playing && model.note == nil,
+                    "The reset did not install a paused simulation: \(model.note ?? "")")
         // Starting over ends the run before it, and only that one.
         for _ in 0..<3 { model.resetMotion(); model.togglePlay() }
         try await wait("physics after starting over") { model.renderer?.look.poses != nil && model.playing }
