@@ -224,19 +224,39 @@ def question_reply(home):
 
 
 def browser_resize(home):
-    """Drag the browser edge, fill the window and return to the same split."""
+    """Drag the native Workspace edge, fill the window and return to the same split."""
     view = {"cmd": "inspect"}
     expand = click(1280 - 57, 26)
     rows = interface(home, {"cmd": "newChat"}, dict(WIDE, sidebar=False), {"cmd": "toggleBrowser"}, view,
                      dict(click(743, 400), dragX=-110), view, expand, view, expand, view)
-    before, wider, full, restored = [row["browser_width"] for row in rows if "browser_width" in row]
+    before, wider, full, restored = [row["workspace_width"] for row in rows if "workspace_width" in row]
     assert wider == before + 110, (before, wider)
     assert full == 1280 and restored == wider, (full, restored)
 
 
+def workspace_search(home):
+    """Select a project file through the native search field without starting WebKit."""
+    with tempfile.TemporaryDirectory(prefix="helix-search-", dir="/tmp") as directory:
+        project = Path(directory).resolve()
+        for name in ["ocean-a.swift", "ocean-b.swift", "target/ocean.swift"]:
+            (project / name).parent.mkdir(exist_ok=True)
+            (project / name).write_text("let height = 2\n")
+        pid = call(home, "project.create", name="Lagoon", path=str(project))["id"]
+        call(home, "project.trust", project=pid, trusted=True)
+        thread = call(home, "thread.create", project=pid, title="Search files")["id"]
+        view = {"cmd": "inspect"}
+        rows = interface(home, {"cmd": "show", "thread": thread}, dict(WIDE, sidebar=False),
+                         {"cmd": "toggleBrowser"}, keys("cmd+l", "o", "c", "n"),
+                         keys("down", "up", "down", "return"), view)
+        assert rows[3]["text"] == "ocn", rows[3]
+        assert rows[-1].get("workspace_path") == str(project / "ocean-b.swift"), rows[-1].get("workspace_path")
+        assert not rows[-1]["web_resident"]
+
+
 CHECKS = {item.__name__: item for item in (quick_open, prompt_fields, prompt_text, prompt_sent, prompt_edit, schedule_sheet,
                                           theme_sheet, theme_editor, send_options,
-                                          question_escape, question_search, question_write, question_reply, narrow_sidebar, inspector_resize, browser_resize)}
+                                          question_escape, question_search, question_write, question_reply, narrow_sidebar,
+                                          inspector_resize, browser_resize, workspace_search)}
 
 
 def main():

@@ -492,7 +492,7 @@ enum HelixRestartError: LocalizedError {
         view.addItem(withTitle: "Schedules", action: #selector(scheduled), keyEquivalent: "2").target = self
         view.addItem(withTitle: "Next Chat Needing Attention", action: #selector(nextPendingChat), keyEquivalent: "3").target = self
         view.addItem(withTitle: "Archived Chats", action: #selector(archivedChats), keyEquivalent: "4").target = self
-        view.addItem(withTitle: "Toggle Browser", action: #selector(browser), keyEquivalent: "b")
+        view.addItem(withTitle: "Toggle Workspace", action: #selector(browser), keyEquivalent: "b")
             .keyEquivalentModifierMask = [.command, .shift]
         view.addItem(withTitle: "Watch Browser", action: #selector(watchBrowser), keyEquivalent: "").target = self
         view.addItem(withTitle: "Pause Media in Astra’s Browser", action: #selector(toggleBrowserMedia),

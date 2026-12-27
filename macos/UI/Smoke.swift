@@ -402,8 +402,9 @@ import WebKit
                     let key = step.string("key")
                     let codes: [String: UInt16] = ["f": 3, "k": 40, ",": 43, "1": 18, "3": 20, "w": 13, ".": 47]
                     if key == "w" {
-                        guard let web = HelixBrowserBroker.shared.current?.web, web.window === window,
-                              window.makeFirstResponder(web) else { throw Failure("Missing browser focus.") }
+                        guard let view = window.contentView, let field = views(view).compactMap({ $0 as? NSTextField })
+                            .first(where: { $0.placeholderString == "Search files or enter a URL" }),
+                              window.makeFirstResponder(field) else { throw Failure("Missing Workspace search field.") }
                     }
                     guard let code = codes[key],
                           let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
@@ -959,7 +960,7 @@ import WebKit
         var (text, code) = special[last] ?? (last, 0)
         if last == "tab", flags.contains(.shift) { text = "\u{19}" }
         if ["up", "down", "home", "end", "pageup", "pagedown"].contains(last) { flags.formUnion([.numericPad, .function]) }
-        code = code == 0 ? ["n": 45, "k": 40, "s": 1, "1": 18, "2": 19][last] ?? 0 : code
+        code = code == 0 ? ["n": 45, "k": 40, "l": 37, "s": 1, "1": 18, "2": 19][last] ?? 0 : code
         let target = front(window)
         guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: target.windowNumber, context: nil,
@@ -1098,11 +1099,13 @@ import WebKit
         }
         if case let .activity(item) = session.activityPanel { report["activity_id"] = item.id }
         report["browser"] = broker.isPresented
-        report["browser_attached"] = broker.current?.web.window === window
+        report["workspace_attached"] = broker.workspace.anchor?.window === window
+        report["workspace_path"] = broker.workspace.selected?.path
+        report["web_resident"] = broker.current?.resident == true
         if !broker.isPresented, let handle = views(view).compactMap({ $0 as? HelixPaneHandle.Handle }).first {
             report["panel_width"] = handle.divider?.width
         }
-        report["browser_width"] = broker.current?.web.bounds.width
+        report["workspace_width"] = broker.workspace.anchor?.bounds.width
         report["tabs"] = broker.tabs.count
         if let list = transcript(window) { report["list"] = list.report }
         report["scrolls"] = views(view).compactMap { $0 as? NSScrollView }

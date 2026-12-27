@@ -108,11 +108,12 @@ def standalone(home):
     assert old["folded"] == ["projects"] and old["sidebar_pins"] == [linked["thread"]]
     assert not old["sidebar_needs"] and old["order"] == ["needs", "pinned", "projects", "chats"]
     assert linked["thread"] not in old["sidebar_nested"] and other["thread"] in old["sidebar_chats"]
-    assert opened["browser"] and opened["browser_attached"] and opened["editor"] and not opened["folded"]
-    assert closed["tabs"] == 1 and not closed["browser"] and not closed["browser_attached"]
+    assert opened["browser"] and opened["workspace_attached"] and opened["editor"] and not opened["folded"]
+    assert not opened["web_resident"], "Opening Workspace started WebKit"
+    assert closed["tabs"] == 1 and not closed["browser"] and not closed["workspace_attached"]
     assert opened["activity"] and closed["activity"]
     assert not unpinned["sidebar_pins"] and linked["thread"] in unpinned["sidebar_nested"]
-    print("Passed pinned project chat, saved section and right browser panel with draft retention")
+    print("Passed pinned project chat, saved section and Workspace with draft retention")
     # A section takes chats from any project, survives a relaunch and gives them back.
     def section(action, **args):
         return {"cmd": "section", "action": action, "args": args}
@@ -664,7 +665,7 @@ def agent_history(home, project):
     assert thread in before["unread"] and thread not in panel["unread"] and thread not in empty["unread"]
     assert panel["activity"] and panel["editor_focused"] and transcript["editor_focused"]
     assert panel["inspector"] and transcript["inspector"] and browser["inspector"]
-    assert browser["browser_attached"] and browser["activity_id"] == transcript["activity_id"] == agent["id"]
+    assert browser["workspace_attached"] and browser["activity_id"] == transcript["activity_id"] == agent["id"]
     assert empty["activity"] and empty["unsent"] and not empty["subagents"] and "activity_id" not in empty
     print("Passed agent, focus, simultaneous browsing and activity isolation in a new draft")
 

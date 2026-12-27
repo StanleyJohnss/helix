@@ -202,14 +202,18 @@ extension Notification.Name {
         if let turn = turns.first(where: { $0.id == target }) {
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
-                    Picker("Task", selection: Binding(get: { turn.id }, set: { choice = $0 })) {
-                        ForEach(turns) { item in
-                            Text(HelixFormat.date(item.started)).tag(item.id)
+                    if turns.count == 1 {
+                        Text(HelixFormat.date(turn.started)).font(.callout)
+                            .foregroundStyle(Color.helixConversation).lineLimit(1)
+                    } else {
+                        Picker("Task", selection: Binding(get: { turn.id }, set: { choice = $0 })) {
+                            ForEach(turns) { item in
+                                Text(HelixFormat.date(item.started)).tag(item.id)
+                            }
                         }
+                        .labelsHidden().lineLimit(1).truncationMode(.middle)
+                        .accessibilityLabel("Task")
                     }
-                    .labelsHidden().lineLimit(1).truncationMode(.middle)
-                    .accessibilityLabel("Task")
-                    .disabled(turns.count == 1)
                     Spacer(minLength: 0)
                     HelixUndoTurn(session: session, turn: turn).questionControl("task-undo")
                 }

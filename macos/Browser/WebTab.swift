@@ -44,6 +44,11 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     private(set) var lastUse = ContinuousClock.now
     var loaded: () -> Void = {}
     var resident: Bool { live != nil }
+    /// Personal tabs start with the native project picker. A script-created
+    /// popup may have no URL yet but must keep its actual WebKit view.
+    var isStartPage: Bool {
+        owner == nil && !staysLive && shown.isEmpty && !loading && failure == nil && transfer.isEmpty
+    }
 
     var web: WKWebView {
         if let live { return live }
@@ -122,7 +127,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         self.store = store
         staysLive = popup != nil
         super.init()
-        _ = makePage(popup)
+        if owner != nil || popup != nil { _ = makePage(popup) }
     }
 
     private func makePage(_ popup: WKWebViewConfiguration? = nil) -> WKWebView {
@@ -172,6 +177,8 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 900, height: 620), configuration: config)
         live = web
         web.isInspectable = true
+        // A new background tab may have been hidden before its first navigation.
+        if !showing { web.setAllMediaPlaybackSuspended(true, completionHandler: nil) }
         web.configuration.preferences.inactiveSchedulingPolicy = owner == nil ? .suspend : .none
         marks.attach(web)
         web.navigationDelegate = self
@@ -202,6 +209,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         showing = visible
         if visible {
             lastUse = ContinuousClock.now
+            if isStartPage && live == nil { return }
             web.configuration.preferences.inactiveSchedulingPolicy = owner == nil ? .suspend : .none
             web.setAllMediaPlaybackSuspended(false, completionHandler: nil)
         } else if let live {

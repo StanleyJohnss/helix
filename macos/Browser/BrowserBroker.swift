@@ -214,10 +214,44 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
 
     // MARK: Documents
 
+    /// Consume only the blank tab from which the user picked a destination.
+    /// Cancelling a file dialog leaves its query and position intact.
+    func useStartPage(_ open: () -> Void) {
+        let start = workspace.selected == nil && current?.isStartPage == true ? current : nil
+        let order = strip
+        open()
+        guard let start, let selected = workspace.selected, tabs.contains(start) else { return }
+        if !order.contains(selected.id) {
+            workspace.move(selected.id, onto: start.id, web: tabs.map(\.id))
+        }
+        close(start)
+    }
+
+    func openTerminal(in directory: String?) {
+        guard !clearing else { return }
+        let folder: String
+        if let directory {
+            folder = directory
+        } else {
+            // A new standalone chat has no private folder until its first run.
+            let picker = NSOpenPanel()
+            picker.canChooseFiles = false
+            picker.canChooseDirectories = true
+            picker.prompt = "Open Terminal"
+            guard picker.runModal() == .OK, let url = picker.url else { return }
+            folder = url.path
+        }
+        useStartPage {
+            workspace.show(.terminal(HelixTerminalSession(directory: folder)))
+            showBrowser()
+        }
+    }
+
     /// The user opening a file, from anywhere in the app.
     func openDocument(_ address: HelixDocumentAddress) {
         guard !clearing else { return }
         workspace.open(address)
+        workspace.clickedInside = true
         showBrowser()
     }
 
@@ -408,9 +442,9 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
     func hasBrowserFocus(in window: NSWindow) -> Bool {
         let panel = isPresented && workspace.selected == nil ? current : nil
         guard let tab = window === agentWindow ? agentTab : panel, window.attachedSheet == nil,
-              tab.web.window === window,
               let responder = window.firstResponder as? NSView else { return false }
-        if responder === tab.web || responder.isDescendant(of: tab.web) { return true }
+        if tab.resident, tab.web.window === window,
+           responder === tab.web || responder.isDescendant(of: tab.web) { return true }
         guard let editor = responder as? NSTextView, editor.isFieldEditor,
               let field = editor.delegate as? NSTextField, let area = tab.addressArea,
               area.window === window, field.window === window else { return false }
@@ -423,7 +457,8 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             close(document)
             return true
         }
-        guard window !== agentWindow, hasBrowserFocus(in: window), let tab = current else { return false }
+        guard window !== agentWindow, isPresented, let tab = current,
+              hasBrowserFocus(in: window) || workspace.hasFocus(in: window) else { return false }
         close(tab)
         return true
     }

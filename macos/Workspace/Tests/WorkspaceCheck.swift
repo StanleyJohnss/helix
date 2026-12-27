@@ -57,6 +57,7 @@ private struct Failure: LocalizedError {
                 try await dataStudio(folder)
                 try await documents(folder)
                 try await panel(folder)
+                try await projectSearch(folder)
                 try media(folder)
                 try await viewer(folder)
                 try await web()
@@ -451,6 +452,36 @@ private struct Failure: LocalizedError {
         try require(local.load == .ready, "a PDF opens without the service")
         broken.stop()
         local.stop()
+    }
+
+    static func projectSearch(_ folder: URL) async throws {
+        let project = folder.appendingPathComponent("Checkout")
+        for file in ["Sources/Entry.swift", "Sources/Entity.swift", "Tests/EntryTests.swift", "Résumé.md",
+                     ".git/index", "pkg/target/Entry.swift", "web/node_modules/package/index.js"] {
+            let url = project.appendingPathComponent(file)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: url)
+        }
+        let index = try await HelixProjectFiles.read([project.path])
+        let swift = try await index.matches("eSW")
+        try require(swift.map(\.relative) == ["Sources/Entry.swift", "Sources/Entity.swift", "Tests/EntryTests.swift"],
+                    "workspace search should use matching files in the checkout: \(swift)")
+        let exact = try await index.matches("entry.swift")
+        try require(exact.first?.relative == "Sources/Entry.swift", "exact filename should win")
+        let accent = try await index.matches("RE\u{301}S")
+        try require(accent.first?.name == "Résumé.md", "decomposed filename search")
+        let modules = try await index.matches("index")
+        try require(modules.isEmpty, "generated files appeared in search")
+
+        let broker = HelixBrowserBroker(store: .nonPersistent(), script: nil)
+        broker.showBrowser()
+        let start = broker.current
+        try require(start?.isStartPage == true && start?.resident == false, "empty tab created a web view")
+        broker.useStartPage {}
+        try require(broker.current === start, "cancelled a file picker and lost the blank tab")
+        broker.useStartPage { broker.workspace.showChanges(AnyView(Text("Changes"))) }
+        try require(broker.strip.count == 1 && broker.workspace.selected?.name == "Changes" && broker.tabs.isEmpty,
+                    "Changes should replace the blank tab")
     }
 
     static func panel(_ folder: URL) async throws {

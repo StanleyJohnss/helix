@@ -45,6 +45,7 @@ native() {
         run "$check"
     done
     run macos/Artifacts/Tests/verify.sh --headless
+    run macos/Workspace/Tests/check-terminal.sh
     run /usr/bin/python3 -B macos/Browser/Tests/check.py --access
     run /usr/bin/python3 -B macos/Browser/Tests/check.py
 }

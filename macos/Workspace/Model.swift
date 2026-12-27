@@ -137,18 +137,26 @@ typealias HelixEmbeddedPanel = (view: () -> AnyView, live: () -> Bool, wake: () 
 @MainActor enum HelixEmbeddedTab: View {
     case artifact(key: String, title: String, panel: HelixEmbeddedPanel)
     case changes(AnyView)
+    case terminal(HelixTerminalSession)
 
     var title: String {
         switch self {
         case .artifact(_, let title, _): title
         case .changes: "Changes"
+        case .terminal: "Terminal"
         }
+    }
+
+    var help: String {
+        if case .terminal(let session) = self { return session.directory }
+        return title
     }
 
     var icon: String {
         switch self {
         case .artifact: "square.on.square"
         case .changes: "plus.forwardslash.minus"
+        case .terminal: "terminal"
         }
     }
 
@@ -156,6 +164,7 @@ typealias HelixEmbeddedPanel = (view: () -> AnyView, live: () -> Bool, wake: () 
         switch self {
         case .artifact(_, _, let panel): panel.view()
         case .changes(let view): view
+        case .terminal(let session): HelixTerminalView(session: session)
         }
     }
 }
@@ -280,6 +289,7 @@ typealias HelixEmbeddedPanel = (view: () -> AnyView, live: () -> Bool, wake: () 
     var watching: [AnyCancellable] = []
 
     func stop() {
+        if case .terminal(let session) = embedded { session.close() }
         page?.close()
         page = nil
         closeData()
