@@ -179,7 +179,7 @@ final class HelixQuickPanel: NSPanel {
     override func sendEvent(_ event: NSEvent) {
         // Esc while an input method is composing belongs to the input method.
         if event.type == .keyDown, event.keyCode == UInt16(kVK_Escape),
-           (firstResponder as? NSTextView)?.hasMarkedText() != true {
+           !helixComposing, !helixHasPopover, attachedSheet == nil {
             dismiss()
             return
         }

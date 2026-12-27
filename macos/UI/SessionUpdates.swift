@@ -34,10 +34,16 @@ extension HelixSession {
                 if !restarting { reload() }
             } catch {
                 guard !restarting else { return }
-                update = ["status": "error", "message": error.localizedDescription]
-                dialog = .update
+                showUpdateError(error)
             }
         }
+    }
+
+    func showUpdateError(_ error: Error) {
+        update = ["status": "error", "message": error.localizedDescription]
+        // The check may finish after the user has moved to a different form.
+        // Its error stays available under Review update issue in the sidebar.
+        if dialog == nil, mainWindow?.attachedSheet == nil { dialog = .update }
     }
 
     func updateRequest(_ operation: String) async throws -> HelixObject {

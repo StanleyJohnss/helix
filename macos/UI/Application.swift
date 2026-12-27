@@ -171,6 +171,7 @@ enum HelixRestartError: LocalizedError {
         main.minSize = NSSize(width: 540, height: 460)
         main.isReleasedWhenClosed = false
         main.delegate = self
+        session.mainWindow = main
         observeControls()
         session.readingWindow = { [weak main] in
             main?.isKeyWindow == true && main?.occlusionState.contains(.visible) == true
@@ -396,6 +397,7 @@ enum HelixRestartError: LocalizedError {
 
     func windowWillClose(_ notification: Notification) {
         if let window = notification.object as? NSWindow, window === main {
+            HelixQuickOpenState.shared.close()
             HelixBrowserBroker.shared.mainWindowClosed()
         }
     }
@@ -421,7 +423,7 @@ enum HelixRestartError: LocalizedError {
         NSApp.activate()
     }
 
-    @objc private func checkForUpdates() { showMain(); session.checkUpdates() }
+    @objc private func checkForUpdates() { session.openWindow(); session.checkUpdates() }
 
     @objc private func settingsAction() { session.openSettings() }
 
@@ -449,8 +451,9 @@ enum HelixRestartError: LocalizedError {
         app.addItem(withTitle: "Quit Interface", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         let file = submenu("File")
         file.addItem(withTitle: "New Chat", action: #selector(newChat), keyEquivalent: "n")
-        file.addItem(withTitle: "New Project…", action: #selector(newProject), keyEquivalent: "n")
-            .keyEquivalentModifierMask = [.command, .shift]
+        let project = file.addItem(withTitle: "New Project…", action: #selector(newProject), keyEquivalent: "n")
+        project.keyEquivalentModifierMask = [.command, .shift]
+        project.target = self
         file.addItem(withTitle: "Quick Entry…", action: #selector(openQuickEntry), keyEquivalent: "").target = self
         file.addItem(withTitle: "Open File…", action: #selector(openFile), keyEquivalent: "o").target = self
         file.addItem(.separator())
@@ -625,7 +628,17 @@ enum HelixRestartError: LocalizedError {
         else { session.show(.chat(row.recordID)) }
     }
 
-    @objc private func newChat() { showMain(); session.newChat() }
+    @objc private func newChat() {
+        let quick = HelixQuickOpenState.shared
+        // Reusing an unsent draft leaves the page unchanged, so the normal
+        // page-change dismissal would leave the editor behind Quick Open.
+        if quick.presented {
+            quick.close { [weak self] in self?.newChat() }
+            return
+        }
+        session.openWindow()
+        session.newChat()
+    }
     @objc private func changeFont(_ sender: NSMenuItem) {
         session.typography.system = sender.tag == 1
     }
@@ -635,7 +648,7 @@ enum HelixRestartError: LocalizedError {
         guard HelixTypography.sizes.contains(points) else { return }
         session.typography.size = CGFloat(points)
     }
-    @objc private func newProject() { showMain(); if session.connected { session.dialog = .newProject } }
+    @objc private func newProject() { session.openWindow(); if session.connected { session.dialog = .newProject } }
     @objc private func scheduled() { session.show(.scheduled) }
     @objc private func nextPendingChat() { session.showNextPendingChat() }
     @objc private func browser() { HelixBrowserBroker.shared.toggle() }
@@ -665,9 +678,11 @@ enum HelixRestartError: LocalizedError {
         // A sheet belongs to its page and goes with it, together with anything typed there.
         case #selector(settingsAction), #selector(newChat), #selector(newProject), #selector(showChat), #selector(chooseTheme(_:)),
              #selector(scheduled), #selector(openStatusItem(_:)), #selector(quickOpen), #selector(findChats),
-             #selector(archivedChats), #selector(showUsage): return main.attachedSheet == nil
+             #selector(archivedChats), #selector(showUsage), #selector(checkForUpdates):
+            return main.attachedSheet == nil && session.dialog == nil
         // A wide window always shows the list of settings.
-        case #selector(toggleSidebar): return !session.settingsOpen || main.contentLayoutRect.width < HelixWindow.compactWidth
+        case #selector(toggleSidebar):
+            return main.attachedSheet == nil && (!session.settingsOpen || main.contentLayoutRect.width < HelixWindow.compactWidth)
         case #selector(showMemory), #selector(toggleActivity): return session.current
         case #selector(showChanges): return session.current && session.project != nil
         case #selector(nextPendingChat): return main.attachedSheet == nil && session.connected && !session.pendingThreadIDs.isEmpty
@@ -700,7 +715,7 @@ enum HelixRestartError: LocalizedError {
     @objc private func findChats() { session.showSidebar(.search) }
     @objc private func archivedChats() { session.showSidebar(.toggleArchive) }
     @objc private func openQuickEntry() { quickEntry.open() }
-    @objc private func quickOpen() { session.openWindow(); HelixQuickOpenState.shared.toggle() }
+    @objc private func quickOpen() { session.openWindow(); HelixQuickOpenState.shared.toggle(in: main) }
     @objc private func toggleActivity() {
         guard session.current else { return }
         showMain()

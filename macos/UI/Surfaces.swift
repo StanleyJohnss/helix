@@ -387,5 +387,21 @@ extension View {
 extension View {
     /// The fill of a popover. It reaches past the content into the arrow,
     /// which would otherwise keep the system's color.
-    func helixPopoverSurface() -> some View { background(Color.helixPopover.padding(-24)) }
+    func helixPopoverSurface() -> some View {
+        background(Color.helixPopover.padding(-24)).helixDismissiblePopover()
+    }
+
+    func helixDismissiblePopover() -> some View { modifier(HelixPopoverDismissal()) }
+}
+
+private struct HelixPopoverDismissal: ViewModifier {
+    @Environment(\.dismiss) private var dismiss
+
+    func body(content: Content) -> some View {
+        content
+            .onExitCommand {
+                if (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true { dismiss() }
+            }
+            .accessibilityAction(.escape) { dismiss() }
+    }
 }

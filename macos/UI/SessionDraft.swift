@@ -44,6 +44,13 @@ import Combine
         set { attachments = newValue.map { Attachment(path: $0) } }
     }
     weak var messageEditor: NSTextView?
+    // The input method owns the text until it commits or cancels. Keep the
+    // numbering at each operation, including removals after a failed paste.
+    private enum ScreenEdit {
+        case insert(Range<Int>)
+        case remove(Int, count: Int)
+    }
+    private var screenEdits: [ScreenEdit] = []
     var screens: [Attachment] { attachments.filter(\.isScreen) }
 
     /// Places the message points at.
@@ -133,10 +140,26 @@ import Combine
 }
 
 extension HelixDraft {
+    func finishScreenEdits() {
+        guard !screenEdits.isEmpty, messageEditor?.hasMarkedText() != true else { return }
+        let pending = screenEdits
+        screenEdits.removeAll()
+        for edit in pending {
+            switch edit {
+            case .insert(let numbers): insertScreens(numbers)
+            case .remove(let number, let count): removeScreen(number, count: count)
+            }
+        }
+    }
+
     func insertScreens(_ numbers: Range<Int>) {
         guard !numbers.isEmpty else { return }
+        if messageEditor?.hasMarkedText() == true || !screenEdits.isEmpty {
+            screenEdits.append(.insert(numbers))
+            return
+        }
         let tags = numbers.map { "[Screen \($0)]" }.joined(separator: " ")
-        guard let editor = messageEditor, editor.string == text, editor.isEditable, !editor.hasMarkedText() else {
+        guard let editor = messageEditor, editor.string == text, editor.isEditable else {
             text += tags
             return
         }
@@ -149,6 +172,10 @@ extension HelixDraft {
     }
 
     func removeScreen(_ removed: Int, count: Int) {
+        if messageEditor?.hasMarkedText() == true || !screenEdits.isEmpty {
+            screenEdits.append(.remove(removed, count: count))
+            return
+        }
         let updated = HelixScreenTags.removing(removed, from: text, count: count)
         if text != updated { text = updated }
     }

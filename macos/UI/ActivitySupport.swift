@@ -79,6 +79,8 @@ struct HelixDetailKeys: NSViewRepresentable {
         func handle(_ event: NSEvent) -> Bool {
             guard let window, event.window === window, window.attachedSheet == nil,
                   (window.firstResponder as? NSTextView)?.isEditable != true,
+                  !window.helixHasPopover, !HelixQuickOpenState.shared.presented,
+                  !HelixBrowserBroker.shared.workspace.hasFocus(in: window),
                   !HelixBrowserBroker.shared.hasBrowserFocus(in: window) else { return false }
             let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
             switch event.keyCode {

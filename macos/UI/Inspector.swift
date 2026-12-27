@@ -53,9 +53,8 @@ import SwiftUI
         }
         .background {
             // An outgoing detail must release its shortcuts before the fade ends.
-            if selected != nil {
-                HelixDetailKeys(back: { if session.dialog == nil { session.showActivity() } },
-                                step: { if session.dialog == nil { step($0) } })
+            if selected != nil, !session.settingsOpen, !layout.editing, session.dialog == nil {
+                HelixDetailKeys(back: { session.showActivity() }, step: step)
             }
         }
     }

@@ -49,7 +49,9 @@ import SwiftUI
                 HelixUsageDetails(session: session)
                 HStack {
                     Spacer()
-                    Button("Done") { session.dialog = nil }.keyboardShortcut(.defaultAction)
+                    Button("Done") { session.dialog = nil }
+                        .keyboardShortcut(.defaultAction)
+                        .background(HelixEscapeKey(enabled: true) { session.dialog = nil })
                 }
             case .update:
                 HelixUpdateDetails(session: session)

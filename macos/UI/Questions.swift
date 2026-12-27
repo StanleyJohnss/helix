@@ -57,6 +57,7 @@ extension View {
     /// Questions answered in the text field, whose text may match an option.
     @State private var typed: Set<String> = []
     @State private var focusOnOpen = false
+    @State private var replySelection: NSRange?
     @FocusState private var headerFocused: Bool
     @FocusState private var activeReply: String?
 
@@ -109,7 +110,7 @@ extension View {
                     }
                 } else {
                     card(item, draft: draft)
-                        .onExitCommand { collapsed = true }
+                        .onExitCommand { if session.mainWindow?.helixComposing != true { collapse(draft) } }
                 }
             }
             .task(id: draft.questionFocus) {
@@ -124,13 +125,30 @@ extension View {
         }
     }
 
+    private func collapse(_ draft: HelixDraft) {
+        if activeReply != nil, let editor = session.mainWindow?.firstResponder as? NSTextView {
+            replySelection = editor.selectedRange()
+        }
+        collapsed = true
+        draft.focus += 1
+    }
+
     private func expand() {
         if collapsed {
             focusOnOpen = true
             collapsed = false
         } else {
-            headerFocused = true
+            focusQuestion()
         }
+    }
+
+    private func focusQuestion() {
+        go(to: page)
+        let item = items[page]
+        guard activeReply == item.recordID, hasOwnText(item) else { return }
+        // SwiftUI selects the whole text on keyboard focus. Resuming an
+        // answer should not replace what the user wrote before folding it.
+        if replySelection == nil { replySelection = NSRange(location: ownText(item).utf16.count, length: 0) }
     }
 
     private func card(_ item: HelixObject, draft: HelixDraft) -> some View {
@@ -148,7 +166,6 @@ extension View {
                 .foregroundStyle(Color.helixConversation)
                 .fixedSize()
                 .focusable().focused($headerFocused)
-                .focusEffectDisabled()
                 .accessibilityElement(children: .combine)
                 .accessibilityAddTraits(.isHeader)
                 // Scope shortcuts to the header. Neither an incoming request
@@ -168,12 +185,12 @@ extension View {
                 .task {
                     guard focusOnOpen else { return }
                     focusOnOpen = false
-                    headerFocused = true
+                    focusQuestion()
                 }
                 if child { HelixQuestionAgent(session: session, question: question) }
                 Spacer(minLength: 0)
                 queueNavigation(draft)
-                Button { collapsed = true } label: {
+                Button { collapse(draft) } label: {
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 6) {
                             Text(draft.hasMessage ? "Show draft" : "Write message").font(type.regular(12))
@@ -301,6 +318,15 @@ extension View {
         .foregroundStyle(Color.helixConversation)
         .accessibilityLabel(item.string("title"))
         .focused($activeReply, equals: item.recordID)
+        .task(id: activeReply) {
+            guard activeReply == item.recordID, let range = replySelection else { return }
+            await Task.yield()
+            guard !Task.isCancelled, let editor = session.mainWindow?.firstResponder as? NSTextView,
+                  editor.isFieldEditor, !editor.hasMarkedText(), editor.string == ownText(item),
+                  NSMaxRange(range) <= editor.string.utf16.count else { return }
+            replySelection = nil
+            editor.setSelectedRange(range)
+        }
         .focusEffectDisabled()
         .onSubmit { advance(item) }
         .disabled(sending)

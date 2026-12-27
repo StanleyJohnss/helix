@@ -21,6 +21,8 @@ struct HelixWindow: View {
     @AppStorage("HelixPanelWidth") private var savedPanelWidth = 376.0
     @State private var sidebarDrag: (start: CGFloat, width: CGFloat)?
     @State private var coveredBrowser = false
+    @State private var searchReturn: HelixFocusTarget?
+    @FocusState private var searchFocused: Bool
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.displayScale) private var scale
@@ -209,7 +211,12 @@ struct HelixWindow: View {
             }
             .onChange(of: session.sidebar) { _, open in
                 if !compact || open { session.browserExpanded = false }
-                if !open { HelixLayout.shared.editing = false }
+                if !open {
+                    HelixLayout.shared.editing = false
+                    // The sidebar can still be mounted during its exit animation.
+                    if searchFocused { searchReturn?.restore() }
+                    searchReturn = nil
+                }
                 if compact && open { browser.hideBrowser() }
             }
             .onChange(of: session.sidebarRequest) { if session.sidebarRequest != nil { session.browserExpanded = false } }
@@ -265,7 +272,7 @@ struct HelixWindow: View {
     }
 
     private func sidebar(width: CGFloat, compact: Bool) -> some View {
-        HelixSidebar(session: session, compact: compact)
+        HelixSidebar(session: session, compact: compact, searchReturn: $searchReturn, focused: $searchFocused)
             .font(typography.regular(13))
             .foregroundStyle(Color.helixConversation)
             .padding(.top, Self.margin)
@@ -435,7 +442,7 @@ struct HelixEscapeKey: NSViewRepresentable {
                   !HelixBrowserBroker.shared.hasBrowserFocus(in: window),
                   !HelixBrowserBroker.shared.workspace.hasFocus(in: window),
                   // Escape closes an open popover first.
-                  window.childWindows?.contains(where: { $0.isVisible && $0.className.contains("Popover") }) != true
+                  !window.helixHasPopover
             else { return false }
             action()
             return true
@@ -594,10 +601,11 @@ private struct HelixDragRegion: NSViewRepresentable {
     @ObservedObject var session: HelixSession
     let compact: Bool
     @State private var filter = ""
-    @State private var searching = false
+    private var searching: Bool { searchReturn != nil }
     @ObservedObject private var layout = HelixLayout.shared
     @ObservedObject private var archive = HelixArchive.shared
-    @FocusState private var focused: Bool
+    @Binding var searchReturn: HelixFocusTarget?
+    @FocusState.Binding var focused: Bool
 
     private var showingArchive: Bool { archive.browsing && !searching && !layout.editing }
 
@@ -608,9 +616,22 @@ private struct HelixDragRegion: NSViewRepresentable {
     }
 
     private func search(_ open: Bool) {
-        searching = open
-        if open { layout.editing = false }
-        if open { focused = true } else { filter = "" }
+        if open {
+            if !searching {
+                filter = ""
+                searchReturn = HelixFocusTarget(in: session.mainWindow)
+            }
+            layout.editing = false
+            focused = true
+        } else {
+            let previous = searchReturn
+            searchReturn = nil
+            filter = ""
+            focused = false
+            DispatchQueue.main.async {
+                if !searching && !HelixQuickOpenState.shared.presented { previous?.restore() }
+            }
+        }
     }
 
     var body: some View {
@@ -691,7 +712,7 @@ private struct HelixDragRegion: NSViewRepresentable {
                         TextField("Find chats", text: $filter)
                             .textFieldStyle(.plain)
                             .focused($focused)
-                            .onExitCommand { search(false) }
+                            .onExitCommand { if session.mainWindow?.helixComposing != true { search(false) } }
                         HelixIconButton("xmark", "Close search", size: 22) { search(false) }
                             .foregroundStyle(Color.helixMuted)
                     }
@@ -703,7 +724,7 @@ private struct HelixDragRegion: NSViewRepresentable {
                     HelixNewChatButton { session.newChat() }
                         .disabled(!session.connected)
                 }
-                HelixSidebarList(session: session, filter: filter) { project, section in
+                HelixSidebarList(session: session, filter: searching ? filter : "", searchOpen: searching) { project, section in
                     search(false)
                     session.newChat(in: project, section: section)
                 }

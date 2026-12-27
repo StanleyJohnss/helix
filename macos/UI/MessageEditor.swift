@@ -91,6 +91,7 @@ struct HelixMessageEditor: NSViewRepresentable {
         DispatchQueue.main.async {
             coordinator.updateFocus(text)
             coordinator.measure(text)
+            draft.finishScreenEdits()
         }
     }
 
@@ -120,6 +121,9 @@ struct HelixMessageEditor: NSViewRepresentable {
 
         func textDidBeginEditing(_ notification: Notification) {
             parent.writing = true
+        }
+        func textDidEndEditing(_ notification: Notification) {
+            parent.draft.finishScreenEdits()
         }
         func textDidChange(_ notification: Notification) {
             guard let text = notification.object as? NSTextView else { return }
@@ -170,8 +174,20 @@ struct HelixMessageEditor: NSViewRepresentable {
             // Shift-Return stays a new line while the list is open.
             let shifted = NSApp.currentEvent?.modifierFlags.contains(.shift) == true
             if !shifted, parent.slash.handle(commandSelector, text) { return true }
-            guard commandSelector == #selector(NSResponder.insertNewline(_:)), !text.hasMarkedText() else { return false }
-            if NSApp.currentEvent?.modifierFlags.contains(.shift) == true { return false }
+            guard !text.hasMarkedText() else { return false }
+            // Tab accepts a slash command first. Leave modified text insertion
+            // (Option-Tab) to AppKit and use the native key loop for traversal.
+            if let window = text.window, NSApp.currentEvent?.modifierFlags.contains(.option) != true {
+                if commandSelector == #selector(NSResponder.insertTab(_:)) {
+                    window.selectNextKeyView(text)
+                    return true
+                }
+                if commandSelector == #selector(NSResponder.insertBacktab(_:)) {
+                    window.selectPreviousKeyView(text)
+                    return true
+                }
+            }
+            guard commandSelector == #selector(NSResponder.insertNewline(_:)), !shifted else { return false }
             parent.send()
             return true
         }

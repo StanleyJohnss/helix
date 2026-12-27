@@ -58,8 +58,102 @@ def expect(state, **wanted):
 
 def quick_open(home):
     """Shift-Tab stays in Quick Open. The fixture is inactive, so this asks the key monitor itself."""
-    expect(interface(home, WIDE, {"cmd": "newChat"}, keys("cmd+shift+K", "x", "shift+tab", "y", "tab", "z"))[-1],
-           draft="", text="xyz")
+    rows = interface(home, WIDE, {"cmd": "newChat"}, keys("cmd+shift+K", "x", "shift+tab", "y", "tab", "z"),
+                     {"cmd": "quickOpen", "text": "Schedules", "press": ["return"]}, LOOK)
+    expect(rows[2], draft="", text="xyz", quick_open=True)
+    expect(rows[-1], quick_open=False, page="scheduled")
+
+
+def overlay_focus(home):
+    """Escape returns to the same insertion point, including through a shared field editor."""
+    draft = {"cmd": "editor", "text": "Да 📝", "keepCaret": True, "focus": True}
+    rows = interface(home, WIDE, {"cmd": "newChat"}, draft, keys("cmd+shift+K", "q", "escape", "x"),
+                     keys("cmd+f", "a", "cmd+shift+K", "b", "escape", "c"),
+                     keys("escape", "y"), keys("cmd+f", "s", "cmd+b", "z"), keys("cmd+b"),
+                     keys("cmd+f", "d", "cmd+shift+K", "e", "cmd+f", "escape", "p"))
+    expect(rows[3], draft="Да 📝x")
+    expect(rows[4], draft="Да 📝x", text="ac")
+    expect(rows[5], draft="Да 📝xy")
+    expect(rows[6], draft="Да 📝xyz", sidebar=False)
+    expect(rows[7], draft="Да 📝xyz", sidebar=True, composer=True)
+    expect(rows[8], draft="Да 📝xyzp", composer=True, quick_open=False)
+
+
+def quick_draft(home):
+    """Reusing the open draft with Command-N dismisses Quick Open before the editor can type."""
+    state = interface(home, WIDE, {"cmd": "newChat"},
+                      {"cmd": "editor", "text": "Draft", "focus": True, "keepCaret": True},
+                      keys("cmd+shift+K", "q", "cmd+n", "x"))[-1]
+    expect(state, draft="Draftx", quick_open=False, composer=True)
+
+
+def question_focus(home):
+    """Restore an unsent Ask answer after Quick Open. Folding it returns to the composer."""
+    rows = interface(home, {"cmd": "show", "thread": asking(home)}, WIDE,
+                     {"cmd": "pressQuestion", "control": "answer"},
+                     keys("w", "2", "cmd+shift+K", "x", "escape", "y"), keys("escape", "z"),
+                     {"cmd": "pressQuestion", "control": "expand"}, keys("u"))
+    expect(rows[3], text="w2y", draft="", folded=0)
+    expect(rows[4], draft="z", folded=1, composer=True)
+    expect(rows[6], text="w2yu", draft="z", folded=0)
+
+
+def composer_traversal(home):
+    """Move through the native key loop without adding tab characters to a draft."""
+    rows = interface(home, WIDE, {"cmd": "newChat"}, keys("cmd+f", "q"),
+                     {"cmd": "editor", "text": "Draft", "focus": True, "keepCaret": True},
+                     keys("tab"), keys("shift+tab"), keys("x", "alt+tab"))
+    expect(rows[-3], draft="Draft", composer=False)
+    expect(rows[-2], draft="Draft", composer=True)
+    expect(rows[-1], draft="Draftx\t")
+
+
+def model_popover(home):
+    """Navigate the model popover without editing the message. Escape resumes typing."""
+    rows = interface(home, WIDE, {"cmd": "newChat"}, {"cmd": "editor", "text": "Draft", "focus": True, "keepCaret": True},
+                     keys("cmd+shift+e", "tab", "shift+tab"), keys("escape"), keys("x"))
+    expect(rows[3], window="popover", draft="Draft")
+    expect(rows[5], window="main", composer=True, draft="Draftx")
+
+
+def sheet_traversal(home):
+    """The schedule owns both Tab directions, menu shortcuts and the first Escape."""
+    rows = interface(home, {"cmd": "show", "page": "scheduled"}, WIDE, click(772, 467),
+                     keys("h", "i", "tab"), keys("shift+tab"), keys("cmd+n", "cmd+shift+K"), keys("escape"), LOOK)
+    expect(rows[3], window="sheet", text="")
+    expect(rows[4], window="sheet", text="hi")
+    expect(rows[5], window="sheet", text="hi", page="scheduled")
+    expect(rows[-1], window="main", page="scheduled")
+
+
+def composition(home):
+    """Candidate navigation belongs to the input method. A paste survives its commit."""
+    mark = {"cmd": "composition"}
+    commit = dict(mark, commit="東京")
+    rows = interface(home, WIDE, {"cmd": "newChat"}, keys("cmd+shift+K"), mark, commit, keys("escape"),
+                     mark, {"cmd": "pasteImage"}, commit, LOOK)
+    expect(rows[3], marked=True, trapped=False)
+    expect(rows[4], text="東京", marked=False, trapped=True)
+    expect(rows[6], marked=True, composer=True)
+    expect(rows[-1], draft="東京[Screen 1]", composer=True, marked=False)
+
+
+def usage_sheet(home):
+    """The read-only usage sheet accepts Escape as well as its default Done action."""
+    rows = interface(home, WIDE, {"cmd": "newChat"}, {"cmd": "editor", "text": "A", "focus": True, "keepCaret": True},
+                     {"cmd": "show", "page": "usage"}, WIDE, LOOK, keys("escape"), LOOK, keys("b"))
+    expect(rows[5], window="sheet", dialog="usage")
+    expect(rows[-1], window="main", composer=True, draft="Ab")
+
+
+def project_sheet(home):
+    """An asynchronous update failure cannot replace a partially filled form."""
+    rows = interface(home, WIDE, {"cmd": "newChat"}, {"cmd": "editor", "text": "Notes", "focus": True, "keepCaret": True},
+                     {"cmd": "show", "page": "newProject"}, WIDE, keys("a", "b", "cmd+b"),
+                     {"cmd": "show", "page": "updateError"}, LOOK, keys("escape"), LOOK, keys("x"))
+    expect(rows[5], window="sheet", text="ab", sidebar=True)
+    expect(rows[7], window="sheet", text="ab", dialog="new")
+    expect(rows[-1], window="main", draft="Notesx", composer=True)
 
 
 def prompt_fields(home):
@@ -220,7 +314,8 @@ def question_reply(home):
     assert pending["pending"] == 1 and not answered["pending"]
     [question] = call(home, "snapshot", thread=thread)["questions"]
     assert question["answers"] == {"range": "w2"}, question
-    assert answered["row_kinds"] == ["user", "header", "question", "answer"], answered["row_kinds"]
+    # A folded run keeps its summary directly above the final reply.
+    assert answered["row_kinds"] == ["user", "question", "header", "answer"], answered["row_kinds"]
 
 
 def browser_resize(home):
@@ -234,7 +329,8 @@ def browser_resize(home):
     assert full == 1280 and restored == wider, (full, restored)
 
 
-CHECKS = {item.__name__: item for item in (quick_open, prompt_fields, prompt_text, prompt_sent, prompt_edit, schedule_sheet,
+CHECKS = {item.__name__: item for item in (quick_open, overlay_focus, quick_draft, question_focus, composer_traversal, model_popover, sheet_traversal, composition, project_sheet, usage_sheet,
+                                          prompt_fields, prompt_text, prompt_sent, prompt_edit, schedule_sheet,
                                           theme_sheet, theme_editor, send_options,
                                           question_escape, question_search, question_write, question_reply, narrow_sidebar, inspector_resize, browser_resize)}
 

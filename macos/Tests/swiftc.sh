@@ -6,7 +6,7 @@ macos="$(cd "$(dirname "$0")/.." && pwd)"
 ui="$macos/UI"
 palette=("$ui"/{Palette,Theme,BuiltInThemes,ThemeFile,Surfaces}.swift)
 appearance=("${palette[@]}" "$ui"/{Appearance,Typography}.swift)
-components=("${appearance[@]}" "$ui"/{Icons,Motion,ServiceRecord,Support}.swift)
+components=("${appearance[@]}" "$ui"/{Icons,Motion,Focus,ServiceRecord,Support}.swift)
 
 case "$1" in
     --palette) shift; set -- "${palette[@]}" "$@" ;;

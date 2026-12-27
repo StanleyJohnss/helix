@@ -30,6 +30,7 @@ private struct HelixListFrame: PreferenceKey {
     @ObservedObject private var layout = HelixLayout.shared
     @ObservedObject private var archive = HelixArchive.shared
     let filter: String
+    let searchOpen: Bool
     let createChat: (_ project: String?, _ section: String?) -> Void
     @State private var foldedMatches = Set<String>()
     /// Projects that show all their chats, until Helix quits.
@@ -174,7 +175,7 @@ private struct HelixListFrame: PreferenceKey {
         .overlay(alignment: .bottom) {
             HelixArchivedNote(session: session).padding(.bottom, 6)
         }
-        .background(HelixEscapeKey(enabled: archive.browsing && !searching && !session.settingsOpen
+        .background(HelixEscapeKey(enabled: archive.browsing && !searchOpen && !session.settingsOpen
                                        && !HelixQuickOpenState.shared.presented) { archive.browsing = false })
         .disabled(session.stopped)
         .onChange(of: filter) { foldedMatches.removeAll() }

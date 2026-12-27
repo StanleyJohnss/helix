@@ -7,16 +7,14 @@ import SwiftUI
 
     @Published private(set) var presented = false
     private weak var window: NSWindow?
-    private weak var responder: NSResponder?
+    private var target: HelixFocusTarget?
     private var monitor: Any?
 
-    func toggle() {
+    func toggle(in window: NSWindow) {
         guard !presented else { close(); return }
-        window = NSApp.mainWindow ?? NSApp.keyWindow
-        guard window?.attachedSheet == nil else { return }
-        responder = window?.firstResponder
-        // A text field edits through a shared editor; remember the field.
-        if let editor = responder as? NSTextView, editor.isFieldEditor { responder = editor.delegate as? NSView }
+        guard window.attachedSheet == nil else { return }
+        self.window = window
+        target = HelixFocusTarget(in: window)
         presented = true
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             MainActor.assumeIsolated { self?.swallows(event) == true } ? nil : event
@@ -26,8 +24,9 @@ import SwiftUI
     /// The field is the only keyboard stop while this is up. SwiftUI never
     /// sees Shift-Tab, which would move on to the editor behind.
     func swallows(_ event: NSEvent) -> Bool {
-        presented && event.keyCode == 48 && (window == nil || event.window === window)
-            && event.modifierFlags.isDisjoint(with: [.command, .option])
+        guard presented, let window, event.window === window, event.keyCode == 48,
+              !window.helixComposing, window.attachedSheet == nil else { return false }
+        return event.modifierFlags.isDisjoint(with: [.command, .option, .control])
     }
 
     /// Focus goes back first, so an action that moves it elsewhere still wins.
@@ -36,8 +35,11 @@ import SwiftUI
         presented = false
         monitor.map(NSEvent.removeMonitor)
         monitor = nil
+        let previous = target
+        target = nil
+        window = nil
         DispatchQueue.main.async { [self] in
-            if let view = responder as? NSView, view.window === window { window?.makeFirstResponder(view) }
+            if !presented { previous?.restore() }
             action?()
         }
     }
@@ -289,9 +291,9 @@ private struct HelixQuickItem: Identifiable {
                 .accessibilityLabel("Search chats, messages and commands")
                 .onSubmit { if let chosen { run(chosen) } }
                 .onKeyPress(keys: [.return]) { press in
-                    press.modifiers.contains(.command) ? edit() : .ignored
+                    press.modifiers.contains(.command) && session.mainWindow?.helixComposing != true ? edit() : .ignored
                 }
-                .onExitCommand { state.close() }
+                .onExitCommand { if session.mainWindow?.helixComposing != true { state.close() } }
                 .onKeyPress(.downArrow) { move(1) }
                 .onKeyPress(.upArrow) { move(-1) }
         }
@@ -367,6 +369,7 @@ private struct HelixQuickItem: Identifiable {
     }
 
     private func move(_ step: Int) -> KeyPress.Result {
+        guard session.mainWindow?.helixComposing != true else { return .ignored }
         let items = results
         guard !items.isEmpty else { return .handled }
         index = (min(index, items.count - 1) + step + items.count) % items.count

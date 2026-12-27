@@ -153,6 +153,7 @@ import SwiftUI
         if let draft = threadID.flatMap({ drafts[$0] }), !draft.pinned { locating = draft.visibleRow }
     }
 
+    weak var mainWindow: NSWindow?
     var openWindow: () -> Void = {}
     var refreshMenu: () -> Void = {}
     var readingWindow: () -> Bool = { false }
