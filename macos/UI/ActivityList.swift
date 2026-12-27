@@ -59,7 +59,11 @@ struct HelixActivityItem: Identifiable {
     }
 
     func accessibilityValue(detail: String) -> String {
-        detail.isEmpty || detail == state ? state : state + ", " + detail
+        let text = progress?.detail ?? detail
+        if text.isEmpty { return state }
+        // A stopped card already names its state before explaining what happens to edits.
+        if status == "cancelled" || text == state { return text }
+        return state + ", " + text
     }
 
     /// A question or command can outlive the agent's entry in recent activity.
@@ -382,14 +386,15 @@ struct HelixActivityItem: Identifiable {
 
     var body: some View {
         let stoppable = HelixStopButton.available(item, in: session)
+        let detail = item.active ? item.state : item.outcome
         Button(action: action) {
-            HStack(spacing: 9) {
+            HStack(spacing: item.kind == .subagent ? 9 : 12) {
                 if let identity = item.identity {
                     HelixAgentEmblem(agent: identity, badge: true)
                 } else {
                     HelixStrand(state: item.glyph, hue: item.hue)
                 }
-                labels
+                labels(detail)
                 Spacer(minLength: 0)
                 if item.kind == .subagent { HelixStrand(state: item.glyph, hue: item.hue) }
                 times.frame(minWidth: stoppable ? 26 : nil, alignment: .trailing)
@@ -408,7 +413,7 @@ struct HelixActivityItem: Identifiable {
         .onDisappear { hover = false }
         .help(item.label)
         .accessibilityLabel(item.label)
-        .accessibilityValue(item.accessibilityValue(detail: item.active ? item.progress?.detail ?? "" : item.outcome))
+        .accessibilityValue(item.accessibilityValue(detail: detail))
         .accessibilityHint(item.kind == .subagent ? "Read this agent’s conversation" : "Show command details")
         .accessibilityActions {
             if stoppable {
@@ -417,7 +422,7 @@ struct HelixActivityItem: Identifiable {
         }
     }
 
-    private var labels: some View {
+    private func labels(_ detail: String) -> some View {
         let showsCommand = item.kind == .command &&
             item.event.object("data").string("command").contains(where: { !$0.isWhitespace })
         return VStack(alignment: .leading, spacing: 2) {
@@ -429,7 +434,7 @@ struct HelixActivityItem: Identifiable {
                 .helixLit(item.running)
             Group {
                 if let progress = item.progress { HelixLiveLabel(progress: progress) }
-                else { Text(verbatim: item.active ? item.state : item.outcome) }
+                else { Text(verbatim: detail) }
             }
             .font(.system(size: 12))
             .foregroundStyle(Color.helixMuted)

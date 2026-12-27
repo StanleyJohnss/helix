@@ -678,7 +678,6 @@ private struct HelixAgentRow: View {
         let stoppable = HelixStopButton.available(agent, in: session)
         let shape = HelixShape(11, .continuous)
         let detail = self.detail
-        let progress = agent.progress?.detail ?? ""
         Button(action: action) {
             HStack(spacing: 10) {
                 if let identity = agent.identity { HelixAgentEmblem(agent: identity, badge: true) }
@@ -717,7 +716,7 @@ private struct HelixAgentRow: View {
         .buttonStyle(.plain)
         .help(agent.label)
         .accessibilityLabel("Agent " + agent.label + (role.isEmpty ? "" : ", " + role))
-        .accessibilityValue(agent.accessibilityValue(detail: progress.isEmpty ? detail : progress))
+        .accessibilityValue(agent.accessibilityValue(detail: detail))
         .accessibilityHint("Read this agent’s conversation")
         .accessibilityActions {
             if stoppable { Button("Stop agent") { session.stopAgent(agent) } }
