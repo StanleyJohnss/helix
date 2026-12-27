@@ -280,7 +280,7 @@ fn assemble(r: &Run, db: &Connection, files: RequestFiles, mut input: Vec<Value>
         );
     }
     instructions.push_str(
-        "\n\nLocal tools accept extra fields from descriptions or help. For key calls and sequences, use optional status to tell users briefly in their language what you're checking or changing. \
+        "\n\nLocal tools accept fields from descriptions or help plus optional status. Briefly describe key checks, changes or sequences in the user's language. \
          Save deliverables in the workspace. Use $HELIX_SCRATCH for temporary files across commands (removed 30 days after the run) and quote paths in Bash, e.g. cat \"$HELIX_SCRATCH/file\".",
     );
     if !r.protected {
