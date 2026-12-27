@@ -183,7 +183,7 @@ private struct HelixAgentRow: View {
         case "cancelled": return "Stopped · edits stay in project"
         case "failed", "interrupted":
             let error = agent.record.string("error")
-            return error.isEmpty ? agent.outcome : error
+            return error.isEmpty ? agent.state : agent.state + " · " + error
         default: return agent.active ? agent.state : agent.outcome
         }
     }
@@ -263,9 +263,10 @@ private struct HelixReturnRow: View {
     private var preview: String {
         switch result.string("status") {
         case "cancelled": return "Stopped. Edits stay in the project."
-        case "failed":
+        case "failed", "interrupted":
+            let state = HelixState(result.string("status")).label
             let reason = result.string("error")
-            return reason.isEmpty ? "Failed" : "Failed · " + reason
+            return reason.isEmpty ? state : state + " · " + reason
         default:
             let summary = result.string("summary").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !summary.isEmpty else { return "Returned without a summary" }

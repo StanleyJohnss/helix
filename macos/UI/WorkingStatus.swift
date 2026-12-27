@@ -98,7 +98,7 @@ private struct HelixCountdown: View {
         case _ where !session.connected:
             progress = .init(.queue, label: "Reconnecting")
         case "paused":
-            progress = .init(.wait, label: "Paused")
+            progress = .init(.pause)
         case "waiting" where wait.forAnswer:
             progress = .init(.ask, label: "Waiting for your answer")
         case "waiting":

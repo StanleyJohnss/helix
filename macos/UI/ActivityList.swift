@@ -62,7 +62,7 @@ struct HelixActivityItem: Identifiable {
         let text = progress?.detail ?? detail
         if text.isEmpty { return state }
         // A stopped card already names its state before explaining what happens to edits.
-        if status == "cancelled" || text == state { return text }
+        if text == state || text.hasPrefix(state + " · ") { return text }
         return state + ", " + text
     }
 

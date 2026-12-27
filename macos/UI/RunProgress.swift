@@ -142,6 +142,7 @@ struct HelixRunHeader: View {
     private var label: String {
         let elapsed = HelixFormat.elapsed(run.number("ended") - run.number("started"))
         switch run.string("status") {
+        case "interrupted": return elapsed.isEmpty ? "Interrupted" : "Interrupted after " + elapsed
         case "failed": return elapsed.isEmpty ? "Failed" : "Failed after " + elapsed
         case "cancelled": return elapsed.isEmpty ? "Stopped" : "Stopped after " + elapsed
         default: return elapsed.isEmpty ? "Worked" : "Worked for " + elapsed
@@ -150,6 +151,7 @@ struct HelixRunHeader: View {
 
     var body: some View {
         HStack(spacing: 5) {
+            HelixStrand(state: HelixState(run.string("status")))
             Text(label).font(type.regular(13)).monospacedDigit().lineLimit(1)
             if let open {
                 HelixGlyph(.chevr, size: 12)

@@ -49,7 +49,7 @@ struct HelixStyle: Identifiable, Equatable {
     /// Colors along the effort control, from the least to the most.
     var twist: [Color]
     /// Seconds for one turn of the working strand.
-    var turn: Double = 2
+    var turn: Double = 4
     var glow = false
     var texture = Texture.none
     var decor = Decor.none
