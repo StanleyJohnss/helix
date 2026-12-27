@@ -42,7 +42,7 @@ Opening **Pull Requests** asks GitHub about the current branch and lists the rep
 
 For the current branch, you can open a pull request with your title, description and base. On an open pull request, **Send to Chat** next to a failed check or an unresolved GitHub comment adds it to the composer as a quote. You can edit your message before sending it.
 
-Helix runs your own `git` and `gh` with their configuration, hooks and sign-in. It stores no token. Opening **Files**, reading history or refreshing a local diff does not query GitHub. In Protected Mode the Git panel is off because these commands run outside the sandbox.
+Helix runs your own `git` and `gh` with their configuration, hooks and sign-in. It stores no token. Opening **Files**, reading history or refreshing a local diff does not query GitHub.
 
 ## Limits
 

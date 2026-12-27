@@ -80,7 +80,7 @@ The design documents below describe intended behavior. For what has been tested,
 | Runs, cancellation and recovery | [Runtime](runtime.md) · [Scheduling](schedules.md) |
 | Models and tools | [ChatGPT integration](openai.md) · [Integrations](integrations.md) |
 | Desktop | [Conversation design](experience.md) · [Instrument](design/instrument/CONCEPT.md) · [Window host experiment](gpui.md) |
-| Security history | [Work log](SECURITY_LOG.md) · [Earlier plan](SECURITY_PLAN.md) |
+| Security history | [Work log](SECURITY_LOG.md) · [Report a security issue](../SECURITY.md) |
 
 The [evaluation tasks](../scripts/eval/README.md) measure the quality and cost of whole tasks.
 

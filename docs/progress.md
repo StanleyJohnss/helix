@@ -61,7 +61,7 @@ Six independent Astra requests used low effort, synthetic user messages and the 
 | Task | Input before | Input after | Cached in each | First calls |
 |---|---:|---:|---:|---|
 | Open example.org in Helix, identify the foreground Mac app and check for a shared Chrome tab | 6,148 | 5,470 | 3,840 | All three old calls used `op`. All three new calls supplied `surface` and `action` for browser/open, mac/status and personal/status. |
-| Protected Mode, run offline Cargo tests in background Bash and get the directory name in Code Mode | 1,500 | 818 | 0 | Both versions requested background Bash and a separate script using `bash` and `return`. |
+| Run offline Cargo tests in background Bash and get the directory name in Code Mode with a reduced tool list | 1,500 | 818 | 0 | Both versions requested background Bash and a separate script using `bash` and `return`. |
 
 The two remaining requests used the new descriptions. Astra chose `{"for":"timer","seconds":90}` for a pause independent of job completions and `{"for":"job:build-42"}` for a specific job. No call needed a preliminary help request. These are individual observations. They do not establish a general cost or success rate.
 
