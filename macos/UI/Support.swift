@@ -229,9 +229,6 @@ struct HelixNavRow: View {
                 HelixGlyph(icon).frame(width: 18).foregroundStyle(selected ? Color.helixRowSelectionMark : .helixMuted)
                 Text(title).lineLimit(1).fontWeight(selected ? .medium : .regular)
                 Spacer(minLength: 2)
-                Text(hint)
-                    .font(.system(size: 11)).foregroundStyle(selected ? Color.helixRowSelectionMark : .helixMuted)
-                    .opacity(hovering && isEnabled ? 1 : 0)
             }
             .padding(.horizontal, 9)
             .frame(height: 30)
