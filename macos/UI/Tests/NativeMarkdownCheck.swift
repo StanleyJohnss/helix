@@ -323,6 +323,10 @@ import SwiftUI
 
     static func verifyContents() {
         let type = typography(14)
+        let update = MarkdownPieces().make("Progress", citations: [], commentary: true, streaming: false, answeredAt: 1, type: type)
+        guard let first = update.first, case .native(let segment) = first.shown,
+              let color = segment.text?.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor,
+              color == MarkdownNative.color(.helixConversation) else { fail("Progress text differs from the conversation color.") }
         let source = "A [link](https://example.org/a) and `Sources/App.swift` here.\nSecond line.\n\n1. One\n2. Two\n\n```swift\nlet a = 1\n```"
         let view = hosted(source, type, 650)
         let found = texts(view.host)
