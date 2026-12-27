@@ -69,6 +69,8 @@ def returning(home):
     before, elsewhere, after, end = interface(home, show(thread), WIDE, away(1600), away(1700), VIEW, show(other), VIEW,
                                               show(thread), VIEW, away(0), VIEW)
     still(before, after)
+    # Formulas below the window must keep their measured heights too.
+    assert abs(before["gap"] - after["gap"]) < 1, (before["gap"], after["gap"])
     assert elsewhere["following"] and not before["following"] and not after["following"] and end["following"]
     assert abs(end["gap"]) < 1, end
 

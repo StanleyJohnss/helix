@@ -771,13 +771,23 @@ struct MarkdownFormula: View {
     @Environment(\.helixStreamingMarkdown) private var streaming
     @State private var layout: FormulaLayout?
 
+    // A chat keeps its parts but gives up their views when it closes.
+    // Reopening a formula must not start at the height of a single line.
+    private static let measured: NSCache<NSString, FormulaLayout> = {
+        let cache = NSCache<NSString, FormulaLayout>()
+        cache.countLimit = 64
+        return cache
+    }()
+
     var body: some View {
         let key = FormulaKey(source: source, size: type.size + 3)
+        let known = layout?.key == key ? layout : Self.measured.object(forKey: source as NSString)
+        let drawing = known?.key == key ? known : layout
         let ink = Color.helixConversation
         Group {
             // Keep the measured prefix while the worker lays out the next
             // terms. A one-line TeX preview would collapse a tall formula.
-            if let layout, layout.key.size == key.size, source.utf8.starts(with: layout.key.source.utf8) {
+            if let layout = drawing, layout.key.size == key.size, source.utf8.starts(with: layout.key.source.utf8) {
                 let formula = FormulaDrawing(layout: layout, ink: ink)
                     .frame(width: ceil(layout.box.width) + 4, height: ceil(layout.box.height) + 4)
                 ViewThatFits(in: .horizontal) {
@@ -791,14 +801,18 @@ struct MarkdownFormula: View {
         .padding(.vertical, 4)
         .task(id: key) {
             guard layout?.key != key else { return }
+            if let known, known.key == key { layout = known; return }
             let task = Task.detached(priority: .userInitiated) { FormulaLayout(key) }
             let result = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
-            if !Task.isCancelled { layout = result }
+            if !Task.isCancelled {
+                Self.measured.setObject(result, forKey: source as NSString)
+                layout = result
+            }
         }
         .textSelection(.disabled)
         .contentShape(Rectangle())
         .contextMenu { Button("Copy LaTeX") { HelixFormat.copy(source.trimmingCharacters(in: .whitespacesAndNewlines)) } }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Formula: " + (layout?.key == key ? layout?.label ?? source : source))
+        .accessibilityLabel("Formula: " + (drawing?.key == key ? drawing?.label ?? source : source))
     }
 }

@@ -192,7 +192,7 @@ private struct TranscriptHost: NSViewRepresentable {
             if opened { seeking?.cancel(); seeking = nil; located = nil }
             // The place is already in the draft. This empties the view.
             self.draft = nil
-            view.clear()
+            view.clear(switching: !self.thread.isEmpty && thread != self.thread)
             (self.thread, self.draft, self.look) = (thread, draft, look)
             view.look = look
             pinned = draft.pinned

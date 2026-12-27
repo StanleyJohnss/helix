@@ -289,6 +289,8 @@ struct TranscriptPart {
     private var mountsAll = false
     /// Rows that have just come and rise into place.
     private var arriving = Set<String>()
+    /// From choosing a different chat until its first layout is in place.
+    private var switching = false
     /// Only changes received in this pass. Scrolling or returning to a chat
     /// must not play an earlier burst again.
     private var reveals: [String: MarkdownTextView.Reveal] = [:]
@@ -576,6 +578,9 @@ struct TranscriptPart {
 
     private func unmount(_ id: String, _ cell: TranscriptCell) {
         cells[id] = nil
+        // A quick switch can reuse this cell before its entrance finishes.
+        cell.view.layer?.removeAnimation(forKey: "opacity")
+        cell.view.layer?.removeAnimation(forKey: "transform.translation.y")
         cell.view.removeFromSuperview()
         // A change can come out of the layout of this very view.
         DispatchQueue.main.async { withExtendedLifetime(cell) {} }
@@ -652,7 +657,15 @@ struct TranscriptPart {
         }
         guard let index = layout.index(of: id) else { return }
         guard abs(layout.frame(index).height - height) > 0.01 || !layout.isExact(index) else { return }
-        change(parts[index].streaming ? .growth : .none) { $0.measured(index, height) }
+        // A formula can replace its placeholder after measurement. Keep its
+        // final height for a return above it, never a reader's local changes.
+        let part = parts[index]
+        if cell is TranscriptHostCell, cell.content == part.entry.content, !part.streaming, !keeps(part, cell) {
+            remember(part.entry, height)
+        }
+        // A first visit can still finish measuring during the transition.
+        let growing = part.streaming || document.layer?.animation(forKey: Self.switchKey) != nil
+        change(growing ? .growth : .none) { $0.measured(index, height) }
     }
 
     // MARK: Scrolling
@@ -662,6 +675,7 @@ struct TranscriptPart {
     }
 
     private static let motionKey = "helix.follow"
+    private static let switchKey = "helix.switch"
 
     /// Layout, the scroller and the saved anchor reach the new end together.
     /// Core Animation moves the document layer without laying out the rows again.
@@ -806,10 +820,12 @@ struct TranscriptPart {
     /// New contents. The clicked row, if any, stays where it is in the window. The
     /// chat follows its end again only if that is where the new height leaves it.
     func show(_ next: [TranscriptPart], holding row: String? = nil) {
-        let old = Set(layout.entries.map(\.row)), now = Date().timeIntervalSince1970
-        let opening = CACurrentMediaTime() - unfolded < 0.4
-        for part in next where part.at > 0 && (opening || abs(now - Double(part.at)) < 2.5) && !old.contains(part.entry.row) {
-            arriving.insert(part.entry.row)
+        if !switching {
+            let old = Set(layout.entries.map(\.row)), now = Date().timeIntervalSince1970
+            let opening = CACurrentMediaTime() - unfolded < 0.4
+            for part in next where part.at > 0 && (opening || abs(now - Double(part.at)) < 2.5) && !old.contains(part.entry.row) {
+                arriving.insert(part.entry.row)
+            }
         }
         prepareReveals(next)
         defer { arriving = []; reveals = [:] }
@@ -858,6 +874,18 @@ struct TranscriptPart {
             $0.replace(with: next.map(\.entry), known: height(known:))
             body(&$0)
         }
+        guard switching else { return }
+        switching = false
+        guard canAnimate, !parts.isEmpty else { return }
+        // Only the destination fades in. Its saved position, scroll bar,
+        // selection and composer are already at their final coordinates.
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.45
+        fade.toValue = 1
+        fade.duration = 0.14
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        if document.layer == nil { document.wantsLayer = true }
+        document.layer?.add(fade, forKey: Self.switchKey)
     }
 
     private func followAtEnd() {
@@ -895,7 +923,10 @@ struct TranscriptPart {
             self.mountsAll = mountsAll
             change { _ in }
         }
-        if !canAnimate { stopMotion() }
+        if !canAnimate {
+            stopMotion()
+            document.layer?.removeAnimation(forKey: Self.switchKey)
+        }
     }
 
     /// The row under the pointer shows its actions.
@@ -920,11 +951,14 @@ struct TranscriptPart {
         hover(window.mouseLocationOutsideOfEventStream)
     }
 
-    /// Another chat.
-    func clear() {
+    /// Another chat or another appearance.
+    func clear(switching: Bool) {
+        self.switching = switching
+        document.layer?.removeAnimation(forKey: Self.switchKey)
         stopMotion()
         finishReveals()
         gesture = false
+        unfolded = -1
         for (id, cell) in cells { unmount(id, cell) }
         if let hovering { hovered?(hovering, false) }
         hovering = nil
