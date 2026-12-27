@@ -109,6 +109,20 @@ def near_end(home):
     assert end["following"] and abs(end["gap"]) < 1, end["gap"]
 
 
+def below(home):
+    """A paragraph that finishes just below the window comes back at its full height."""
+    thread = smoothness.chat(home, "Below the window", 2)
+    answer = "This is a sentence that wraps while the reply is being written. " * 28 + "The end."
+    # Keep the growing part mounted but outside the visible area.
+    before, done, back = interface(
+        home, show(thread), WIDE, {"cmd": "compose", "text": smoothness.scripted([answer])},
+        {"cmd": "probe", "seconds": 1}, away(800), VIEW,
+        {"cmd": "wait", "status": "completed", "timeout": 30}, VIEW, away(0), VIEW)
+    still(before, done)
+    assert done["gap"] > before["gap"] and not done["following"]
+    assert back["following"] and not back["wrong"] and back["text"].strip().endswith("The end."), back["wrong"]
+
+
 def formula(home):
     """A repeated formula keeps its measured height when the next paragraph arrives."""
     thread = keyboard.chat(home, "Repeated formula")
@@ -493,7 +507,7 @@ def run(home, *commands):
 
 
 CHECKS = {item.__name__: item for item in (
-    returning, top, growing, near_end, formula, streaming, restarting, resizing, sources, steps, disclosures, leaving, sending, scrollkeys, pinned, blocks, rows, bars, hover, commentary, agent_cards, slash, popovers,
+    returning, top, growing, near_end, below, formula, streaming, restarting, resizing, sources, steps, disclosures, leaving, sending, scrollkeys, pinned, blocks, rows, bars, hover, commentary, agent_cards, slash, popovers,
     views, answers, paging, voiceover, composer)}
 
 if __name__ == "__main__":
