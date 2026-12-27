@@ -27,12 +27,17 @@ import uuid
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 TASKS = HERE / "tasks"
+# Measurement labels stay outside the files hashed for the task version.
+PROMPTED_MEMORY = json.loads((HERE / "prompted_memory.json").read_text())
 BUNDLE = ROOT / "dist/.fixture.noindex/Helix Fixture.app/Contents/MacOS"
 LIVE = ROOT / "target/eval/release"
 HELPERS = ("helix-worker", "helix-document", "helix-video", "rg")
 ENDED = {"completed", "failed", "cancelled"}
 TOKENS = ("input", "cached", "output")
 COUNTS = ("requests", *TOKENS, "missing")
+ROUTE = ("transport", "replay_reason", "previous_response_id", "matched_prefix_ratio", "matched_prefix_bytes")
+READ_COUNTS = ("truncated_reads", "truncated_recalls", "ccm_full", "repeated_sources",
+               "repeated_files", "rereads", "reread_turns")
 LOCAL_PEERPID = 2  # sys/un.h
 
 
@@ -174,20 +179,73 @@ def script(solution):
 
 
 def model_turns(service, thread):
-    """One row per model decision, including children. Keep only counts and timing."""
+    """Read only counters and routing labels, even when testing earlier builds."""
     path = (service.home / "history.sqlite3").as_uri() + "?mode=ro"
     with closing(sqlite3.connect(path, uri=True)) as db:
         db.row_factory = sqlite3.Row
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(requests)")}
+        fields = [f"q.{key}" for key in ROUTE if key in columns]
+        join = ""
+        if db.execute("PRAGMA table_info(read_samples)").fetchone():
+            join = "LEFT JOIN read_samples s ON s.request_id=q.id"
+            # A missing sample means no reread. A measured turn with unknown
+            # usage must retain a null cost rather than looking free.
+            fields.extend(f"coalesce(s.{key},0) AS {key}" for key in READ_COUNTS)
+            fields.append("CASE WHEN s.reread_turns>0 THEN s.reread_input_tokens ELSE 0 END AS reread_input_tokens")
         # Several calls can share a turn. Nested Code Mode callbacks have their
         # own IDs, not another model request. An admission retry has no turn.
-        return [dict(row) for row in db.execute("""
-            SELECT r.parent IS NOT NULL AS child, q.status, q.attempts, q.duration_ms,
-                   q.input, q.cached, q.output, count(c.id) AS tools
+        extra = ", " + ", ".join(fields) if fields else ""
+        turns = [dict(row) for row in db.execute(f"""
+            SELECT r.parent IS NOT NULL AS child, r.rowid AS lane, q.status, q.attempts,
+                   q.duration_ms, q.input, q.cached, q.output, count(c.id) AS tools {extra}
             FROM runs r JOIN requests q ON q.run=r.id
             LEFT JOIN calls c ON c.run=q.run AND c.turn=q.id AND c.started IS NOT NULL
+            {join}
             WHERE r.thread=? AND q.kind='model'
             GROUP BY q.rowid ORDER BY q.rowid
         """, (thread,))]
+    previous = {}
+    for turn in turns:
+        # Root runs share history. Concurrent children have separate prefixes.
+        run = turn.pop("lane")
+        lane = run if turn["child"] else None
+        prior = previous.get(lane)
+        cached = turn["cached"] if turn["status"] == "completed" and turn["attempts"] == 1 else None
+        previous[lane] = cached
+        turn["cache_drop"] = cached < prior if None not in (prior, cached) else None
+    return turns
+
+
+def context_metrics(runs):
+    """Pool observations from matched attempts, without inferring missing measurements."""
+    turns = [turn for run in runs for turn in run.get("model_turns", [])]
+    routed = [turn for turn in turns if turn.get("transport")]
+    compared = [turn for turn in turns if turn.get("cache_drop") is not None]
+    result = dict(
+        peak_input=max((turn["input"] for turn in turns if turn["attempts"] == 1
+                        and turn["status"] == "completed" and turn["input"] is not None), default=None),
+        transport_turns=len(routed),
+        ws_delta_share=round(sum(t["transport"] == "ws_delta" for t in routed) / len(routed), 4)
+        if routed else None,
+        replay_reasons=dict(Counter(t["replay_reason"] for t in routed if t.get("replay_reason")))
+        if routed else None,
+        cache_comparisons=len(compared),
+        cache_drops=dict(Counter(t.get("replay_reason") or "unattributed"
+                                 for t in compared if t["cache_drop"])) if compared else None,
+    )
+    for child, role in ((False, "root"), (True, "subagent")):
+        samples = [turn for run in runs if not run["missing"] for turn in run.get("model_turns", [])
+                   if bool(turn["child"]) == child and None not in (turn["input"], turn["cached"])]
+        tokens = sum(turn["input"] for turn in samples)
+        result[f"{role}_cache_share"] = round(sum(t["cached"] for t in samples) / tokens, 4) if tokens else None
+    for key in (*READ_COUNTS, "reread_input_tokens"):
+        values = [turn.get(key) for turn in turns]
+        result[key] = sum(values) if values and None not in values else None
+    for op in ("plan", "edit"):
+        counts = [run["tool_calls"].get(f"memory.{op}", 0) for run in runs
+                  if run.get("prompted_memory") is not None and op not in run["prompted_memory"]]
+        result[f"autonomous_memory_{op}"] = sum(counts) if counts else None
+    return result
 
 
 def tool_counts(events):
@@ -329,11 +387,14 @@ def attempt(service, task, project, options, solution=None):
     calls, completed = tool_counts(state["events"])
     model = next((entry for entry in state["provider"].get("models", [])
                   if entry["slug"] == runs[root]["model"]), {})
-    return dict(usage, seconds=round(seconds, 1), questions=len(skipped),
+    usage.update(tool_calls=calls, model_turns=turns,
+                 prompted_memory=PROMPTED_MEMORY.get(task["name"], []) if service.live else None)
+    return dict(usage, **context_metrics([usage]), seconds=round(seconds, 1), questions=len(skipped),
+                uncached=usage["input"] - usage["cached"] if not usage["missing"] else None,
                 cache_key_status=model.get("capabilities", {}).get("prompt_cache_key"),
                 cache_share=cache_share(usage),
                 tool_rounds=sum(turn["tools"] > 0 for turn in turns),
-                tool_calls=calls, completed_calls=completed, model_turns=turns,
+                completed_calls=completed,
                 peak_agents=peak_agents(state["events"]),
                 agents=sum(run["parent"] is not None for run in runs.values())), \
         answers[-1] if answers else "", problem or requirement_problem
@@ -392,7 +453,8 @@ def total(attempts):
                 tool_rounds=sum(item["tool_rounds"] for item in attempts)
                 if all(item.get("tool_rounds") is not None for item in attempts) else None,
                 missing=sum(item["missing"] for item in attempts),
-                measured=len(measured), **known,
+                measured=len(measured), **known, **context_metrics(attempts),
+                uncached=known["input"] - known["cached"] if measured else None,
                 cache_share=round(known["cached"] / known["input"], 4) if known["input"] else None,
                 seconds=round(sum(item["seconds"] for item in attempts), 1))
 
@@ -584,7 +646,7 @@ def distribution(runs):
                                         p90=percentile(shares, .9)),
                 cache_key_status=sorted({run["cache_key_status"] for run in runs
                                          if run.get("cache_key_status")}),
-                failures=dict(failures))
+                failures=dict(failures), **context_metrics(runs))
 
 
 def means(task):
@@ -593,6 +655,7 @@ def means(task):
     rounds = task.get("tool_rounds")
     return dict({key: task[key] / task["attempts"] for key in ("requests", "seconds")},
                 **{key: task[key] / tokens if tokens else None for key in TOKENS},
+                uncached=(task["input"] - task["cached"]) / tokens if tokens else None,
                 tool_rounds=rounds / task["attempts"] if rounds is not None else None,
                 attempts=task["attempts"], passed=task["passed"], measured=tokens,
                 **distribution(task["runs"]))
@@ -611,7 +674,7 @@ def compare(before, after):
         # value covers the tasks that have it on both sides.
         found = {key: sum(task[which][key] for task in tasks)
                  for key in ("attempts", "passed", "measured")}
-        for key in ("requests", "seconds", "tool_rounds", *TOKENS):
+        for key in ("requests", "seconds", "tool_rounds", "uncached", *TOKENS):
             values = [task[which][key] for task in tasks
                       if None not in (task["before"][key], task["after"][key])]
             found[key] = sum(values) / len(values) if values else None
@@ -634,7 +697,7 @@ def table(result):
             first, last = a[key], b[key]
             if first is None or last is None:
                 return "unknown"
-            digits = 0 if key in TOKENS else 1
+            digits = 0 if key in (*TOKENS, "uncached") else 1
             text = f"{first:,.{digits}f} → {last:,.{digits}f}"
             return f"{text} ({(last / first - 1) * 100:+.0f}%)" if first else text
 
@@ -642,10 +705,10 @@ def table(result):
             return f"{side['cached'] / side['input']:.0%}" if side["input"] else "?"
 
         return [name, f"{a['passed']}/{a['attempts']} → {b['passed']}/{b['attempts']}",
-                change("requests"), change("tool_rounds"), change("input"), change("output"),
+                change("requests"), change("tool_rounds"), change("input"), change("uncached"), change("output"),
                 f"{share(a)} → {share(b)}", change("seconds")]
 
-    rows = [["Task", "Passed", "Requests", "Tool rounds", "Input", "Output", "Cached", "Seconds"]]
+    rows = [["Task", "Passed", "Requests", "Tool rounds", "Input", "Uncached", "Output", "Cached", "Seconds"]]
     rows += [cells(task["name"], task["before"], task["after"]) for task in result["tasks"]]
     rows.append(cells("All", result["before"], result["after"]))
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
@@ -660,6 +723,34 @@ def table(result):
         shares = " / ".join(f"{dist[k]:.1%}" for k in ("p10", "median", "p90")) if dist["count"] else "unknown"
         lines.append(f"{label.title():10}{times:26}{shares} ({dist['count']}/{side['attempts']} measured)")
     a, b = result["before"], result["after"]
+    lines.extend(["", "Pooled model measurements         Before       After"])
+
+    def metric(label, left, right, fmt=","):
+        def cell(value):
+            return format(value, fmt) if value is not None else "unknown"
+        lines.append(f"{label:28} {cell(left):>11} {cell(right):>11}")
+
+    for key, label in (("root_cache_share", "Root cache share"),
+                       ("subagent_cache_share", "Subagent cache share"),
+                       ("ws_delta_share", "WebSocket delta share")):
+        metric(label, a[key], b[key], ".1%")
+    for key, label in (("transport_turns", "Turns with transport"), ("peak_input", "Peak input"),
+                       ("cache_comparisons", "Cache comparisons"),
+                       ("rereads", "Re-read calls"), ("reread_turns", "Re-read turns"),
+                       ("reread_input_tokens", "Re-read input upper bound"),
+                       ("truncated_reads", "Reads of shortened results"),
+                       ("truncated_recalls", "Recalls of shortened results"),
+                       ("ccm_full", "CCM_FULL overrides"), ("repeated_sources", "Repeated sources"),
+                       ("repeated_files", "Repeated file reads"),
+                       ("autonomous_memory_plan", "Unprompted memory plan"),
+                       ("autonomous_memory_edit", "Unprompted memory edit")):
+        metric(label, a[key], b[key])
+    for key, title in (("cache_drops", "Cache drops"), ("replay_reasons", "Dispatch reasons")):
+        left, right = a[key], b[key]
+        metric(title, *(sum(counts.values()) if counts is not None else None for counts in (left, right)))
+        for reason in sorted(set(left or {}) | set(right or {})):
+            metric("  " + reason, *(counts.get(reason, 0) if counts is not None else None
+                                   for counts in (left, right)))
     if a["cache_key_status"] or b["cache_key_status"]:
         labels = [", ".join(side["cache_key_status"]) or "unknown" for side in (a, b)]
         lines.append(f"Cache key support  {labels[0]} → {labels[1]}")

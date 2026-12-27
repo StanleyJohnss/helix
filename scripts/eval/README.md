@@ -63,11 +63,20 @@ For an unattended run on a Mac, rebuild the evaluation service first and add `--
 
 The run stops when the plan has no usage left, at an error or with Control-C. It keeps finished attempts and marks the result as incomplete. On Control-C or a plan limit, it cancels the current work so the service cannot resume it on the next launch. Each attempt starts in a separate temporary folder. Live attempts move into `work` in the state folder after checking. To remove the sign-in, delete the **Helix ChatGPT** item of this installation in Keychain Access and disconnect Helix in the ChatGPT settings.
 
-An attempt passes when the run completes in time and the checker finds no problem. Nobody answers questions: they are skipped, counted, and Astra goes on. If the work ends before a planned change of goal arrives, the message starts a new turn.
+An attempt passes when the run completes in time and the checker finds no problem. Nobody answers questions: they are skipped, counted, and Astra goes on. If the work ends before a planned change of goal arrives, the message starts a new turn unless the task requires mid-run delivery.
 
-A result holds, per attempt and in total, passes, requests, input, cached and output tokens, requests with missing usage, agents, questions and seconds. Subagents count. A new goal during the work stops a request, which can lose its token counts. Token sums and `cache_share`, cached input divided by input, hold only the attempts with all counts. `measured` says how many these are.
+A result holds, per attempt and in total, passes, requests, input, cached and output tokens, requests with missing usage, agents, questions and seconds. Subagents count. Interrupting a request can lose its token counts. Token sums and `cache_share`, cached input divided by input, hold only the attempts with all counts. `measured` says how many these are.
 
 `compare` uses the tasks that both results have in the same version, and each task weighs the same. A task's version covers its files, messages and checker. The comparison also pools individual attempts for median and p95 duration, cache share percentiles, tool counts and failure reasons. Attempts vary: with three per task, one pass more or less says little. Look for changes that hold across tasks and repeats.
+
+### Reading the measurements
+
+The first table compares means per attempt, including uncached input (input minus cached) and wall time in seconds. The second section pools observations across the matching tasks. Use `compare --json` for the same breakdown by task. Earlier reports remain readable. Missing measurements appear as `unknown` or JSON `null`.
+
+- Root and subagent cache shares divide reported cached tokens by input for each group, using model requests from attempts with complete usage. Peak input uses completed, single-attempt model requests.
+- WebSocket delta share divides `ws_delta` turns by model turns with a recorded transport. Dispatch reasons count every recorded label, including first requests and retries. A cache drop is a decrease in reported cached tokens between adjacent completed, single-attempt model requests with known counts. Root runs share one history. Each child is compared with itself. A retry or an automatic steer successor can combine several usage records in one turn. Such a turn breaks the comparison on both sides. Its last transport and reason still count, and complete aggregate usage still contributes to cache shares and token totals. The second request’s label describes what happened on that request. It cannot establish why a provider missed the cache. A drop without a label is `unattributed`.
+- Re-read calls count each qualifying tool call once, even when it reads several files or matches several categories. Re-read turns count the next completed model request in the same run and revision once per batch. Its full input is an upper bound on extra tokens because the turn may do other work too. Reads and recalls of shortened outputs, repeated sources and files, and `# CCM_FULL` overrides also have separate counters.
+- Unprompted memory usage counts attempts to call `memory plan` or `memory edit` in live tasks that did not request that operation. Add any explicitly requested operations to [prompted_memory.json](prompted_memory.json) when writing a task. Labels apply to the whole task and stay outside its version hash. Scripted solutions never count as autonomous behavior.
 
 ## Add a task
 
