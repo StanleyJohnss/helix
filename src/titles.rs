@@ -294,7 +294,12 @@ async fn run(app: &App, owner: &str) -> Result<()> {
 }
 
 pub fn after_response(app: &App, r: &Run, response: &Value) {
-    if r.scheduled || r.parent.is_some() || r.revision != 1 || answer(response).is_none() {
+    if r.scheduled || r.parent.is_some() || r.revision != 1 {
+        return;
+    }
+    // The first turn may only call tools and wait indefinitely. If capacity
+    // was unavailable then, keep the original opportunity at the final answer.
+    if r.turns > 0 && answer(response).is_none() {
         return;
     }
     let app = app.clone();
@@ -314,13 +319,21 @@ mod tests {
         "HTTP 403 with v2.1.0\nCheck src/auth/token.rs:42 and explain the error.";
 
     async fn fixture(auto: bool, title: &str) -> Result<(tempfile::TempDir, App, Run)> {
+        fixture_with_message(auto, title, INITIAL_MESSAGE).await
+    }
+
+    async fn fixture_with_message(
+        auto: bool,
+        title: &str,
+        message: &str,
+    ) -> Result<(tempfile::TempDir, App, Run)> {
         let dir = tempfile::tempdir()?;
         let app = Service::open(dir.path().canonicalize()?, true).await?;
         let r = app.transaction(|db| {
             let thread = chats::create(db, &Value::Null, title)?;
             let args = json!({
                 "thread":thread["id"],"mode":"persistent","auto_title":auto,
-                "text":INITIAL_MESSAGE
+                "text":message
             });
             let id = commands::new_run(&app, db, &args, false)?;
             db.execute(
@@ -350,9 +363,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn title_cost_is_separate_from_the_model_turn_and_does_not_enter_chat() -> Result<()> {
-        let (_dir, app, r) = fixture(true, "New chat").await?;
+    async fn wait_for_title(app: &App, r: &Run, status: &str) -> Result<()> {
         app.transaction(|db| {
             db.execute("UPDATE runs SET status='ready' WHERE id=?", [&r.id])?;
             Ok(())
@@ -363,8 +374,8 @@ mod tests {
                 let moved = app.moved.notified();
                 let complete = app.db.lock().query_row(
                     "SELECT EXISTS(SELECT 1 FROM runs r JOIN threads t ON r.thread=t.id
-                     WHERE r.status='completed' AND r.id=? AND t.title='Fixture chat title')",
-                    [&r.id],
+                     WHERE r.status=? AND r.id=? AND t.title='Fixture chat title')",
+                    [status, &r.id],
                     |row| row.get::<_, bool>(0),
                 )?;
                 if complete {
@@ -376,7 +387,20 @@ mod tests {
         .await;
         app.shutdown.cancel();
         dispatch.await?;
-        ready??;
+        ready?
+    }
+
+    #[tokio::test]
+    async fn a_tool_only_first_turn_names_the_chat_before_the_final_answer() -> Result<()> {
+        let message = r#"fixture:[[{"name":"wait","args":{"for":"timer","seconds":600}}]]"#;
+        let (_dir, app, r) = fixture_with_message(true, "New chat", message).await?;
+        wait_for_title(&app, &r, "waiting").await
+    }
+
+    #[tokio::test]
+    async fn title_cost_is_separate_from_the_model_turn_and_does_not_enter_chat() -> Result<()> {
+        let (_dir, app, r) = fixture(true, "New chat").await?;
+        wait_for_title(&app, &r, "completed").await?;
         let db = app.db.lock();
         let usage = one(
             &db,
