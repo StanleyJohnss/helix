@@ -5,7 +5,7 @@ use helix_calendar::{Found, Source, Watched};
 use std::{collections::HashSet, sync::atomic::AtomicBool};
 
 mod folder;
-mod fsevents;
+pub(crate) mod fsevents;
 
 /// One small Gmail request per mail trigger, plus a search after new mail.
 const MAIL_INTERVAL: i64 = 60;
@@ -13,8 +13,6 @@ const MAIL_BACKOFF: i64 = 900;
 /// A dead network volume can block a read forever.
 const SCAN_LIMIT: Duration = Duration::from_secs(60);
 const RESOLVE_LIMIT: Duration = Duration::from_secs(10);
-/// How long the folder loop leaves due work alone while an update waits.
-const DRAIN_PAUSE: Duration = Duration::from_secs(5);
 
 pub const RECONNECT: &str = "Reconnect the Gmail account for this task.";
 const UNREACHABLE: &str = "Could not check Gmail. Helix will retry.";
@@ -164,10 +162,10 @@ fn trouble(app: &App, seen: &Watched, problem: Option<&'static str>) -> Result<(
     app.transaction(|db| helix_calendar::trouble(db, seen, problem))
 }
 
-fn watched(app: &App, mail: bool) -> Vec<Watched> {
-    let mut list = helix_calendar::watched(&app.db.lock()).unwrap_or_default();
+fn watched(app: &App, mail: bool) -> Result<Vec<Watched>> {
+    let mut list = helix_calendar::watched(&app.db.lock())?;
     list.retain(|seen| matches!(seen.source, Source::Mail { .. }) == mail);
-    list
+    Ok(list)
 }
 
 /// When each trigger may ask Gmail again. A new trigger has no entry.
@@ -201,27 +199,30 @@ async fn mail(app: &App) {
         if app.triggers.signed_in.swap(false, Ordering::AcqRel) {
             pace = Pace::default();
         }
-        check_mail(app, &mut pace, now).await;
+        let active = check_mail(app, &mut pace, now).await;
         let next = pace.0.values().map(|(at, _)| *at).min();
         let wait = next.map_or(MAIL_INTERVAL, |at| (at - now()).clamp(5, MAIL_INTERVAL));
         tokio::select! {
             _ = app.shutdown.cancelled() => break,
             _ = app.triggers.mail.notified() => {}
-            _ = tokio::time::sleep(Duration::from_secs(wait as u64)) => {}
+            _ = tokio::time::sleep(Duration::from_secs(wait as u64)), if active && !app.updates.draining() => {}
         }
     }
 }
 
-async fn check_mail(app: &App, pace: &mut Pace, clock: impl Fn() -> i64) {
-    let list = watched(app, true);
+/// Keep the timer for active mail triggers and to retry a failed schedule read.
+async fn check_mail(app: &App, pace: &mut Pace, clock: impl Fn() -> i64) -> bool {
+    let Ok(list) = watched(app, true) else {
+        return true;
+    };
     let keys: HashSet<&str> = list.iter().map(Watched::key).collect();
     pace.0.retain(|key, _| keys.contains(key.as_str()));
     for seen in &list {
         if app.shutdown.is_cancelled() || app.updates.draining() {
-            return;
+            break;
         }
         if app.profiles.lock()["gmail"]["loading"] == true {
-            return;
+            break;
         }
         let _ = if connected(app, seen.gmail.as_deref()) {
             if !pace.due(seen.key(), clock()) {
@@ -256,6 +257,7 @@ async fn check_mail(app: &App, pace: &mut Pace, clock: impl Fn() -> i64) {
             trouble(app, seen, Some(RECONNECT))
         };
     }
+    !list.is_empty()
 }
 
 async fn new_mail(app: &App, seen: &Watched, at: i64) -> Result<helix_gmail::NewMail> {
@@ -316,9 +318,12 @@ async fn folders(app: &App) {
     let mut checking: HashSet<String> = HashSet::new();
     while !app.shutdown.is_cancelled() {
         let list = watched(app, false);
-        open.retain(|key, _| list.iter().any(|seen| seen.key() == key));
+        let idle = list.as_ref().is_ok_and(Vec::is_empty);
+        if let Ok(active) = &list {
+            open.retain(|key, _| active.iter().any(|seen| seen.key() == key));
+        }
         let mut next = Instant::now() + folder::INTERVAL;
-        for seen in &list {
+        for seen in list.iter().flatten() {
             let Source::Folder { path } = &seen.source else {
                 continue;
             };
@@ -327,18 +332,11 @@ async fn folders(app: &App) {
                 stream: Arc::default(),
                 plan: folder::Plan::new(at),
             });
-            if checking.contains(&seen.id) {
+            if checking.contains(&seen.id) || app.updates.draining() {
                 continue;
             }
-            // Work waiting for an update to install must not spin this loop.
-            let draining = app.updates.draining();
-            if entry.plan.due() > at || draining {
-                let pause = if draining {
-                    DRAIN_PAUSE
-                } else {
-                    Duration::ZERO
-                };
-                next = next.min(entry.plan.due().max(at + pause));
+            if entry.plan.due() > at {
+                next = next.min(entry.plan.due());
                 continue;
             }
             entry.plan.start();
@@ -355,7 +353,8 @@ async fn folders(app: &App) {
         tokio::select! {
             _ = app.shutdown.cancelled() => break,
             _ = app.triggers.folders.notified() => {}
-            _ = tokio::time::sleep_until(next) => {}
+            // Cancelling a queued update wakes both trigger loops directly.
+            _ = tokio::time::sleep_until(next), if !idle && !app.updates.draining() => {}
             Some(done) = checks.join_next() => match done {
                 Ok((seen, took, ok)) => {
                     checking.remove(&seen.id);
@@ -368,7 +367,11 @@ async fn folders(app: &App) {
                     eprintln!("Unable to check a watched folder: {error}");
                     checks = tokio::task::JoinSet::new();
                     checking.clear();
-                    tokio::time::sleep(DRAIN_PAUSE).await;
+                    // Back off only after a failed task to avoid a tight crash loop.
+                    tokio::select! {
+                        _ = app.shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    }
                 }
             },
             Some(key) = events.recv() => {

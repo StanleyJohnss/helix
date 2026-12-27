@@ -232,11 +232,13 @@ struct BrowserChecks {
                               backing: .buffered, defer: false)
         window.contentView = tab.web
         tab.load(URL(string: root + "/" + mode)!)
-        for _ in 0..<240 {
-            try await Task.sleep(for: .milliseconds(50))
-            if !tab.loading && tab.web.url != nil { break }
+        var superseded: [Bool] = []
+        tab.whenPageReady { superseded.append($0) }
+        let ready = await withCheckedContinuation { done in
+            tab.whenPageReady { done.resume(returning: $0) }
         }
-        try require(!tab.loading && tab.failure == nil && tab.origin == root, "Fixture did not load")
+        try require(superseded == [false] && ready && !tab.loading && tab.failure == nil && tab.origin == root,
+                    "A pending quote outlived its request, or the page was not ready")
         func action(_ name: String, extra: [String: Any] = [:]) async throws -> [String: Any] {
             let request = ["action": name] as [String: Any]
             return try await tab.interact(request.merging(extra) { a, _ in a }, lease: "fixture") { true }
@@ -264,8 +266,10 @@ struct BrowserChecks {
             _ = try await action("read")
             let closed = root + "/dropped"
             tab.load(URL(string: closed)!)
-            try await settle()
-            try require(tab.failure != nil && tab.shown == closed, "A failed address was forgotten")
+            let readyAfterDrop = await withCheckedContinuation { done in
+                tab.whenPageReady { done.resume(returning: $0) }
+            }
+            try require(!readyAfterDrop && tab.failure != nil && tab.shown == closed, "A failed page accepted a quote")
             tab.reload()
             try require(tab.failure == nil && tab.failed == nil, "Reload kept the old failure")
             try await settle()

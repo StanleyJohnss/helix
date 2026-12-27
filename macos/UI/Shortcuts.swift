@@ -1,5 +1,6 @@
 import AppIntents
 import AppKit
+import Combine
 
 /// Actions for the Shortcuts app. They run inside Helix and go through the
 /// same service commands as its window. The build extracts their description
@@ -99,8 +100,14 @@ struct HelixChatResultIntent: AppIntent {
             if session.restarting { throw HelixIntentError.restarting }
             let result: HelixObject
             do {
-                result = try await session.transport.send("thread.result", ["thread": chat.id]) as? HelixObject ?? [:]
-                lost = nil
+                // A recovered wait can remain open for hours. Reset the
+                // outage deadline on contact, before waiting again.
+                if lost != nil {
+                    _ = try await session.transport.send("service.status")
+                    lost = nil
+                }
+                result = try await session.transport.send(wait ? "thread.wait" : "thread.result",
+                                                          ["thread": chat.id]) as? HelixObject ?? [:]
             } catch where wait && Transport.lostContact(error) && !session.stopped {
                 // The task survives a restart of its service.
                 let since = lost ?? .now
@@ -118,9 +125,7 @@ struct HelixChatResultIntent: AppIntent {
             case "waiting" where asks, "paused" where asks: throw HelixIntentError.waiting
             case "paused": throw HelixIntentError.ended("The task is paused.")
             case "idle": throw HelixIntentError.ended("This chat has no task yet.")
-            default:
-                guard wait else { throw HelixIntentError.running }
-                try await Task.sleep(for: .seconds(1))
+            default: throw HelixIntentError.running
             }
         }
     }
@@ -215,15 +220,25 @@ enum HelixIntentError: Error, CustomLocalizedStringResourceConvertible {
 }
 
 @MainActor enum HelixIntents {
+    static let sessionChanged = PassthroughSubject<Void, Never>()
+
     /// Shortcuts can launch Helix just for this action, before its first snapshot.
     static func session() async throws -> HelixSession {
-        for _ in 0..<100 {
+        let (changes, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let observer = sessionChanged.sink { signal.yield(()) }
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(15))
+            signal.finish()
+        }
+        defer { observer.cancel(); timeout.cancel() }
+        signal.yield(())
+        for await _ in changes {
             if let session = (NSApp?.delegate as? HelixDelegate)?.session {
                 if session.connected { return session }
                 if session.stopped { throw HelixIntentError.offline }
             }
-            try await Task.sleep(for: .milliseconds(150))
         }
+        try Task.checkCancellation()
         throw HelixIntentError.offline
     }
 }

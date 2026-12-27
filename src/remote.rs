@@ -23,6 +23,7 @@ pub struct Remote(AsyncMutex<State>);
 #[derive(Default)]
 struct State {
     saved: Saved,
+    pair_changed: Arc<Notify>,
     running: Option<network::Running>,
     error: Option<String>,
 }
@@ -190,6 +191,7 @@ impl State {
         });
         next.write(&app.root)?;
         self.saved = next;
+        self.pair_changed.notify_waiters();
         app.changed();
         Ok(session)
     }
@@ -232,6 +234,7 @@ impl State {
             } else {
                 "Mobile Remote stopped, but the change could not be saved. Check disk access before restarting Helix.".to_owned()
             });
+            self.pair_changed.notify_waiters();
             return Err(error);
         }
         Ok(())
@@ -312,9 +315,40 @@ pub async fn restore(app: &App) {
     }
 }
 
+/// Keep a single read open for this public invitation ID. Only pairing
+/// changes and clock adjustments can change the deadline or invalidate it.
+async fn wait(app: &App, id: &str) -> Result<Value> {
+    let mut clock = app.power.subscribe();
+    loop {
+        let state = app.remote.0.lock().await;
+        let remaining = state
+            .saved
+            .pair
+            .as_ref()
+            .filter(|pair| pair.id == id)
+            .and_then(|pair| chrono::DateTime::from_timestamp(pair.expires, 0))
+            .and_then(|expires| (expires - chrono::Utc::now()).to_std().ok());
+        let Some(remaining) = remaining else {
+            return Ok(state.describe());
+        };
+        // Register under the same lock as exchange so a scan cannot be lost.
+        let changed = state.pair_changed.clone().notified_owned();
+        drop(state);
+        tokio::select! {
+            _ = changed => {},
+            _ = tokio::time::sleep(remaining) => {},
+            _ = clock.changed() => {},
+            _ = app.shutdown.cancelled() => bail!("Helix is stopping."),
+        }
+    }
+}
+
 /// Called only by the private native socket. Secrets stay out of snapshots and
 /// the generic command receipt table.
 pub async fn command(app: &App, op: &str, args: &Value) -> Result<Value> {
+    if op == "wait" {
+        return wait(app, required(args, "pair_id")?).await;
+    }
     let mut state = app.remote.0.lock().await;
     let mut link = None;
     match op {
@@ -334,6 +368,7 @@ pub async fn command(app: &App, op: &str, args: &Value) -> Result<Value> {
         "revoke" => state.revoke(app, false).await?,
         _ => bail!("Unknown Mobile Remote command"),
     }
+    state.pair_changed.notify_waiters();
     app.changed();
     let mut value = state.describe();
     if let Some(link) = link {

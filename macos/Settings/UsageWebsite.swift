@@ -19,7 +19,7 @@ final class UsageWebsite: NSObject, ObservableObject, NSWindowDelegate, WKNaviga
     private var window: NSWindow?
     private var web: WKWebView?
     private var observation: AnyCancellable?
-    private var scan: Task<Void, Never>?
+    private var scan: UsagePage? { didSet { oldValue?.cancel() } }
     private var timeout: Task<Void, Never>?
     private var lastAttempt = Date.distantPast
     private var retryAfter = Date.distantPast
@@ -118,6 +118,32 @@ final class UsageWebsite: NSObject, ObservableObject, NSWindowDelegate, WKNaviga
         message = nil
     }
 
+    struct Refresh: Equatable {
+        let account: String
+        let due: Date
+    }
+
+    /// The website has no push feed. Arm one deadline per reading or failed
+    /// attempt. Account, connection and visibility changes replace that task.
+    private static let refreshAge: TimeInterval = 300
+    func nextRefresh(for id: String?) -> Refresh? {
+        guard let id, id == account, linked, !checking, window == nil else { return nil }
+        var due = max(lastAttempt + 60, retryAfter)
+        if let report, let lastReset = report.current(at: .now).map({ $0.resetsAt ?? .distantFuture }).max() {
+            due = max(due, min(report.observedAt + Self.refreshAge, lastReset))
+        }
+        return Refresh(account: id, due: due)
+    }
+
+    func refreshWhenDue(_ request: Refresh) async {
+        let delay = min(request.due, .distantFuture).timeIntervalSinceNow
+        if delay > 0 {
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+        }
+        guard !Task.isCancelled, NSApp.isActive else { return }
+        refresh(request.account, maxAge: Self.refreshAge)
+    }
+
     func refresh(_ id: String, maxAge: TimeInterval) {
         #if !HELIX_UI_TESTING
         guard id == account, linked, window == nil, !checking, let identifier = storeID(id),
@@ -135,25 +161,23 @@ final class UsageWebsite: NSObject, ObservableObject, NSWindowDelegate, WKNaviga
         let page = WKWebView(frame: NSRect(x: 0, y: 0, width: 1050, height: 760), configuration: config)
         web = page
         page.navigationDelegate = self
-        observation = page.publisher(for: \.url).sink { [weak self, weak page] url in
+        observation = page.publisher(for: \.url).removeDuplicates().sink { [weak self, weak page] url in
             guard let self, let page, self.web === page else { return }
             self.host = url?.host ?? ""
             self.preview = nil
-            self.scan?.cancel()
+            self.scan = nil
             if !page.isLoading && UsagePage.isUsage(url) { self.read(page) }
         }
         return page
     }
 
     private func detach() {
-        scan?.cancel()
-        timeout?.cancel()
+        endCheck()
         observation = nil
         web?.navigationDelegate = nil
         web?.stopLoading()
         web = nil
         preview = nil
-        checking = false
     }
 
     fileprivate func load() {
@@ -162,35 +186,46 @@ final class UsageWebsite: NSObject, ObservableObject, NSWindowDelegate, WKNaviga
             message = "Try again after " + retryAfter.formatted(date: .omitted, time: .standard) + "."
             return
         }
-        scan?.cancel()
+        timeout?.cancel()
+        timeout = nil
+        beginCheck()
+        web.load(URLRequest(url: Self.url, cachePolicy: .reloadIgnoringLocalCacheData))
+    }
+
+    private func beginCheck() {
+        scan = nil
         checking = true
         preview = nil
         message = nil
-        timeout?.cancel()
+        // Redirects, URL changes and hydration share one deadline.
+        guard timeout == nil, let web else { return }
         timeout = Task { [weak self, weak web] in
             do { try await Task.sleep(for: .seconds(30)) } catch { return }
-            if let self, self.web === web { self.fail("ChatGPT Usage took too long to load.") }
+            guard !Task.isCancelled, let self, self.web === web else { return }
+            self.fail(self.scan == nil ? "ChatGPT Usage took too long to load."
+                      : "No limits found. Check your sign-in and open Usage again.")
         }
-        web.load(URLRequest(url: Self.url, cachePolicy: .reloadIgnoringLocalCacheData))
+    }
+
+    private func endCheck() {
+        scan = nil
+        timeout?.cancel()
+        timeout = nil
+        checking = false
     }
 
     private func fail(_ text: String) {
         message = text
-        timeout?.cancel()
-        checking = false
-        if window == nil { detach() }
+        if window == nil { detach() } else { endCheck() }
     }
 
     func webView(_ page: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         guard page === web else { return }
-        scan?.cancel()
-        preview = nil
-        checking = true
-        message = nil
+        beginCheck()
     }
 
     func webView(_ page: WKWebView, didFinish navigation: WKNavigation!) {
-        guard page === web else { return }
+        guard page === web, checking else { return }
         if UsagePage.isUsage(page.url) { read(page) }
         else if window == nil {
             report = nil
@@ -200,30 +235,18 @@ final class UsageWebsite: NSObject, ObservableObject, NSWindowDelegate, WKNaviga
 
     private func read(_ page: WKWebView) {
         guard let account else { return }
-        scan?.cancel()
+        if !checking { beginCheck() }
         let date = Date.now
-        scan = Task { [weak self, weak page] in
-            // The settings dialog hydrates after the main document finishes.
-            for delay in [0, 250, 500, 1000, 2000, 4000, 6000] {
-                do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
-                guard let self, let page, page === self.web else { return }
-                if page.isLoading { continue }
-                let windows = try? await UsagePage.read(page, observedAt: date)
-                guard !Task.isCancelled, page === self.web, self.account == account else { return }
-                guard let windows, !windows.isEmpty else { continue }
-                let reading = UsageSource(account: account, observedAt: date, windows: windows)
-                self.timeout?.cancel()
-                self.message = nil
-                self.checking = false
-                if self.window == nil {
-                    self.report = reading
-                    self.detach()
-                } else {
-                    self.preview = reading
-                }
-                return
+        scan = UsagePage(page, observedAt: date) { [weak self, weak page] windows in
+            guard let self, let page, page === self.web, self.account == account, !windows.isEmpty else { return }
+            let reading = UsageSource(account: account, observedAt: date, windows: windows)
+            if self.window == nil {
+                self.report = reading
+                self.detach()
+            } else {
+                self.endCheck()
+                self.preview = reading
             }
-            self?.fail("No limits found. Check your sign-in and open Usage again.")
         }
     }
 

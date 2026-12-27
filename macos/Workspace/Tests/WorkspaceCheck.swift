@@ -51,6 +51,11 @@ private struct Failure: LocalizedError {
                     print("Reliability checks passed")
                     exit(0)
                 }
+                try await pdfSearch(folder)
+                if ProcessInfo.processInfo.environment["HELIX_CHECK"] == "pdf-search" {
+                    print("PDF search checks passed")
+                    exit(0)
+                }
                 try addresses()
                 try rules()
                 try await model(folder)
@@ -2278,6 +2283,25 @@ private struct Failure: LocalizedError {
         tab.compose(selection)
         await tab.saveComment("Long thought", on: selection)
         try require(tab.draft?.text == "Long thought" && tab.notice != nil, "the words were lost")
+    }
+
+    static func pdfSearch(_ folder: URL) async throws {
+        let file = folder.appendingPathComponent("search.pdf")
+        pdf(file)
+        let viewer = HelixPDFContainer.Viewer(HelixDocumentTab(path: file.path))
+        defer { viewer.close() }
+        let document = PDFDocument(url: file)!
+        viewer.view.document = document
+        let pending = Task { await viewer.find("Revenue", step: 1) }
+        let center = NotificationCenter.default
+        let began = center.addObserver(forName: .PDFDocumentDidBeginFind, object: document, queue: .main) { _ in
+            pending.cancel()
+        }
+        let cancelled = await pending.value
+        center.removeObserver(began)
+        try require(pending.isCancelled && cancelled.count == 0 && !document.isFinding, "PDF search survived cancellation")
+        let again = await viewer.find("Revenue", step: 1)
+        try require(again.count == 42 && again.index == 1, "A cancelled search lost or duplicated PDF matches")
     }
 
     static func paged(_ folder: URL) async throws {

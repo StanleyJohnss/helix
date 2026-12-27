@@ -7,7 +7,7 @@ work="$(mktemp -d /tmp/hxfz.XXXXXXXX)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/app/Contents/MacOS" "$work/home"
 chmod 700 "$work/home"
-"$macos/Tests/swiftc.sh" -swift-version 5 -O -D HELIX_UI_TESTING \
+"$macos/Tests/swiftc.sh" --ui -swift-version 5 -O -D HELIX_UI_TESTING "$macos/UI/LiveStream.swift" \
     "$macos/Transport.swift" "$macos/Tests/TransportFuzz.swift" -o "$work/app/Contents/MacOS/helix-service"
 env HELIX_FIXTURE=1 HELIX_HOME="$work/home" "$work/app/Contents/MacOS/helix-service" 2>"$work/seed" || {
     echo "transport: failed at seed $(head -n1 "$work/seed"); replay with HELIX_FUZZ_START=<seed> HELIX_FUZZ_SEEDS=1" >&2

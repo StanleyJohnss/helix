@@ -250,9 +250,8 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
     }
 
     private func reveal(_ quote: String, in tab: HelixWebTab) {
-        Task {
-            for _ in 0..<40 where tab.loading { try? await Task.sleep(for: .milliseconds(250)) }
-            tab.marks.reveal(quote)
+        tab.whenPageReady { [weak tab] ready in
+            if ready { tab?.marks.reveal(quote) }
         }
     }
 

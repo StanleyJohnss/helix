@@ -489,18 +489,16 @@ fn wait(link: &Link, thread: &str, json: bool) -> Result<i32> {
     let program = identity();
     let mut lost: Option<Instant> = None;
     loop {
-        match link.read("thread.result", json!({"thread":thread})) {
-            Ok(result) => {
-                lost = None;
-                let asked = waiting_for_owner(&result);
-                // A running task may go on while a question is open.
-                if !live(&result["status"])
-                    || result["status"] == "paused"
-                    || (asked && result["status"] == "waiting")
-                {
-                    return Ok(print(&result, json));
-                }
-            }
+        // A restored wait can stay open for hours. Confirm reconnection once
+        // so a later outage gets its own recovery window.
+        let response = if lost.is_some() {
+            link.read("service.status", json!({}))
+        } else {
+            link.read("thread.wait", json!({"thread":thread}))
+        };
+        match response {
+            Ok(_) if lost.is_some() => lost = None,
+            Ok(result) => return Ok(print(&result, json)),
             // Reading is safe to repeat while the service restarts.
             Err(error) if error.is::<Lost>() => {
                 // An update moved this program away, and the new service only
@@ -518,6 +516,7 @@ fn wait(link: &Link, thread: &str, json: bool) -> Result<i32> {
                     since.elapsed() < Duration::from_secs(60),
                     "Helix Service is not running. The task continues when it starts. Then try helix wait {short}."
                 );
+                sleep(Duration::from_millis(500));
             }
             Err(error) => {
                 return Err(
@@ -525,7 +524,6 @@ fn wait(link: &Link, thread: &str, json: bool) -> Result<i32> {
                 );
             }
         }
-        sleep(Duration::from_millis(500));
     }
 }
 

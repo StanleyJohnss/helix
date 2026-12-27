@@ -1,7 +1,10 @@
 //! A minimal binding to macOS file system events. It reports only that
 //! something below a folder changed.
 use core_foundation::{array::CFArray, base::TCFType, string::CFString};
-use std::ffi::{c_char, c_void};
+use std::{
+    ffi::{c_char, c_void},
+    time::Duration,
+};
 
 type Raw = *mut c_void;
 
@@ -75,6 +78,14 @@ extern "C" fn release(info: *const c_void) {
 impl Stream {
     /// None if macOS refuses. The periodic folder check still works then.
     pub fn new(path: &str, notice: impl Fn() + Send + Sync + 'static) -> Option<Self> {
+        Self::with_latency(path, Duration::from_secs(1), notice)
+    }
+
+    pub fn with_latency(
+        path: &str,
+        latency: Duration,
+        notice: impl Fn() + Send + Sync + 'static,
+    ) -> Option<Self> {
         let paths = CFArray::from_CFTypes(&[CFString::new(path)]);
         let info: *mut Notice = Box::into_raw(Box::new(Box::new(notice)));
         let context = Context {
@@ -93,7 +104,7 @@ impl Stream {
                 &context,
                 paths.as_CFTypeRef(),
                 SINCE_NOW,
-                1.0,
+                latency.as_secs_f64(),
                 WATCH_ROOT,
             );
             if stream.is_null() {

@@ -4,13 +4,13 @@ use rusqlite::OptionalExtension;
 
 const MAX_WAIT: i64 = 365 * 86_400;
 
-/// Share a notification among scripts of one run. Stream chunks, usage
-/// updates and other chats should not wake every waiting Code Mode process.
+/// Share a notification across a run's scripts and network retries. Stream
+/// chunks, usage updates and other chats should not wake every waiter.
 #[derive(Default)]
 pub struct Listeners(Mutex<HashMap<String, std::sync::Weak<Notify>>>);
 
 impl Listeners {
-    fn subscribe(&self, run: &str) -> Arc<Notify> {
+    pub fn subscribe(&self, run: &str) -> Arc<Notify> {
         let mut listeners = self.0.lock();
         if let Some(signal) = listeners.get(run).and_then(std::sync::Weak::upgrade) {
             return signal;
@@ -18,6 +18,13 @@ impl Listeners {
         let signal = Arc::new(Notify::new());
         listeners.insert(run.to_owned(), Arc::downgrade(&signal));
         signal
+    }
+
+    // An update needs every driver to reach a safe boundary.
+    pub fn wake_for_update(&self) {
+        for signal in self.0.lock().values().filter_map(std::sync::Weak::upgrade) {
+            signal.notify_waiters();
+        }
     }
 
     // The service holds the writer lock through commit. A new subscriber

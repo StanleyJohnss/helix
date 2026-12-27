@@ -174,6 +174,7 @@ fn spawn_job(app: &App, selection: workspace::Selection, id: &str, auth: Authori
         }
         drop(selection);
         app.jobs.lock().remove(&key);
+        app.updates.recheck_deferred();
         app.dispatch.notify_one();
     });
 }

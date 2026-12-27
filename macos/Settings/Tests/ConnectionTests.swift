@@ -16,8 +16,14 @@ final class Transport {
     var remote: [String: Any] = ["enabled": false, "bind_mode": "tailscale", "port": 7742,
                                  "address": "", "addresses": [], "devices": []]
 
-    func remoteStatus() async throws -> Any {
+    var invitationWait: CheckedContinuation<Void, Never>?
+
+    func remoteStatus(waitingFor pairID: String? = nil) async throws -> Any {
         guard !stopped else { throw CocoaError(.fileReadUnknown) }
+        if let pairID {
+            precondition(pairID == remote["pair_id"] as? String && invitationWait == nil)
+            await withCheckedContinuation { invitationWait = $0 }
+        }
         return remote
     }
 
@@ -458,10 +464,13 @@ struct ConnectionTests {
         precondition(transport.sent == ["remote.set", "remote.pair"] && model.invitation?.image != nil)
 
         model.draft.port = "70000"
+        Task { await model.watchInvitation() }
+        until { transport.invitationWait != nil }
         transport.remote["pair_id"] = nil
         transport.remote["pair_expires"] = nil
         transport.remote["devices"] = [["name": "Телефон", "created": 123, "expires": 456]]
-        Task { await model.refresh() }
+        transport.invitationWait?.resume()
+        transport.invitationWait = nil
         until { model.status?.devices.count == 1 }
         precondition(model.invitation == nil && model.draft.port == "70000" && model.draft.number == nil)
         model.revoke()
