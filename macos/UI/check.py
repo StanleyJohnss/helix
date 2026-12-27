@@ -12,10 +12,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from load import BUNDLE, call, launch, wait_for
 
 
-def interface(home, steps, *, accessibility=False, timeout=45):
+def interface(home, steps, *, accessibility=False, timeout=45, arguments=()):
     script = home / "smoke.json"
     script.write_text(json.dumps(steps + [{"cmd": "quit"}]))
-    ui = launch(home, "Helix", HELIX_UI_SMOKE=str(script), HELIX_UI_CHECK_AX="1" if accessibility else "0")
+    ui = launch(home, "Helix", arguments=arguments, HELIX_UI_SMOKE=str(script),
+                HELIX_UI_CHECK_AX="1" if accessibility else "0")
     try:
         status = ui.wait(timeout=timeout)
     finally:
@@ -718,9 +719,12 @@ def changes_view(home):
         thread = call(home, "thread.create", project=project, title="Review folder")["id"]
         for trusted in (True, False):
             call(home, "project.trust", project=project, trusted=trusted)
+            # AppKit can remember Git from a previous fixture even with a fresh HOME.
+            # Start with Review so the trusted folder has to override that choice.
             report = interface(home, [{"cmd": "show", "thread": thread}, {"cmd": "keys", "keys": []},
                                       {"cmd": "layout", "action": "tab", "args": {"group": "changes"}},
-                                      {"cmd": "probe", "seconds": 1}, {"cmd": "inspect"}], accessibility=True)
+                                      {"cmd": "probe", "seconds": 1}, {"cmd": "inspect"}], accessibility=True,
+                               arguments=("-HelixChangesView", "review"))
             labels = report[-2]["labels"]
             assert ("Commit" in labels) == trusted and ("Review…" in labels) != trusted, labels
     print("Passed Git in trusted folders and Review with a working copy")
