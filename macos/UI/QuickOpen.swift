@@ -50,7 +50,7 @@ private struct HelixQuickItem: Identifiable {
     var detail = ""
     var hint = ""
     var icon = HelixIcon.chat
-    var strand: (state: HelixState, hue: HelixHue)?
+    var activity: HelixActivityItem?
     /// The words around a match, on a line of their own.
     var excerpt: AttributedString?
     let action: () -> Void
@@ -139,8 +139,8 @@ private struct HelixQuickItem: Identifiable {
 
     private var work: [HelixQuickItem] {
         [HelixActivityItem.Kind.subagent, .command].flatMap { HelixActivityItem.items($0, in: session) }.map { item in
-            HelixQuickItem(id: "work-" + item.id, section: "Agents and commands", title: item.title, detail: item.state,
-                           strand: (item.glyph, item.hue)) {
+            HelixQuickItem(id: "work-" + item.id, section: "Agents and commands", title: item.label, detail: item.state,
+                           activity: item) {
                 if let current = item.latest(in: session) { session.showActivity(current) }
             }
         }
@@ -335,17 +335,21 @@ private struct HelixQuickItem: Identifiable {
         return Button { run(item) } label: {
             HStack(spacing: 10) {
                 Group {
-                    if let strand = item.strand { HelixStrand(state: strand.state, hue: strand.hue) }
+                    if let agent = item.activity?.identity { HelixAgentEmblem(agent: agent) }
+                    else if let work = item.activity { HelixStrand(state: work.glyph, hue: work.hue) }
                     else { HelixGlyph(item.icon, size: 15).foregroundStyle(secondary) }
                 }
                 .frame(width: 18)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: item.title).lineLimit(1)
+                    (item.activity?.heading ?? Text(verbatim: item.title)).lineLimit(1)
                     if let excerpt = item.excerpt {
                         Text(excerpt).font(.system(size: 11.5)).foregroundStyle(secondary).lineLimit(1)
                     }
                 }
                 Spacer(minLength: 8)
+                if let work = item.activity, work.kind == .subagent {
+                    HelixStrand(state: work.glyph, hue: work.hue)
+                }
                 if !item.detail.isEmpty {
                     Text(verbatim: item.detail).font(.system(size: 11.5)).foregroundStyle(secondary).lineLimit(1)
                 }

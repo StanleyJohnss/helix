@@ -23,9 +23,8 @@ import SwiftUI
     /// The agent that started this work, or nil when Helix did.
     private var owner: HelixActivityItem? {
         let id = item.kind == .command ? item.run : item.record.string("parent")
-        guard session.current, !session.composingNewChat, session.threadID == item.thread, id != item.id,
-              let row = session.snapshot.rows("subagents").first(where: { $0.recordID == id }) else { return nil }
-        return HelixActivityItem(kind: .subagent, record: row, thread: item.thread)
+        guard session.threadID == item.thread, id != item.id else { return nil }
+        return HelixActivityItem.agent(id, in: session)
     }
 
     var body: some View {
@@ -55,21 +54,40 @@ import SwiftUI
 
     private var head: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HelixStrand(state: item.glyph, hue: item.hue, large: true)
-            Text(verbatim: item.title)
-                .font(.system(size: item.kind == .command ? 15 : 17, weight: .semibold,
-                              design: item.kind == .command ? .monospaced : .default))
-                .foregroundStyle(Color.helixConversation)
-                .lineLimit(3).help(item.title)
-                .padding(.top, 12).padding(.bottom, 2)
+            if let identity = item.identity {
+                HStack(spacing: 9) {
+                    HelixAgentEmblem(agent: identity, size: 20, badge: true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: item.name).font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(Color.helixConversation)
+                        if item.title != item.name {
+                            Text(verbatim: item.title).font(.system(size: 13))
+                                .foregroundStyle(Color.helixOutput).lineLimit(3)
+                        }
+                    }
+                }
+                .padding(.bottom, 9)
+                .help(item.label)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(item.label)
                 .accessibilityAddTraits(.isHeader)
+            } else {
+                HelixStrand(state: item.glyph, hue: item.hue, large: true)
+                Text(verbatim: item.title)
+                    .font(.system(size: 15, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Color.helixConversation)
+                    .lineLimit(3).help(item.title)
+                    .padding(.top, 12).padding(.bottom, 2)
+                    .accessibilityAddTraits(.isHeader)
+            }
             status
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var status: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
+        HStack(spacing: 6) {
+            if item.kind == .subagent { HelixStrand(state: item.glyph, hue: item.hue) }
             if let progress = item.progress {
                 HelixLiveLabel(progress: progress)
             } else {
@@ -146,8 +164,12 @@ import SwiftUI
                 VStack(alignment: .leading, spacing: 14) {
                     head
                     if let owner {
-                        Text("From “\(owner.title)”").font(.system(size: 12)).foregroundStyle(Color.helixMuted)
-                            .lineLimit(1)
+                        HStack(spacing: 6) {
+                            if let identity = owner.identity { HelixAgentEmblem(agent: identity, size: 14) }
+                            Text("From \(owner.label)").lineLimit(1)
+                        }
+                        .font(.system(size: 12)).foregroundStyle(Color.helixMuted)
+                        .help(owner.label)
                     }
                     HelixStep(session: session, event: item.event, signals: ["KILL"], tail: item.active)
                     Color.clear.frame(height: 1).id("end")
@@ -163,7 +185,7 @@ import SwiftUI
     }
 
     private var origin: String {
-        if let owner { return "Started by “\(owner.title)”" }
+        if let owner { return "Started by " + owner.name }
         let type = item.event.object("data").string("type")
         if !type.isEmpty { return "Type: \(type)" }
         if item.kind == .subagent, let model = root?.string("model"), !model.isEmpty,
@@ -176,7 +198,8 @@ import SwiftUI
     private var footer: some View {
         HStack(spacing: 6) {
             HStack(spacing: 7) {
-                HelixGlyph(item.kind == .subagent ? .strand : .term, size: 14)
+                if let identity = item.identity { HelixAgentEmblem(agent: identity, size: 14) }
+                else { HelixGlyph(.term, size: 14) }
                 Text(origin).lineLimit(1).help(origin)
             }
             .font(.system(size: 11.5))

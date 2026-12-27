@@ -533,22 +533,12 @@ struct HelixQuestionPrompt: View {
     let session: HelixSession
     let question: HelixObject
 
-    private var agent: HelixActivityItem? {
-        let id = question.string("run")
-        // A question can outlive its agent's entry in recent activity.
-        guard let run = session.run(id: id), !run.string("parent").isEmpty,
-              run.string("thread") == session.threadID else { return nil }
-        let row = session.snapshot.rows("subagents").first { $0.string("run", $0.recordID) == id } ?? run
-        return HelixActivityItem(kind: .subagent, record: row, thread: run.string("thread"),
-                                 hue: session.agentHues[id] ?? .azure)
-    }
-
     var body: some View {
-        if let agent {
+        if let agent = HelixActivityItem.agent(question.string("run"), in: session), let identity = agent.identity {
             Button { session.showActivity(agent) } label: {
                 HStack(spacing: 5) {
-                    Circle().fill(agent.hue.color).frame(width: 6, height: 6)
-                    Text(verbatim: agent.title).lineLimit(1)
+                    HelixAgentEmblem(agent: identity, size: 14)
+                    agent.heading.lineLimit(1)
                 }
                 .font(.callout)
                 .foregroundStyle(Color.helixOutput)
@@ -557,8 +547,8 @@ struct HelixQuestionPrompt: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("View agent activity, " + agent.title)
-            .help("View agent activity")
+            .accessibilityLabel("View agent activity, " + agent.label)
+            .help(agent.label)
         }
     }
 }

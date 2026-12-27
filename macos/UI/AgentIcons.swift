@@ -79,15 +79,3 @@ enum HelixAgentIcon: String, CaseIterable, Sendable {
 
     var shapes: (line: Path, fill: Path, faint: Path) { Self.shapes[self]! }
 }
-
-struct HelixAgentGlyph: View {
-    let icon: HelixAgentIcon
-    let size: CGFloat
-
-    init(_ icon: HelixAgentIcon, size: CGFloat = 16) {
-        self.icon = icon
-        self.size = size
-    }
-
-    var body: some View { HelixGlyph.drawing(icon.shapes, size: size) }
-}

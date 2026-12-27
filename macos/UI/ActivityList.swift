@@ -20,32 +20,66 @@ struct HelixActivityItem: Identifiable {
     let kind: Kind
     let record: HelixObject
     let thread: String
-    var hue = HelixHue.machine
+    let identity: HelixAgentIdentity?
+    let title: String
     private(set) var progress: HelixRunProgress?
+
+    @MainActor init(kind: Kind, record: HelixObject, thread: String, in session: HelixSession) {
+        self.kind = kind
+        self.record = record
+        self.thread = thread
+        if kind == .subagent {
+            let id = record.string("run", record.recordID)
+            let name = record["name"] as? String ?? record.object("event").object("data")["name"] as? String
+                ?? session.run(id: id)?.string("name") ?? ""
+            identity = session.runIndex.agents.identity(for: id, name: name)
+        } else {
+            identity = nil
+        }
+        title = record.string("title").split(maxSplits: 1, whereSeparator: \.isNewline).first.map(String.init)
+            ?? identity?.name ?? kind.singular
+    }
 
     var id: String { record.recordID }
     var run: String { record.string("run", id) }
     var event: HelixObject { record.object("event") }
+    var hue: HelixHue { identity?.hue ?? .machine }
     var status: String { record.string("status") }
     var running: Bool { status == "running" }
     var active: Bool { Self.isActive(record) }
     static func isActive(_ row: HelixObject) -> Bool { row.isActive || row.string("status") == "queued" }
-    var title: String {
-        let name = record.string("title").split(whereSeparator: \.isNewline).first.map(String.init)
-        return name ?? kind.singular
+    var name: String { identity?.name ?? title }
+    var label: String { name == title ? name : name + " · " + title }
+
+    /// A single line truncates the assignment before it truncates the callsign.
+    var heading: Text {
+        guard let identity else { return Text(verbatim: title) }
+        let name = Text(verbatim: identity.name).fontWeight(.semibold).foregroundStyle(Color.helixConversation)
+        return identity.name == title ? name : Text("\(name)  \(Text(verbatim: title))")
+    }
+
+    func accessibilityValue(detail: String) -> String {
+        detail.isEmpty || detail == state ? state : state + ", " + detail
+    }
+
+    /// A question or command can outlive the agent's entry in recent activity.
+    @MainActor static func agent(_ id: String, in session: HelixSession) -> Self? {
+        guard let run = session.run(id: id), !run.string("parent").isEmpty,
+              run.string("thread") == session.threadID else { return nil }
+        let row = session.snapshot.rows("subagents").first { $0.string("run", $0.recordID) == id } ?? run
+        return Self(kind: .subagent, record: row, thread: run.string("thread"), in: session)
     }
 
     @MainActor static func items(_ kind: Kind, in session: HelixSession) -> [Self] {
         guard session.current, !session.composingNewChat, let thread = session.threadID else { return [] }
         // The service returns active items first, then recent results.
-        var items = session.snapshot.rows(kind.rawValue).map { Self(kind: kind, record: $0, thread: thread) }
+        var items = session.snapshot.rows(kind.rawValue).map { Self(kind: kind, record: $0, thread: thread, in: session) }
         guard kind == .subagent else { return items }
         // Partition the page once, only when several live stages need it.
         let parallel = items.lazy.filter(\.running).prefix(2).count > 1
         lazy var history = Dictionary(grouping: session.events) { $0.string("run") }
         for index in items.indices {
             let id = items[index].run
-            items[index].hue = session.agentHues[id] ?? .azure
             guard items[index].running, let run = session.run(id: id) else { continue }
             items[index].progress = .live(run, history: parallel ? history[id] ?? [] : session.events)
         }
@@ -53,10 +87,8 @@ struct HelixActivityItem: Identifiable {
     }
 
     @MainActor private func updated(in session: HelixSession) -> Self {
-        guard kind == .subagent else { return self }
+        guard kind == .subagent, running, let task = session.run(id: run) else { return self }
         var item = self
-        item.hue = session.agentHues[run] ?? .azure
-        guard running, let task = session.run(id: run) else { return item }
         item.progress = .live(task, history: session.events)
         return item
     }
@@ -66,7 +98,7 @@ struct HelixActivityItem: Identifiable {
         if let current = session.snapshot.rows(kind.rawValue).first(where: {
             $0.recordID == id && $0.string("run", id) == run
         }) {
-            return Self(kind: kind, record: current, thread: thread).updated(in: session)
+            return Self(kind: kind, record: current, thread: thread, in: session).updated(in: session)
         }
         // A reader may still be looking at an agent when newer completions
         // push it out of the recent list. Keep it only while the chat owns it.
@@ -79,7 +111,7 @@ struct HelixActivityItem: Identifiable {
         }) {
             saved["summary"] = String(answer.string("text").prefix(1025))
         }
-        return Self(kind: kind, record: saved, thread: thread).updated(in: session)
+        return Self(kind: kind, record: saved, thread: thread, in: session).updated(in: session)
     }
 
     var glyph: HelixState { HelixState(status) }
@@ -331,7 +363,7 @@ struct HelixActivityItem: Identifiable {
     }
 
     var body: some View {
-        HelixIconButton("stop.fill", item.kind == .subagent ? "Stop agent" : "Stop command", size: 26) {
+        HelixIconButton("stop.fill", item.kind == .subagent ? "Stop " + item.name : "Stop command", size: 26) {
             Self.stop(item, in: session)
         }
         .imageScale(.small)
@@ -351,11 +383,17 @@ struct HelixActivityItem: Identifiable {
     var body: some View {
         let stoppable = HelixStopButton.available(item, in: session)
         Button(action: action) {
-            HStack(spacing: 12) {
-                HelixStrand(state: item.glyph, hue: item.hue)
+            HStack(spacing: 9) {
+                if let identity = item.identity {
+                    HelixAgentEmblem(agent: identity, badge: true)
+                } else {
+                    HelixStrand(state: item.glyph, hue: item.hue)
+                }
                 labels
                 Spacer(minLength: 0)
-                times.opacity(stoppable && hover ? 0 : 1)
+                if item.kind == .subagent { HelixStrand(state: item.glyph, hue: item.hue) }
+                times.frame(minWidth: stoppable ? 26 : nil, alignment: .trailing)
+                    .opacity(stoppable && hover ? 0 : 1)
             }
             .padding(.horizontal, 10).padding(.vertical, 5)
             .frame(minHeight: item.active ? 46 : 42)
@@ -368,8 +406,9 @@ struct HelixActivityItem: Identifiable {
         }
         .onHover { hover = $0 }
         .onDisappear { hover = false }
-        .help(item.title)
-        .accessibilityValue(item.state)
+        .help(item.label)
+        .accessibilityLabel(item.label)
+        .accessibilityValue(item.accessibilityValue(detail: item.active ? item.progress?.detail ?? "" : item.outcome))
         .accessibilityHint(item.kind == .subagent ? "Read this agent’s conversation" : "Show command details")
         .accessibilityActions {
             if stoppable {
@@ -382,9 +421,9 @@ struct HelixActivityItem: Identifiable {
         let showsCommand = item.kind == .command &&
             item.event.object("data").string("command").contains(where: { !$0.isWhitespace })
         return VStack(alignment: .leading, spacing: 2) {
-            Text(verbatim: item.title)
+            item.heading
                 .font(showsCommand ? .system(size: 12, design: .monospaced)
-                      : .system(size: 13, weight: item.active ? .medium : .regular))
+                      : .system(size: 13, weight: item.active && item.kind == .command ? .medium : .regular))
                 .foregroundStyle(item.active ? Color.helixConversation : .helixOutput)
                 .lineLimit(1)
                 .helixLit(item.running)
