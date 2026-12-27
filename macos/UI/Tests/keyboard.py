@@ -220,6 +220,7 @@ def question_reply(home):
     assert pending["pending"] == 1 and not answered["pending"]
     [question] = call(home, "snapshot", thread=thread)["questions"]
     assert question["answers"] == {"range": "w2"}, question
+    # A folded run keeps its summary directly above the final reply.
     assert answered["row_kinds"] == ["user", "question", "header", "answer"], answered["row_kinds"]
 
 
