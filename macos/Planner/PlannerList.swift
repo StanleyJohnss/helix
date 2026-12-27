@@ -314,6 +314,7 @@ private struct PlannerRow: View {
         .frame(minHeight: 56)
         .background(selected ? Color.helixSelection : hover ? Color.helixHover : .clear,
                     in: HelixShape(10, .continuous))
+        .helixSelectionMark(selected)
         .onHover { hover = $0 }
         .padding(.vertical, 2)
         .overlay(alignment: .bottom) { Color.helixLine.frame(height: 0.5).accessibilityHidden(true) }

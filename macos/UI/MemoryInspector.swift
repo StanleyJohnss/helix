@@ -248,6 +248,7 @@ import SwiftUI
             .padding(.horizontal, 10).frame(minHeight: 42)
             .background(shown == version ? Color.helixSelection : hovered == version ? .helixHover : .clear,
                         in: HelixShape(10, .continuous))
+            .helixSelectionMark(shown == version)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

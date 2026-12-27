@@ -361,6 +361,7 @@ private struct HelixQuickItem: Identifiable {
             .padding(.horizontal, 10)
             .frame(height: item.excerpt == nil ? 32 : 46)
             .background(selected ? Color.helixSelection : .clear, in: HelixShape(8, .continuous))
+            .helixSelectionMark(selected)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

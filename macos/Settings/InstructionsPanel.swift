@@ -135,7 +135,7 @@ struct InstructionsPanel: View {
             .background(Color.helixPanel, in: HelixShape(12))
             .overlay {
                 HelixShape(12)
-                    .strokeBorder(editing ? Color.helixMint : .helixPanelLine, lineWidth: editing ? 2 : 1)
+                    .strokeBorder(editing ? Color.helixMint : .helixComposerLine, lineWidth: editing ? 2 : 1)
                     .allowsHitTesting(false)
             }
     }

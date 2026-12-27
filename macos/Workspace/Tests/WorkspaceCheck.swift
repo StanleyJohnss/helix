@@ -699,7 +699,11 @@ private struct Failure: LocalizedError {
             const before = V.theme, field = document.querySelector('textarea');
             workspace.load(V.model, { ...V.options, theme: ledger, at: undefined });
             const font = node => getComputedStyle(node).fontFamily;
-            const ok = field === document.querySelector('textarea') &&
+            const row = document.querySelector('.code-sheet .row');
+            const sample = document.createElement('span');
+            sample.style.color = ledger.muted;
+            const ok = row && getComputedStyle(row, '::before').color === sample.style.color &&
+                field === document.querySelector('textarea') &&
                 font(document.body).includes('Iowan Old Style') && font(field).includes('PT Mono') &&
                 font(field) === font(document.querySelector('.code-sheet')) &&
                 ['well', 'frame', 'syntaxRemoved'].every(key => ledger[key] &&

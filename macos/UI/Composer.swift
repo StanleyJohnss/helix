@@ -284,6 +284,7 @@ struct HelixComposer: View {
 
     private func messageField(height: CGFloat, tight: Bool, answering: Bool, answerHeight: CGFloat) -> some View {
         let border = HelixShape(20, .continuous)
+        let highlight = hoveringFiles || (focused && !answering)
         let lift = HelixStyle.current.lift
         return VStack(alignment: .leading, spacing: 6) {
             if let question = session.selectedQuestion {
@@ -326,8 +327,8 @@ struct HelixComposer: View {
                         x: lift?.x ?? 0, y: lift?.y ?? 2)
         }
         .overlay {
-            border.strokeBorder(hoveringFiles ? Color.helixMint : focused && !answering ? .helixConversation.opacity(0.25) : .helixComposerLine,
-                                lineWidth: hoveringFiles ? 2 : max(1, HelixStyle.current.frame))
+            border.strokeBorder(highlight ? Color.helixMint : .helixComposerLine,
+                                lineWidth: max(highlight ? 2 : 1, HelixStyle.current.frame))
                 .helixMotion(HelixMotion.quick, value: focused)
                 .allowsHitTesting(false)
         }

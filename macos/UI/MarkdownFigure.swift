@@ -129,7 +129,7 @@ private struct FlowView: View {
                         .frame(width: frame.width, height: frame.height)
                         .background {
                             NodeShape(kind: node.shape).fill(node.shape == .dot ? Color.helixOutput : .helixSurface)
-                            NodeShape(kind: node.shape).stroke(hover == index ? Color.helixMint : .helixControl.opacity(0.55), lineWidth: hover == index ? 1.6 : 1)
+                            NodeShape(kind: node.shape).stroke(hover == index ? Color.helixMint : .helixFrame, lineWidth: hover == index ? 1.6 : 1)
                         }
                         .contentShape(Rectangle())
                         .onHover { inside in if inside { hover = index } else if hover == index { hover = nil } }

@@ -51,6 +51,7 @@ struct HelixTabLabel: View {
         .padding(.leading, 10).padding(.trailing, 4).frame(width: 148, height: 30)
         .foregroundStyle(selected ? Color.helixConversation : .helixMuted)
         .background(selected ? Color.helixTint : hover ? .helixHover : .clear, in: HelixShape(8))
+        .helixSelectionMark(selected)
         .overlay(HelixMiddleClick(action: close))
         .onHover { hover = $0 }
     }

@@ -449,7 +449,7 @@ private struct BrowserAddressBar: View {
                 .padding(.horizontal, 10)
                 .frame(height: 32)
                 .background(Color.helixTint, in: HelixShape(9))
-                .overlay(HelixShape(9).strokeBorder(focused ? Color.helixMint : Color.helixLine, lineWidth: focused ? 2 : 1))
+                .overlay(HelixShape(9).strokeBorder(focused ? Color.helixMint : Color.helixComposerLine, lineWidth: focused ? 2 : 1))
                 .padding(.leading, 5)
             }
             if !tab.transfer.isEmpty || tab.pdf {

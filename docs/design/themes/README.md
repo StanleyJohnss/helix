@@ -50,7 +50,12 @@ The code is in `macos/UI`. `Theme.swift` defines the style and color types. `Bui
 
 ## Contrast
 
-`check-theme.sh` checks all built-in themes, including Instrument, in each supported mode with and without Increase Contrast. The 4.5:1 minimum covers 11 foreground colors on the canvas, sidebar, composer and code well, five syntax colors on the well, message bubbles, selected rows and their icons, and the send button. In Workspace, selected Markdown uses the theme’s main text color so links stay legible against the selection.
+`check-theme.sh` checks the 12 presets in all 40 supported combinations of light, dark and Increase Contrast. Each role keeps its sRGB values alongside the dynamic color. Theme copies, the Workspace viewer and the checks can request an exact variant regardless of the current display settings.
+
+- The [4.5:1 text minimum](https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum.html) covers text and status colors on the canvas, sidebar, composer, popovers and code well. The check composites hover, press, selection, message, question and image-reference backgrounds before measuring. It also checks inline code, chat fences, line numbers, highlighted changes and search matches.
+- The [3:1 minimum for non-text contrast](https://www.w3.org/WAI/WCAG22/Understanding/non-text-contrast.html) covers control boundaries, marks, focus and usage bars. The frame and field border separate interactive areas. A short mark identifies the selected row when using the keyboard. The lighter line is for decoration. Inline code uses the tint for its background so stronger lines never become code fills.
+
+These are palette checks. They do not measure the effect of display profiles, textures or antialiasing on individual pixels.
 
 ## Custom themes
 

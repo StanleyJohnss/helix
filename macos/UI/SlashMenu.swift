@@ -151,6 +151,7 @@ struct HelixSlashPanel: View {
             }
             .padding(.horizontal, 10).frame(height: 30)
             .background(selected ? Color.helixSelection : .clear, in: HelixShape(8, .continuous))
+            .helixSelectionMark(selected)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

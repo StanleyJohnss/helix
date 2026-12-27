@@ -508,7 +508,7 @@ private struct HelixPaneDivider: View {
         HelixPaneHandle(width: width, resize: adjust, reset: reset, finish: finish)
             .frame(width: 13)
             .background {
-                (hovered ? Color.helixMint : Color.helixLine).frame(width: hovered ? 2 : 1)
+                (hovered ? Color.helixMint : Color.helixFrame).frame(width: hovered ? 2 : 1)
             }
             .onHover { hovered = $0 }
             .offset(x: -6)

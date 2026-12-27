@@ -136,7 +136,7 @@ struct HelixTypography: Hashable {
             if intent.contains(.code) {
                 let font = code(max(12, points * 0.9))
                 result[run.range].font = strong ? font.weight(.semibold) : font
-                result[run.range].backgroundColor = .helixLine
+                result[run.range].backgroundColor = .helixTint
             } else if (inter || themed != nil) && (strong || italic) {
                 result[run.range].font = Font(readingFont(points, strong: strong, italic: italic))
             } else { continue }

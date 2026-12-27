@@ -88,7 +88,7 @@ struct TranscriptPart {
     /// Quote bars that reach up to the segment above.
     override func draw(_ dirtyRect: NSRect) {
         guard quotes > 0 else { return }
-        NSColor(Color.helixControl.opacity(0.55)).setFill()
+        NSColor(Color.helixFrame).setFill()
         for depth in 0..<quotes { NSRect(x: CGFloat(depth) * 14, y: 0, width: 3, height: gap).fill() }
     }
 }

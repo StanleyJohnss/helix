@@ -293,7 +293,7 @@ private struct MarkdownSegmentText: View {
                     if segment.continuedQuotes > 0 {
                         HStack(spacing: 11) {
                             ForEach(0..<segment.continuedQuotes, id: \.self) { _ in
-                                Rectangle().fill(Color.helixControl.opacity(0.55)).frame(width: 3, height: segment.gap)
+                                Rectangle().fill(Color.helixFrame).frame(width: 3, height: segment.gap)
                             }
                         }
                         .accessibilityHidden(true)
@@ -345,7 +345,7 @@ private struct MarkdownSection: View, Equatable {
                 HStack(spacing: 11) {
                     ForEach(0..<quotes, id: \.self) { depth in
                         let callout = depth == quotes - 1 ? nesting.callout : nil
-                        Rectangle().fill(callout?.color ?? .helixControl.opacity(0.55)).frame(width: 3)
+                        Rectangle().fill(callout?.color ?? .helixFrame).frame(width: 3)
                             .padding(.top, depth < continuedQuotes ? 0 : gap)
                     }
                 }

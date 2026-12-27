@@ -72,6 +72,7 @@ struct HelixSentContent: View {
         ])
         for (range, number) in tags {
             body.addAttributes([.link: screens[number - 1].link, .font: type.native(size, strong: true),
+                                .underlineStyle: NSUnderlineStyle.single.rawValue,
                                 .backgroundColor: NSColor(Color.helixMint.opacity(0.18))], range: range)
         }
         return body
@@ -82,7 +83,7 @@ struct HelixSentContent: View {
             HStack(spacing: 6) {
                 Image(systemName: "photo").accessibilityHidden(true)
                 Text(verbatim: screen.title).fontWeight(.semibold).fixedSize()
-                Text(verbatim: screen.file.name).foregroundStyle(Color.helixMuted).lineLimit(1).truncationMode(.middle)
+                Text(verbatim: screen.file.name).foregroundStyle(Color.helixOutput).lineLimit(1).truncationMode(.middle)
                 Image(systemName: "arrow.up.left.and.arrow.down.right").imageScale(.small).accessibilityHidden(true)
             }
             .font(type.regular(12)).foregroundStyle(Color.helixConversation)

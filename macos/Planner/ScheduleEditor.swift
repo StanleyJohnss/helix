@@ -338,6 +338,7 @@ private struct PlannerZonePicker: View {
                         Text(verbatim: name)
                             .padding(.horizontal, 7).frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
                             .background(highlighted == name ? Color.helixSelection : .clear, in: HelixShape(5))
+                            .helixSelectionMark(highlighted == name)
                             .contentShape(Rectangle())
                             .onTapGesture { choose(name) }
                             .accessibilityIdentifier("helix.schedule.zone." + name)

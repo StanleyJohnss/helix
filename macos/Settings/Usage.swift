@@ -318,24 +318,26 @@ struct HelixUsageControl: View {
         return amount < 0.0001 ? "<" + 0.0001.formatted(small) : amount.formatted(small)
     }
 
-    private static var cachedShade: Color { .helixMint.opacity(0.55) }
+    private var usedShade: Color { (reading.fraction ?? 0) >= 0.85 ? .helixAmber : .helixMint }
+    private var cachedShade: Color { usedShade.opacity(0.8) }
 
     private var contextBar: some View {
         let used = min(1, max(0, reading.fraction ?? 0))
         let cached = used * min(1, max(0, reading.cacheShare ?? 0))
-        let full = used >= 0.85
         let mark = reading.limit.flatMap { limit in reading.window.map { Double(limit) / Double($0) } }
         return GeometryReader { track in
             ZStack(alignment: .leading) {
-                Color.helixLine
+                Color.helixTint
                 if used > 0 {
-                    (full ? Color.helixAmber : .helixMint)
-                        .frame(width: max(4, track.size.width * used))
+                    usedShade.frame(width: max(4, track.size.width * used))
                 }
                 if cached > 0 {
-                    // The cached part of the input is the lighter shade.
-                    Color.helixPopover.opacity(0.45)
+                    // The seam distinguishes cached input even when both shades look alike.
+                    Color.helixPopover.overlay(cachedShade)
                         .frame(width: track.size.width * cached)
+                        .overlay(alignment: .trailing) {
+                            if cached < used { Color.helixPopover.frame(width: 1) }
+                        }
                 }
             }
             .clipShape(Capsule())
@@ -360,8 +362,8 @@ struct HelixUsageControl: View {
             }
         }
         return HStack(spacing: 12) {
-            key(.helixMint, "Used")
-            if reading.cached != nil { key(Self.cachedShade, "Cached") }
+            key(usedShade, "Used")
+            if reading.cached != nil { key(cachedShade, "Cached") }
             Spacer(minLength: 0)
             if let limit = reading.limit { Text("Near limit at " + short(limit)) }
         }
@@ -577,7 +579,7 @@ private struct UsageBar: View {
             }
             GeometryReader { track in
                 ZStack(alignment: .leading) {
-                    Capsule().fill(Color.helixLine)
+                    Capsule().fill(Color.helixTint)
                     if limit.remaining > 0 {
                         Capsule().fill(limit.remaining < 10 ? Color.helixAmber : fill)
                             .frame(width: max(4, track.size.width * limit.remaining / 100))

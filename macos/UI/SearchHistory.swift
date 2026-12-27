@@ -93,7 +93,7 @@ private struct HelixSourceChip: View {
             .foregroundStyle(hover || focus ? Color.helixConversation : .helixChipText)
             .padding(.leading, 4).padding(.trailing, 4)
             .frame(maxWidth: .infinity, minHeight: 24, maxHeight: 24)
-            .background(hover || focus ? Color.helixPanelLine : .helixChip, in: Capsule())
+            .background(hover || focus ? Color.helixPress : .helixChip, in: Capsule())
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)

@@ -60,7 +60,7 @@ struct HelixPrimaryButtonStyle: ButtonStyle {
             .foregroundStyle(Color.helixSendInk)
             .padding(.horizontal, large ? 16 : 12)
             .frame(height: large ? 32 : size == .small ? 24 : 28)
-            .background(Color.helixSend.opacity(configuration.isPressed ? 0.8 : 1),
+            .background(Color.helixSend.opacity(configuration.isPressed ? 0.9 : 1),
                         in: HelixShape(large ? 10 : 8, .continuous))
             .opacity(enabled ? 1 : 0.45)
             .contentShape(Rectangle())
@@ -126,6 +126,16 @@ extension View {
 }
 
 extension View {
+    /// A small mark keeps the keyboard selection visible on subtle row fills.
+    func helixSelectionMark(_ selected: Bool, color: Color = .helixMint) -> some View {
+        overlay(alignment: .leading) {
+            if selected {
+                Capsule().fill(color).frame(width: 2, height: 14).padding(.leading, 2)
+                    .allowsHitTesting(false).accessibilityHidden(true)
+            }
+        }
+    }
+
     /// Give a status a stable identity while its description changes.
     func helixStatus(_ id: String, _ label: String) -> some View {
         accessibilityIdentifier("helix." + id).accessibilityLabel(Text(verbatim: label))
@@ -169,6 +179,7 @@ struct HelixIconButton: View {
                 .background {
                     if selected {
                         HelixShape(7, .continuous).fill(Color.helixSelection)
+                            .overlay(HelixShape(7, .continuous).strokeBorder(Color.helixMint, lineWidth: 1.5))
                     } else if hover && isEnabled {
                         if circular {
                             Circle().fill(Color.helixHover)
@@ -227,6 +238,7 @@ struct HelixNavRow: View {
             .foregroundStyle(selected ? Color.helixRowSelectionInk : .helixConversation)
             .background(selected ? Color.helixRowSelection : (hovering && isEnabled) ? .helixHover : Color.clear,
                         in: HelixShape(10, .continuous))
+            .helixSelectionMark(selected, color: .helixRowSelectionMark)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

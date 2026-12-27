@@ -153,7 +153,7 @@ struct HelixMessageEditor: NSViewRepresentable {
             layout.removeTemporaryAttribute(.foregroundColor, forCharacterRange: all)
             for tag in HelixScreenTags.matches(in: text.string, count: count) {
                 layout.addTemporaryAttributes([.backgroundColor: NSColor(Color.helixMint.opacity(0.18)),
-                                               .foregroundColor: NSColor(Color.helixAccentText)],
+                                               .foregroundColor: NSColor(Color.helixConversation)],
                                               forCharacterRange: tag.range)
             }
         }

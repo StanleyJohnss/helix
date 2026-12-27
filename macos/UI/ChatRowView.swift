@@ -187,7 +187,7 @@ private struct HelixAgentRow: View {
                     if !role.isEmpty {
                         Text(verbatim: role).font(type.regular(11))
                             .padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(Color.helixLine, in: HelixShape(5))
+                            .background(Color.helixTint, in: HelixShape(5))
                     }
                     Spacer(minLength: 0)
                     if agent.active && agent.record.number("started") > 0 {

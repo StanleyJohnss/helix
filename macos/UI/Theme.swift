@@ -237,7 +237,7 @@ extension HelixColors {
         // Text has three roles. Faint is for marks and never carries words.
         let ink = t(0x17191D, 0xEEEFF2, contrast: 0xFFFFFF)
         let output = t(0x4A4E57, 0xB4B7BF, contrast: 0xE2E4E9)
-        let muted = t(0x656A74, 0x9195A0, contrast: 0xC4C7D0)
+        let muted = t(0x5F646F, 0xA7ABB5, contrast: 0xC4C7D0)
         // Hover must stay weaker than a selection.
         let line = HelixTone(0x141A28, 0xFFFFFF, 0.08, 0.07, contrast: 0x6B6F79, lightContrast: 0x808591)
         let selection = t(0x141A28, 0xFFFFFF, 0.085, 0.11)
@@ -250,15 +250,17 @@ extension HelixColors {
             canvas: canvas, sidebar: sidebar, surface: surface, popover: t(0xFDFDFE, 0x25272D),
             well: t(0xEEF0F3, 0x0E0F11),
             ink: ink, output: output, muted: muted, faint: t(0xA3A8B1, 0x5D616B, contrast: 0x9195A0),
-            line: line, frame: line, composerLine: t(0x141A28, 0xFFFFFF, 0.14, 0.12, contrast: 0x8A8E98),
+            line: line,
+            frame: HelixTone(0x141A28, 0xFFFFFF, 0.49, 0.35, contrast: 0x9195A0, lightContrast: 0x60656E),
+            composerLine: HelixTone(0x141A28, 0xFFFFFF, 0.50, 0.36, contrast: 0xA7ABB5, lightContrast: 0x4A4E57),
             hover: t(0x141A28, 0xFFFFFF, 0.04, 0.045), press: t(0x141A28, 0xFFFFFF, 0.08, 0.09),
             selection: selection, tint: tint,
             rowSelection: selection, rowSelectionInk: ink, rowSelectionMark: t(0x60656E, 0x9B9FA9, contrast: 0xC4C7D0),
             bubble: tint, send: ink, sendInk: canvas,
             knob: t(0xFFFFFF, 0xFFFFFF),
-            mint: skyBlue, azure: cobalt, iris: iris, rose: t(0xBB3980, 0xFF8FC6),
-            moss: t(0x4E7811, 0xB6D968), machine: t(0x6D727C, 0x9A9EAA),
-            bad: t(0xC23A32, 0xFF837A), amber: t(0x855600, 0xF2B632), accentText: t(0x005F82, 0x80DFFF),
+            mint: skyBlue, azure: cobalt, iris: iris, rose: t(0xB9387E, 0xFF8FC6),
+            moss: t(0x4C7611, 0xB6D968), machine: t(0x6D727C, 0x9A9EAA),
+            bad: t(0xBA3730, 0xFF837A), amber: t(0x855600, 0xF2B632), accentText: t(0x005F82, 0x80DFFF),
             toggle: t(0x6F63F0, 0x6F63F0),
             syntaxString: ink2(0x187143, 0xADDCA4), syntaxLiteral: ink2(0x924111, 0xF7B786),
             syntaxKeyword: ink2(0x7840A3, 0xD6AFF6), syntaxName: ink2(0x135D9C, 0x8CCAF8),

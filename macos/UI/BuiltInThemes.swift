@@ -12,13 +12,13 @@ extension HelixStyle {
     static let gouache: HelixStyle = {
         let light = HelixSwatch(
             canvas: 0xF4ECDC, side: 0xC9D7C3, surface: 0xFBF6EA, well: 0xEADFC8,
-            ink: 0x2A2320, output: 0x433A33, muted: 0x544940, line: 0xC9BB9D, frame: 0xC9BB9D, hover: 0xBCCBB7,
+            ink: 0x2A2320, output: 0x433A33, muted: 0x544940, line: 0xC9BB9D, frame: 0x756B59, hover: 0xBCCBB7,
             row: 0x2F4A9C, rowInk: 0xFDF7E8, bubble: 0xF0C9B4, send: 0xA83D2A, sendInk: 0xFDF7E8,
-            mint: 0x0D5747, azure: 0x2F4A9C, iris: 0x6B3F8F, rose: 0x902238, moss: 0x40520C,
-            bad: 0x9E2A1E, amber: 0x7A4A00)
+            mint: 0x0C5243, azure: 0x2F4A9C, iris: 0x6B3F8F, rose: 0x902238, moss: 0x40520C,
+            bad: 0x87231B, amber: 0x754700)
         let dark = HelixSwatch(
             canvas: 0x1D1B22, side: 0x262A3D, surface: 0x2A2730, well: 0x15141A,
-            ink: 0xF1E7D3, output: 0xD3C8B3, muted: 0xB0A590, line: 0x423E4D, frame: 0x4D4859, hover: 0x30354C,
+            ink: 0xF1E7D3, output: 0xD3C8B3, muted: 0xB9AF99, line: 0x423E4D, frame: 0x88818E, hover: 0x30354C,
             row: 0xE9C46A, rowInk: 0x1D1B22, bubble: 0x5B3A4A, send: 0xE9C46A, sendInk: 0x1D1B22,
             mint: 0x6FD3B0, azure: 0x8FB1FF, iris: 0xC3A3EE, rose: 0xFF9AA8, moss: 0xB9D36A,
             bad: 0xFF8A75, amber: 0xF0B44C)
@@ -68,7 +68,7 @@ extension HelixStyle {
     static let blueprint: HelixStyle = {
         let light = HelixSwatch(
             canvas: 0xF3F7FB, side: 0xE7EFF8, surface: 0xFBFDFF, well: 0xE9F0F9,
-            ink: 0x0F3461, output: 0x294A73, muted: 0x4A6489, line: 0xA9BFDC, frame: 0x6E8DB8, hover: 0xDBE7F5,
+            ink: 0x0F3461, output: 0x294A73, muted: 0x465F85, line: 0xA9BFDC, frame: 0x6080AC, hover: 0xDBE7F5,
             row: 0x12427C, rowInk: 0xF3F7FB, bubble: 0xDFE9F6, send: 0x12427C, sendInk: 0xF3F7FB,
             mint: 0x00665A, azure: 0x1257A8, iris: 0x4F3FB0, rose: 0x9C2866, moss: 0x42630C,
             bad: 0xAE2A24, amber: 0x7A4F00)
@@ -99,7 +99,7 @@ extension HelixStyle {
             ink: 0x17216B, output: 0x2C367C, muted: 0x49528C, line: 0xC3C4DA, frame: 0x17216B, hover: 0xFFD3E6,
             row: 0x17216B, rowInk: 0xFFFDF6, bubble: 0xFFCBE1, send: 0x17216B, sendInk: 0xFFFDF6,
             mint: 0x006358, azure: 0x1B4FD1, iris: 0x6D32B5, rose: 0xB01858, moss: 0x466000,
-            bad: 0xB3231C, amber: 0x7F4F00)
+            bad: 0xA9211A, amber: 0x7F4F00)
         var style = HelixStyle(id: "zine", name: "Zine", colors: HelixColors(light: paper, dark: paper))
         style.modes = .light
         style.textFace = "Avenir Next"
@@ -119,13 +119,13 @@ extension HelixStyle {
     static let ledger: HelixStyle = {
         let light = HelixSwatch(
             canvas: 0xF7F5EF, side: 0xF3F1EA, surface: 0xFBFAF6, well: 0xEEEBE2,
-            ink: 0x181711, output: 0x3F3D35, muted: 0x5E5A50, line: 0xD6D1C4, frame: 0xB9B3A2, hover: 0xEBE8DF,
+            ink: 0x181711, output: 0x3F3D35, muted: 0x5E5A50, line: 0xD6D1C4, frame: 0x847F70, hover: 0xEBE8DF,
             row: 0xE0DCCD, rowInk: 0x181711, bubble: 0xEEEBE2, send: 0x181711, sendInk: 0xF7F5EF,
             mint: 0x14604A, azure: 0x2B4FAE, iris: 0x5C479C, rose: 0x8E2F58, moss: 0x4E5A16,
             bad: 0xA5281A, amber: 0x764C00)
         let dark = HelixSwatch(
             canvas: 0x141412, side: 0x171715, surface: 0x1B1B18, well: 0x1E1E1A,
-            ink: 0xECE8DD, output: 0xC6C2B6, muted: 0xA29E93, line: 0x31302A, frame: 0x4C4A42, hover: 0x21211D,
+            ink: 0xECE8DD, output: 0xC6C2B6, muted: 0xA29E93, line: 0x31302A, frame: 0x747166, hover: 0x21211D,
             row: 0x302F28, rowInk: 0xECE8DD, bubble: 0x22221D, send: 0xECE8DD, sendInk: 0x141412,
             mint: 0x7CCFB2, azure: 0x9DB8F5, iris: 0xC9A8EE, rose: 0xEEA0BF, moss: 0xBCCD7E,
             bad: 0xFF8D7C, amber: 0xE8B65A)
@@ -144,7 +144,7 @@ extension HelixStyle {
     static let nightShift: HelixStyle = {
         let night = HelixSwatch(
             canvas: 0x150D19, side: 0x201625, surface: 0x2B1E32, well: 0x100B15,
-            ink: 0xF7EAF4, output: 0xDCC7DB, muted: 0xB49EBF, line: 0x392A43, frame: 0x584361, hover: 0x30213A,
+            ink: 0xF7EAF4, output: 0xDCC7DB, muted: 0xB49EBF, line: 0x392A43, frame: 0x806C8B, hover: 0x30213A,
             row: 0x4E3457, rowInk: 0xFFEAF2, bubble: 0x42273F, send: 0xFF8FA3, sendInk: 0x260D1B,
             mint: 0xFF8FA3, azure: 0x99C7FF, iris: 0xC9A2FF, rose: 0xFFB876, moss: 0x94DCBD,
             bad: 0xFF8E79, amber: 0xF7C978,
@@ -166,7 +166,7 @@ extension HelixStyle {
     static let phosphor: HelixStyle = {
         let glass = HelixSwatch(
             canvas: 0x0D0B08, side: 0x17130D, surface: 0x211B12, well: 0x090805,
-            ink: 0xFFEBC3, output: 0xE2C69A, muted: 0xBAA47E, line: 0x3E301D, frame: 0x795A2B, hover: 0x302512,
+            ink: 0xFFEBC3, output: 0xE2C69A, muted: 0xBAA47E, line: 0x3E301D, frame: 0x8C6935, hover: 0x302512,
             row: 0xF2B449, rowInk: 0x1A1103, bubble: 0x362813, send: 0xF2B449, sendInk: 0x1A1103,
             mint: 0xF2B449, azure: 0x88CBDC, iris: 0xCFADFF, rose: 0xFF9684, moss: 0xABCD7E,
             bad: 0xFF8B72, amber: 0xFFD680,
@@ -192,15 +192,15 @@ extension HelixStyle {
     static let washi: HelixStyle = {
         let light = HelixSwatch(
             canvas: 0xF6F1E6, side: 0xEBE6D8, surface: 0xFCF9F1, well: 0xEEE9DD,
-            ink: 0x242823, output: 0x44463E, muted: 0x626257, line: 0xDAD2C1, frame: 0xB4AB96, hover: 0xE1DBCB,
+            ink: 0x242823, output: 0x44463E, muted: 0x5B5A50, line: 0xDAD2C1, frame: 0x807968, hover: 0xE1DBCB,
             row: 0x333B34, rowInk: 0xFAF5E8, bubble: 0xE8DFCB, send: 0xAB3220, sendInk: 0xFFF8EC,
-            mint: 0xA3301D, azure: 0x255982, iris: 0x69438E, rose: 0x913865, moss: 0x35613F,
+            mint: 0x9C2E1C, azure: 0x255982, iris: 0x69438E, rose: 0x913865, moss: 0x35613F,
             bad: 0xA21B30, amber: 0x7B4D06)
         let dark = HelixSwatch(
             canvas: 0x161914, side: 0x1E221D, surface: 0x272A22, well: 0x10130F,
-            ink: 0xF1ECDD, output: 0xD1CDBE, muted: 0xAAA99B, line: 0x363C33, frame: 0x615F4E, hover: 0x2B3027,
+            ink: 0xF1ECDD, output: 0xD1CDBE, muted: 0xAFADA0, line: 0x363C33, frame: 0x7D7B68, hover: 0x2B3027,
             row: 0xDDD4BC, rowInk: 0x20231C, bubble: 0x363A2F, send: 0xE45F42, sendInk: 0x130B06,
-            mint: 0xFF8B66, azure: 0x8AC3E7, iris: 0xC5A9EA, rose: 0xF796BA, moss: 0x92D1A3,
+            mint: 0xFF9874, azure: 0x8AC3E7, iris: 0xC5A9EA, rose: 0xF796BA, moss: 0x92D1A3,
             bad: 0xFF8688, amber: 0xF1C276)
         var style = HelixStyle(id: "washi", name: "Washi", colors: HelixColors(light: light, dark: dark))
         style.textFace = "Charter"
@@ -221,13 +221,13 @@ extension HelixStyle {
     static let notebook: HelixStyle = {
         let light = HelixSwatch(
             canvas: 0xFEF9ED, side: 0xF0EDE2, surface: 0xFFFDF6, well: 0xF1EDE2,
-            ink: 0x202D46, output: 0x38476A, muted: 0x58647A, line: 0xD4D5CE, frame: 0x92A4AC, hover: 0xE3E5DF,
+            ink: 0x202D46, output: 0x38476A, muted: 0x525E75, line: 0xD4D5CE, frame: 0x71818C, hover: 0xE3E5DF,
             row: 0x364587, rowInk: 0xFFFDF7, bubble: 0xDCEBE4, send: 0x07665F, sendInk: 0xF7FFF8,
             mint: 0x354397, azure: 0x006964, iris: 0x744198, rose: 0xA22758, moss: 0x4E611A,
             bad: 0xA92B25, amber: 0x784A0D)
         let dark = HelixSwatch(
             canvas: 0x19212E, side: 0x141B26, surface: 0x232E3E, well: 0x111825,
-            ink: 0xF3F4EF, output: 0xCCDAE6, muted: 0xA8B6CD, line: 0x344256, frame: 0x617693, hover: 0x27354A,
+            ink: 0xF3F4EF, output: 0xCCDAE6, muted: 0xA8B6CD, line: 0x344256, frame: 0x647A99, hover: 0x27354A,
             row: 0xAEBEFF, rowInk: 0x151C34, bubble: 0x223F47, send: 0x6DE0CB, sendInk: 0x0C292E,
             mint: 0xADBCFF, azure: 0x6DE0CB, iris: 0xD8A1FF, rose: 0xFF9DB4, moss: 0xBFD780,
             bad: 0xFF9488, amber: 0xF2BF6F)
@@ -245,13 +245,13 @@ extension HelixStyle {
     static let botanical: HelixStyle = {
         let light = HelixSwatch(
             canvas: 0xF2F5E9, side: 0xDFEADB, surface: 0xFAFCF1, well: 0xE3EBDD,
-            ink: 0x18372C, output: 0x385344, muted: 0x526556, line: 0xC0D0BF, frame: 0x91A58C, hover: 0xD2E1CE,
+            ink: 0x18372C, output: 0x385344, muted: 0x4C5F50, line: 0xC0D0BF, frame: 0x69816A, hover: 0xD2E1CE,
             row: 0xE4CD92, rowInk: 0x2A331C, bubble: 0xDFEBD5, send: 0x775315, sendInk: 0xFFFAE7,
             mint: 0x146049, azure: 0x1F587E, iris: 0x69418B, rose: 0x90344B, moss: 0x51600B,
             bad: 0xA42E22, amber: 0x745013)
         let dark = HelixSwatch(
             canvas: 0x0A201C, side: 0x0F2A22, surface: 0x16352C, well: 0x071A16,
-            ink: 0xEAF2DD, output: 0xBFD7C4, muted: 0xA6BFA8, line: 0x29463B, frame: 0x597962, hover: 0x1D4035,
+            ink: 0xEAF2DD, output: 0xBFD7C4, muted: 0xA6BFA8, line: 0x29463B, frame: 0x66856C, hover: 0x1D4035,
             row: 0xD8BB73, rowInk: 0x12271E, bubble: 0x254638, send: 0xDCBD70, sendInk: 0x12271E,
             mint: 0x71DDB7, azure: 0x8FC8F3, iris: 0xCEA7F9, rose: 0xFFA0AA, moss: 0xBDDC76,
             bad: 0xFF9989, amber: 0xE8C97D)
@@ -279,10 +279,10 @@ extension HelixStyle {
             bad: 0xAC1718, amber: 0x784900)
         let dark = HelixSwatch(
             canvas: 0x17181A, side: 0x202124, surface: 0x2A2B2E, well: 0x101113,
-            ink: 0xFAF9F2, output: 0xD6D7DC, muted: 0xACAEB5, line: 0x494B50, frame: 0xEBEAE2, hover: 0x35363C,
+            ink: 0xFAF9F2, output: 0xD6D7DC, muted: 0xB0B2B8, line: 0x494B50, frame: 0xEBEAE2, hover: 0x35363C,
             row: 0xFAD336, rowInk: 0x131415, bubble: 0x243A69, send: 0xFF6649, sendInk: 0x120D0B,
-            mint: 0x80ABFF, azure: 0x49DCBC, iris: 0xD3A0FF, rose: 0xFF8063, moss: 0xC6DF50,
-            bad: 0xFF887F, amber: 0xFFCD30)
+            mint: 0x94B9FF, azure: 0x49DCBC, iris: 0xD3A0FF, rose: 0xFF8063, moss: 0xC6DF50,
+            bad: 0xFF8B82, amber: 0xFFCD30)
         var style = HelixStyle(id: "bauhaus", name: "Bauhaus", colors: HelixColors(light: light, dark: dark))
         style.textFace = "Helvetica Neue"
         // Futura on macOS lacks Cyrillic. Keep the geometry across both alphabets.

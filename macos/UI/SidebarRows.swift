@@ -208,6 +208,7 @@ import SwiftUI
         .environment(\.helixOnSelection, selected && HelixStyle.current.inks ? .helixRowSelectionInk : nil)
         .background(selected ? Color.helixRowSelection : hover ? .helixHover : .clear,
                     in: HelixShape(7, .continuous))
+        .helixSelectionMark(selected, color: .helixRowSelectionMark)
         .contentShape(Rectangle())
     }
 
