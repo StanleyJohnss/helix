@@ -95,9 +95,11 @@ def scenario(folder):
         start = time.monotonic()
         assert call(home, "update.install")["status"] == "installing"
         assert service.wait(timeout=15) == 0
-        wait_for(lambda: (home / "update-rollback-102").is_file(), "Missing rollback record", 40)
+        receipt = home / "update-rollback-102"
+        wait_for(receipt.is_file, "Missing rollback record", 40)
         wait_for(lambda: (home / "smoke-results.json").exists(), "Restored UI did not launch", 20)
         result = call(home, "snapshot")
+        assert receipt.read_bytes() == b"Update rolled back.\n"
         assert info(live)["HelixBuild"] == 101
         assert result["update"]["build"] == 101 and result["fixture"]
         assert result["projects"][0]["id"] == project["id"]

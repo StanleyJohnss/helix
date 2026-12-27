@@ -20,8 +20,22 @@ struct Plan {
     stage: PathBuf,
 }
 
-pub(crate) fn failure_marker(root: &Path, build: u64) -> PathBuf {
+const INCOMPLETE: &[u8] = b"Update incomplete.\n";
+const ROLLED_BACK: &[u8] = b"Update rolled back.\n";
+
+fn failure_marker(root: &Path, build: u64) -> PathBuf {
     root.join(format!("update-rollback-{build}"))
+}
+
+pub(crate) fn check_previous_failure(root: &Path, build: u64) -> Result<()> {
+    let marker = failure_marker(root, build);
+    if !marker.try_exists()? {
+        return Ok(());
+    }
+    if manifest::read(&marker, ROLLED_BACK.len() as u64).is_ok_and(|b| b == ROLLED_BACK) {
+        bail!("The previous update did not start. Helix restored your app. Check again to retry.")
+    }
+    bail!("The previous update did not finish. Check again to retry.")
 }
 
 fn executable(pid: i32) -> Result<PathBuf> {
@@ -292,37 +306,149 @@ pub fn apply() -> Result<()> {
     }
     std::io::stdout().write_all(&[1])?;
     std::io::stdout().flush()?;
-    let result = replace(&app, &next, root, &info, &update);
-    if result.is_err() {
-        manifest::bounded_write(&failure, b"Update incomplete.\n")?;
+    let result = replace(&app, &next, root, info.build, &update, || {
+        command(&app, "Helix", root, info.fixture)?.spawn()?;
+        Ok(())
+    });
+    if result.is_err() && !failure.try_exists()? {
+        manifest::bounded_write(&failure, INCOMPLETE)?;
     }
     result
 }
 
-fn replace(app: &Path, next: &Path, root: &Path, info: &Info, update: &Info) -> Result<()> {
+fn replace(
+    app: &Path,
+    next: &Path,
+    root: &Path,
+    previous: u64,
+    update: &Info,
+    reopen: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    // Record the refusal before the old service polls, but a receipt error must
+    // never prevent a restored app from opening.
+    let resume = |reason: &[u8], error| {
+        let receipt = manifest::bounded_write(&failure_marker(root, update.build), reason);
+        reopen()?;
+        receipt?;
+        Err(error)
+    };
     let locks = quarantine(root, Duration::from_secs(20))?;
     if let Err(e) = swap(app, next) {
         drop(locks);
-        command(app, "Helix", root, info.fixture)?.spawn()?;
-        return Err(e);
+        return resume(INCOMPLETE, e);
     }
     drop(locks);
     if let Err(e) = start(app, root, update) {
         let locks = quarantine(root, Duration::from_secs(5))?;
         swap(app, next)?;
         drop(locks);
-        manifest::bounded_write(
-            &failure_marker(root, update.build),
-            b"Update rolled back.\n",
-        )?;
-        command(app, "Helix", root, info.fixture)?.spawn()?;
-        return Err(e);
+        return resume(ROLLED_BACK, e);
     }
-    let record = serde_json::json!({"current":update.build,"previous":info.build,"backup":next});
+    let record = serde_json::json!({"current":update.build,"previous":previous,"backup":next});
     // Failure to write a convenience record cannot justify rolling back a healthy app.
     let _ = manifest::bounded_write(
         &root.join("last-update.json"),
         &serde_json::to_vec(&record)?,
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_occupied_lock_prevents_installation_and_leaves_the_other_lock_free() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let ui = root.join("interface.lock");
+        let service = root.join("service.lock");
+        for (busy, free) in [(&ui, &service), (&service, &ui)] {
+            let _busy = lock(busy)?.unwrap();
+            assert!(quarantine(&root, Duration::ZERO).is_err());
+            assert!(lock(free)?.is_some());
+        }
+        let _locks = quarantine(&root, Duration::ZERO)?;
+        Ok(())
+    }
+
+    #[test]
+    fn swap_exchanges_both_bundle_directories_without_copying_them() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let app = root.join("Helix.app");
+        let next = root.join("stage").join(bundle::STAGED_BUNDLE);
+        fs::create_dir(&app)?;
+        fs::create_dir_all(&next)?;
+        let original = app.metadata()?.ino();
+        let candidate = next.metadata()?.ino();
+        swap(&app, &next)?;
+        assert_eq!(app.metadata()?.ino(), candidate);
+        assert_eq!(next.metadata()?.ino(), original);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_swap_reopens_the_untouched_app_without_reporting_a_rollback() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let app = root.join("Helix.app");
+        fs::create_dir(&app)?;
+        fs::write(app.join("build"), b"old")?;
+        let update = Info::sample(String::new(), 2);
+        let mut reopened = false;
+        let result = replace(&app, &root.join("missing"), &root, 1, &update, || {
+            assert_eq!(fs::read(app.join("build"))?, b"old");
+            assert_eq!(fs::read(failure_marker(&root, 2))?, INCOMPLETE);
+            reopened = true;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(reopened);
+        let message = check_previous_failure(&root, 2).unwrap_err().to_string();
+        assert!(!message.contains("restored"));
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_reopens_the_original_app_even_when_the_marker_cannot_be_saved() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let app = root.join("Helix.app");
+        let next = root.join("stage").join(bundle::STAGED_BUNDLE);
+        fs::create_dir(&app)?;
+        fs::create_dir_all(&next)?;
+        fs::write(app.join("build"), b"old")?;
+        fs::write(next.join("build"), b"new")?;
+        let prior_backup = root.join("last-update.json");
+        fs::write(&prior_backup, b"previous backup")?;
+        let update = Info::sample(String::new(), 2);
+        // The replacement has no service executable. Its first launch must fail.
+        let marker = failure_marker(&root, update.build);
+        for block_receipt in [false, true] {
+            if block_receipt {
+                fs::remove_file(&marker)?;
+                fs::create_dir(&marker)?;
+            }
+            let mut reopened = false;
+            let result = replace(&app, &next, &root, 1, &update, || {
+                assert_eq!(fs::read(app.join("build"))?, b"old");
+                assert_eq!(fs::read(next.join("build"))?, b"new");
+                let _locks = quarantine(&root, Duration::ZERO)?;
+                if !block_receipt {
+                    assert_eq!(fs::read(&marker)?, ROLLED_BACK);
+                    let message = check_previous_failure(&root, 2).unwrap_err().to_string();
+                    assert!(message.contains("restored"));
+                }
+                reopened = true;
+                Ok(())
+            });
+            assert!(result.is_err());
+            assert!(reopened);
+            assert_eq!(fs::read(&prior_backup)?, b"previous backup");
+        }
+        Ok(())
+    }
 }

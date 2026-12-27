@@ -228,34 +228,85 @@ fn fuzz_update_manifests() {
 }
 
 #[cfg(test)]
+impl Release {
+    pub fn sample(info: &bundle::Info, build: u64, archive: &[u8]) -> Result<Self> {
+        Ok(Self {
+            schema: 1,
+            id: info.id.clone(),
+            arch: std::env::consts::ARCH.into(),
+            build,
+            version: info.version.clone(),
+            minimum: info.minimum.clone(),
+            file: filename(build),
+            size: archive.len() as u64,
+            archive_sha256: hash(archive)?,
+            bundle_sha256: "1".repeat(64),
+        })
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn a_modified_or_foreign_release_never_verifies() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let private = tmp.path().join("signing");
         let mut info = bundle::Info::sample(public_key(&private)?, 1);
-        let release = Release {
-            schema: 1,
-            id: info.id.clone(),
-            arch: std::env::consts::ARCH.into(),
-            build: 2,
-            version: "1".into(),
-            minimum: "14.4".into(),
-            file: filename(2),
-            size: 1,
-            archive_sha256: "0".repeat(64),
-            bundle_sha256: "1".repeat(64),
-        };
-        let mut m = Manifest::sign(&private, &info, release)?;
-        let bytes = serde_json::to_vec(&m)?;
-        Manifest::verify(&bytes, &info)?;
-        m.release.build = 3;
-        m.release.file = filename(3);
-        assert!(Manifest::verify(&serde_json::to_vec(&m)?, &info).is_err());
+        let release = Release::sample(&info, 2, b"archive")?;
+        let signed = Manifest::sign(&private, &info, release)?;
+        let bytes = serde_json::to_vec_pretty(&signed)?;
+        assert_eq!(Manifest::verify(&bytes, &info)?.release, signed.release);
+        for (field, replacement) in [
+            ("build", json!(3)),
+            ("version", json!("3")),
+            ("minimum", json!("15.0")),
+            ("file", json!(filename(3))),
+            ("size", json!(8)),
+            ("archive_sha256", json!("0".repeat(64))),
+            ("bundle_sha256", json!("0".repeat(64))),
+        ] {
+            let mut changed = serde_json::to_value(&signed)?;
+            changed["release"][field] = replacement;
+            let err = Manifest::verify(&serde_json::to_vec(&changed)?, &info).unwrap_err();
+            assert!(
+                err.to_string().contains("signature verification"),
+                "{field}"
+            );
+        }
+        let mut changed = signed.clone();
+        changed.signature = STANDARD.encode([0; 64]);
+        assert!(Manifest::verify(&serde_json::to_vec(&changed)?, &info).is_err());
         info.public_key = public_key(&tmp.path().join("other"))?;
         assert!(Manifest::verify(&bytes, &info).is_err());
+        assert!(Manifest::sign(&private, &info, signed.release).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_valid_signature_is_not_enough_for_a_mismatched_target_or_archive() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let private = tmp.path().join("signing");
+        let info = bundle::Info::sample(public_key(&private)?, 1);
+        let release = Release::sample(&info, 2, b"archive")?;
+        for (field, replacement) in [
+            ("schema", json!(2)),
+            ("id", json!("org.helix.desktop")),
+            ("arch", json!("other")),
+            ("file", json!(filename(3))),
+            ("size", json!(0)),
+            ("size", json!(LIMIT + 1)),
+        ] {
+            let mut changed = serde_json::to_value(&release)?;
+            changed[field] = replacement;
+            let signed = Manifest::sign(&private, &info, serde_json::from_value(changed)?)?;
+            assert!(
+                Manifest::verify(&serde_json::to_vec(&signed)?, &info).is_err(),
+                "{field}"
+            );
+        }
         Ok(())
     }
 }
