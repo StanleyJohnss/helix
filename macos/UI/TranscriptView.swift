@@ -664,7 +664,7 @@ struct TranscriptPart {
             remember(part.entry, height)
         }
         // A first visit can still finish measuring during the transition.
-        let growing = part.streaming || document.layer?.animation(forKey: Self.switchKey) != nil
+        let growing = part.streaming || contentView.layer?.animation(forKey: kCATransition) != nil
         change(growing ? .growth : .none) { $0.measured(index, height) }
     }
 
@@ -675,7 +675,6 @@ struct TranscriptPart {
     }
 
     private static let motionKey = "helix.follow"
-    private static let switchKey = "helix.switch"
 
     /// Layout, the scroller and the saved anchor reach the new end together.
     /// Core Animation moves the document layer without laying out the rows again.
@@ -874,18 +873,7 @@ struct TranscriptPart {
             $0.replace(with: next.map(\.entry), known: height(known:))
             body(&$0)
         }
-        guard switching else { return }
         switching = false
-        guard canAnimate, !parts.isEmpty else { return }
-        // Only the destination fades in. Its saved position, scroll bar,
-        // selection and composer are already at their final coordinates.
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = 0.45
-        fade.toValue = 1
-        fade.duration = 0.14
-        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        if document.layer == nil { document.wantsLayer = true }
-        document.layer?.add(fade, forKey: Self.switchKey)
     }
 
     private func followAtEnd() {
@@ -925,7 +913,7 @@ struct TranscriptPart {
         }
         if !canAnimate {
             stopMotion()
-            document.layer?.removeAnimation(forKey: Self.switchKey)
+            contentView.layer?.removeAnimation(forKey: kCATransition)
         }
     }
 
@@ -954,7 +942,16 @@ struct TranscriptPart {
     /// Another chat or another appearance.
     func clear(switching: Bool) {
         self.switching = switching
-        document.layer?.removeAnimation(forKey: Self.switchKey)
+        contentView.layer?.removeAnimation(forKey: kCATransition)
+        if switching, canAnimate, !parts.isEmpty {
+            // The service can answer a few frames after the old rows leave.
+            // Dissolve just the viewport while their controls detach immediately.
+            let fade = CATransition()
+            fade.type = .fade
+            fade.duration = 0.16
+            fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            contentView.layer?.add(fade, forKey: kCATransition)
+        }
         stopMotion()
         finishReveals()
         gesture = false

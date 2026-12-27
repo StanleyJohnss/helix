@@ -187,6 +187,8 @@ The chat is an AppKit list (`TranscriptView.swift`, filled by `TranscriptCells.s
 
 TextKit 2 lays out the full update immediately, so you can select and copy it while the letters fade in. A display link runs only while ink is changing. New bursts accelerate the remaining letters, and finishing a reply or switching chats ends the fade. The Markdown preview hides unfinished delimiters while the source is arriving. When the stream ends, Helix parses the complete reply again, including any unmatched delimiters.
 
+When you switch chats, the conversation fades in at its saved position. Recent messages stay in place and the composer stays visible. Helix reuses measured formulas so returning to a chat does not briefly shrink them to a single line. Reduce Motion and VoiceOver skip the transition and show new text immediately.
+
 `macos/UI/Tests/check-native-markdown.sh` checks the timing, selection and copied text, and compares line breaks and heights with SwiftUI across all twelve themes. `macos/UI/Tests/fuzz-markdown.sh` exercises the parser with seeded input split between Unicode scalars.
 
 `macos/UI/Tests/check-transcript.sh` makes random changes to the layout and checks that the reader's line never moves. `macos/UI/Tests/transcript.py` checks the list in the fixture window: returning to a chat, growth, a streamed reply against rows made anew, resizing, steps, sources, clicks in rows, code blocks and tables, long tables, scroll bars that become visible, selection, keyboard scrolling, sending, views, earlier pages, VoiceOver (with `HELIX_UI_VOICEOVER=1`, a fixture switch) and one composer for all chats, whose commands, popovers and hover stay with their chat. It also checks the service entry of the status menu. Name a check to run it alone.
