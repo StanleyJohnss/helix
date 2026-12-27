@@ -39,7 +39,6 @@ fn display(mut data: Value) -> Value {
             "runs",
             "events",
             "questions",
-            "approvals",
             "followups",
             "provider",
         ],
@@ -93,13 +92,6 @@ fn display(mut data: Value) -> Value {
         &mut data,
         "followups",
         &["id", "run", "text", "status", "delivery"],
-    );
-    keep_rows(
-        &mut data,
-        "approvals",
-        &[
-            "id", "run", "thread", "status", "class", "title", "detail", "scopes", "expires",
-        ],
     );
     if let Some(rows) = data.get_mut("questions").and_then(Value::as_array_mut) {
         rows.retain(|q| q["status"] == "open");
@@ -186,7 +178,6 @@ pub(super) async fn action(app: &App, mut request: Value) -> Result<Value> {
         "cancel" => &["thread", "run", "revision", "account"],
         "wake" => &["thread", "run", "revision", "account", "wait_id"],
         "answer" => &["thread", "run", "question", "answers"],
-        "approval.decide" => &["thread", "run", "id", "decision"],
         _ => bail!("This action is unavailable on a phone."),
     };
     let optional: &[&str] = match cmd {
