@@ -358,6 +358,13 @@ fn passing(error: &std::io::Error) -> bool {
 }
 
 fn main() -> Result<()> {
+    // An unattended evaluation must get an error if Keychain needs the user.
+    // Keep the guard for the lifetime of this service, including startup polls.
+    #[cfg(all(feature = "eval", not(feature = "fixture"), target_os = "macos"))]
+    let _no_keychain_ui = std::env::var_os("HELIX_EVAL_NO_KEYCHAIN_UI")
+        .map(|_| security_framework::os::macos::keychain::SecKeychain::disable_user_interaction())
+        .transpose()?;
+
     // Keep service data private. User commands set their own creation mask on launch.
     unsafe {
         libc::umask(0o077);

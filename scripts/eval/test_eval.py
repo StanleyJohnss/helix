@@ -2,6 +2,7 @@
 """Checks of the runner itself. The checkers have `eval.py prove`."""
 
 import argparse
+import io
 import json
 from pathlib import Path
 import sys
@@ -115,6 +116,28 @@ class Numbers(unittest.TestCase):
 
 
 class Isolation(unittest.TestCase):
+    def test_unattended_keychain_refusal_leaves_no_scored_attempts(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(runner, "programs"), \
+                patch.object(runner, "Service") as service, patch.object(runner, "play") as play:
+            home = Path(folder)
+            args = argparse.Namespace(tasks=["long-trail"], state=home, live=True, no_keychain_ui=True,
+                                      repeat=3, jobs=1, model="m", effort="medium", output=home / "result.json")
+            client = service.return_value.__enter__.return_value
+            client.call.side_effect = [
+                {"provider": {"connected": True, "account": "sample"}},
+                RuntimeError("Keychain access failed."),
+            ]
+            play.return_value = ({"long-trail": []}, False)
+            with patch("sys.stderr", new_callable=io.StringIO) as error, patch("sys.stdout"):
+                self.assertEqual(runner.run(args), 1)
+            self.assertTrue(service.call_args.kwargs["no_keychain_ui"])
+            client.call.assert_called_with("provider.limits", account="sample", if_stale=True)
+            self.assertIn("Keychain access failed", error.getvalue())
+            play.assert_not_called()
+            result = json.loads(args.output.read_text())
+            self.assertFalse(result["complete"])
+            self.assertEqual(result["total"]["attempts"], 0)
+
     def test_completed_projects_leave_the_attempt_tree_but_remain_available_for_review(self):
         with tempfile.TemporaryDirectory() as path:
             work = Path(path).resolve() / "work"
