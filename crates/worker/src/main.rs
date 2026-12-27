@@ -81,39 +81,24 @@ fn run() -> Result<u8> {
         "patch" => println!("{}", local::patch(&input)?),
         "image" => local::image(&input)?,
         "wait_file" => local::wait_file(&input)?,
-        "fetch" => return fetch(&input),
+        "fetch" => return fetch(),
         _ => bail!("Unknown worker operation"),
     }
     Ok(0)
 }
 
-/// Download a project's dependencies without running any of its code.
-/// Cargo runs from the private HOME so the project's own `.cargo/config`,
-/// which can name programs to run, is never read.
-fn fetch(input: &str) -> Result<u8> {
-    let (mode, snapshot) = input.split_once('\0').context("Invalid fetch request")?;
-    let snapshot = std::path::Path::new(snapshot);
+/// Start Cargo outside the project so it skips project-specific config.
+fn fetch() -> Result<u8> {
+    let manifest = env::current_dir()?.join("Cargo.toml");
     let home = env::var_os("HOME").context("Missing HOME")?;
-    let mut cargo = Command::new("cargo");
-    cargo.arg("fetch");
-    if mode == "locked" {
-        cargo.arg("--locked");
-    }
-    let status = cargo
+    let status = Command::new("cargo")
+        .arg("fetch")
         .arg("--manifest-path")
-        .arg(snapshot.join("Cargo.toml"))
+        .arg(manifest)
         .current_dir(home)
         .env_remove("CARGO_NET_GIT_FETCH_WITH_CLI")
         .status()
         .context("Starting cargo")?;
-    // Keep the lock file cargo resolved, so offline builds use the same set.
-    // Relative to the project: the sandbox cannot read the folder itself.
-    if status.success() {
-        let lock = std::fs::read(snapshot.join("Cargo.lock"))?;
-        if std::fs::read("Cargo.lock").ok().as_deref() != Some(&lock[..]) {
-            std::fs::write("Cargo.lock", lock)?;
-        }
-    }
     Ok(status.code().unwrap_or(1) as u8)
 }
 

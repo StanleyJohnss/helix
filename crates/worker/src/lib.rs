@@ -6,14 +6,8 @@ mod bridge;
 pub use bridge::{CodeTools, ToolReply};
 mod capture;
 pub mod copy;
-mod fetch;
-pub use fetch::{FetchPlan, fetch_plan, locked_packages};
-mod limits;
 mod process;
-mod proxy;
-mod sandbox;
 mod scratch;
-pub use sandbox::Sandbox;
 mod within;
 pub use scratch::Scratch;
 pub use within::resolve_within;
@@ -49,8 +43,6 @@ pub struct Worker {
     private: Option<PathBuf>,
     notes: Option<PathBuf>,
     scratch: Option<Arc<Scratch>>,
-    sandbox: Option<Sandbox>,
-    disk_floor: Option<u64>,
 }
 
 fn scratch_relative(path: &Path) -> Option<&Path> {
@@ -89,12 +81,8 @@ pub fn needs_scratch(args: &Value) -> bool {
 }
 
 impl Worker {
-    /// Jobs run in the macOS sandbox without network access by default.
     pub fn new() -> Self {
-        Self {
-            sandbox: Some(Sandbox::default()),
-            ..Self::default()
-        }
+        Self::default()
     }
 
     pub fn with_private_root(path: &Path) -> Result<Self> {
@@ -103,36 +91,6 @@ impl Worker {
             private: Some(path.canonicalize()?),
             ..Self::new()
         })
-    }
-
-    /// Stop confined processes that outlived a crashed service. Call once, at
-    /// start, while this service holds the lock on its data folder.
-    pub fn stop_orphans(&self) {
-        if let Some(private) = &self.private {
-            limits::stop_all(&limits::service_marker(private));
-        }
-    }
-
-    /// Free space at which confined jobs stop. Only tests change it.
-    #[doc(hidden)]
-    pub fn with_disk_floor(&self, bytes: u64) -> Self {
-        Self {
-            disk_floor: Some(bytes),
-            ..self.clone()
-        }
-    }
-
-    /// Choose the confinement for later jobs. `None` runs them with the
-    /// user's full file, network and environment access.
-    pub fn with_sandbox(&self, sandbox: Option<Sandbox>) -> Self {
-        Self {
-            sandbox,
-            ..self.clone()
-        }
-    }
-
-    pub fn sandbox(&self) -> Option<Sandbox> {
-        self.sandbox
     }
 
     /// The service may expose one dedicated work area containing only the
@@ -259,7 +217,7 @@ impl Worker {
             "Output must be outside writable folders"
         );
         let op = text(&args, "op")?;
-        let mut payload = match op {
+        let payload = match op {
             "bash" => {
                 let command = text(&args, "command")?;
                 ensure!(!command.contains('\0'), "NUL in Bash command");
@@ -277,8 +235,7 @@ impl Worker {
             "fetch" => {
                 let tool = text(&args, "tool")?;
                 ensure!(tool == "cargo", "Only cargo dependencies can be fetched");
-                // Replaced by the checked snapshot below when confined.
-                fetch_request(false, &root)
+                Vec::new()
             }
             "image" | "wait_file" => self
                 .input_path(text(&args, "path")?)
@@ -299,67 +256,13 @@ impl Worker {
             })
             .transpose()?;
         let helper = process::helper()?;
-        let login = matches!(op, "bash" | "code" | "fetch");
-        // Fetching gets the network and the package cache, never project code.
-        let sandbox = match (self.sandbox, op) {
-            (Some(_), "fetch") => Some(Sandbox {
-                network: true,
-                fetch: true,
-            }),
-            (policy, _) => policy,
-        };
-        // Removed when the job ends, with everything the job left in it.
-        let mut session = None;
-        let mut proxy = None;
-        let marker = self.private.as_deref().map(limits::service_marker);
-        let floor = self.disk_floor.unwrap_or(limits::DISK_FLOOR);
-        let low_disk = || limits::low_disk(&root, floor) || limits::low_disk(&parent, floor);
-        let mut cmd = match sandbox {
-            Some(policy) => {
-                ensure!(
-                    !low_disk(),
-                    "The disk is almost full, so the job was not started"
-                );
-                let env = if login {
-                    tokio::select! {
-                        _ = cancel.cancelled() => bail!("Job cancelled before launch"),
-                        env = sandbox::login_environment() => Some(env?),
-                    }
-                } else {
-                    None
-                };
-                let job = sandbox::Session::new()?;
-                if op == "fetch" {
-                    // Check and fetch a private snapshot, so a job racing the
-                    // check cannot change what cargo reads.
-                    let snapshot = job.snapshot();
-                    let approved = text(&args, "graph")
-                        .context("A download needs the state the owner approved")?;
-                    let plan = fetch::snapshot(&root, &snapshot, approved, args["update"] == true)?;
-                    payload = fetch_request(plan.locked, &snapshot);
-                    proxy = Some(proxy::Proxy::start().await?);
-                }
-                let grants = sandbox::Grants {
-                    root: &root,
-                    scratch: self.scratch.as_deref().map(Scratch::path),
-                    notes: self.notes.as_deref(),
-                    helper: &helper,
-                    proxy: proxy.as_ref().map(|p| p.port),
-                    service: marker.as_deref(),
-                };
-                let mut cmd = sandbox::command(policy, &grants, &job, env)?;
-                if login {
-                    // SAFETY: umask only changes the freshly forked child.
-                    unsafe { cmd.pre_exec(launch::tool_umask) };
-                }
-                session = Some(job);
-                cmd
-            }
-            None if login => tokio::select! {
+        let mut cmd = if matches!(op, "bash" | "code" | "fetch") {
+            tokio::select! {
                 _ = cancel.cancelled() => bail!("Job cancelled before launch"),
                 command = user_command(&root, &helper) => command?,
-            },
-            None => launch::local_command(&root, &helper),
+            }
+        } else {
+            launch::local_command(&root, &helper)
         };
         if let Some(notes) = &self.notes {
             cmd.env("HELIX_CONTEXT_DIR", notes);
@@ -405,15 +308,7 @@ impl Worker {
             }
         };
         let exit = group.exited();
-        let full_disk = async {
-            loop {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                if low_disk() {
-                    break;
-                }
-            }
-        };
-        tokio::pin!(exit, deadline, relay, full_disk);
+        tokio::pin!(exit, deadline, relay);
         let mut collected = None;
         let mut closed = false;
         let reason = loop {
@@ -421,7 +316,6 @@ impl Worker {
                 biased;
                 _ = cancel.cancelled() => break Some("cancelled"),
                 _ = &mut deadline => break Some("timeout"),
-                () = &mut full_disk, if session.is_some() => break Some("disk_full"),
                 finished = &mut exit => { finished??; break None; }
                 result = &mut capture, if collected.is_none() => {
                     let result = result?;
@@ -436,15 +330,6 @@ impl Worker {
         };
         callbacks.cancel();
         let status = group.finish().await?;
-        // Includes descendants that left the process group. Before draining
-        // the output, so nothing is still writing it.
-        let mut reason = reason;
-        if let Some(mut session) = session.take()
-            && !tokio::task::spawn_blocking(move || session.stop()).await?
-        {
-            reason = Some("processes_left");
-        }
-        drop(proxy);
         // Let the service record any in-flight effect's final disposition.
         if !closed {
             relay.await;
@@ -503,17 +388,6 @@ impl Worker {
     }
 }
 
-fn fetch_request(locked: bool, dir: &Path) -> Vec<u8> {
-    let mut request = if locked {
-        &b"locked\0"[..]
-    } else {
-        b"update\0"
-    }
-    .to_vec();
-    request.extend_from_slice(std::os::unix::ffi::OsStrExt::as_bytes(dir.as_os_str()));
-    request
-}
-
 fn optional<'a>(args: &'a Value, key: &str) -> Option<&'a Value> {
     args.get(key).filter(|value| !value.is_null())
 }
@@ -543,7 +417,7 @@ pub fn help() -> Value {
         "patch":"{op:'patch',patch:diff} edits one existing UTF-8 file. Use --- a/path, +++ b/path and ordered @@ -start,count +start,count @@ hunks. Match line numbers, counts and whitespace exactly. Create, rename or delete with Bash.",
         "image":"{op:'image',path} foreground only. PNG, JPEG, GIF or WebP up to 12 MiB.",
         "wait_file":"{op:'wait_file',path} queues a job until a regular file is stable for 250 ms.",
-        "paths":"Pass fork:ID to select a working copy. Nested calls inherit it. Use project paths or $HELIX_SCRATCH across jobs. Outside protected mode, image and wait_file also accept absolute paths, .., ~, $HOME and $TMPDIR.",
+        "paths":"Pass fork:ID to select a working copy. Nested calls inherit it. Use project paths or $HELIX_SCRATCH across jobs. Both image and wait_file also accept absolute paths, .., ~, $HOME and $TMPDIR.",
         "snapshot": {
             "op":"snapshot",
             "create":"action:create, optional label, parent, fork and any JSON metadata. Returns id, parent, changed_files, insertions, deletions and skipped_large_files. Defaults to the current context's base or latest snapshot.",
@@ -562,9 +436,9 @@ pub fn help() -> Value {
             "apply":"action:apply with fork:ID and optional files:[relative paths] merges source changes into the main project after a safety snapshot. Conflicting files stay untouched. Inspect conflicts and errors even after partial success.",
             "discard":"action:discard with fork:ID removes an idle working copy. Finish its agents and jobs first. Unpinned inactive versions and forks are eligible for cleanup after 30 days."
         },
-        "fetch":"{op:'fetch',tool:'cargo'} downloads Rust dependencies without running project code. In protected mode, fetch from crates.io and set update:true only for changes to locked versions.",
-        "context":"If set, $HELIX_CONTEXT_DIR holds memory.md and context.json. Use the memory tool to edit protected notes.",
-        "output":"Check ok, exit_code and preview. Use memory read with source_id for omitted text. Jobs stop above 128 MiB of output or, in protected mode, on low disk space."
+        "fetch":"{op:'fetch',tool:'cargo'} runs cargo fetch for this project without loading the project’s .cargo/config.",
+        "context":"If set, $HELIX_CONTEXT_DIR holds memory.md and context.json. Use the memory tool to edit saved notes.",
+        "output":"Check ok, exit_code and preview. Use memory read with source_id for omitted text. Jobs stop above 128 MiB of output."
     })
 }
 
