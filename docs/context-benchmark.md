@@ -19,6 +19,12 @@ Run both versions of the [evaluation service](../scripts/eval/README.md#measure-
 
 The first task asks for a working note, an appended correction, hiding a command output and looking up a verification label. The checker scores the final report. The second task lets Astra choose its own strategy for a chain of 40 records. These short tasks do not measure autonomous memory use over thousands of steps.
 
+## Long runs with changing requirements
+
+Run `scripts/eval/eval.py run canary-rollout connector-migration --output /tmp/helix-trails.json` with the fixture bundle. The canary review processes 64 large reports and receives a threshold correction during the run. The migration splits 150 files across two agents and changes the requirements while they work. Both check that the follow-up reached the original run. Their reference solutions take 70 and 162 requests respectively, including children. Live runs may take a different number of turns.
+
+Use `compare` on two independent runs of the same task versions. A fall in reported cached tokens is a measurement. The transport reason describes what Helix did on that request. It cannot establish which replica served a request or why the provider missed its cache. Count the next full input after a batch of rereads as an upper bound on extra input. A changed source can legitimately require reading again. The fixture provider supplies synthetic usage and no network route.
+
 ## Live measurements on 26 December 2026
 
 The baseline service (the merge of `codex/astra-behavior-draft` in PR #88) and the integration build used GPT-6.3 Astra, medium effort, an isolated evaluation sign-in and the same worker and helpers. Both services were debug builds. The baseline ran first. The runner recorded the checkout at report time while development continued. The service source snapshots were `0b817b98` and `68e1a2ef`. Both used the same checker and tasks. Each row sums two attempts. No usage counts were missing.
