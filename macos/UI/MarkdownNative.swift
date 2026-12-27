@@ -392,6 +392,57 @@ extension NSView {
     func scroll(with event: NSEvent) -> Bool
 }
 
+/// The same transient colors for text views and directly drawn table cells.
+@MainActor struct MarkdownRendering {
+    let layout: NSTextLayoutManager
+    let storage: NSTextContentStorage
+    var linkColor: NSColor?
+
+    static func clock(for view: NSView, selector: Selector) -> CADisplayLink {
+        let link = view.displayLink(target: view, selector: selector)
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        link.add(to: .main, forMode: .common)
+        return link
+    }
+
+    private func textRange(_ range: NSRange) -> NSTextRange? {
+        guard let start = storage.location(storage.documentRange.location, offsetBy: range.location),
+              let end = storage.location(start, offsetBy: range.length) else { return nil }
+        return NSTextRange(location: start, end: end)
+    }
+
+    func clear(_ range: NSRange) {
+        if let target = textRange(range) { layout.invalidateRenderingAttributes(for: target) }
+    }
+
+    func hide(_ range: NSRange) {
+        guard range.length > 0, let target = textRange(range) else { return }
+        layout.setRenderingAttributes([.foregroundColor: NSColor.clear, .backgroundColor: NSColor.clear], for: target)
+    }
+
+    func paint(_ pace: MarkdownPace, at now: TimeInterval, refresh: Bool) {
+        // The grid supplies an immutable attributed string without an NSTextStorage.
+        guard let last = pace.spans.last, let text = storage.textStorage ?? storage.attributedString else { return }
+        for span in pace.spans {
+            if span.start >= now {
+                if refresh { hide(NSUnionRange(span.range, last.range)) }
+                break
+            }
+            let opacity = MarkdownReveal.opacity(elapsed: now - span.start)
+            text.enumerateAttributes(in: span.range, options: .longestEffectiveRangeNotRequired) { attributes, run, _ in
+                guard let target = textRange(run) else { return }
+                let link = attributes[.link] == nil ? nil : linkColor
+                let color = link ?? attributes[.foregroundColor] as? NSColor ?? .textColor
+                var ink: [NSAttributedString.Key: Any] = [.foregroundColor: color.withAlphaComponent(color.alphaComponent * opacity)]
+                if let background = attributes[.backgroundColor] as? NSColor {
+                    ink[.backgroundColor] = background.withAlphaComponent(background.alphaComponent * opacity)
+                }
+                layout.setRenderingAttributes(ink, for: target)
+            }
+        }
+    }
+}
+
 /// Selectable text that is as tall as its layout at the width it is given.
 final class MarkdownTextView: NSTextView, NSTextViewDelegate {
     /// Where the window sends a clicked link.
@@ -512,8 +563,8 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
         pace.append(next.string, after: offset, now: now)
         // A plain append keeps earlier rendering attributes. Leave their next
         // update to the display link instead of painting twice in one frame.
-        if clock != nil, start == offset, let layout = textLayoutManager {
-            hideInk(NSRange(location: offset, length: next.length - offset), in: layout)
+        if clock != nil, start == offset, let rendering {
+            rendering.hide(NSRange(location: offset, length: next.length - offset))
         } else {
             paint(at: now, refresh: true)
         }
@@ -521,25 +572,17 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
 
     // MARK: Streaming ink
 
-    private func textRange(_ range: NSRange) -> NSTextRange? {
-        guard let storage = contentStorage,
-              let start = storage.location(storage.documentRange.location, offsetBy: range.location),
-              let end = storage.location(start, offsetBy: range.length) else { return nil }
-        return NSTextRange(location: start, end: end)
-    }
-
-    private func hideInk(_ range: NSRange, in layout: NSTextLayoutManager) {
-        guard range.length > 0, let target = textRange(range) else { return }
-        layout.setRenderingAttributes([.foregroundColor: NSColor.clear, .backgroundColor: NSColor.clear], for: target)
+    private var rendering: MarkdownRendering? {
+        guard let layout = textLayoutManager, let storage = contentStorage else { return nil }
+        return MarkdownRendering(layout: layout, storage: storage, linkColor: linkTextAttributes?[.foregroundColor] as? NSColor)
     }
 
     func finishReveal() {
         guard !pace.spans.isEmpty || clock != nil else { return }
         clock?.invalidate()
         clock = nil
-        if let first = pace.spans.first, let last = pace.spans.last,
-           let all = textRange(NSUnionRange(first.range, last.range)) {
-            textLayoutManager?.invalidateRenderingAttributes(for: all)
+        if let first = pace.spans.first, let last = pace.spans.last {
+            rendering?.clear(NSUnionRange(first.range, last.range))
         }
         pace = MarkdownPace()
     }
@@ -549,35 +592,14 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
     /// Rendering attributes leave the stored colors, layout and selection alone.
     /// A storage edit or appearance change also needs the hidden suffix repainted.
     func paint(at now: TimeInterval, refresh: Bool = false) {
-        guard let layout = textLayoutManager, let text = contentStorage?.textStorage else { return finishReveal() }
-        if let retired = pace.retire(at: now), let done = textRange(retired) {
-            layout.invalidateRenderingAttributes(for: done)
-        }
-        guard let last = pace.spans.last else { return finishReveal() }
+        guard let rendering else { return finishReveal() }
+        if let retired = pace.retire(at: now) { rendering.clear(retired) }
+        guard !pace.spans.isEmpty else { return finishReveal() }
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            for span in pace.spans {
-                if span.start >= now {
-                    if refresh { hideInk(NSUnionRange(span.range, last.range), in: layout) }
-                    break
-                }
-                let opacity = MarkdownReveal.opacity(elapsed: now - span.start)
-                text.enumerateAttributes(in: span.range, options: .longestEffectiveRangeNotRequired) { attributes, run, _ in
-                    guard let target = self.textRange(run) else { return }
-                    let link = attributes[.link] == nil ? nil : self.linkTextAttributes?[.foregroundColor] as? NSColor
-                    let color = link ?? attributes[.foregroundColor] as? NSColor ?? .textColor
-                    var ink: [NSAttributedString.Key: Any] = [.foregroundColor: color.withAlphaComponent(color.alphaComponent * opacity)]
-                    if let background = attributes[.backgroundColor] as? NSColor {
-                        ink[.backgroundColor] = background.withAlphaComponent(background.alphaComponent * opacity)
-                    }
-                    layout.setRenderingAttributes(ink, for: target)
-                }
-            }
+            rendering.paint(pace, at: now, refresh: refresh)
         }
         if clock == nil, window != nil {
-            let link = displayLink(target: self, selector: #selector(frame(_:)))
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
-            link.add(to: .main, forMode: .common)
-            clock = link
+            clock = MarkdownRendering.clock(for: self, selector: #selector(frame(_:)))
         }
     }
 

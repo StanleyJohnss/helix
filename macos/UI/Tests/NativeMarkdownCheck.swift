@@ -153,6 +153,17 @@ import SwiftUI
         used.reuse()
         let other = drawn(used, second, near: top)
         guard other != again, other == fresh(second) else { fail("A view shows rows of its last table.") }
+        // Adjacent identical cells share a layout. Fading the second one
+        // must leave the previously drawn value at full opacity.
+        let source = "| Step | Status |\n|---|---|\n| First | Ready |\n| Next | "
+        let grid = MarkdownGrid(table(source + "|"), type: type)
+        let before = drawn(used, grid, near: top)
+        grid.take(table(source + "Ready |"))
+        used.show(grid, gap: 5, lead: 0, open: nil, reveal: .append, now: CACurrentMediaTime() + 60)
+        guard seen(used, near: top) == before else { fail("A new table cell appeared in one frame or dimmed its neighbour.") }
+        used.finishReveal()
+        let after = seen(used, near: top)
+        guard after != before, after == fresh(grid) else { fail("A table kept unfinished ink after completion.") }
         // Blocks inside a list stand and take room as in SwiftUI.
         for source in ["- Point\n\n  ```swift\n  let a = 1\n  ```\n- Next", "10. Point\n\n    | A | B |\n    |---|---|\n    | 1 | 2 |\n\nAfter.", "Text\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n## Next"] {
             for width in widths {

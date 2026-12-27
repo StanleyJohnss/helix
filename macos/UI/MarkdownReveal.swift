@@ -21,6 +21,8 @@ struct MarkdownReveal: Equatable {
 /// Monotonic time for one native view. Keep the UTF-16 ranges TextKit needs,
 /// but only split the incoming text between whole characters.
 struct MarkdownPace {
+    static let window: TimeInterval = 0.18
+
     static func enabled(visible: Bool, reduceMotion: Bool, voiceOver: Bool) -> Bool {
         visible && !reduceMotion && !voiceOver
     }
@@ -50,9 +52,9 @@ struct MarkdownPace {
         guard count > 0 else { return }
         // Give a short word up to 20 ms per letter. Fit even a succession
         // of bursts in 180 ms by compressing only starts still in the future.
-        let duration = min(0.18, Double(count) * 0.02)
+        let duration = min(Self.window, Double(count) * 0.02)
         let remaining = max(0, (spans.last?.start ?? now) - now)
-        let scale = min(1, 0.18 / (remaining + duration))
+        let scale = min(1, Self.window / (remaining + duration))
         if scale < 1, let first = spans.firstIndex(where: { $0.start > now }) {
             var write = first
             for i in first..<spans.count {

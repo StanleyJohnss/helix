@@ -129,9 +129,9 @@ struct TranscriptPart {
     var resized: ((CGFloat) -> Void)?
     var view: NSView { table }
 
-    func show(_ grid: MarkdownGrid, gap: CGFloat, lead: CGFloat, content: Int, open: OpenURLAction?) {
+    func show(_ grid: MarkdownGrid, gap: CGFloat, lead: CGFloat, content: Int, open: OpenURLAction?, reveal: MarkdownTextView.Reveal = .none) {
         self.content = content
-        table.show(grid, gap: gap, lead: lead, open: open)
+        table.show(grid, gap: gap, lead: lead, open: open, reveal: reveal)
     }
 
     func fit(width: CGFloat) {}
@@ -500,6 +500,7 @@ struct TranscriptPart {
             }
             (cell as? TranscriptTextCell)?.text.finishReveal()
             (cell as? TranscriptCodeCell)?.block.text.finishReveal()
+            (cell as? TranscriptTableCell)?.table.finishReveal()
         }
     }
 
@@ -515,7 +516,7 @@ struct TranscriptPart {
                 cell.show(code, gap: gap, lead: lead, content: part.entry.content, reveal: reveals[id] ?? .none)
                 return cell
             case (.table(let grid, let gap, let lead), let cell as TranscriptTableCell):
-                cell.show(grid, gap: gap, lead: lead, content: part.entry.content, open: environment.values.openURL)
+                cell.show(grid, gap: gap, lead: lead, content: part.entry.content, open: environment.values.openURL, reveal: reveals[id] ?? .none)
                 return cell
             case (.hosted(let view), let cell as TranscriptHostCell):
                 cell.show(view(), content: part.entry.content)
@@ -564,7 +565,7 @@ struct TranscriptPart {
                 return cell
             case .table(let grid, let gap, let lead):
                 let cell = spareTables.popLast() ?? TranscriptTableCell()
-                cell.show(grid, gap: gap, lead: lead, content: part.entry.content, open: environment.values.openURL)
+                cell.show(grid, gap: gap, lead: lead, content: part.entry.content, open: environment.values.openURL, reveal: reveals[part.entry.id] ?? .none)
                 return cell
             case .hosted(let view):
                 return TranscriptHostCell(view(), content: part.entry.content, width: columnWidth - part.inset, environment: environment)
