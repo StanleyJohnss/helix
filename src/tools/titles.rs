@@ -29,6 +29,8 @@ pub fn title(name: &str, a: &Value) -> &'static str {
         "research" => "Searching the web",
         media::READ => "Reading a video segment",
         media::METADATA => "Checking video details",
+        "schedule" if a["op"] == "list" => "Listing scheduled tasks",
+        "schedule" if a["op"] == "get" => "Reading a scheduled task",
         "schedule" => "Scheduling a task",
         "config" if a["op"] == "set" => "Changing Helix settings",
         "config" => "Checking Helix settings",

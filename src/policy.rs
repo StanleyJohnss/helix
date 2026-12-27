@@ -72,6 +72,7 @@ fn classify(name: &str, args: &Value) -> Class {
             Class::Unconfined
         }
         ("workspace", Some("snapshot" | "fork")) => Class::Internal,
+        ("schedule", Some("list" | "get")) => Class::Internal,
         ("research" | "gmail" | "screen" | "schedule" | "extensions" | "document", _) => {
             Class::Effect
         }

@@ -71,7 +71,37 @@ pub(super) fn confirmed(
 
 // The calendar change, operation ID and receipt commit together.
 pub(super) async fn schedule(app: &App, r: &Run, id: &str, auth: Authorized) -> Result<Value> {
-    let args = auth.into_args();
+    let mut args = auth.into_args();
+    match args.get("op").map(Value::as_str) {
+        Some(Some("list" | "get")) => {
+            let db = app.db.lock();
+            r.check(&db)?;
+            args["account"] = json!(r.account);
+            if args["op"] == "get" {
+                return helix_calendar::command(&db, "get", args, now());
+            }
+            let mut list = helix_calendar::command(&db, "list", args, now())?;
+            for task in list.as_array_mut().context("Missing schedule list")? {
+                task.as_object_mut()
+                    .context("Invalid schedule")?
+                    .retain(|key, _| {
+                        matches!(
+                            key.as_str(),
+                            "id" | "project"
+                                | "title"
+                                | "status"
+                                | "next_due"
+                                | "zone"
+                                | "repeat"
+                                | "trigger"
+                        )
+                    });
+            }
+            return Ok(list);
+        }
+        None | Some(Some("create")) => {}
+        _ => anyhow::bail!("Use schedule list, get or create."),
+    }
     let mut request = json!({
         "title":required(&args,"title")?,"prompt":required(&args,"prompt")?,
         "wake":args["wake"]==true,"mode":r.mode,"model":r.model,"effort":r.effort,
@@ -108,4 +138,38 @@ pub(super) async fn schedule(app: &App, r: &Run, id: &str, auth: Authorized) -> 
     app.schedule.notify_one();
     app.triggers.notify();
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CancellationToken, tools, uuid};
+
+    #[tokio::test]
+    async fn schedule_reads_require_no_creation_fields_or_side_effects() -> Result<()> {
+        let (_tmp, app, r) = crate::tests::setup().await?;
+        let cancel = CancellationToken::new();
+        let read = async |args| tools::execute(&app, &r, &uuid(), "schedule", args, &cancel).await;
+        let task = helix_calendar::command(
+            &app.db.lock(),
+            "create",
+            json!({
+                "title":"Monday","prompt":"Prepare the report","date":"2039-01-03",
+                "time":"09:00","zone":"UTC","repeat":"weekly","account":r.account,"project":r.project
+            }),
+            now(),
+        )?;
+        let list = read(json!({"op":"list"})).await?;
+        assert_eq!(list[0]["id"], task["id"]);
+        assert!(list[0].get("prompt").is_none());
+        assert_eq!(
+            read(json!({"op":"get","id":task["id"]})).await?["prompt"],
+            task["prompt"]
+        );
+        let mut invalid = task.clone();
+        invalid["op"] = json!("remove");
+        assert!(read(invalid).await.is_err());
+        assert!(!app.db.lock().prepare("SELECT 1 FROM effects")?.exists([])?);
+        Ok(())
+    }
 }

@@ -111,7 +111,8 @@ pub(super) async fn lookup(app: &App, r: &Run, a: &Value) -> Result<Value> {
             }
         }
         "schedule" => {
-            json!({"fields":"{title,prompt,date:YYYY-MM-DD,time:HH:MM,zone:IANA,repeat:once|daily|weekdays|weekly,wake?:bool}. Uses the current account, model and effort. Each run starts in a new chat. Set wake only if the owner wants the Mac to wake up.",
+            json!({"read":"List this account's schedules with {op:'list',project?:ID}. Use {op:'get',id} for the prompt and full details.",
+               "fields":"Create with {op?:'create',title,prompt,date:YYYY-MM-DD,time:HH:MM,zone:IANA,repeat:once|daily|weekdays|weekly,wake?:bool}. Uses the current account, model and effort. Each run starts in a new chat. Set wake only if the owner wants the Mac to wake up.",
                "trigger":"Start on an event instead: {title,prompt,trigger:{type:'mail',query:Gmail search}} or {type:'folder',path:absolute folder}, daily_limit? in trigger (default 20 runs). Omit date, time and repeat. The run gets a list of the new messages or changed files. Only events after creation count. Save output outside the watched folder, or the task starts itself again.",
                "local_time":chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
                "local_zone":helix_calendar::local_zone(),

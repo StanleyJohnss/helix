@@ -96,10 +96,10 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         ),
         tool("gmail", "Connected mailbox. Use help for actions and write requirements.", json!({"action":text})),
         tool("schedule", if r.standalone() {
-            "Schedule fresh chats sharing a new folder. Use help for triggers."
+            "List schedules (op:'list'), get one (op:'get', id) or schedule fresh chats sharing a new folder. Use help for triggers."
         } else {
-            "Schedule fresh chats in this project. Use help for triggers."
-        }, json!({"title":text,"prompt":text})),
+            "List schedules (op:'list'), get one (op:'get', id) or schedule fresh chats in this project. Use help for triggers."
+        }, json!({"op":text,"id":text,"title":text,"prompt":text})),
     ]);
     list
 }
