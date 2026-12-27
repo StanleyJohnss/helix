@@ -38,6 +38,25 @@ For a temporary project containing `sample.txt` with one line `old`, compare a p
 
 A failed check leaves any already completed edit in place. Read back the result before deciding whether to retry.
 
+## Selecting output
+
+Helix suggests Bash for files and searches. For long output, select the lines that answer the question before sending them to the model. Code Mode can combine several checks and return just the relevant results. Astra chooses the tools and how much evidence to keep.
+
+For example, keep the full output from a test run and show the first failures with nearby lines. Preserve the test command’s exit code so a successful search cannot hide a failure.
+
+```bash
+log=$(mktemp "$HELIX_SCRATCH/tests-XXXXXXXX")
+result=0
+cargo test --locked >"$log" 2>&1 || result=$?
+printf 'Log: %s\n' "$log"
+if ! rg -m 5 -C 3 'FAILED|panicked at|^error' "$log"; then
+    tail -n 12 "$log"
+fi
+exit "$result"
+```
+
+A redirected log stays in the run’s [temporary directory](#temporary-files). The command transcript and its `source_id` cover only what the command printed.
+
 ## Snapshots and forks
 
 For a project with linked folders, pass the exact `folder` value from the task’s folder list to `workspace` for Bash, Code Mode, patch, image, wait_file or fetch. The service resolves it to that task’s working directory for the folder, including background jobs. Nested calls inherit the selection. Linked folders are shared across agents and remain separate from snapshots and forks, which cover the primary folder.

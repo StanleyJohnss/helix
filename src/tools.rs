@@ -51,7 +51,7 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         ),
         tool(
             "memory",
-            "Working context and archive. {op:'plan'} lists output IDs, revision, growth and cache cost. {op:'edit',base:revision,hide:[output IDs],note?:replacement} or show IDs. Keep useful screenshots while they fit. If they dominate, one edit with keep_screen_groups:N keeps the newest N groups of tool captures. index (note and sources), search (query), recall/read/bytes/image (id=source_id), stats, undo, restore, compact, history.",
+            "{op:'plan'} lists revision and output IDs with individual savings and cache costs (alone). Pass hide to estimate a batch. {op:'edit',base:revision,hide:[output IDs],note?:replacement} or show IDs. Keep useful screenshots while they fit. To reduce them, edit once with keep_screen_groups:N for the latest N tool capture groups. index (note and sources), search (query), recall/read/bytes/image (id=source_id), stats, undo, restore, compact, history.",
             json!({"op":text,"id":text,"query":text,"hide":{"type":"array","items":text},"show":{"type":"array","items":text},"steps":{"type":"integer"}}),
         ),
         tool(
@@ -82,7 +82,7 @@ pub fn definitions(r: &Run) -> Vec<Value> {
     }
     list.push(tool(
         "workspace",
-        "op:'bash' + command, op:'code' + QuickJS script. Sync bash(command) -> string, patch(diff) -> edit summary, tool(name,args) -> JSON. Print or return selected output. Long commands/downloads: background:true (no &), wait {for:'job:ID'} with returned ID. Also patch, image, wait_file, fetch (Cargo), snapshot, fork. Help by topic.",
+        "op:'bash' + command (filter logs with rg -C 3). op:'code' + QuickJS script combines sync bash(command) -> string, patch(diff) -> summary, tool(name,args) -> JSON. Print or return selected evidence. Long jobs: background:true (no &), wait {for:'job:ID'}. Also patch, image, wait_file, fetch (Cargo), snapshot, fork. Help by topic.",
         json!({"op":text,"command":text,"script":text,"action":text,"fork":text,"folder":text,"background":{"type":"boolean"}}),
     ));
     list.extend([
