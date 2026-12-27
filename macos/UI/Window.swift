@@ -247,6 +247,9 @@ struct HelixWindow: View {
             if !open { session.appearance.resumeIfNeeded() }
         }
         .sheet(item: $session.dialog) { HelixProjectDialog(session: session, dialog: $0) }
+        .environment(\.helixImages, MarkdownImage.Context(roots: session.workspaceRoots) { images, index in
+            HelixImageGallery.show(images.map { HelixGalleryImage(url: $0.url, title: $0.title) }, at: index)
+        })
         .environment(\.openURL, OpenURLAction { url in
             if let address = HelixDocumentAddress(url: url, roots: session.workspaceRoots) {
                 browser.openDocument(address)

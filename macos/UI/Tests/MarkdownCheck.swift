@@ -185,10 +185,23 @@ import SwiftUI
     }
 
     static func verifyLinks() {
+        let images = HelixMarkdown.parse("Before ![plot](<charts/a b.png>) and ![](/tmp/detail.png) after")
+        let pages = MarkdownImage.pages(in: images)
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../..").standardizedFileURL.path
+        let icon = HelixMarkdown.parse("![Icon](docs/images/helix-icon.png)")
+        guard images.map(\.text) == ["Before", "plot", "and", "detail.png", "after"],
+              pages[1]?.image.resolved(in: ["/checkout"])?.url.path == "/checkout/charts/a b.png",
+              pages[3]?.image.resolved(in: [])?.url.path == "/tmp/detail.png",
+              pages[3]?.index == 1, pages[3]?.images.count == 2,
+              MarkdownImage.pages(in: icon)[0]?.image.thumbnail(in: [root]) != nil else {
+            fail("Local images must appear in order, without losing surrounding text.")
+        }
         let unsafe = "[file](file:///tmp/none) [account](https://person@example.invalid) ![preview](https://example.invalid/p.png)"
         // A file link opens in the panel. It never reaches the system.
-        let content = HelixMarkdown.parse(unsafe).flatMap { $0.content.runs }
-        guard content.allSatisfy({ ($0.link == nil || $0.link?.scheme == "helix-doc") && $0.imageURL == nil }),
+        let parsed = HelixMarkdown.parse(unsafe)
+        let content = parsed.flatMap { $0.content.runs }
+        guard MarkdownImage.pages(in: parsed).isEmpty,
+              content.allSatisfy({ ($0.link == nil || $0.link?.scheme == "helix-doc") && $0.imageURL == nil }),
               content.filter({ $0.link != nil }).count == 1 else {
             fail("An unsafe link or automatic image load survived parsing.")
         }

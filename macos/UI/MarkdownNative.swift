@@ -72,7 +72,7 @@ struct MarkdownSegment {
             // Keep headings with extra ascent in SwiftUI. Palatino reports zero leading,
             // but TextKit still adds 4–6 points above each line at chat sizes.
             return font.leading == 0 && font.familyName != "Palatino"
-        case .code, .divider, .table, .formula: return false
+        case .image, .code, .divider, .table, .formula: return false
         }
     }
 

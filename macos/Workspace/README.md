@@ -16,6 +16,8 @@ With focus in Workspace, ⌘W closes the selected tab. Hiding the panel keeps it
 
 A link such as `Sources/Chart.swift:12-18` opens the existing file tab if there is one and highlights the referenced lines. For relative paths Helix looks in the chat’s working folder first, then its linked folders. A project inside a Git worktree uses the matching subfolder of that checkout.
 
+Local images in replies use the same folders. For example, `![Chart](plots/chart.png)` shows the chart in the chat. Click it to zoom or move between images in that reply. The preview uses the file on disk, not a saved copy. If the file is missing, you’ll see a link instead. Remote images show their description without a download.
+
 Use ⌘F to find text in a document. In a source view, **Edit source** puts the insertion point at the selected line when editing is available. **Show in Finder** reveals the file. A line link into an HTML or Markdown preview switches to source.
 
 ## Review changes
