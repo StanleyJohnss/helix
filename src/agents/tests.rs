@@ -21,6 +21,25 @@ async fn call(app: &App, run: &Run, tool: &str, args: Value) -> Result<Value> {
 }
 
 #[tokio::test]
+async fn activity_titles_do_not_replace_the_assignment() -> Result<()> {
+    let (_tmp, app, run) = setup().await?;
+    let task = "Check these samples. ".repeat(120);
+    let args = json!({"task":task,"title":"  Review sample data  ","status":"Starting review"});
+    call(&app, &run, "agent", args).await?;
+    let args = json!({"task":"Read the report.","title":"  ","status":"Checking the report"});
+    call(&app, &run, "agent", args).await?;
+    call(&app, &run, "agent", json!({"task":"Check the chart."})).await?;
+
+    let items = activity::subagents(&app.db.lock(), Some(&run.thread))?;
+    assert_eq!(items[2]["title"], "Review sample data");
+    assert_eq!(items[2]["event"]["data"]["title"], "Review sample data");
+    assert_eq!(items[2]["event"]["text"], task);
+    assert_eq!(items[1]["title"], "Checking the report");
+    assert_eq!(items[0]["title"], "Check the chart.");
+    Ok(())
+}
+
+#[tokio::test]
 async fn requests_are_the_same_without_types() -> Result<()> {
     let (_tmp, app, run) = setup().await?;
     let plain = tools::definitions(&run);

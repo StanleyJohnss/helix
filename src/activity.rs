@@ -59,12 +59,12 @@ pub fn subagents(db: &Connection, thread: Option<&str>) -> Result<Vec<Value>> {
              'timeline',(SELECT t.id||'/'||coalesce(edit.cursor,0) FROM events t
                  LEFT JOIN event_edits edit ON edit.event=t.id
                  WHERE t.run=r.id ORDER BY t.id DESC LIMIT 1),
-             'title',coalesce(substr(e.text,1,192),'Subagent'),
+             'title',coalesce(nullif(trim(json_extract(e.data,'$.title')),''),substr(e.text,1,192),'Subagent'),
              'summary',coalesce(substr(r.error,1,1025),(
                  SELECT substr(text,1,1025) FROM live_events WHERE run=r.id AND kind='assistant'
                  ORDER BY id DESC LIMIT 1)),
              'event',json_object('id',e.id,'run',r.id,'at',r.started,'kind','activity',
-                 'text',substr(e.text,1,2049),'data',json_object('tool','agent','parent',r.parent,'type',json_extract(e.data,'$.type'),'title',json_extract(e.data,'$.title'))))
+                 'text',e.text,'data',json_object('tool','agent','parent',r.parent,'type',json_extract(e.data,'$.type'),'title',json_extract(e.data,'$.title'))))
          FROM picked p JOIN runs r ON r.rowid=p.entry
          LEFT JOIN events e ON e.id=(
              SELECT id FROM events WHERE run=r.id AND kind='activity'
