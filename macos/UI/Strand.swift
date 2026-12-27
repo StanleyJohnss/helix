@@ -73,6 +73,7 @@ struct HelixStrand: View {
     private var color: Color {
         if let onSelection { return onSelection }
         if state == .ask { return .helixAmber }
+        if state == .wait && hue == .mint { return .helixMachine }
         // A broken strand is an ending. Only a failed command is an error.
         return state == .fail && hue == .machine ? .helixBad : hue.color
     }
@@ -88,6 +89,12 @@ struct HelixStrand: View {
             } else if state == .ask {
                 Circle().fill(color).frame(width: 7, height: 7)
                     .transition(.scale(scale: 0.6).combined(with: .opacity))
+            } else if state == .wait {
+                Image(systemName: "moon.zzz")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(color)
+                    .shadow(color: HelixStyle.current.glow ? color : .clear, radius: 2.5)
+                    .transition(.scale(scale: 0.78).combined(with: .opacity))
             } else {
                 HelixStrandMark(state: state, machine: hue == .machine)
                     .stroke(color, style: StrokeStyle(lineWidth: HelixStyle.current.strand, lineCap: .round, lineJoin: .round))
@@ -129,9 +136,6 @@ private struct HelixStrandMark: Shape {
             for point in points.dropFirst() { path.addLine(to: CGPoint(x: point.0, y: point.1)) }
         }
         switch state {
-        case .wait:
-            line((1.5, 6), (10.5, 6))
-            path.addEllipse(in: CGRect(x: 11.6, y: 3.6, width: 4.8, height: 4.8))
         case .done: line((4.75, 6.4), (7.65, 9.3), (13.25, 2.9))
         case .fail:
             line((2, 7.5), (6.2, 7.5), (7.8, 3.9))
@@ -139,7 +143,7 @@ private struct HelixStrandMark: Shape {
         case .stop: line((2, 6), (8.5, 6))
         case .queue:
             for x: CGFloat in [4, 9, 14] { line((x, 6), (x + 0.01, 6)) }
-        case .run, .ask: break
+        case .run, .ask, .wait: break
         }
         return path.offsetBy(dx: rect.midX - 9, dy: rect.midY - 6)
     }

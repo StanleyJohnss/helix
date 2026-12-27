@@ -152,15 +152,33 @@ fn claim(app: &App) -> Result<()> {
                 })
                 .await;
             }
-            if find(&app.db.lock(), "SELECT status FROM runs WHERE id=?", [&id])
+            let terminal = {
+                let db = app.db.lock();
+                db.query_row(
+                    "SELECT status, parent, account FROM runs WHERE id=?",
+                    [&id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
+                )
                 .ok()
-                .flatten()
-                .is_some_and(|v| matches!(v.as_str(), "failed" | "completed" | "cancelled"))
+            };
+            if let Some((status, parent, account)) = terminal
+                && matches!(status.as_str(), "failed" | "completed" | "cancelled")
             {
-                app.cancel_tasks(&id);
+                // A completed lead run can leave long-lived background jobs
+                // (such as `caffeinate` or a dev server) running and stoppable.
+                if status == "completed" && parent.is_none() {
+                    app.release_run(&id);
+                } else {
+                    app.cancel_tasks(&id);
+                }
                 if let Some(provider) = &app.provider
-                    && let Ok(Some(account)) =
-                        find(&app.db.lock(), "SELECT account FROM runs WHERE id=?", [&id])
+                    && !account.is_empty()
                 {
                     provider.finish_run(&account, &id);
                 }
@@ -818,7 +836,16 @@ async fn execute_turn(
                 }
             };
         }
-        if waiting || waits::outstanding(db, r, "any")? {
+        // A running background job alone can outlive an answered lead turn
+        // (such as `caffeinate` or a dev server) unless the model asked to wait
+        // or has not given a final answer yet. Subagents and open questions
+        // still keep the run open.
+        let implicit_wait = if r.parent.is_none() && answered(output) {
+            waits::outstanding(db, r, "child")? || waits::outstanding(db, r, "answer")?
+        } else {
+            waits::outstanding(db, r, "any")?
+        };
+        if waiting || implicit_wait {
             // Providers can omit the message phase or mark a pre-wait update
             // as final. Keep the original output in replay, but present this
             // turn's messages as progress when the run actually goes to sleep.

@@ -9,7 +9,7 @@ In the default [Instrument](../../docs/design/instrument/CONCEPT.md) theme, Astr
 | Shape | State |
 |---|---|
 | Rotating arc, with short neutral dashes for a command | Running |
-| Flat strand with an open ring | Waiting or paused |
+| Sleep icon | Waiting or paused |
 | Check | Done in the activity panel |
 | Broken strand | Failed or interrupted, red only for commands |
 | Square at the end | Stopped |

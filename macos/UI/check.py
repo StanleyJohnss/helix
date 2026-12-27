@@ -336,6 +336,7 @@ def scenario(home):
     live_update(home, first[0])
     agent_error(home, first[0])
     job_history(home, first[0])
+    collapsed_header_after_followup(home, first[0])
     agent_history(home, first[0])
     agent_steps(home, first[0])
     changes_view(home)
@@ -763,6 +764,32 @@ def job_history(home, project):
     assert finished["status"] == "completed" and not finished["controllable"]
     assert finished["event"]["data"]["source_id"] == done[-3]["source"]
     print("Passed paired command history across a queued job and a failed command")
+
+
+def collapsed_header_after_followup(home, project):
+    """A collapsed completed turn keeps its Worked-for line above the final reply, not above a follow-up message."""
+    thread = call(home, "thread.create", project=project["id"], title="Follow-up header")["id"]
+    script = [
+        [{"name": "workspace", "args": {"op": "bash", "command": "echo first"}},
+         {"name": "wait", "args": {"seconds": 3600, "for": "timer"}}],
+        [{"name": "workspace", "args": {"op": "bash", "command": "echo second"}}],
+        ["All stopped."],
+    ]
+    view, click = {"cmd": "inspect"}, {"cmd": "clickTurn"}
+    report = interface(home, [
+        {"cmd": "show", "thread": thread},
+        {"cmd": "compose", "text": "fixture:" + json.dumps(script)},
+        {"cmd": "wait", "status": "waiting"},
+        {"cmd": "compose", "text": "Stop it now"},
+        {"cmd": "wait", "status": "completed"},
+        view, click, view, click, view,
+    ])
+    closed, opened, again = [row for row in report if "row_kinds" in row]
+    assert closed["row_kinds"] == ["user", "user", "header", "answer"], closed["row_kinds"]
+    assert opened["row_kinds"][:2] == ["user", "header"] and "said" in opened["row_kinds"], opened["row_kinds"]
+    assert opened["row_kinds"][-1] == "answer", opened["row_kinds"]
+    assert again["row_kinds"] == closed["row_kinds"], again["row_kinds"]
+    print("Passed collapsed Worked-for header placement after a follow-up message")
 
 
 def chat_shortcuts_and_paste(home):

@@ -171,8 +171,10 @@ private struct HelixCountdown: View {
         let wait = status.wait
         let timed = wait.timerOnly || (wait.wake != nil && run.string("wait_for") == "any")
         return Button { details.toggle() } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "infinity").foregroundStyle(Color.helixOutput)
+            HStack(spacing: 7) {
+                Image(systemName: "moon.zzz")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Color.helixOutput)
                 Text(timed ? "Sleeping" : wait.reason).lineLimit(1)
                 if let deadline = wait.wake {
                     HelixCountdown(deadline: deadline).foregroundStyle(Color.helixOutput)
