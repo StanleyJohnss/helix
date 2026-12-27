@@ -32,7 +32,7 @@ struct HelixTranscriptList: View {
         let _ = state.pass += 1
         TranscriptHost(session: session, threadID: threadID, draft: draft, state: state, pass: state.pass)
             .background { if shown { HelixBackdrop(color: .helixCanvas, decor: true) } }
-            .overlay(alignment: .bottomTrailing) {
+            .overlay {
                 if shown { TranscriptJump(state: state, passage: session.reading != nil) }
             }
             .clipped()
@@ -46,16 +46,15 @@ private struct TranscriptJump: View {
     var body: some View {
         GeometryReader { area in
             if (state.away || passage) && area.size.height >= 104 {
-                // Use the existing margin. Neither cover the text nor resize the viewport.
-                let margin = max(28, (area.size.width - 744) / 2)
-                let side: CGFloat = margin >= 44 ? 30 : 24
+                // The list and the symmetrically padded composer share the
+                // center of the chat column, even with either sidebar open.
+                let bounds = area.frame(in: .local)
+                let side: CGFloat = (bounds.width - TranscriptView.column) / 2 >= 44 ? 30 : 24
                 HelixIconButton("arrow.down", "Jump to latest", size: side, circular: true) { state.jump() }
                     .background(Color.helixSurface, in: Circle())
                     .overlay(Circle().strokeBorder(Color.helixComposerLine))
                     .shadow(color: .black.opacity(0.08), radius: 4, y: 1)
-                    .padding(.trailing, max((margin - side) / 2, margin - side - 10))
-                    .padding(.bottom, 7)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                    .position(x: bounds.midX, y: bounds.maxY - 7 - side / 2)
             }
         }
     }
