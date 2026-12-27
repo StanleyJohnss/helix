@@ -71,7 +71,7 @@ pub struct Cache {
 
 impl Cache {
     fn get(&self, key: [u64; 2]) -> Option<Made> {
-        let mut kept = self.kept.lock().unwrap();
+        let mut kept = crate::lock_cache(&self.kept);
         kept.1 += 1;
         let now = kept.1;
         let entry = kept.0.get_mut(&key)?;
@@ -82,7 +82,7 @@ impl Cache {
 
     fn put(&self, key: [u64; 2], made: Made) {
         self.built.fetch_add(1, Ordering::Relaxed);
-        let mut kept = self.kept.lock().unwrap();
+        let mut kept = crate::lock_cache(&self.kept);
         let (map, used, weight) = &mut *kept;
         *weight += made.weight();
         if let Some(old) = map.insert(key, Kept { made, used: *used }) {
@@ -151,7 +151,10 @@ impl helix_cad_schema::Builder for Cache {
                                 "model.parts[{i}].shape: the geometry library failed on this shape."
                             ))
                         });
-                        slots.lock().unwrap()[i] = Some(built);
+                        // Each worker owns a distinct index. A failed write to a
+                        // different slot cannot invalidate this worker's result.
+                        let mut slots = slots.lock().unwrap_or_else(|e| e.into_inner());
+                        slots[i] = Some(built);
                     }
                 };
                 // Deep trees need more stack than a thread usually has.
