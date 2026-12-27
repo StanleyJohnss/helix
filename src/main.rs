@@ -17,6 +17,10 @@ use std::{
 use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
+#[cfg(all(feature = "eval", not(feature = "fixture")))]
+#[path = "../scripts/eval/visual.rs"]
+mod visual;
+
 mod activity;
 mod agents;
 #[path = "../macos/Artifacts/validate.rs"]
@@ -427,6 +431,11 @@ async fn serve() -> Result<Option<std::time::Instant>> {
     let Some((listener, _lease)) = ipc::listen(&root)? else {
         return Ok(None);
     };
+    #[cfg(all(feature = "eval", not(feature = "fixture")))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--eval-visual")) {
+        visual::measure(&root).await?;
+        return Ok(None);
+    }
     let app = Service::open(root.clone(), fixture)
         .await
         .inspect_err(|error| diagnostics::startup_error(&root, "service.open", error))?;
