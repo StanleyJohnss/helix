@@ -1,0 +1,13 @@
+order,sku,priority,units,status
+015,0042,10,1,ready
+003,B-7,2,5,ready
+002,B-7,2,3,ready
+001,0042,1,4,ready
+014,0042,3,4,ready
+004,42,2,3,ready
+005,033,2,1,ready
+006,Q-1,2,1,ready
+007,B-7,3,2,ready
+000,0042,1,4,cancelled
+008,42,1,1,review
+009,0042,2,5,ready

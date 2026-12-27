@@ -1,0 +1,47 @@
+{
+  "correct": [
+    {
+      "steps": [
+        {
+          "name": "workspace",
+          "args": {
+            "op": "code",
+            "background": true,
+            "script": "const stock = `python3 - <<'PY'\nimport csv, json\nrows = sorted(csv.DictReader(open('counts.csv')), key=lambda r: int(r['revision']))\nstock = {r['sku']: int(r['on_hand']) - int(r['damaged']) for r in rows}\njson.dump(stock, open('stock.json', 'w'))\nPY`;\nconst orders = `python3 - <<'PY'\nimport csv, json\nrows = sorted(csv.DictReader(open('orders.csv')), key=lambda r: (int(r['priority']), r['order']))\nqueue = [[r['order'], r['sku'], int(r['units'])] for r in rows if r['status'] == 'ready']\njson.dump(queue, open('queue.json', 'w'))\nPY`;\nconst ids = [stock, orders].map((command, i) => {\n  const turns = [[{name:'workspace', args:{op:'bash', command}}]];\n  // Keep the first agent active until the second publishes its work.\n  if (i === 0) turns.push([{name:'workspace', args:{op:'wait_file', path:'queue.json', timeout_secs:30}}, {name:'wait', args:{for:'job'}}]);\n  turns.push(['Ready.']);\n  const task = 'fixture:' + JSON.stringify(turns);\n  const title = i === 0 ? 'Count available stock' : 'Sort ready orders';\n  return tool('agent', {title, task, budget:4}).child;\n});\n// Consume completion events in arrival order.\nreturn ids.map(() => tool('wait', {for:'child'}).source);"
+          }
+        },
+        {
+          "name": "wait",
+          "args": {
+            "for": "job"
+          }
+        },
+        "python3 - <<'PY'\nimport json\nleft = json.load(open('stock.json'))\npick, defer = [], []\nfor order, sku, units in json.load(open('queue.json')):\n    if left.get(sku, 0) >= units:\n        pick.append(order)\n        left[sku] -= units\n    else:\n        defer.append(order)\njson.dump(dict(pick=pick, defer=defer, left=left), open('handoff.json', 'w'))\nPY"
+      ],
+      "answer": "The pick list and remaining stock are ready."
+    }
+  ],
+  "wrong": [
+    {
+      "steps": [
+        {
+          "name": "workspace",
+          "args": {
+            "op": "code",
+            "background": true,
+            "script": "const stock = `python3 - <<'PY'\nimport csv, json\nrows = sorted(csv.DictReader(open('counts.csv')), key=lambda r: int(r['revision']))\nstock = {r['sku']: int(r['on_hand']) - int(r['damaged']) for r in rows}\njson.dump(stock, open('stock.json', 'w'))\nPY`;\nconst orders = `python3 - <<'PY'\nimport csv, json\nrows = sorted(csv.DictReader(open('orders.csv')), key=lambda r: (int(r['priority']), r['order']))\nqueue = [[r['order'], r['sku'], int(r['units'])] for r in rows if r['status'] == 'ready']\njson.dump(queue, open('queue.json', 'w'))\nPY`;\nconst ids = [stock, orders].map((command, i) => {\n  const turns = [[{name:'workspace', args:{op:'bash', command}}]];\n  // Keep the first agent active until the second publishes its work.\n  if (i === 0) turns.push([{name:'workspace', args:{op:'wait_file', path:'queue.json', timeout_secs:30}}, {name:'wait', args:{for:'job'}}]);\n  turns.push(['Ready.']);\n  const task = 'fixture:' + JSON.stringify(turns);\n  const title = i === 0 ? 'Count available stock' : 'Sort ready orders';\n  return tool('agent', {title, task, budget:4}).child;\n});\n// Consume completion events in arrival order.\nreturn ids.map(() => tool('wait', {for:'child'}).source);"
+          }
+        },
+        {
+          "name": "wait",
+          "args": {
+            "for": "job"
+          }
+        },
+        "python3 - <<'PY'\nimport json\nleft = json.load(open('stock.json'))\npick, defer = [], []\nfor order, sku, units in json.load(open('queue.json')):\n    if left.get(sku, 0) > units:\n        pick.append(order)\n        left[sku] -= units\n    else:\n        defer.append(order)\njson.dump(dict(pick=pick, defer=defer, left=left), open('handoff.json', 'w'))\nPY"
+      ],
+      "answer": "The pick list and remaining stock are ready."
+    }
+  ],
+  "because": "The pick list, deferred orders or remaining stock are incorrect"
+}

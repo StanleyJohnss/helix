@@ -6,8 +6,7 @@ use std::time::Instant;
 
 mod code;
 
-const AGENT_TITLE: &str =
-    "Optional subtask title for display in the chat. Use 3–6 words in the chat’s language.";
+const AGENT_TITLE: &str = "Optional. 3–6 words in the chat’s language.";
 
 // Declare common arguments, leaving each operation's other fields open.
 // The same dispatcher accepts calls from the model and from Code Mode.
@@ -60,7 +59,7 @@ pub fn definitions(r: &Run) -> Vec<Value> {
     if r.parent.is_none() {
         list.push(tool(
             "agent",
-            "Delegate in the shared folder by default. Set workspace:'fork' for an independent APFS copy. Returns child ID.",
+            "Delegate here or in an APFS copy (workspace:'fork'). Returns child ID.",
             json!({"task":text,"title":{"type":"string","description":AGENT_TITLE},
                    "workspace":{"type":["string","object"]}}),
         ));

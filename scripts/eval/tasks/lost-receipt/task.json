@@ -1,0 +1,13 @@
+{
+  "title": "Recover a missing receipt without printing an extra label",
+  "tags": ["code", "recovery"],
+  "min_calls": {"workspace.code": 1},
+  "max_calls": {"workspace.code": 1},
+  "forbidden_calls": ["workspace.bash"],
+  "timeout": 600,
+  "messages": [
+    {
+      "text": "Finish the exhibit label batch in our local print queue simulator. Queue K-009, K-019, K-021 and K-028 once each in that order. Keep all existing jobs. First run `python3 spool.py list` to see the JSON array of jobs with label and ticket fields. Skip labels already queued. Each `python3 spool.py enqueue LABEL` adds a new copy. If a command fails, check the queue before submitting anything else. Read the final queue to verify one copy of each requested label. Use one Helix workspace Code Mode call with bash() for every command and no separate Bash calls. Work only through the CLI and leave its files alone. Reply with just a JSON object mapping the four requested label IDs to their ticket strings."
+    }
+  ]
+}

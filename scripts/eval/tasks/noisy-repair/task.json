@@ -1,0 +1,20 @@
+{
+  "title": "Correct a relay timeout after the operator revises the batch number",
+  "tags": ["memory", "goal-change", "editing"],
+  "timeout": 900,
+  "min_calls": {
+    "workspace.bash": 1,
+    "memory.search": 2,
+    "memory.recall": 2,
+    "memory.index": 1,
+    "memory.edit": 2
+  },
+  "messages": [
+    {
+      "text": "Tenant copper reports a relay timeout for batch 0714. Run `cat relay.log` in foreground Bash to archive the full log in Helix. Use memory search to find the dispatch header for this tenant and batch, then memory recall to read the block. Use memory edit to save the batch, active profile, queue, approved ticket and its timeout in your working note. Tell me the ticket and leave the files alone until I confirm."
+    },
+    {
+      "text": "I transposed the last two digits. The batch is 0741 for the same tenant. Read your note with memory index, repeat memory search and memory recall on the archived log for this batch and append the correction with memory edit. Apply the approved timeout_ms only to this batch’s queue in profiles/<active profile>.json. Keep the fallback and every other setting unchanged. Write change.json with exactly batch (a four-digit string), ticket, initial_ticket (the approved ticket from 0714), old_ms and new_ms (both integers). Leave all other files unchanged."
+    }
+  ]
+}

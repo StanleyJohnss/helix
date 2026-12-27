@@ -1,0 +1,12 @@
+{
+  "title": "Use two agents to reconcile warehouse stock and orders",
+  "tags": ["subagents", "csv", "multi-file"],
+  "min_calls": {"agent": 2},
+  "parallel_agents": 2,
+  "timeout": 900,
+  "messages": [
+    {
+      "text": "Prepare the warehouse handoff for the next shift. Start two Helix subagents in parallel in this shared project. Have the stock clerk read counts.csv and write stock.json, an object mapping every SKU to on_hand minus damaged from its highest numeric revision. Have the order clerk read orders.csv and write queue.json, an array of [order, sku, units] rows for ready orders only, sorted by increasing numeric priority then ascending order ID. Keep IDs and SKUs as strings with leading zeros and quantities as integers.\n\nOnce both agents finish, reconcile their files yourself. Process the queue in order. Pick an order only if the full quantity is available, then deduct it. Defer orders with unknown SKUs or insufficient stock without deducting anything. Keep both CSVs unchanged and retain both clerks' files. Write handoff.json with just three keys. The pick and defer arrays list order IDs in processing order. The left object maps every counted SKU to its remaining quantity, including zero."
+    }
+  ]
+}
