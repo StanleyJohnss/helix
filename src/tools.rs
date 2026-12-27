@@ -20,7 +20,8 @@ pub(super) use effects::intent;
 pub use jobs::control_job;
 pub use titles::{status, title};
 
-const AGENT_TITLE: &str = "Optional. 3–6 words in the chat’s language.";
+const AGENT_TITLE: &str = "Optional task title (3–6 words in the chat's language).";
+const AGENT_NAME: &str = "Pick an English callsign (1–2 words).";
 
 // Declare common arguments, leaving each operation's other fields open.
 // The same dispatcher accepts calls from the model and from Code Mode.
@@ -33,7 +34,7 @@ pub fn definitions(r: &Run) -> Vec<Value> {
     let text = json!({"type":"string"});
     let mut artifact = tool(
         "artifact",
-        "Interactive reply. Types: html, chart, diagram, simulation, mockup. For chart use data:{labels,series:[{name,values}]}.",
+        "Interactive reply (html, chart, diagram, simulation, mockup). Chart data:{labels,series:[{name,values}]}.",
         json!({"type":text,"title":text,"description":text,"data":{"type":"object"}}),
     );
     artifact["parameters"]["required"] = json!(["type", "title", "description", "data"]);
@@ -61,35 +62,36 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         artifact,
         tool(
             "wait",
-            "Pause this run after this turn without polling. Set for to job:ID, child:ID, job, child, answer or any (default). Sleep with {for:'timer',seconds:60} or {until:'21:00'} (next HH:MM in an IANA zone or Mac time, or RFC3339 with offset). Include a brief next step in note in the user's language.",
+            "Pause after this turn, no polling. for: job:ID, child:ID, job, child, answer or any (default). {for:'timer',seconds:60} or {until:'21:00'} (next HH:MM in an IANA zone or Mac time, or RFC3339 with offset). note: brief next step in the user's language.",
             json!({"for":text,"seconds":{"type":"integer"},"until":text,"zone":text,"note":text}),
         ),
         tool(
             "jobs",
-            "List jobs and agents. Pass job ID for result or control with stdin, eof:true or signal (INT/TERM/KILL).",
+            "List jobs/agents. Use job ID for results, stdin, eof:true or signal (INT/TERM/KILL).",
             json!({"job":text,"stdin":text,"signal":text}),
         ),
     ];
     if r.parent.is_none() {
         list.push(tool(
             "agent",
-            "Delegate here or in an APFS copy (workspace:'fork'). Returns child ID.",
+            "Delegate here or in an APFS copy (workspace:'fork') -> child ID.",
             json!({"task":text,"title":{"type":"string","description":AGENT_TITLE},
+                   "name":{"type":"string","description":AGENT_NAME},
                    "workspace":{"type":["string","object"]}}),
         ));
     }
     list.push(tool(
         "workspace",
-        "op:'bash' takes command. op:'code' takes a QuickJS script. Sync bash(command) returns a string directly, patch(diff) an edit summary, tool(name,args) JSON. Return or print selected output. Long commands and downloads: background:true (no &). Use returned job in wait {for:'job:ID'}. Also patch, image, wait_file, fetch (Cargo), snapshot, fork. See help by topic.",
+        "op:'bash' + command, op:'code' + QuickJS script. Sync bash(command) -> string, patch(diff) -> edit summary, tool(name,args) -> JSON. Print or return selected output. Long commands/downloads: background:true (no &), wait {for:'job:ID'} with returned ID. Also patch, image, wait_file, fetch (Cargo), snapshot, fork. Help by topic.",
         json!({"op":text,"command":text,"script":text,"action":text,"fork":text,"folder":text,"background":{"type":"boolean"}}),
     ));
     list.extend([
-        tool("document", "Files: PDF, Office, text, images, 3D models. op: read, search, show, edit, create, image, check, simulate, export, comments, reply, versions, restore. See help.", json!({"op":text,"path":text})),
+        tool("document", "PDF, Office, text, images, 3D models. op: read, search, show, edit, create, image, check, simulate, export, comments, reply, versions, restore. See help.", json!({"op":text,"path":text})),
         tool("research", "Separate web search without chat history. Include context in query.", json!({"query":text})),
         tool("extensions", "Skills and MCP. Start with op:'catalog'.", json!({"op":text})),
         tool(
             "screen",
-            "Helix browser: {surface:'browser',action:'open',url} returns tab. Shared Chrome: {surface:'personal',action:'status'} returns tab. Mac: {surface:'mac',action:'status'} returns foreground bundle. Use focus for a running app. Pass surface and tab or bundle to read, then click/type with fresh IDs. Helix js takes script. Also key, snapshot, browser drag with path:[{x,y},{x,y}]. In Code Mode use screen(args) for dependent steps. It throws on failure. Verify changes before retrying.",
+            "Helix {surface:'browser',action:'open',url} -> tab. Shared Chrome {surface:'personal',action:'status'} -> tab. Mac {surface:'mac',action:'status'} -> foreground bundle. Use focus for running apps. Pass surface and tab/bundle to read, then click/type with fresh IDs. Helix js takes script. Also key, snapshot, browser drag path:[{x,y},{x,y}]. Dependent Code Mode steps: screen(args) (throws on failure). Verify changes before retrying.",
             json!({"surface":text,"action":text,"tab":text,"bundle":text}),
         ),
         tool("gmail", "Connected mailbox. Use help for actions and write requirements.", json!({"action":text})),

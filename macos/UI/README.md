@@ -58,7 +58,9 @@ The [ChatGPT plan preview](https://developers.openai.com/siwc/token-sharing-open
 
 ## Context and subagents
 
-Each agent has a card in the chat. Its title and optional role sit above the current action or a preview of the result. Hover over a running agent to stop it. Stopping an agent leaves its edits in the project. Click the card to see the full assignment, conversation and result in **Activity**.
+Look for the same name and emblem on an agent’s card, questions and results. Astra can give the agent a short English name such as **Scout**. The task title stays in your chat’s language. If there’s no name, including in older chats, Helix uses the emblem’s name. The first 20 agents in a chat all have different emblems.
+
+The card shows the task and optional role above the current action or a preview of the result. The mark beside the timer shows the agent’s state. Hover over a running agent to stop it. Stopping an agent leaves its edits in the project. Click the card to see the full assignment, conversation and result in **Activity**. Press ⇧⌘K and type the name or task title to find it in **Quick Open**.
 
 Ask Astra to “set the context window to 300,000 tokens and allow two subagents” or change either value separately. The interactive lead can update both settings across all chats. New requests and delegations use the current settings. The service creates `~/Library/Application Support/org.helix.desktop/config.json` with these defaults.
 
@@ -171,6 +173,8 @@ A restart saves unsent draft text, attachment paths, unanswered free-text choice
 ## Isolated checks
 
 `scripts/build.sh --fixture` builds a separate application with a deterministic provider. It needs `HELIX_FIXTURE=1` and `HELIX_HOME` pointing to a private temporary directory. The normal build excludes the smoke driver and ignores these overrides.
+
+`macos/UI/Tests/check-agent-icons.sh` checks emblem bounds, assignment across reloads and fallback names without launching the app.
 
 Run `macos/UI/Tests/check-effort.sh` for the picker geometry regression, `macos/UI/Tests/check-sections.sh` for chat sections, `macos/UI/Tests/check-list-merge.sh` for changed chat and project lists, `macos/UI/Tests/check-daily.sh` for the daily cards, `macos/UI/Tests/check-markdown.sh` for rendering, `macos/UI/Tests/check-source-icons.sh` for icon request privacy, reuse and fallback and `macos/UI/Tests/check-theme.sh` for theme contrast and persistence. Run `/usr/bin/python3 -B macos/UI/check.py` after the fixture build. The title bar check measures controls while the window is hidden. Add `--offscreen` to omit that check. It creates a private temporary service and tests first use without a project, private workspace creation, changes of project, marked text, draft isolation, a single Return submission, Command-B with the editor focused, question buttons and draft recovery after a skip, the menu bar template, a pending question beyond the initial activity page, artifact retention and unread results, scrolling through a long answer, stable viewport height during paging, inline tools, subagents and the update checkpoint. The accessibility checks start without restoring macOS windows from previous fixture runs. They still exercise Helix’s own state handoff without replacing the bundle. It does not verify VoiceOver or a hardware IME.
 

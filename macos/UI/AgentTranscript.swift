@@ -262,8 +262,14 @@ struct HelixAgentHistory {
         } else if kind == "user" || kind == "answer" {
             bubble("You", text, copy: true)
         } else if kind == "assistant" || kind == "commentary" {
-            HelixMarkdown(text: text, citations: data.rows("citations"),
-                          commentary: kind == "commentary", streaming: data.flag("streaming"), answeredAt: event.answeredAt)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 5) {
+                    if let identity = item.identity { HelixAgentEmblem(agent: identity, size: 14) }
+                    Text(verbatim: item.name).font(type.medium(12)).foregroundStyle(Color.helixOutput)
+                }
+                HelixMarkdown(text: text, citations: data.rows("citations"),
+                              commentary: kind == "commentary", streaming: data.flag("streaming"), answeredAt: event.answeredAt)
+            }
         } else if kind == "summary" {
             HelixReasoningSummary(event: event, expanded: expanded, toggle: toggle)
         } else if kind == "error" {
@@ -273,7 +279,7 @@ struct HelixAgentHistory {
                 $0.string("run") == item.run && $0.recordID == event.questionID
             }
             let titles = question?.rows("items").map { $0.string("title") }.joined(separator: "\n")
-            bubble("Question", titles ?? text)
+            bubble("Question from " + item.name, titles ?? text)
         } else if kind == "status", ["waiting", "resume", "timer", "offline"].contains(data.string("phase")) {
             HelixWakeEvent(event: event)
         } else if let operation = HelixOperation(event, runStatus: item.status), !operation.usesToolRow {

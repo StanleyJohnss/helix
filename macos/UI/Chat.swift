@@ -157,10 +157,9 @@ struct HelixRow: Identifiable {
             let assignment = assignments[id] ?? [:]
             child["event"] = assignment
             let task = assignment.string("text")
-            child["title"] = assignment.object("data").actionTitle ?? (task.isEmpty ? "Subagent" : String(task.prefix(192)))
+            child["title"] = assignment.object("data").actionTitle ?? String(task.prefix(192))
             if let summary = summaries[id] { child["summary"] = String(summary.prefix(1025)) }
-            items[child.recordID] = HelixActivityItem(kind: .subagent, record: child, thread: thread,
-                                                      hue: session.agentHues[child.recordID] ?? .azure)
+            items[id] = HelixActivityItem(kind: .subagent, record: child, thread: thread, in: session)
         }
         return items
     }
@@ -503,7 +502,8 @@ struct HelixRow: Identifiable {
     let toggle: () -> Void
 
     private func prefix(_ child: Bool, _ item: HelixObject) -> String {
-        child ? "Agent " + item.string("run").prefix(6) + " · " : ""
+        guard child, let agent = HelixActivityItem.agent(item.string("run"), in: session) else { return "" }
+        return agent.name + " · "
     }
 
     private func stepTitle(_ item: HelixObject) -> String {
@@ -678,46 +678,46 @@ private struct HelixAgentRow: View {
         let stoppable = HelixStopButton.available(agent, in: session)
         let shape = HelixShape(11, .continuous)
         let detail = self.detail
-        let progress = agent.progress?.detail ?? ""
         Button(action: action) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    HelixStrand(state: agent.glyph, hue: agent.hue)
-                    Text(verbatim: agent.title)
-                        .font(type.medium(13)).foregroundStyle(Color.helixConversation)
-                    if !role.isEmpty {
-                        Text(verbatim: role).font(type.regular(11))
-                            .padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(Color.helixLine, in: HelixShape(5))
+            HStack(spacing: 10) {
+                if let identity = agent.identity { HelixAgentEmblem(agent: identity, badge: true) }
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 7) {
+                        agent.heading.font(type.regular(13)).foregroundStyle(Color.helixOutput)
+                        if !role.isEmpty {
+                            Text(verbatim: role).font(type.regular(11))
+                                .padding(.horizontal, 6).padding(.vertical, 2)
+                                .background(Color.helixLine, in: HelixShape(5))
+                        }
+                        Spacer(minLength: 0)
+                        HelixStrand(state: agent.glyph, hue: agent.hue)
+                        if agent.active && agent.record.number("started") > 0 {
+                            HelixElapsed(started: agent.record.number("started"))
+                        } else if let duration = agent.duration {
+                            Text(HelixFormat.elapsed(duration)).monospacedDigit().fixedSize()
+                        }
+                        HelixGlyph(.chevr, size: 12)
                     }
-                    Spacer(minLength: 0)
-                    if agent.active && agent.record.number("started") > 0 {
-                        HelixElapsed(started: agent.record.number("started"))
-                    } else if let duration = agent.duration {
-                        Text(HelixFormat.elapsed(duration)).monospacedDigit().fixedSize()
+                    .frame(minHeight: 18)
+                    Group {
+                        if let progress = agent.progress { HelixLiveLabel(progress: progress) }
+                        else { Text(verbatim: detail) }
                     }
-                    HelixGlyph(.chevr, size: 12)
+                    .padding(.trailing, stoppable ? 26 : 0)
+                    .frame(maxWidth: .infinity, minHeight: 16, alignment: .leading)
                 }
-                .frame(minHeight: 18)
-                Group {
-                    if let progress = agent.progress { HelixLiveLabel(progress: progress) }
-                    else { Text(verbatim: detail) }
-                }
-                .padding(.leading, 26).padding(.trailing, stoppable ? 26 : 0)
-                .frame(maxWidth: .infinity, minHeight: 16, alignment: .leading)
             }
             .lineLimit(1).font(type.regular(12)).foregroundStyle(Color.helixMuted)
             .padding(.horizontal, 12).padding(.vertical, 9)
             .background(Color.helixSurface, in: shape)
             .overlay(shape.strokeBorder(hover ? Color.helixComposerLine : .helixLine))
-            .overlay(alignment: .leading) { Rectangle().fill(agent.hue.color).frame(width: 3) }
-            .clipShape(shape)
             .contentShape(shape)
         }
         .buttonStyle(.plain)
-        .help("View agent activity")
-        .accessibilityLabel("Agent · " + agent.title + (role.isEmpty ? "" : " · " + role))
-        .accessibilityValue(Text(verbatim: progress.isEmpty ? detail : progress))
+        .help(agent.label)
+        .accessibilityLabel("Agent " + agent.label + (role.isEmpty ? "" : ", " + role))
+        .accessibilityValue(agent.accessibilityValue(detail: detail))
+        .accessibilityHint("Read this agent’s conversation")
         .accessibilityActions {
             if stoppable { Button("Stop agent") { session.stopAgent(agent) } }
         }
@@ -766,10 +766,13 @@ private struct HelixReturnRow: View {
         let preview = self.preview
         Button(action: action) {
             HStack(spacing: 9) {
-                HelixGlyph(status == "cancelled" ? .stop : .merge)
-                    .foregroundStyle(agent.hue.color)
-                    .frame(width: 18, height: 18)
-                Text(verbatim: agent.title).foregroundStyle(Color.helixMuted)
+                if let identity = agent.identity { HelixAgentEmblem(agent: identity) }
+                ViewThatFits(in: .horizontal) {
+                    agent.heading.fixedSize()
+                    Text(verbatim: agent.name).fontWeight(.semibold)
+                }
+                .foregroundStyle(Color.helixOutput)
+                HelixStrand(state: HelixState(status), hue: agent.hue)
                 Text(verbatim: preview).foregroundStyle(Color.helixMuted)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 HelixGlyph(.chevr, size: 12).foregroundStyle(Color.helixMuted)
@@ -782,9 +785,10 @@ private struct HelixReturnRow: View {
         .buttonStyle(.plain)
         .onHover { hover = $0 }
         .helixMotion(HelixMotion.quick, value: hover)
-        .help("View agent activity")
-        .accessibilityLabel("Result of " + agent.title)
+        .help(agent.label)
+        .accessibilityLabel("Result from " + agent.label)
         .accessibilityValue(Text(verbatim: preview))
+        .accessibilityHint("Read this agent’s conversation")
     }
 }
 

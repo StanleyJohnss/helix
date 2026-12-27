@@ -212,7 +212,7 @@ extension Transport: HelixDocumentService {}
     @Published private(set) var currentRuns: [HelixObject] = []
     private(set) var runPositions: [String: Int] = [:]
     private(set) var rootPositions: [Int] = []
-    private(set) var agentHues: [String: HelixHue] = [:]
+    private(set) var agents = HelixAgentIndex()
 
     func receive(_ snapshot: HelixObject) {
         let priorCount = currentRuns.count
@@ -220,7 +220,7 @@ extension Transport: HelixDocumentService {}
         if snapshot["runs_after"] as? NSNumber == nil || currentRuns.count < priorCount {
             runPositions.removeAll()
             rootPositions.removeAll()
-            agentHues.removeAll()
+            agents = HelixAgentIndex()
         }
         // Run IDs, parents and insertion order are immutable within a chat.
         for index in runPositions.count..<currentRuns.count {
@@ -229,7 +229,7 @@ extension Transport: HelixDocumentService {}
             if run.string("parent").isEmpty {
                 rootPositions.append(index)
             } else {
-                agentHues[run.recordID] = HelixHue.agent(agentHues.count)
+                agents.append(run.recordID)
             }
         }
     }
@@ -284,8 +284,6 @@ extension Transport: HelixDocumentService {}
     var rootPositions: [Int] { runIndex.rootPositions }
     private(set) var events: [HelixObject] = []
     private(set) var snapshotVersion: UInt64 = 0
-    /// An agent keeps its color after it leaves the recent activity list.
-    var agentHues: [String: HelixHue] { runIndex.agentHues }
     @Published private(set) var page: HelixPage = .home {
         didSet {
             if page == .scheduled { scheduleState.receive(snapshot) }

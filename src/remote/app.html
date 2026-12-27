@@ -111,7 +111,7 @@ svg { width: 23px; height: 23px; display: block; stroke: currentColor; stroke-wi
 #messages { padding: 18px 16px 8px; display: flex; flex-direction: column; gap: 22px }
 article { min-width: 0; overflow-wrap: anywhere }
 article .meta { display: flex; align-items: baseline; gap: 8px; margin-bottom: 5px }
-article time { font-variant-numeric: tabular-nums; font-size: .76rem }
+article time { font-variant-numeric: tabular-nums; font-size: .76rem; white-space: nowrap }
 article b { font-weight: 600 }
 .user { align-self: flex-end; max-width: 92%; padding: 10px 14px; border-radius: 18px 18px 5px 18px; background: var(--pane); white-space: pre-wrap }
 .assistant b { color: var(--accent) }
@@ -141,6 +141,7 @@ footer { flex: none; border-top: 1px solid var(--line); padding: 6px 14px max(10
 #actions button, #questionBar button { padding: 6px 8px }
 #questionBar { color: var(--attention) }
 #questionBar strong { font-size: .9rem }
+#questionBar .cut { display: inline-block; max-width: 100%; vertical-align: bottom }
 #previous, #next { min-width: 44px; font-size: 1.25rem }
 #decision { min-height: 0; border: 0; margin: 0; padding: 0; min-width: 0 }
 #decisionBody { padding-bottom: 6px; gap: 8px }
@@ -637,8 +638,9 @@ function render() {
     ui.subtitle.textContent = [selected.projectName, selected.owner, selected.model, selected.effort, selected.speed]
       .filter(Boolean).join(" · ");
     ui.subtitle.title = ui.subtitle.textContent;
-    renderEvents();
-    showDecision();
+    const agents = agentNames(snapshot.runs);
+    renderEvents(agents);
+    showDecision(agents);
   }
   controls();
   if (first && !ui.dock.hidden && ui.message.value) sizeMessage();
@@ -752,11 +754,27 @@ function prose(host, text) {
   }
   flush();
 }
-function eventRow(event, child) {
+// Mirror HelixAgentIndex in run order, including named runs in the draw.
+// The first page of visible events may start long after an agent was assigned.
+function agentNames(runs) {
+  const names = new Map(), utf8 = new TextEncoder();
+  let pool = [];
+  for (const run of runs) {
+    if (!run.parent) continue;
+    if (!pool.length) pool = ["Compass", "Prism", "Lantern", "Anchor", "Owl", "Fox", "Anvil", "Telescope",
+      "Origami", "Key", "Lighthouse", "Crystal", "Feather", "Orbit", "Sprout", "Acorn", "Beetle", "Kite", "Sailboat", "Summit"];
+    let hash = 2166136261;
+    for (const byte of utf8.encode(run.id)) hash = Math.imul(hash ^ byte, 16777619);
+    const [fallback] = pool.splice((hash >>> 0) % pool.length, 1);
+    names.set(run.id, run.name?.trim() || fallback);
+  }
+  return names;
+}
+function eventRow(event, agent) {
   const {kind, text, at} = event;
   const user = kind === "user" || kind === "answer";
   const row = element("article", user ? "user" : kind);
-  const author = user ? "You" : child ? "Agent" : kind === "error" ? "Error" : "Astra";
+  const author = user ? "You" : agent || (kind === "error" ? "Error" : "Astra");
   const heading = element("div", "meta");
   heading.append(element("b", "", author), when(event.data?.sent_at ?? at));
   row.append(heading);
@@ -779,18 +797,17 @@ function stepRows(details) {
   }
   while (details.children.length > labels.length + 1) details.lastElementChild.remove();
 }
-function renderEvents() {
+function renderEvents(agents = agentNames(snapshot.runs)) {
   ui.earlier.hidden = !earlier;
-  const children = new Set(snapshot.runs.filter(run => run.parent).map(run => run.id));
   const rows = [];
   let activity;
   for (const event of kept.length ? [...kept, ...page] : page) {
     const {kind, text, id, data, run} = event;
-    const child = children.has(run);
+    const child = agents.get(run);
     if (text && (["user", "answer", "assistant", "commentary", "error", "ask"].includes(kind) &&
         (!child || ["error", "ask", "answer"].includes(kind)))) {
       activity = null;
-      rows.push({id, key: kind + (data?.sent_at ?? event.at) + text, make: () => eventRow(event, child)});
+      rows.push({id, key: kind + (child || "") + (data?.sent_at ?? event.at) + text, make: () => eventRow(event, child)});
     } else if (["tool", "status", "activity", "job", "summary", "result"].includes(kind) || child) {
       const label = data?.title || text;
       if (!label || label === "Result") continue;
@@ -798,7 +815,11 @@ function renderEvents() {
         activity = {id, items: []};
         rows.push(activity);
       }
-      activity.items.push((child ? "Agent · " : "") + label);
+      const returned = kind === "job" && agents.get(data?.child);
+      if (returned) {
+        const status = {failed: "Failed", interrupted: "Interrupted", cancelled: "Stopped"}[data.status] || "Finished";
+        activity.items.push(returned + " · " + status);
+      } else activity.items.push(child ? child + " · " + label : label);
     }
   }
   // Reuse unchanged rows, including code scroll positions and expanded steps.
@@ -910,7 +931,7 @@ ui.folder.onchange = ui.reloadDiff.onclick = loadChanges;
 
 // Keep a partially answered form in place as other tasks stream. A skip is
 // explicit. An unanswered item and a recommended answer carry no consent.
-function showDecision() {
+function showDecision(agents = agentNames(snapshot.runs)) {
   const queue = chatQuestions();
   const ticket = queue.find(d => d.id === decisionId) || queue[0];
   ui.decision.hidden = !ticket;
@@ -925,8 +946,10 @@ function showDecision() {
     collapsed = document.activeElement === ui.message || !!ui.message.value;
   }
   const index = queue.indexOf(ticket);
+  const agent = agents.get(ticket.run);
   ui.questionLabel.textContent = "Question" +
     (queue.length > 1 ? " " + (index + 1) + " of " + queue.length : "");
+  if (agent) ui.questionLabel.append(" · ", element("span", "cut", agent));
   ui.previous.hidden = ui.next.hidden = queue.length < 2;
   ui.previous.disabled = index === 0;
   ui.next.disabled = index === queue.length - 1;

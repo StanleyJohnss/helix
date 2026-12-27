@@ -21,21 +21,41 @@ async fn call(app: &App, run: &Run, tool: &str, args: Value) -> Result<Value> {
 }
 
 #[tokio::test]
-async fn activity_titles_do_not_replace_the_assignment() -> Result<()> {
+async fn activity_callsigns_and_titles_do_not_replace_the_assignment() -> Result<()> {
     let (_tmp, app, run) = setup().await?;
     let task = "Check these samples. ".repeat(120);
-    let args = json!({"task":task,"title":"  Review sample data  ","status":"Starting review"});
+    let args = json!({"task":task,"name":"  North\n\t Star  ",
+        "title":"  Review sample data  ","status":"Starting review"});
     call(&app, &run, "agent", args).await?;
-    let args = json!({"task":"Read the report.","title":"  ","status":"Checking the report"});
+    let args = json!({"task":"Read the report.","name":" \n ",
+        "title":"  ","status":"Checking the report"});
     call(&app, &run, "agent", args).await?;
     call(&app, &run, "agent", json!({"task":"Check the chart."})).await?;
 
     let items = activity::subagents(&app.db.lock(), Some(&run.thread))?;
+    assert_eq!(items[2]["name"], "North Star");
+    assert_eq!(items[2]["event"]["data"]["name"], "North Star");
     assert_eq!(items[2]["title"], "Review sample data");
     assert_eq!(items[2]["event"]["data"]["title"], "Review sample data");
     assert_eq!(items[2]["event"]["text"], task);
     assert_eq!(items[1]["title"], "Checking the report");
+    assert!(items[1]["name"].is_null());
     assert_eq!(items[0]["title"], "Check the chart.");
+    assert!(items[0]["name"].is_null());
+    Ok(())
+}
+
+#[tokio::test]
+async fn snapshot_keeps_a_bounded_callsign_on_the_child_run() -> Result<()> {
+    let (_tmp, app, run) = setup().await?;
+    let name = format!("{}é", "A".repeat(31));
+    let args = json!({"task":"Read the report.","name":format!("{name}tail")});
+    let child = call(&app, &run, "agent", args).await?["child"].clone();
+    let view = snapshot::read(&app, json!({"thread":run.thread})).await?;
+    assert_eq!(view["subagents"][0]["name"], name);
+    assert_eq!(view["runs"][1]["id"], child);
+    assert_eq!(view["runs"][1]["name"], name);
+    assert!(view["runs"][0]["name"].is_null());
     Ok(())
 }
 
