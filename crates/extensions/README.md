@@ -141,4 +141,4 @@ Tool failures report the server's JSON-RPC message and code. The client supports
 
 ## Verification
 
-Run `cargo test --locked -p helix-extensions` on macOS. Tests use temporary projects, [a sample skill](tests/fixtures/check-report/SKILL.md), a [stdio fixture](tests/fixtures/report-mcp) and loopback HTTP servers. They cover skill overrides, linked configurations and commands, environment overrides, project writes, per-call diagnostics, version checks, reply IDs and streamed results. [Project session tests](tests/persistent.rs) compare process IDs across runs and working folders and verify configuration and schema changes, cancellation, idle expiry and shutdown. [Sign-in tests](tests/oauth.rs) run against a [loopback server](tests/fixtures/oauth.rs) that is also its own authorization server. They keep sign-ins in memory and open no browser.
+Run `cargo test --locked -p helix-extensions` on macOS. The [integration tests](tests/integration.rs) use local fixtures to check OAuth sign-in, renewal and sign-out, MCP requests, cancellation and process cleanup.

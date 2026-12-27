@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import tempfile
 
-from load import BUNDLE, call, wait_for
+from fixture import BUNDLE, call, wait_for
 
 
 def info(app):

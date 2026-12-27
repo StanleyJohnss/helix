@@ -101,7 +101,6 @@ pub fn mail(
 }
 
 /// Save the exact request body when HELIX_PAYLOAD_DUMP names a folder.
-/// scripts/payload_audit.py compares consecutive bodies of the same run.
 #[cfg(feature = "fixture")]
 pub fn dump(run: &str, turn: i64, kind: &str, request: &Value) -> Result<()> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

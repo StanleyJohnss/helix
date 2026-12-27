@@ -38,24 +38,4 @@ File identity, modification and change timestamps, size and SQLite WAL state det
 
 ## Reproduce the checks
 
-Run from the repository root. Generate the files separately so the generator's allocations stay out of peak RSS.
-
-```sh
-cargo test --release --locked -p helix-data
-HELIX_FUZZ_SEEDS=10000 scripts/fuzz.sh data
-cargo test --release --locked -p helix --all-features --bin helix-service documents::data::
-cargo build --release --locked -p helix --example data_windows
-files=$(mktemp -d)
-cargo run --release --locked -p helix-data --example rows -- "$files"
-measure="${CARGO_TARGET_DIR:-target}/release/examples/data_windows"
-for mode in editor data queries; do
-  /usr/bin/time -l "$measure" "$mode" "$files/500k.csv" 500000
-  /usr/bin/time -l "$measure" "$mode" "$files/1m.csv" 1000000
-done
-/usr/bin/time -l "$measure" queries "$files/100k.parquet" 100000
-/usr/bin/time -l "$measure" queries "$files/damaged.csv" 1000000
-```
-
-The `editor` and `data` modes read the same four-column CSV, check the first 128 rows and sample 101 deterministic windows across the file. They time the Rust readers through construction of the JSON value, excluding version storage, transport, WebKit and painting. `first_ms` measures the first window. In Data Studio, `indexed_ms` also includes completing the index after that preview.
-
-The `queries` mode checks a case-insensitive search, a two-column sort of those results, a numeric profile and a SQL sum. Run it separately when comparing peak memory. Use the `maximum resident set size` line from macOS `time -l`, in bytes. The damaged CSV contains an unmatched quote halfway through. All one million rows should remain accessible.
+Run `cargo test --locked -p helix-data` for read-only SQLite access, WAL handling, cancellation and sample CSV, JSONL and Parquet reads.

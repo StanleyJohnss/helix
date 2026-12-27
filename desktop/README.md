@@ -99,7 +99,7 @@ The app adds three actions to the Shortcuts app ([Shortcuts.swift](../macos/UI/S
 
 The actions run in the interface and use the default model. macOS starts the interface when it is closed. macOS can end an action that waits very long, and a restart of Helix for an update ends it too. The task itself goes on, and a later **Get Helix Chat Reply** returns its answer.
 
-macOS reads the list of actions from `Contents/Resources/Metadata.appintents`. [build.rs](build.rs) creates it from the literals in the Swift source with `appintentsmetadataprocessor` from Xcode. Builds reuse the metadata while the source list, compiler-generated literals, target and Xcode toolchain stay the same. If that tool is missing or fails, the build prints a warning and makes an app without actions. After installing Xcode, change a Swift source or run `cargo clean -p helix-desktop` to try again. After the fixture build, `/usr/bin/python3 -B macos/UI/Tests/check-actions.py` runs the Shortcuts actions.
+macOS reads the list of actions from `Contents/Resources/Metadata.appintents`. [build.rs](build.rs) creates it from the literals in the Swift source with `appintentsmetadataprocessor` from Xcode. Builds reuse the metadata while the source list, compiler-generated literals, target and Xcode toolchain stay the same. If that tool is missing or fails, the build prints a warning and makes an app without actions. After installing Xcode, change a Swift source or run `cargo clean -p helix-desktop` to try again.
 
 ## One-click updates
 

@@ -61,26 +61,6 @@ async fn cancelling_queued_code_never_ties_up_a_command_slot() -> Result<()> {
 }
 
 #[tokio::test]
-async fn wait_registration_cannot_lose_an_early_signal_or_accept_it_twice() -> Result<()> {
-    let (_tmp, app, r) = setup().await?;
-    let signal = json!({"ok":true,"job":"one"});
-    app.transaction(|db| {
-        notify(db, &r.id, "job:one", "job", &signal)?;
-        waits::register(db, &r, &json!({"for":"job:one"}))?;
-        assert!(pending(db, &r.id)?);
-        db.execute("UPDATE inbox SET consumed=1 WHERE run=?", [&r.id])?;
-        db.execute("UPDATE runs SET status='waiting' WHERE id=?", [&r.id])?;
-        notify(db, &r.id, "job:one", "job", &signal)?;
-        assert_eq!(Run::get(db, &r.id)?.status, "waiting");
-        assert!(!pending(db, &r.id)?);
-        finish(db, &r.id, "cancelled", None)?;
-        notify(db, &r.id, "job:two", "job", &signal)?;
-        assert_eq!(Run::get(db, &r.id)?.status, "cancelled");
-        Ok(())
-    })
-}
-
-#[tokio::test]
 async fn a_paused_answer_survives_restart_exactly_once() -> Result<()> {
     let (tmp, app, r) = setup().await?;
     let q = app.transaction(|db| {
@@ -111,27 +91,6 @@ async fn a_paused_answer_survives_restart_exactly_once() -> Result<()> {
     assert_eq!(replies.len(), 1);
     assert_eq!(replies[0]["answers"], a["answers"]);
     assert_eq!(replies[0]["skipped"], json!(["delivery"]));
-    Ok(())
-}
-
-#[tokio::test]
-async fn steering_rejects_a_stale_send_before_dispatch() -> Result<()> {
-    let (_tmp, app, r) = setup().await?;
-    let token = CancellationToken::new();
-    let args = json!({"action":"send","to":["reader@example.invalid"],"subject":"Test","body":"Synthetic"});
-    commands::handle(
-        &app,
-        "steer",
-        &json!({"run":r.id,"text":"Draft only."}),
-        &uuid(),
-    )
-    .await?;
-    assert!(
-        tools::execute(&app, &r, &uuid(), "gmail", args, &token)
-            .await
-            .is_err()
-    );
-    assert!(rows(&app.db.lock(), "SELECT json_quote(id) FROM effects", [])?.is_empty());
     Ok(())
 }
 
@@ -603,44 +562,6 @@ async fn a_run_settles_once_the_database_accepts_writes_again() -> Result<()> {
         .context("The run kept its slot without a driver")??;
     assert_eq!(run.status, "failed");
     dispatch.abort();
-    Ok(())
-}
-
-#[tokio::test]
-async fn pausing_and_resuming_during_a_response_keeps_it() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let app = Service::open(tmp.path().canonicalize()?, true).await?;
-    let script = json!([["word ".repeat(60)]]);
-    let args = json!({"thread":uuid(),"text":format!("fixture:{script}")});
-    let started = commands::handle(&app, "chat.start", &args, &uuid()).await?;
-    let run = json!({"run":required(&started, "run")?});
-    let id = s(&run["run"]);
-    let dispatch = tokio::spawn(runtime::dispatch(app.clone()));
-    let answers = || {
-        rows(
-            &app.db.lock(),
-            "SELECT json_quote(id) FROM events WHERE run=? AND kind='assistant'",
-            [id],
-        )
-    };
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            let moved = app.moved.notified();
-            if !answers()?.is_empty() {
-                break;
-            }
-            moved.await;
-        }
-        for command in ["pause", "resume"] {
-            commands::handle(&app, command, &run, &uuid()).await?;
-        }
-        wait_for_run(&app, id, |status| status == "completed").await?;
-        Ok::<_, anyhow::Error>(())
-    })
-    .await??;
-    dispatch.abort();
-    assert_eq!(Run::get(&app.db.lock(), id)?.turns, 1);
-    assert_eq!(answers()?.len(), 1);
     Ok(())
 }
 

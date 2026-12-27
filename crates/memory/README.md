@@ -48,7 +48,7 @@ The editor, file and revision history still show one complete note. Only sequenc
 
 After a tool exchange, the service records one reading such as `[Helix previous input 22000/400000, cache 90.0%]`. The input count includes cache hits and excludes the just-returned results. The reading remains attached to its exchange across restarts and later settings changes. Missing cache counts omit the percentage. Retries and unknown input counts produce no reading. These observations cost some extra input on later steps. Threshold reminders still flag the approaching reserve.
 
-`memory stats` includes `last_edit` for the most recent measured change in this uninterrupted run, or null. It compares the old and new selection against the same memory history, before adding folders, guidance and temporary hints. It includes serialized byte counts, common prefix size, available output estimates and the provider's reported usage on the edited request. Computing these numbers requires a second replay only when the revision changes. The service saves counters and operation names in `context_samples` alongside the request ledger. Deleting a request removes its sample. See the [local analysis guide](../../docs/context-report.md).
+`memory stats` includes `last_edit` for the most recent measured change in this uninterrupted run, or null. It compares the old and new selection against the same memory history, before adding folders, guidance and temporary hints. It includes serialized byte counts, common prefix size, available output estimates and the provider's reported usage on the edited request. Computing these numbers requires a second replay only when the revision changes. The service saves counters and operation names in `context_samples` alongside the request ledger. Deleting a request removes its sample.
 
 ## Planning a batch
 
@@ -111,14 +111,6 @@ Search needs `rg` on the path. [Install it or use the copy that the build compil
 ```sh
 cargo test -p helix-memory -j 2
 cargo clippy -p helix-memory --all-targets -j 2 -- -D warnings
-cargo run -p helix-memory --example memory_experiment -j 2
-cargo run --release --locked -p helix-memory --example context_experiment -j 2
 ```
 
-`memory_experiment` creates a 22,001-line log, removes the input file, records 120 independent exchanges, changes the reading from 3 to 11, corrects an early hypothesis, closes SQLite and reopens it. All three runs retain the public API constraint and correction. The fixture rereads the changed file. Compact-only input lacks the multiplier and yields no answer. Archive search and a line read recover 17 and compute 187. A selected excerpt and a reverted note retain the same evidence with zero retrieval calls after restart.
-
-`context_experiment` creates 2,000 scripted turns with a command and a synthetic 40-line log in each. Four edits hide 1,750 outputs. After reopening SQLite it checks every user message and call pair, retrieves 100 exact excerpts from hidden transcripts and restores the entire input. It compares the final serialized input arrays only. The scripted controls and probes do not consume model calls.
-
-The [Astra benchmark](../../docs/context-benchmark.md) compares head-and-tail and adaptive previews locally. Its optional live mode consumes plan quota.
-
-**Verified locally.** SQLite, files, replay and ripgrep are real. The experiment scripts the selection, parsing and calculation. It measures evidence availability. Astra's judgment, native compaction, cache behavior and subscription cost require separate live checks.
+The tests use local SQLite databases to check replay, restart, rollback and project isolation. For results from a separate evaluation account, see the [live context measurements](../../docs/context-benchmark.md).

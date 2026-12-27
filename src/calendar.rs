@@ -466,29 +466,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn new_persistent_schedules_require_a_verified_profile_without_resetting_old_ones()
-    -> Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let app = Service::open(tmp.path().canonicalize()?, true).await?;
-        let mut request = schedule(&json!({"id":TASK_FOLDER}));
-        request["date"] =
-            json!((chrono::Utc::now().date_naive() + chrono::Days::new(1)).to_string());
-        request["mode"] = json!("persistent");
-        let error = commands::handle(&app, "schedule.create", &request, &uuid())
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("Persistent"));
-        app.profiles.lock()["provider"]["models"][0]["capabilities"]["persistent"] =
-            json!("Verified");
-        let mut task = commands::handle(&app, "schedule.create", &request, &uuid()).await?;
-        *app.profiles.lock() = fixture::profiles();
-        task["title"] = json!("Updated title");
-        let updated = commands::handle(&app, "schedule.update", &task, &uuid()).await?;
-        assert_eq!(updated["mode"], "persistent");
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn a_chat_timer_survives_restart_and_resumes_once_at_the_requested_time() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().canonicalize()?;

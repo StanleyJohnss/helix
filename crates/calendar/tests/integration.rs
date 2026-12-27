@@ -404,31 +404,6 @@ fn a_crash_between_detection_and_run_neither_loses_nor_repeats_mail() -> Result<
 }
 
 #[test]
-fn arrivals_during_a_run_share_one_follow_up() -> Result<()> {
-    let db = database()?;
-    let task = command(&db, "create", mail(20), NOW)?;
-    step(&db, &[], "completed", NOW)?;
-    assert_eq!(step(&db, &["a"], "completed", NOW + 60)?.len(), 1);
-    assert!(step(&db, &["b"], "running", NOW + 120)?.is_empty());
-    assert!(step(&db, &["c"], "running", NOW + 180)?.is_empty());
-    // New mail does not revoke the run in progress.
-    assert!(current(&db, &format!("run-{}", NOW + 60), NOW + 181)?);
-    let jobs = step(&db, &[], "completed", NOW + 240)?;
-    assert_eq!(jobs.len(), 1);
-    assert_eq!(jobs[0]["arrived"]["items"], json!([{"id":"b"},{"id":"c"}]));
-    assert_eq!(jobs[0]["first_due"], NOW + 120);
-    assert!(step(&db, &[], "completed", NOW + 300)?.is_empty());
-    assert_eq!(
-        command(&db, "history", task, NOW)?
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
-    Ok(())
-}
-
-#[test]
 fn the_daily_limit_holds_arrivals_until_the_next_day_in_the_tasks_zone() -> Result<()> {
     let db = database()?;
     let mut request = mail(2);

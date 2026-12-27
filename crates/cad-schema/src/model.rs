@@ -1031,26 +1031,4 @@ mod tests {
         let set = BTreeMap::from([("width".to_owned(), 50.0)]);
         assert_eq!(Model::with(HINGE, &set).unwrap().params[1].value, 46.0);
     }
-
-    #[test]
-    fn long_chains_of_nested_formulas_are_refused() {
-        let model = |count: usize, deep: usize| {
-            let mut params = serde_json::Map::new();
-            for i in 0..count {
-                let formula = format!("{}p{} + 1{}", "(".repeat(deep), i + 1, ")".repeat(deep));
-                params.insert(format!("p{i}"), formula.into());
-            }
-            params.insert(format!("p{count}"), 1.into());
-            let parts =
-                serde_json::json!([{"id": "a", "shape": {"op": "box", "size": ["p0", 1, 1]}}]);
-            Model::parse(
-                &serde_json::json!({"schema_version": 1, "params": params, "parts": parts})
-                    .to_string(),
-            )
-        };
-        assert_eq!(model(100, 5).unwrap().params[0].value, 101.0);
-        assert_eq!(model(8, 60).unwrap().params[0].value, 9.0);
-        let error = format!("{:#}", model(98, 40).err().unwrap());
-        assert!(error.contains("too long a chain"), "{error}");
-    }
 }

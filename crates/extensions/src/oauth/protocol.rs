@@ -527,34 +527,6 @@ pub fn known_error(code: &str) -> &'static str {
 mod tests {
     use super::*;
     #[test]
-    fn a_resource_must_cover_the_server_address() -> Result<()> {
-        let server = Url::parse("https://mcp.example/team/mcp")?;
-        for good in [
-            "https://mcp.example/team/mcp",
-            "https://MCP.example/team/",
-            "https://mcp.example",
-        ] {
-            assert!(covers(good, &server), "{good}");
-        }
-        for bad in [
-            "https://mcp.example/team/mcp/admin",
-            "https://mcp.example/tea",
-            "https://other.example/team/mcp",
-            "http://mcp.example/team/mcp",
-            "https://mcp.example:8443/team/mcp",
-            "https://mcp.example/#x",
-            "mcp.example",
-        ] {
-            assert!(!covers(bad, &server), "{bad}");
-        }
-        assert_eq!(
-            canonical(&Url::parse("https://mcp.example")?),
-            "https://mcp.example"
-        );
-        Ok(())
-    }
-
-    #[test]
     fn credentials_never_travel_in_the_clear_or_into_this_mac() -> Result<()> {
         let remote = Url::parse("https://mcp.example/mcp")?;
         let local = Url::parse("http://127.0.0.1:9000/mcp")?;

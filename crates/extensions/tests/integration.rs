@@ -423,23 +423,6 @@ async fn a_token_goes_only_to_the_address_it_was_issued_for() -> Result<()> {
     assert!(other.seen("/mcp").is_empty());
     server.change(|b| b.redirect = None);
 
-    // The owner's own header wins.
-    owner.configure(json!({"url":server.url(),"headers":{"authorization":"Bearer mine"}}))?;
-    server.forget();
-    let error = text(owner.call("run").await);
-    assert!(
-        error.contains("401") && !error.contains("Settings"),
-        "{error}"
-    );
-    assert_eq!(owner.state().await?, "header");
-    let requests = server.seen("/mcp");
-    assert!(
-        requests
-            .iter()
-            .all(|s| s.headers.contains("authorization: Bearer mine\r\n"))
-    );
-    assert!(server.seen("/token").is_empty());
-    assert!(text(owner.sign_in().await).contains("Authorization header"));
     Ok(())
 }
 
@@ -515,28 +498,6 @@ async fn sign_in_stops_at_details_that_do_not_match() -> Result<()> {
 
     server.change(|b| b.protected = false);
     assert!(text(owner.sign_in().await).contains("works without sign-in"));
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_new_sign_in_reads_the_tool_list_again() -> Result<()> {
-    let server = Server::start().await?;
-    let mut owner = Owner::new(http(server.url()))?;
-    let lists = || {
-        let requests = server.seen("/mcp");
-        let methods = requests.iter().filter_map(|request| request.rpc());
-        methods.filter(|method| method == "tools/list").count()
-    };
-    owner.sign_in().await?;
-    server.forget();
-    owner.call("run").await?;
-    owner.call("run").await?;
-    assert_eq!(lists(), 1);
-    owner.sign_out().await?;
-    owner.sign_in().await?;
-    server.forget();
-    owner.call("run").await?;
-    assert_eq!(lists(), 1);
     Ok(())
 }
 

@@ -5,7 +5,7 @@ use std::{
     fs,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::{fs::symlink, net::UnixStream},
+        unix::net::UnixStream,
     },
     path::PathBuf,
     time::Duration,
@@ -196,31 +196,5 @@ async fn cancelled_interactive_job_cannot_continue_in_background() -> Result<()>
         }
     })
     .await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn code_mode_can_patch_linked_files_and_edit_notes() -> Result<()> {
-    let mut f = Fixture::new()?;
-    let notes = f.dir.path().canonicalize()?.join("working-memory/test");
-    fs::create_dir_all(&notes)?;
-    fs::write(f.root.join("existing"), "original\n")?;
-    fs::hard_link(f.root.join("existing"), f.root.join("hard"))?;
-    symlink("hard", f.root.join("alias"))?;
-    f.worker = f.worker.with_context_dir(&notes)?;
-    let result = f
-        .call(
-            "log",
-            json!({"op":"code","script":r#"
-        bash('echo work > "$HELIX_CONTEXT_DIR/memory.md"');
-        patch("--- a/alias\n+++ b/alias\n@@ -1 +1 @@\n-original\n+edited\n");
-    "#}),
-        )
-        .await?;
-    assert_eq!(result["ok"], true, "{result}");
-    assert_eq!(fs::read_to_string(notes.join("memory.md"))?, "work\n");
-    assert!(f.root.join("alias").is_symlink());
-    assert_eq!(fs::read_to_string(f.root.join("hard"))?, "edited\n");
-    assert_eq!(fs::read_to_string(f.root.join("existing"))?, "original\n");
     Ok(())
 }

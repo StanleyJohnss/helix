@@ -119,4 +119,4 @@ Only an exact Message-ID match in Sent confirms acceptance. A missing draft or d
 
 ## Verification
 
-`cargo test -p helix-gmail -j 2` uses in-memory Gmail responses, captures the actual HTTP requests before transport and parses MIME messages. It exercises client-file symlinks, adverse OAuth callbacks, partial grants, identity binding, error links, private reads, out-of-order results, throttling and cancellation, attachment retrieval, draft changes, missing and conflicting draft senders, reply and forward, uncertain delivery and reordered batch replies for archive and Trash. Live Google OAuth, Keychain access, Gmail policy and real delivery require a configured test account and remain unverified.
+Run `cargo test --locked -p helix-gmail` on macOS. Gmail responses are simulated. The checks cover OAuth, scope enforcement, draft handling, send outcomes and reconciliation. They do not send real mail.

@@ -2,7 +2,7 @@
 
 The goal for the implementation session is a working Mac app covering the scope below. Use intermediate milestones to integrate and debug the app. Keep going after each milestone and test the riskiest interactions first.
 
-The [implementation and verification log](progress.md) distinguishes real processes, local substitutes for external services and checks that need the owner’s participation. Measure [load](load.md) on an isolated build without using the ChatGPT plan.
+The [implementation and verification log](progress.md) distinguishes real processes, local substitutes for external services and checks that need the owner’s participation. Use an [isolated build](../desktop/README.md#isolated-checks) for checks that do not need a live account.
 
 ## Implementation order
 

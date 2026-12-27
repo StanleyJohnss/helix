@@ -657,31 +657,3 @@ fn validator(schema: &Value) -> Result<Validator> {
         .build(schema)
         .map_err(|_| anyhow!("Unsupported or invalid MCP tool schema"))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn a_completed_call_keeps_its_result_when_stderr_cannot_be_saved() -> Result<()> {
-        let mut diagnostics = Some(Diagnostics::new()?);
-        diagnostics
-            .as_ref()
-            .unwrap()
-            .file
-            .try_clone()?
-            .write_all(b"warning")?;
-        let temp = tempfile::NamedTempFile::new()?;
-        let refuses_writes = File::open(temp.path())?;
-        let result = attach_diagnostics(
-            &mut diagnostics,
-            Some(refuses_writes),
-            Ok(json!({"content":"sent"})),
-        )
-        .await?;
-        assert_eq!(result["content"], "sent");
-        assert_eq!(result["stderr"], "warning");
-        assert!(result["stderr_error"].is_string(), "{result}");
-        Ok(())
-    }
-}

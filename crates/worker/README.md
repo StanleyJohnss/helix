@@ -151,4 +151,4 @@ The project picker and patch helper exclude the app, update channel and service 
 
 ## Verification
 
-Run `cargo test -p helix-worker` and `cargo clippy -p helix-worker --all-targets -- -D warnings` on macOS. The tests use temporary projects and real processes. They cover Bash and Git, Code Mode downloading from a local redirect with query parameters, patching linked files, scratch sharing, descriptor handling, process cancellation, standalone chats and direct installation path checks in a temporary app layout. After `scripts/build.sh --fixture`, run `/usr/bin/python3 -B scripts/recovery.py` for service callbacks, nested cancellation, background waits, the simulated lost Gmail receipt and two simultaneous APFS agents selected from Code Mode.
+Run `cargo test --locked -p helix-worker` on macOS. The tests use temporary projects and real processes to check Bash, Code Mode, descriptor handling, cancellation, process cleanup and working-copy conflicts.

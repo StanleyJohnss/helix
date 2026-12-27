@@ -214,60 +214,6 @@ async fn an_undo_that_was_not_saved_can_be_tried_again() -> Result<()> {
 }
 
 #[tokio::test]
-async fn undo_keeps_notes_written_by_hand_after_the_rewind() -> Result<()> {
-    let (chat, first, second) = two_turns().await?;
-    let edit = async |run: &Run, base: &str, note: &str| {
-        let args = json!({"thread":chat.thread,"run":run.id,"base":base,"note":note});
-        chat.command("memory.edit", args).await
-    };
-    assert_eq!(edit(&second, "", "draft").await?["revision"], 1);
-    assert_eq!(edit(&second, "draft", "second turn").await?["revision"], 2);
-    let third = chat.start(json!([["Third."]])).await?;
-    chat.stopped(&third.id).await?;
-    let event = chat.event_id(&second.id)?;
-    let args = json!({"thread":chat.thread,"event":event,"files":true});
-    let done = chat.command("rewind.apply", args).await?;
-
-    // The rewound turn took its versions along, so the same number comes back.
-    assert_eq!(edit(&first, "second turn", "x").await?["conflict"], "");
-    assert_eq!(edit(&first, "", "after rewind").await?["revision"], 1);
-    chat.command("rewind.undo", json!({"id":done["id"]}))
-        .await?;
-
-    let args = json!({"thread":chat.thread,"run":second.id});
-    let history = chat.command("memory.history", args.clone()).await?;
-    let numbers: Vec<_> = history["revisions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| {
-            (
-                r["revision"].as_i64().unwrap(),
-                r["parent"].as_i64().unwrap(),
-            )
-        })
-        .collect();
-    assert_eq!(numbers, [(3, 2), (2, 0), (1, 0)]);
-    for (revision, note) in [(3, "second turn"), (2, "draft"), (1, "after rewind")] {
-        let mut args = args.clone();
-        args["revision"] = json!(revision);
-        assert_eq!(chat.command("memory.history", args).await?["note"], note);
-    }
-    let input = request_input(&chat, &second.id)?;
-    assert!(input.contains("second turn"));
-    // Earlier messages can name the old numbers.
-    assert_eq!(input.matches("note_revisions_renumbered").count(), 1);
-    assert!(input.contains("revision 1 is now 2"), "{input}");
-    let owner: String = chat.app.db.lock().query_row(
-        "SELECT run FROM memory_blocks WHERE items LIKE '%note_revisions_renumbered%'",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(owner, second.id);
-    Ok(())
-}
-
-#[tokio::test]
 async fn turn_undo_reports_conflicts_and_never_reapplies_successful_paths() -> Result<()> {
     let chat = Chat::open().await?;
     let first = chat

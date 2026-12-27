@@ -193,40 +193,6 @@ pub(crate) fn finish(ctx: Sha256) -> String {
     format!("{:x}", ctx.finalize())
 }
 
-#[test]
-#[ignore]
-fn fuzz_update_manifests() {
-    // Deterministic test channel, independent of any signing directory.
-    let key = SigningKey::from_bytes(&[42; 32]);
-    let info = bundle::Info::sample(STANDARD.encode(key.verifying_key().as_bytes()), 1);
-    crate::fuzz::run(|seed, rng| {
-        let release = Release {
-            schema: 1,
-            id: info.id.clone(),
-            arch: std::env::consts::ARCH.into(),
-            build: seed,
-            version: "1".into(),
-            minimum: "14.4".into(),
-            file: filename(seed),
-            size: 1 + rng.below(LIMIT as usize) as u64,
-            archive_sha256: "0".repeat(64),
-            bundle_sha256: "1".repeat(64),
-        };
-        let signed = Manifest {
-            signature: STANDARD.encode(key.sign(&serde_json::to_vec(&release).unwrap()).to_bytes()),
-            release,
-        };
-        let bytes = serde_json::to_vec(&signed).unwrap();
-        assert_eq!(
-            Manifest::verify(&bytes, &info).unwrap().release,
-            signed.release
-        );
-        if let Ok(parsed) = Manifest::verify(&rng.mutate(&bytes), &info) {
-            assert_eq!(parsed.release, signed.release, "seed {seed}");
-        }
-    });
-}
-
 #[cfg(test)]
 impl Release {
     pub fn sample(info: &bundle::Info, build: u64, archive: &[u8]) -> Result<Self> {

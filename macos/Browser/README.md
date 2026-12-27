@@ -196,32 +196,15 @@ To watch a known area, add `"compare":"start"` to a Mac or built-in browser snap
 
 ## Checks
 
-Run from the repository root. The window and Mac form checks need an unlocked desktop. On a locked desktop the WebKit check verifies that control reports the lock without persisting a manual pause. Test builds restrict agent-opened pages to loopback and Mac actions to the temporary fixture bundle family. None of these commands installs the Chrome integration, requests new permissions or uses a live account.
+Run from the repository root.
 
 | Command | Evidence |
 | --- | --- |
 | `python3 macos/Browser/Tests/check.py --access` | Simulated passive checks and ScreenCaptureKit responses. Covers a missing window on the first lookup, one-pixel changes and comparison reset, screen-only access, changed windows, late updates, mismatched results, refusal, revocation and Helix-only windows. Add `--preview` to render the panel with synthetic permissions. |
-| `python3 macos/Browser/Tests/check.py` | Real WebKit login across two processes, editable content, disabled fieldsets, stale handles after text or form destination changes, a snapshot with a password field and iframe, JavaScript links, cross-site navigation and redirects on loopback. A test handler receives explicit mail and phone clicks. A hidden AppKit window checks address and page focus, the DevTools console, fetch and XHR previews, element inspection and CSS dimensions at each viewport size. Local fixtures verify search encoding without sending a query, idle handoff and file replacement with simulated transfers. Peer identity and framed native messaging use a local signed test peer. The temporary data store is removed. |
-| `python3 macos/Browser/Tests/check.py --window` | Uses a temporary window behind other windows on loopback content. Checks hover without pressing, secondary and modified clicks, background drags, native keys, one-pixel changes, stale coordinates, scripts, cancellation, a popup, tab ownership, hidden downloads, draft focus, Esc, ⌘., manual handoff and clearing an ephemeral profile. A test delegate rejects the real WebKit file picker request before choosing any file. |
-| `python3 macos/Browser/Tests/check.py --window --load` | Builds an optimized window fixture and measures three batches of 300 reads on the same local page after 12 warmup reads. Reports broker change notifications, client CPU time and elapsed time. Four batches of 30 snapshots compare static and moving frames with and without pixel comparison. Client CPU excludes WebKit subprocesses. Notifications indicate SwiftUI invalidations. GPU time and actual frame counts are unmeasured. |
-| `python3 macos/Browser/Tests/check.py --mac` | Briefly opens a disposable AppKit form. With existing Accessibility access the adapter recovers from a simulated AppKit refusal by bringing the form forward through Accessibility, checks both app identifiers after a failed focus, changes a value, rejects stale input after an inactive app check, checkbox change or window change, targets a wheel event, clicks the intended field, selects its contents with ⌘A, types Unicode and stops on handoff. Without access the check reports the block. Add `--capture-fixture` where Screen Recording is already allowed to test an edit after a JPEG capture and verify the position of the scroll target in a 200 × 60 crop from a window with over 320 controls. |
 | `node macos/Browser/Tests/extension.mjs` | Runs the extension worker against simulated Chrome events. Checks the selected tab, a different origin, disconnect and revocation. |
 
 A live personal Chrome attachment, the installed app’s own macOS grants, and actual file selection or saving require separate checks. The isolated runner’s permissions do not establish the installed app’s permissions.
 
 ## Live Astra checks
 
-Run one of the following from the repository root with the installed Helix interface running, signed in and the Mac unlocked. Each command starts one ordinary chat without a project, using GPT-6.3 Astra at high effort on your ChatGPT plan. It tests the installed build, which can differ from the checkout. The chat stays in Helix. Interrupting the terminal ends the local server but does not cancel the chat.
-
-```sh
-/usr/bin/python3 -B macos/Browser/Tests/live.py form
-/usr/bin/python3 -B macos/Browser/Tests/live.py canvas
-/usr/bin/python3 -B macos/Browser/Tests/live.py signals
-/usr/bin/python3 -B macos/Browser/Tests/live.py steering
-```
-
-The [runner](Tests/live.py) serves sample data on loopback. The form asks Astra to select a tour by time and capacity. The canvas draws on its first animation frame with randomized start and drop positions. The indicator check requires four hits on different beats as a light moves every 700 ms. Calibration checks that two arrow keys stay down together across animation frames for at least half a second and both come back up. The server checks the submitted data, counts saves and issues a new receipt. Passing requires one correct save, a completed chat and the matching number in the answer. `hidden` reports page visibility at submission. A passing result can still include tool retries. Check the chat activity for failed steps.
-
-An optional task loads [Cloudflare’s interactive test widget](https://developers.cloudflare.com/turnstile/troubleshooting/testing/) from `challenges.cloudflare.com`. Run `/usr/bin/python3 -B macos/Browser/Tests/live.py turnstile` to authorize Astra to use the widget in this demo. The page enables Continue on the success callback and submits only local test state. This exercises the browser interaction. It cannot establish whether a production site would grant access.
-
-For a **foreground Mac check**, run `/usr/bin/python3 -B macos/Browser/Tests/live.py mac` when you can leave the keyboard and mouse alone. This requires Accessibility for the installed Helix app. The runner builds a temporary AppKit form with a unique bundle ID. It asks Astra to focus that form, replace a field, press Preview once and return the code. The form checks the value and counts presses. Only one valid press with a matching code passes. The runner closes the form after the chat finishes. Use `mac-fields` instead of `mac` for three prefilled text fields and the same single Preview check.
+Check the installed app separately with a ChatGPT sign-in and disposable data. For example, ask Astra to fill a local form, then verify the submitted values on the receiving page. This uses plan quota. Record the installed build and distinguish it from the checkout. See the [observations from the installed app](../../docs/progress.md#browser-and-mac-controls-26-december-2026).

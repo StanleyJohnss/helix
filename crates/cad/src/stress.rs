@@ -2019,7 +2019,7 @@ pub fn estimate(
                 .into(),
         );
     }
-    // The figures come from the bars and plates in the tests.
+    // These thresholds were measured on bars and plates.
     match wall {
         Some((wall, across, true)) if across < 1.0 => warnings.insert(
             0,

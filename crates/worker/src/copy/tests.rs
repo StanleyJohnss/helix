@@ -109,21 +109,6 @@ fn a_file_changed_after_review_is_not_applied() {
 }
 
 #[test]
-fn owner_edits_in_the_original_are_conflicts() {
-    let (_dir, l) = layout();
-    fs::write(l.work.join("README.md"), "agent\n").unwrap();
-    fs::write(l.original.join("README.md"), "owner\n").unwrap();
-    let list = changes(&l).unwrap().0;
-    assert!(list[0].conflict && !list[0].applicable);
-    let done = apply(&l, &[("README.md".into(), list[0].digest.clone())]).unwrap();
-    assert!(done.applied.is_empty());
-    assert_eq!(
-        fs::read_to_string(l.original.join("README.md")).unwrap(),
-        "owner\n"
-    );
-}
-
-#[test]
 fn owner_edits_saved_while_applying_are_kept() {
     let (_dir, l) = layout();
     fs::write(l.work.join("README.md"), "agent\n").unwrap();

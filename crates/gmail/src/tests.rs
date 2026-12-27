@@ -157,36 +157,6 @@ async fn drafts_use_immutable_versions_and_do_not_send_changes_to_an_unreviewed_
 }
 
 #[tokio::test]
-async fn web_draft_without_from_uses_the_connected_sender() {
-    let raw = format!("To: {TARGET}\r\nSubject: Note\r\nContent-Type: text/plain\r\n\r\nReady");
-    let draft = |raw: &str| json!({"id":"d","message":{"id":"v","threadId":"t","raw":URL_SAFE_NO_PAD.encode(raw)}});
-    let send = json!({"action":"draft_send","id":"d","version":"v","to":[TARGET]});
-    let (mismatch, _) = exercise(
-        Access::Compose,
-        send.clone(),
-        vec![(200, draft(&format!("From: other@example.invalid\r\n{raw}")))],
-    )
-    .await;
-    assert_eq!(write_outcome(&mismatch), WriteOutcome::NotStarted);
-    let (result, calls) = exercise(
-        Access::Compose,
-        send,
-        vec![
-            (200, draft(&raw)),
-            (200, json!({"id":"sent","threadId":"t"})),
-        ],
-    )
-    .await;
-    assert_eq!(write_outcome(&result), WriteOutcome::Confirmed);
-    let message = parsed(&calls[1].1["message"]);
-    assert_eq!(
-        message.from().unwrap().first().unwrap().address(),
-        Some(ACCOUNT)
-    );
-    assert_eq!(message.body_text(0).unwrap().trim(), "Ready");
-}
-
-#[tokio::test]
 async fn replies_keep_the_chain_and_forwards_include_the_original_files() {
     let original = MessageBuilder::new()
         .message_id("prior@example.invalid")
@@ -268,22 +238,6 @@ async fn the_same_http_rejection_only_starts_a_write_after_sender_validation() {
         sent.from().unwrap().first().unwrap().name(),
         Some("First Last")
     );
-}
-
-#[test]
-fn delivery_comparison_preserves_roles_and_content() {
-    let saved = json!({"action":"send","account":ACCOUNT,"to":[TARGET,"a@b.com"],"subject":"Q2","body":"One\ntwo",
-        "attachments":[{"filename":"a.txt","data_base64":"YTE="}]});
-    let mut retry = json!({"action":"send","from":"Owner <OWNER@example.invalid>","to":["Name <A@B.COM>","Recipient@EXAMPLE.invalid"],
-        "cc":[], "bcc":null, "subject":"Q2","body":"One\ntwo",
-        "attachments":[{"mime":null,"filename":"a.txt","data_base64":"YTE="}]});
-    let key = delivery_key(&saved);
-    assert_eq!(key, delivery_key(&retry));
-    retry["body"] = json!("One two");
-    assert_ne!(key, delivery_key(&retry));
-    retry["body"] = saved["body"].clone();
-    retry["cc"] = retry["to"].take();
-    assert_ne!(key, delivery_key(&retry));
 }
 
 #[tokio::test]

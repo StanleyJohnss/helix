@@ -11,7 +11,7 @@ import sqlite3
 import tempfile
 import uuid
 
-from load import BUNDLE, call, launch, wait_for
+from fixture import BUNDLE, call, launch, wait_for
 
 
 @contextmanager

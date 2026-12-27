@@ -24,7 +24,3 @@ pub fn github_feed() -> String {
 fn github_manifest() -> String {
     format!("latest-{}.json", std::env::consts::ARCH)
 }
-
-#[cfg(test)]
-#[path = "../../../scripts/fuzz.rs"]
-mod fuzz;

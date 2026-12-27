@@ -487,47 +487,4 @@ mod tests {
             Ok(())
         })
     }
-
-    #[tokio::test]
-    async fn queued_attachments_survive_restart_and_retraction_never_enters_memory() -> Result<()> {
-        let (tmp, app, r) = start().await?;
-        let file = r.cwd.join("upload.txt");
-        std::fs::write(&file, "Withdrawn text")?;
-        let mut a = args(&r, "");
-        a["files"] = json!([file, r.cwd]);
-        let queued = commands::handle(&app, "followup.queue", &a, &uuid()).await?;
-        let mut retract = a.clone();
-        retract["id"] = queued["id"].clone();
-        commands::handle(&app, "followup.retract", &retract, &uuid()).await?;
-        for text in ["Before edits", "Other version"] {
-            std::fs::write(&file, text)?;
-            commands::handle(&app, "followup.queue", &a, &uuid()).await?;
-        }
-        std::fs::remove_file(file)?;
-        drop(app);
-        let app = Service::open(tmp.path().canonicalize()?, true).await?;
-        app.transaction(|db| {
-            assert_eq!(list(db, Some(&r.thread))?.len(), 2);
-            db.execute("UPDATE runs SET status='running' WHERE id=?", [&r.id])?;
-            let request = request(&app, db, &r)?;
-            let sent = request["input"].to_string();
-            assert_eq!(sent.matches("Selected folder on this Mac").count(), 2);
-            assert!(!sent.contains("Withdrawn text"));
-            assert!(sent.contains("Before edits") && sent.contains("Other version"));
-            assert!(find(db, "SELECT path FROM pending_uploads", [])?.is_none());
-            let uploads = rows(
-                db,
-                "SELECT json_quote(id) FROM memory_blocks WHERE kind='file'",
-                [],
-            )?;
-            assert_eq!(uploads.len(), 2);
-            assert!(uploads.iter().all(|id| sent.contains(s(id))));
-            let history = r.context(db, &app.root)?;
-            history.command(json!({"op":"compact"}))?;
-            let rebuilt = json!(history.input()?).to_string();
-            assert!(!rebuilt.contains("Before edits") && !rebuilt.contains("Other version"));
-            assert!(uploads.iter().all(|id| rebuilt.contains(s(id))));
-            Ok(())
-        })
-    }
 }

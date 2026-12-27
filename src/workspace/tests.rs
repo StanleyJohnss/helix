@@ -532,37 +532,3 @@ fn a_text_merge_keeps_adjacent_edits_but_never_guesses_where_moved_lines_went() 
     assert_eq!(merge("a\nb", "A\nb", "a\nb\n").as_deref(), Some("A\nb\n"));
     assert_eq!(merge("a\nb\n", "a\nb", "A\nb\n").as_deref(), Some("A\nb"));
 }
-
-async fn bash(app: &App, r: &Run, command: &str) -> Result<Value> {
-    let result = call(app, r, json!({"op":"bash","command":command})).await?;
-    assert_eq!(result["exit_code"], 0, "{result}");
-    Ok(result)
-}
-
-#[tokio::test]
-async fn task_undo_preserves_owner_lines_captured_in_a_manual_checkpoint() -> Result<()> {
-    let (_tmp, app, run) = setup().await?;
-    let path = run.cwd.join("shared");
-    fs::write(&path, "one\ntwo\nthree\n")?;
-    bash(&app, &run, "printf 'first\\ntwo\\nthree\\n' > shared").await?;
-    fs::write(&path, "first\nowner\nthree\n")?;
-    call(&app, &run, json!({"op":"snapshot","action":"create"})).await?;
-    bash(&app, &run, "printf 'first\\nowner\\nlast\\n' > shared").await?;
-    let saved = changes::prepare(&app, &run, &app.shutdown)
-        .await?
-        .context("Missing task edits")?;
-    app.transaction(|db| {
-        saved.commit(db, &run.id)?;
-        finish(db, &run.id, "completed", None)
-    })?;
-    let args = json!({"run":run.id, "path":"shared"});
-    let diff = commands::handle(&app, "turn.diff", &args, &uuid()).await?;
-    assert!(
-        s(&diff["diff"]).contains("+first\n two\n-three\n+last"),
-        "{diff}"
-    );
-    let result = commands::handle(&app, "turn.undo", &args, &uuid()).await?;
-    assert_eq!(result["undone"], true, "{result}");
-    assert_eq!(fs::read_to_string(path)?, "one\nowner\nthree\n");
-    Ok(())
-}

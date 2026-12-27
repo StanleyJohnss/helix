@@ -34,17 +34,6 @@ fn helper(app: &App, folder: &Path, script: &str) {
     *app.documents.helper.lock() = Some(path);
 }
 
-/// Text reading, editing and creation live in helix-documents. Tests that need
-/// them say so and pass once it provides them.
-fn engine() -> bool {
-    let built =
-        helix_documents::create(Path::new("a.txt"), &json!("x"), &|_| bail!("none")).is_ok();
-    if !built {
-        eprintln!("SKIPPED: helix-documents has no text support yet");
-    }
-    built
-}
-
 #[tokio::test]
 async fn outside_changes_restore_and_stale_bases_keep_every_state() -> Result<()> {
     let (_tmp, app, _) = setup().await?;
@@ -161,9 +150,6 @@ async fn a_version_recorded_before_a_crash_is_dropped_when_the_file_never_change
 
 #[tokio::test]
 async fn a_failed_write_keeps_old_versions_and_an_outside_save_wins() -> Result<()> {
-    if !engine() {
-        return Ok(());
-    }
     let (_tmp, app, _) = setup().await?;
     let files = tempfile::tempdir()?;
     let path = file(files.path(), "log.txt", "one\n");

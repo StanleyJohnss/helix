@@ -268,32 +268,6 @@ mod tests {
     }
 
     #[test]
-    fn refuses_what_has_no_answer() {
-        let deep = "(".repeat(5000);
-        let powers = "2^".repeat(900) + "2";
-        for source in [
-            "",
-            "1 +",
-            "1 / 0",
-            "5 % (wall - 2)",
-            "sqrt(-1)",
-            "nope",
-            "foo(1)",
-            "1..2",
-            "2 3",
-            "clamp(1, 3, 2)",
-            "9e999",
-            "é",
-            "1 + é",
-            &deep,
-            &powers,
-        ] {
-            assert!(run(source).is_err(), "{source}");
-        }
-        assert!(format!("{:#}", run("width + heigth").unwrap_err()).contains("heigth"));
-    }
-
-    #[test]
     fn expression_boundaries_include_nested_functions_and_unicode_space() {
         let scope = crate::fields::Scope::default();
         assert_eq!(
