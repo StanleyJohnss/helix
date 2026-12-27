@@ -6,6 +6,7 @@ The checks run on copies under target/mutations.
     python3 scripts/mutations.py [name ...]
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 import pathlib
 import queue
@@ -44,10 +45,11 @@ MUTATIONS = [
     ("read-other-memory", "files", [("crates/memory/src/archive.rs", "FROM memory_blocks b WHERE project=?1 AND (thread=?2 OR shared=1 OR {FAMILY_BLOCK}) AND id=?4",
                                      "FROM memory_blocks b WHERE (project=?1 OR 1) AND (thread=?2 OR 1 OR {FAMILY_BLOCK}) AND id=?4")],
      SERVICE, "attacks::a_source_id"),
-    ("artifact-requests", "network", [(PREVIEW, "try await Self.isolate(self.web.configuration)", "")],
-     SWIFT, "An artifact reached the network"),
+    # Keep a throwing statement so Swift still type-checks the catch under -warnings-as-errors.
+    ("artifact-requests", "network", [(PREVIEW, "try await Self.isolate(self.web.configuration)", "try Task.checkCancellation()")],
+     SWIFT, ("An artifact reached the network",)),
     ("artifact-webrtc", "network", [(PREVIEW, "        Self.disableWebRTC(config)\n", "")],
-     SWIFT, "An artifact reached the network"),
+     SWIFT, ("An artifact reached the network, UDP true", "An artifact opened a WebRTC peer")),
     ("unknown-allowed", "outside", [(POLICY, "_ => Class::Unknown,", "_ => Class::Internal,")],
      SERVICE, "tests::unknown_tools"),
 ]
@@ -59,21 +61,29 @@ def run(args, cwd, target):
     return done.returncode, done.stdout + done.stderr
 
 
-def check(tree, target, tests, name):
+def check(tree, target, tests, wanted):
     """Returns whether the tests pass, or raises when they cannot run."""
     if tests is SWIFT:
-        code, out = run(["sh", "macos/Artifacts/Tests/verify.sh"], tree, target)
-        if code and name not in out:
-            raise RuntimeError(out[-2000:])
+        # Require a live TCP and peer control, as in check.sh --native.
+        # A forbidden peer is observable even if this Mac sends no UDP.
+        code, out = run(["sh", "macos/Artifacts/Tests/verify.sh", "--headless"], tree, target)
+        if code:
+            expected = tuple("Fixture failed " + failure for failure in wanted)
+            if not any(line.startswith(expected) for line in out.splitlines()):
+                raise RuntimeError(out[-2000:])
+        else:
+            for line in out.splitlines():
+                if "UDP isolation is unverified" in line or "name lookups could not be observed" in line:
+                    print(line, flush=True)
         return code == 0
     code, out = run(["cargo", "build", "-q", "-p", "helix-worker"], tree, target)
     if code == 0:
         code, out = run(["cargo", "test", "-q", "--no-run", *tests], tree, target)
     if code:
         raise RuntimeError(out[-2000:])
-    code, out = run(["cargo", "test", *tests, name], tree, target)
+    code, out = run(["cargo", "test", *tests, wanted], tree, target)
     if "running 0 tests" in out or "test result:" not in out:
-        raise RuntimeError(f"No tests match {name}\n{out[-2000:]}")
+        raise RuntimeError(f"No tests match {wanted}\n{out[-2000:]}")
     return code == 0
 
 
@@ -129,11 +139,12 @@ def main():
                 if result != "noticed":
                     failed.append(name)
 
-    lanes = [threading.Thread(target=lane, args=(n,)) for n in range(min(LANES, len(chosen)))]
-    for thread in lanes:
-        thread.start()
-    for thread in lanes:
-        thread.join()
+    # Thread.join() loses exceptions from setup and restoration, which can
+    # make an interrupted run report every skipped mutation as detected.
+    with ThreadPoolExecutor(max_workers=LANES) as pool:
+        lanes = [pool.submit(lane, n) for n in range(min(LANES, len(chosen)))]
+        for task in lanes:
+            task.result()
     print(f"{len(chosen) - len(failed)} of {len(chosen)} removals were noticed")
     return 1 if failed else 0
 
