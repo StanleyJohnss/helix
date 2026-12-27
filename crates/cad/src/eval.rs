@@ -1403,6 +1403,16 @@ mod tests {
                 json!({"op": "extrude", "h": 1, "sketch": {"op": "sphere", "r": 1}}),
                 "is a solid",
             ),
+            (
+                json!({"op": "extrude", "h": 0, "sketch": {"op": "rect", "size": [2, 3]}}),
+                "shape.h: expected a length",
+            ),
+            (
+                // The crossed outline has two lobes of opposite signed area.
+                json!({"op": "extrude", "h": 1, "sketch": {"op": "polygon",
+                       "points": [[0, 0], [3, 3], [0, 3], [3, 0]]}}),
+                "shape.sketch: The outline encloses no area",
+            ),
             (json!({"op": "use", "shape": "pin"}), "Shapes: peg"),
             (
                 json!({"op": "box", "size": [1, 1, 1], "colour": 1}),
@@ -1419,7 +1429,12 @@ mod tests {
             ),
             (
                 json!({"op": "fillet", "r": 9, "of": {"op": "box", "size": [9, 9, 9]}}),
-                "model.parts[0].shape",
+                "model.parts[0].shape: A fillet of 9 is too large",
+            ),
+            (
+                json!({"op": "chamfer", "size": 1, "edges": "concave",
+                       "of": {"op": "box", "size": [4, 4, 4]}}),
+                "No edges match for the chamfer",
             ),
         ] {
             let e = build(shape.clone()).err().map(|e| format!("{e:#}"));
@@ -1432,6 +1447,28 @@ mod tests {
         );
         let e = Model::parse(&looped).unwrap().build(&Cache::default());
         assert!(format!("{:#}", e.err().unwrap()).contains("use itself"));
+    }
+
+    #[test]
+    fn half_overlapping_cubes_stay_closed_at_both_size_limits() {
+        for side in [0.001, crate::fields::REACH] {
+            let cubes = json!([
+                {"op": "box", "size": [side, side, side]},
+                {"op": "box", "size": [side, side, side], "at": [side / 2.0, 0, 0]},
+            ]);
+            for (op, volume, center_x) in [
+                ("union", 1.5, 0.25),
+                ("intersection", 0.5, 0.25),
+                ("difference", 0.5, -0.25),
+            ] {
+                let mesh = build(json!({"op": op, "of": cubes})).unwrap().mesh;
+                assert_eq!(mesh.open_edges(), 0, "{op} at {side} mm");
+                let solid = mesh.solid();
+                // Normalize before comparing, including volumes below 10⁻⁹ mm³.
+                close(solid.volume / side.powi(3), volume);
+                close(solid.center[0] / side, center_x);
+            }
+        }
     }
 
     #[test]

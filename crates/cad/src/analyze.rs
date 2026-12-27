@@ -227,6 +227,8 @@ fn thin(mesh: &Mesh, wall: f64, marks: &mut [u8]) -> Vec<Spot> {
     const SAMPLES: f64 = 20_000.0;
     let rays = Rays::new(mesh);
     let each = (mesh.area() / SAMPLES).max(wall * wall / 4.0);
+    // Allow a micron of rounding before marking a triangle or reporting its face.
+    let limit = wall - 1e-3;
     let mut worst: Vec<Option<(f64, V)>> = vec![None; mesh.faces.len()];
     for (t, mark) in marks.iter_mut().enumerate() {
         let [a, b, c] = mesh.corners(t);
@@ -243,7 +245,7 @@ fn thin(mesh: &Mesh, wall: f64, marks: &mut [u8]) -> Vec<Spot> {
                     (j as f64 + 1.0 / 3.0) / k as f64,
                 );
                 let p = add(a, add(mul(sub(b, a), u), mul(sub(c, a), v)));
-                let Some(hit) = rays.first(p, inside, 1e-4, wall) else {
+                let Some(hit) = rays.first(p, inside, 1e-4, limit) else {
                     continue;
                 };
                 // The two sides of a sharp edge are close too, but no wall.
@@ -263,8 +265,7 @@ fn thin(mesh: &Mesh, wall: f64, marks: &mut [u8]) -> Vec<Spot> {
         .into_iter()
         .zip(&mesh.faces)
         .filter_map(|(w, face)| {
-            // A wall of exactly the limit is fine.
-            w.filter(|(d, _)| *d < wall - 1e-3).map(|(d, at)| Spot {
+            w.map(|(d, at)| Spot {
                 face: face.label.clone(),
                 at: at.map(round),
                 value: round(d),
@@ -567,6 +568,20 @@ mod tests {
         let hollow = check(json!({"op": "shell", "wall": 2, "at": [50, 0, 0],
             "of": {"op": "box", "size": [40, 40, 40]}}));
         assert_eq!((hollow.pieces, hollow.closed), (1, true));
+    }
+
+    #[test]
+    fn the_print_overlay_uses_the_same_wall_tolerance_as_the_report() {
+        let plate = |h| check(json!({"op": "box", "size": [20, 10, h]}));
+        // The report allows a micron of rounding at the 0.8 mm wall limit.
+        let accepted = plate(0.7995);
+        assert!(accepted.thin.is_empty());
+        assert!(!accepted.marks.contains(&2));
+
+        let thin = plate(0.79);
+        assert_eq!(thin.thin.len(), 2);
+        assert!(thin.thin.iter().all(|spot| spot.value == 0.79));
+        assert!(thin.marks.contains(&2));
     }
 
     #[test]

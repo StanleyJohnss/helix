@@ -2231,6 +2231,25 @@ mod tests {
     }
 
     #[test]
+    fn reversing_and_doubling_a_load_reverses_deflection_and_halves_safety() {
+        let mesh = bar(10.0, 10.0, 40.0);
+        let solve = |force| {
+            let case = case(face("bar.bottom"), face("bar.top"), force, Some(12));
+            estimate(&mesh, &steel(0.3), 1.0, &case).unwrap()
+        };
+        let force = [8.0, 4.0, 0.0];
+        let a = solve(force);
+        let b = solve(mul(force, -2.0));
+        assert!(norm(add(a.reaction, force)) < 1e-3);
+        assert!(norm(sub(b.reaction, mul(force, 2.0))) < 1e-3);
+        assert!((a.safety / b.safety - 2.0).abs() < 1e-5);
+        assert_eq!(a.mesh.positions, b.mesh.positions);
+        for (u, v) in a.moved.iter().zip(&b.moved) {
+            assert!(norm(add(mul(*u, 2.0), *v)) < 1e-5 * a.deflection);
+        }
+    }
+
+    #[test]
     fn a_square_bar_twists_as_in_the_book() {
         let (u, s) = twisted(40, [0.0; 3]);
         println!("twisted bar n=40: twist {u:+.2} %, stress {s:+.2} %");
