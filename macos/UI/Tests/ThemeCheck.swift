@@ -390,6 +390,7 @@ struct ThemeCheck {
         pair.load(from: defaults)
         expect(pair.selection.dark == "instrument" && pair.selection.light == "instrument", "incompatible modes are unsafe")
         try files(defaults)
+        sync(defaults)
         defaults.removePersistentDomain(forName: suite)
 
         guard failures.isEmpty else {
@@ -397,5 +398,50 @@ struct ThemeCheck {
             exit(1)
         }
         print("themes: \(checked) contrast pairs, Cyrillic glyphs, persistence and theme files passed")
+    }
+
+    @MainActor static func sync(_ defaults: UserDefaults) {
+        let app = HelixAppearance()
+        app.selection = .init(paired: true, light: "washi", dark: "phosphor")
+        let sync = HelixAppearanceSync(app, defaults: defaults)
+        sync.receive(["revision": 0])
+        var value = sync.nextUpdate() ?? [:]
+        expect(value["theme"] as? String == "washi" && value["paired"] as? Bool == true,
+               "an old config did not adopt the active system pair")
+        value["revision"] = 1
+        sync.receive(value)
+        expect(sync.nextUpdate() == nil, "the interface echoed a saved preference")
+
+        app.selection.accent = .preset(.pink)
+        let local = sync.nextUpdate() ?? [:]
+        expect(Set(local.keys) == ["revision", "accent"], "an accent choice overwrote other settings")
+        value["revision"] = 2
+        value["mode"] = "dark"
+        sync.receive(value)
+        let retry = sync.nextUpdate() ?? [:]
+        expect(app.selection.paired && app.style == .phosphor && retry["theme"] as? String == "phosphor"
+               && retry["accent"] as? String == "pink" && retry["mode"] == nil,
+               "a simultaneous mode change dropped the local accent or the pair")
+        value.merge(retry) { _, new in new }
+        value["revision"] = 3
+        sync.receive(value, replyTo: 2)
+        expect(sync.nextUpdate() == nil, "the second half of the pair did not settle")
+
+        app.selection.accentSend = true
+        let restored = HelixAppearance()
+        restored.load(from: defaults)
+        let resumed = HelixAppearanceSync(restored, defaults: defaults)
+        resumed.receive(value)
+        expect(resumed.nextUpdate()?["accent_send"] as? Bool == true, "quit lost a pending Send change")
+        restored.unsavedForm = true
+        value.merge(["revision": 4, "theme": "ledger", "paired": false,
+                     "accent": "#FFFF00", "accent_send": true]) { _, new in new }
+        resumed.receive(value)
+        expect(restored.style.id == "phosphor" && !restored.selection.paired,
+               "the service dismissed a form or left a direct theme paired")
+        restored.unsavedForm = false
+        expect(restored.style == .ledger && restored.selection.accent == .custom(0xFFFF00)
+               && restored.selection.dark == "phosphor" && resumed.nextUpdate() == nil,
+               "the service selection did not apply or lost the saved pair")
     }
 }

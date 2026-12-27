@@ -158,6 +158,9 @@ import WebKit
                             try await Task.sleep(for: .milliseconds(180))
                         }
                         try rasterize(panel, file: output)
+                    } else if surface == "sheet" {
+                        guard let sheet = window.attachedSheet else { throw Failure("No open sheet to capture.") }
+                        try await capture(front(sheet), file: output)
                     } else {
                         try await capture(window, file: output)
                     }

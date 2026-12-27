@@ -235,8 +235,8 @@ extension Transport: HelixDocumentService {}
     }
 }
 
-/// The service remains authoritative for all run state. Only navigation,
-/// drafts and view preferences are local to the interface.
+/// The service remains authoritative for all run state. Navigation and
+/// drafts are local to the interface.
 @MainActor final class HelixSession: ObservableObject {
     let transport = Transport()
     /// The last snapshot changed nothing but events.
@@ -427,6 +427,38 @@ extension Transport: HelixDocumentService {}
     @Published var controlsInset: CGFloat = 0
     private let pastes = HelixPastedFiles()
     let appearance = HelixAppearance()
+    private var appearanceSync: HelixAppearanceSync?
+    private var savingAppearance = false
+
+    func observeAppearance(defaults: UserDefaults?) {
+        let sync = HelixAppearanceSync(appearance, defaults: defaults)
+        sync.changed = { [weak self] in self?.saveAppearance() }
+        appearanceSync = sync
+    }
+
+    // Serialize rapid selections. A concurrent config edit returns its new
+    // revision so only the outstanding local fields need another write.
+    private func saveAppearance() {
+        guard !savingAppearance, connected, !restarting, let sync = appearanceSync else { return }
+        savingAppearance = true
+        Task {
+            defer { savingAppearance = false }
+            do {
+                while connected, !restarting, let patch = sync.nextUpdate() {
+                    let base = patch.number("revision")
+                    guard let result = try await transport.send("appearance.set", patch) as? HelixObject,
+                          result["revision"] is NSNumber, result.number("revision") != base
+                    else { throw CocoaError(.coderReadCorrupt) }
+                    sync.receive(result, replyTo: base)
+                }
+            } catch {
+                if connected, !restarting, !working.contains("stop") {
+                    failure = "Helix couldn’t sync your appearance settings. " + error.localizedDescription
+                }
+            }
+        }
+    }
+
     var typography: HelixTypography {
         get { appearance.typography }
         set { appearance.typography = newValue }
@@ -1186,6 +1218,7 @@ extension Transport: HelixDocumentService {}
         snapshot = new
         keepingLists = false
         keepingRuns = false
+        if let preferences = new["appearance"] as? HelixObject { appearanceSync?.receive(preferences) }
         joinPassage()
         // Only the open chat's events have changed.
         if streamed, fetched, current { return markViewed() }
