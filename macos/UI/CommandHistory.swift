@@ -56,6 +56,8 @@ struct HelixOperation: Identifiable {
             status = state
         } else if let exit = data["exit_code"] as? NSNumber {
             status = exit.intValue == 0 ? "success" : "failed"
+        } else if state == "completed" && data.string("error").isEmpty {
+            status = "success"
         } else if !data.string("error").isEmpty || runStatus == "failed" {
             status = "failed"
         } else if runStatus == "cancelled" || runStatus == "completed" {
@@ -235,7 +237,13 @@ struct HelixOperationGroup {
 extension HelixOperationGroup {
     @MainActor func button(prefix: String = "", toggle: @escaping () -> Void) -> some View {
         HelixLogButton(kind: kind, title: prefix + heading, open: open, active: running && !open,
-                       count: count, groupFailures: failures, toggle: toggle)
+                       group: self, toggle: toggle)
+    }
+}
+
+struct HelixStepGuide: View {
+    var body: some View {
+        Color.helixGuide.frame(width: 1).allowsHitTesting(false).accessibilityHidden(true)
     }
 }
 
@@ -250,8 +258,9 @@ struct HelixLogButton: View {
     var active = false
     var succeeded = false
     var command = false
-    var count = ""
-    var groupFailures = 0
+    var group: HelixOperationGroup?
+    private var count: String { group?.count ?? "" }
+    private var groupFailures: Int { group?.failures ?? 0 }
     var detail = ""
     var time = ""
     var started: Int64 = 0
@@ -276,10 +285,16 @@ struct HelixLogButton: View {
         command ? "Command " + title : title + count
     }
 
+    private var ink: Color {
+        if hover || focused { return .helixConversation }
+        // A collapsed group reports activity through its icon's motion.
+        return active && group == nil ? .helixOutput : .helixMuted
+    }
+
     private var row: some View {
         HStack(spacing: 0) {
             HelixStepIcon(kind: kind, state: active ? .running : failed ? .failed : succeeded ? .success : .idle,
-                          color: hover || focused ? .helixConversation : active ? .helixOutput : .helixMuted)
+                          color: ink)
                 .frame(width: 18, height: 18)
             heading
             if showsChevron {
@@ -297,7 +312,7 @@ struct HelixLogButton: View {
             outcome
         }
         .frame(height: max(20, type.monoSize + 6))
-        .foregroundStyle(hover || focused ? Color.helixConversation : active ? .helixOutput : .helixMuted)
+        .foregroundStyle(ink)
         .helixRowHover(hover || focused)
     }
 

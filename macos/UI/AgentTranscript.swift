@@ -227,10 +227,13 @@ struct HelixAgentHistory {
                     open.toggle()
                 }
                 if open {
-                    ForEach(entry.operations) { operation in
-                        HelixAgentMessage(session: session, event: operation.event, item: item, onInspect: onInspect)
-                            .padding(.leading, 18)
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(entry.operations) { operation in
+                            HelixAgentMessage(session: session, event: operation.event, item: item, onInspect: onInspect)
+                        }
                     }
+                    .padding(.leading, 18)
+                    .overlay(alignment: .leading) { HelixStepGuide().padding(.leading, 9) }
                 }
             }
         } else {

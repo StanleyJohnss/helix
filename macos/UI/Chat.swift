@@ -18,6 +18,7 @@ struct HelixRow: Identifiable {
     let record: HelixObject
     let owner: String
     var nested = false
+    var followsAgent = false
     // Keep row IDs stable for scrolling. Reviewing a finished answer starts
     // with fresh disclosures, even if the chat was away when the run ended.
     var expansionPrefix = ""
@@ -25,7 +26,7 @@ struct HelixRow: Identifiable {
     private var detailKey: String { expansionPrefix + id }
 
     var inset: CGFloat {
-        if nested { return 34 }
+        if nested { return 19 }
         switch kind {
         case .step, .summary, .wake, .agent, .returned, .group, .command, .halt, .research: return 10
         default: return 0
@@ -240,7 +241,9 @@ struct HelixRow: Identifiable {
                     if !visible { return }
                 }
                 if placed.insert(key).inserted {
-                    rows.append(HelixRow(id: key, kind: kind, record: record, owner: id, nested: nested, expansionPrefix: prefix))
+                    var row = HelixRow(id: key, kind: kind, record: record, owner: id, nested: nested, expansionPrefix: prefix)
+                    if case .agent = kind, case .agent = rows.last?.kind { row.followsAgent = true }
+                    rows.append(row)
                 }
             }
             // Keep the pair at the prompt, or at the answer when a page starts between them.

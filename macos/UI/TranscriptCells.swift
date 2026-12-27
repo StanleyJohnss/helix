@@ -498,7 +498,11 @@ private struct TranscriptHost: NSViewRepresentable {
         case .halt: tag += "halt \(session.runs.count) \(row.record.string("status"))"
         case .header(let disclosure): tag += "header \(disclosure)"; at = 0
         case .tail(let disclosure): tag += "tail \(disclosure)"; at = 0
-        case .agent(let agent): tag += "agent \(agent.hue) \(String(describing: agent.progress))"; other = agent.record
+        case .agent(let agent):
+            tag += "agent \(agent.hue) \(row.followsAgent) \(HelixStopButton.available(agent, in: session))"
+            tag += " \(agent.status) \(agent.title) \(agent.record.string("summary")) \(String(describing: agent.progress))"
+            other = agent.record
+            estimate = 56
         case .returned(let agent): tag += "returned \(agent.hue)"; other = agent.record; estimate = 22
         case .group(let group): tag += "group \(group.kind) \(group.failures) \(group.running) \(group.title)"
         case .command(let operation): tag += "command \(operation.status)"
@@ -562,10 +566,16 @@ private struct TranscriptHost: NSViewRepresentable {
             return made
         default: break
         }
-        let entry = TranscriptEntry(id: row.id, row: row.id, gap: row.nested ? 8 : 13, content: Self.next(), estimate: estimate)
+        // Nested cells include their top gap so the guide runs through it.
+        let gap: CGFloat = row.nested ? 0 : row.followsAgent ? 6 : 13
+        let entry = TranscriptEntry(id: row.id, row: row.id, gap: gap, content: Self.next(), estimate: estimate + (row.nested ? 8 : 0))
         made.parts = [TranscriptPart(entry: entry, inset: row.inset, kept: kept, at: at, content: .hosted { [weak memory, weak session, weak draft] in
             guard let session, let draft else { return AnyView(EmptyView()) }
-            return AnyView(HelixRowView(session: session, draft: draft, row: row, open: open) { memory?.owner?.toggle(row) })
+            let view = HelixRowView(session: session, draft: draft, row: row, open: open) { memory?.owner?.toggle(row) }
+            if row.nested {
+                return AnyView(view.padding(.leading, 15).padding(.top, 8).overlay(alignment: .leading) { HelixStepGuide() })
+            }
+            return AnyView(view)
         })]
         return made
     }
