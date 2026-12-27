@@ -105,6 +105,25 @@ The earlier script checked that all 600 accepted tasks ended after 200 kills and
 
 With every chat deleted, one receipt per client command, one scratch folder, one workspace snapshot and about 11 KiB of snapshot files stay per task. Scratch folders and snapshots follow their 30-day retention. The daily cleanup keeps the newest 10,000 receipts and removes the empty tickets left by saved evidence. Footprint still rose by about 2 KiB per cycle in the second half of the 600 cycles. A separate `deleted` run of 2,500 cycles (15 minutes) levelled off: every sample from cycle 1,375 to 2,500 was 11.8 MiB. A release build with this fix and the recovery fixes of the same day stayed between 8.4 and 9.9 MiB from cycle 1,000 to 2,500, with 17 descriptors, and retained all 600 task records across 200 kills without repeating a command. These runs do not replace a multi-day soak with the app open.
 
+### Headless release fixture, 27 December 2026
+
+These runs used separate temporary homes on arm64 macOS, one series at a time. Each row compares the first periodic sample with the last. Every periodic sample recorded 19 service descriptors, seven threads and one persistent MCP child.
+
+| Series | Cycles | Sample interval | Service footprint | Growth over the reported interval |
+| --- | ---: | ---: | ---: | ---: |
+| `deleted` | 300 | 30 | 6.9 → 7.6 MiB | 2.13 KiB/cycle over 150–300 |
+| `pool` | 200 | 40 | 7.6 → 13.1 MiB | 34.80 KiB/cycle over 120–200 |
+| `pool` | 2,000 | 100 | 9.7 → 47.3 MiB | 8.82 KiB/cycle over 1,000–2,000 |
+| `deleted` | 2,500 | 125 | 7.4 → 12.2 MiB | 2.04 KiB/cycle over 1,250–2,500 |
+
+The ten chats in `pool` keep their history. From cycle 1,300 through 2,000 their service footprint stayed within 46.8–47.5 MiB. In `deleted` the database still retained receipts and workspace records. All checks for unfinished work, retained rows and disk growth passed.
+
+Two separate instrumented fixtures measured `deleted` over cycles 500–1,000. With the [usual SQLite cache](../src/store.rs), footprint grew by 2.14 KiB per cycle and SQLite allocations by 1.95 KiB. Setting only the test writer’s cache to 1,024 KiB reduced those rates to 0.35 and 0.17 KiB. The service still uses its original cache setting.
+
+In a further run the [diagnostic history](../src/diagnostics.rs) filled its 64 slots. Live Rust allocations then stayed at 445,944 bytes at cycles 700, 800, 900 and 1,000. The temporary run and event change tables were empty at each sample. The [list cursor](../src/history.rs) retained the IDs of 1,000 deleted chats and 50 temporary Rewind branches until shutdown. A client reading from its initial cursor received exactly those 1,050 removals.
+
+The four targeted interruptions passed. With `--faults --cycles 12 --seed 7`, the service recovered all 36 accepted tasks and the check found each of the 72 command markers exactly once.
+
 ## Histories of any size
 
 `scripts/scale_load.py` seeds a closed, disposable database and measures the service over normal IPC: start, opening and switching chats, one change, an earlier page and, with `--idle`, a period with no client connected. Set `--chats`, `--projects` and `--events`, or add `--single` to put the events in one chat. Pass two fixture bundles to `--bundle` with `--pairs 5` to compare builds in alternating order on fresh copies of the same data.
