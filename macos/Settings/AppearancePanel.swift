@@ -18,6 +18,8 @@ struct AppearancePanel: View {
     var body: some View {
         let type = preview
         let style = appearance.style
+        AccentControls(appearance: appearance)
+
         VStack(alignment: .leading, spacing: 10) {
             Text("Theme").font(.headline).accessibilityAddTraits(.isHeader)
             if appearance.theme == .system || appearance.selection.paired || style.modes != .both {
@@ -140,18 +142,41 @@ struct AppearancePanel: View {
 /// the active theme or switches off a saved day/night pair.
 @MainActor private struct CustomThemeFiles: View {
     @ObservedObject var appearance: HelixAppearance
+    @Environment(\.colorScheme) private var scheme
+    @State private var editor: Editor?
+    @State private var deletion: HelixAppearance.ThemeSource?
     @State private var message = ""
+    @State private var failed = false
     @State private var expanded = false
+
+    private struct Editor: Identifiable {
+        let id = UUID()
+        let source: HelixAppearance.ThemeSource?
+    }
+
+    private var custom: Bool { appearance.selection.style.revision != nil }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 10) { actions }
-                VStack(alignment: .leading, spacing: 8) { actions }
+                HStack(spacing: 8) {
+                    editActions
+                    Spacer(minLength: 8)
+                    shareActions
+                    menu
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) { editActions; menu }
+                    HStack(spacing: 8) { shareActions }
+                }
+                VStack(alignment: .leading, spacing: 8) { editActions; shareActions; menu }
             }
             if !message.isEmpty {
-                Text(message).font(.callout).foregroundStyle(Color.helixOutput)
+                Label(message, systemImage: failed ? "exclamationmark.triangle" : "checkmark.circle")
+                    .font(.callout).foregroundStyle(failed ? Color.helixBad : Color.helixOutput)
                     .fixedSize(horizontal: false, vertical: true)
+            } else if custom {
+                Text("Using \(appearance.selection.style.name)").font(.callout).foregroundStyle(Color.helixMuted)
             }
             if let first = appearance.themeNotes.first {
                 DisclosureGroup(isExpanded: $expanded) {
@@ -176,38 +201,104 @@ struct AppearancePanel: View {
             }
         }
         .onAppear { appearance.reloadThemes() }
+        .sheet(item: $editor) { item in
+            ThemeEditorSheet(appearance: appearance, source: item.source, dark: scheme == .dark)
+        }
+        .alert("Delete this theme?", isPresented: Binding(
+            get: { deletion != nil }, set: { if !$0 { deletion = nil } }), presenting: deletion
+        ) { source in
+            Button("Cancel", role: .cancel) {}
+            Button("Delete", role: .destructive) {
+                perform {
+                    try appearance.deleteTheme(source)
+                    return "Moved \(source.url.lastPathComponent) to the Trash."
+                }
+            }
+        } message: { source in
+            Text("Helix will move \(source.url.lastPathComponent) to the Trash. Instrument will replace “\(source.style.name)” wherever it’s selected.")
+        }
     }
 
-    @ViewBuilder private var actions: some View {
-        Button("Duplicate as Custom Theme…") {
-            perform {
-                let file = try appearance.duplicateTheme()
-                NSWorkspace.shared.activateFileViewerSelecting([file])
-                return "Choose the copy below to see your edits as you save."
-            }
+    @ViewBuilder private var editActions: some View {
+        Button("New Custom Theme…") {
+            message = ""
+            editor = Editor(source: nil)
         }
-        Button("Open Themes Folder") {
-            perform {
-                guard NSWorkspace.shared.open(try appearance.themesDirectory()) else {
-                    throw HelixThemeFile.Problem("Finder couldn’t open the themes folder.")
+        if custom {
+            Button("Edit…") {
+                perform {
+                    editor = Editor(source: try appearance.currentThemeSource())
+                    return ""
                 }
-                return ""
             }
+            .help("Edit \(appearance.selection.style.name)")
         }
+    }
+
+    @ViewBuilder private var shareActions: some View {
+        Button("Copy Theme JSON") { perform { try ThemeTransfer.copy(appearance.exportedTheme()) } }
+        Button("Paste Theme JSON") { perform { try ThemeTransfer.paste(into: appearance) } }
+    }
+
+    private var menu: some View {
         Menu {
+            if custom {
+                Button("Open JSON") {
+                    perform {
+                        guard NSWorkspace.shared.open(try appearance.currentThemeSource().url) else {
+                            throw HelixThemeFile.Problem("Couldn’t open the theme file.")
+                        }
+                        return ""
+                    }
+                }
+            }
+            Button("Duplicate as Custom Theme…") {
+                perform {
+                    let file = try appearance.duplicateTheme()
+                    NSWorkspace.shared.activateFileViewerSelecting([file])
+                    return "Choose the copy below to see your edits as you save."
+                }
+            }
+            Button("Open Themes Folder") {
+                perform {
+                    guard NSWorkspace.shared.open(try appearance.themesDirectory()) else {
+                        throw HelixThemeFile.Problem("Finder couldn’t open the themes folder.")
+                    }
+                    return ""
+                }
+            }
+            Divider()
             Button("Import Theme…", action: importFile)
-            Button("Export Theme…", action: exportFile)
+            Button("Export…") {
+                perform {
+                    try ThemeTransfer.export(appearance.exportedTheme(), name: appearance.selection.style.id)
+                }
+            }
+            if custom {
+                Divider()
+                Button("Delete…", role: .destructive) {
+                    perform {
+                        deletion = try appearance.currentThemeSource()
+                        return ""
+                    }
+                }
+            }
         } label: {
-            Label("Import or export a theme", systemImage: "ellipsis")
+            Label("More theme actions", systemImage: "ellipsis")
                 .labelStyle(.iconOnly)
         }
         .menuStyle(.borderlessButton).menuIndicator(.hidden)
-        .fixedSize().help("Import or export a theme")
+        .fixedSize().help("More theme actions")
     }
 
     private func perform(_ operation: () throws -> String) {
-        do { message = try operation() }
-        catch { message = error.localizedDescription }
+        do {
+            message = try operation()
+            failed = false
+        } catch {
+            message = error.localizedDescription
+            failed = true
+        }
     }
 
     private func importFile() {
@@ -219,18 +310,6 @@ struct AppearancePanel: View {
         perform {
             try appearance.importTheme(from: file)
             return "Theme imported. Choose it below to use it."
-        }
-    }
-
-    private func exportFile() {
-        let panel = NSSavePanel()
-        panel.title = "Export Theme"
-        panel.allowedContentTypes = [.json]
-        panel.nameFieldStringValue = appearance.style.id + ".json"
-        guard panel.runModal() == .OK, let file = panel.url else { return }
-        perform {
-            try appearance.exportedTheme().write(to: file, options: .atomic)
-            return "Saved \(file.lastPathComponent)."
         }
     }
 }
@@ -422,5 +501,128 @@ private struct StyleChoice: View {
 
     private func face(_ name: String?, _ size: CGFloat) -> Font {
         name.map { .custom($0, fixedSize: size) } ?? .system(size: size, weight: .medium)
+    }
+}
+
+@MainActor private struct AccentControls: View {
+    @ObservedObject var appearance: HelixAppearance
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @State private var editing = false
+    @State private var draft = ""
+
+    private var selection: HelixAccent { appearance.selection.accent }
+    private var hex: Int? { HelixTone.hex(draft.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    private var custom: Bool {
+        if case .custom = selection { return true }
+        return false
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Accent color").font(.headline).accessibilityAddTraits(.isHeader)
+                Spacer()
+                Toggle("Tint Send button with accent", isOn: $appearance.selection.accentSend)
+                    .toggleStyle(.switch).controlSize(.small).tint(.helixSwitch)
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) { defaults; presets; customButton }.fixedSize()
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 12) { defaults; customButton }
+                    presets
+                }
+            }
+            if editing { editor }
+        }
+        .preference(key: HelixUnsavedForm.self, value: editing)
+    }
+
+    private var defaults: some View {
+        HStack(spacing: 8) {
+            option("Theme Default", color: appearance.style.colors.mint, selected: selection == .theme) {
+                choose(.theme)
+            }
+            option("System", color: Color(nsColor: .controlAccentColor), selected: selection == .system) {
+                choose(.system)
+            }
+        }
+    }
+
+    private var presets: some View {
+        HStack(spacing: 5) {
+            ForEach(HelixAccent.Preset.allCases, id: \.self) { preset in
+                let selected = selection == .preset(preset)
+                Button { choose(.preset(preset)) } label: {
+                    Circle().fill(preset.color).padding(4)
+                        .overlay(Circle().strokeBorder(selected ? Color.helixConversation : .clear, lineWidth: 2))
+                        .frame(width: 28, height: 28).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(preset.rawValue.capitalized)
+                .accessibilityLabel(preset.rawValue.capitalized + " accent")
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+    }
+
+    private var customButton: some View {
+        option("Custom", color: custom ? selection.color : nil, selected: custom) {
+            guard !editing else { return }
+            // Button actions can run outside the window's drawing appearance.
+            let mint = appearance.displayed.style.palette.mint
+            draft = custom ? selection.rawValue : mint.sample(scheme == .dark, contrast: contrast == .increased).text
+            editing = true
+        }
+        .help(custom ? selection.rawValue : "Choose a custom color")
+    }
+
+    private func option(_ title: String, color: Color?, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if let color {
+                    Circle().fill(color).frame(width: 13, height: 13)
+                        .overlay(Circle().strokeBorder(Color.helixLine))
+                } else {
+                    Image(systemName: "eyedropper")
+                }
+                Text(title).fontWeight(selected ? .medium : .regular)
+            }
+            .padding(.horizontal, 10).frame(height: 28)
+            .background(Color.helixPanel, in: HelixShape(8))
+            .overlay(HelixShape(8).strokeBorder(selected ? Color.helixMint : .clear, lineWidth: 1.5))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    /// Applying an accent rebuilds the native views. Keep the color well
+    /// mounted throughout a drag and commit a single choice to the service.
+    private var editor: some View {
+        HStack(spacing: 10) {
+            ColorPicker("Custom accent", selection: Binding(
+                get: { hex.map { Color(nsColor: HelixTone.srgb($0)) } ?? .helixMint },
+                set: { draft = HelixRGB($0).text }), supportsOpacity: false)
+                .labelsHidden()
+            TextField("#RRGGBB", text: $draft)
+                .font(.system(.body, design: .monospaced))
+                .frame(width: 96).accessibilityLabel("Custom accent hex")
+                .onSubmit(apply)
+            if hex == nil { Text("Use #RRGGBB.").foregroundStyle(Color.helixBad) }
+            Spacer()
+            Button("Cancel") { editing = false }
+            Button("Apply", action: apply).disabled(hex == nil)
+        }
+    }
+
+    private func apply() {
+        if let hex { choose(.custom(hex)) }
+    }
+
+    private func choose(_ accent: HelixAccent) {
+        editing = false
+        appearance.selection.accent = accent
     }
 }

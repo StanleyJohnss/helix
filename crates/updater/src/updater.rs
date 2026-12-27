@@ -3,16 +3,15 @@ use crate::{
     manifest::{MANIFEST_LIMIT, Manifest},
     *,
 };
-use parking_lot::Mutex;
 use reqwest::redirect::Policy;
 use serde_json::{Value, json};
 use std::{
     fs::File,
     io::{Read, Write},
-    sync::Arc,
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
+use tokio::sync::watch;
 use url::Url;
 
 struct Prepared {
@@ -21,7 +20,6 @@ struct Prepared {
 }
 
 struct Cache {
-    checked: Option<Instant>,
     fingerprint: Option<String>,
     /// A manifest whose archive was unpacked and refused. Trying the same
     /// bytes again only costs disk writes, until the owner asks for it.
@@ -57,7 +55,7 @@ pub struct Updater {
     root: PathBuf,
     service: Channel,
     cache: tokio::sync::Mutex<Cache>,
-    status: Arc<Mutex<Value>>,
+    status: watch::Sender<Value>,
 }
 
 impl Updater {
@@ -108,17 +106,42 @@ impl Updater {
             root,
             service,
             cache: tokio::sync::Mutex::new(Cache {
-                checked: None,
                 fingerprint: None,
                 refused: None,
                 staged: None,
             }),
-            status: Arc::new(Mutex::new(status)),
+            status: watch::Sender::new(status),
         })
     }
 
     pub fn status(&self) -> Value {
-        self.status.lock().clone()
+        self.status.borrow().clone()
+    }
+
+    /// A slow reader only needs the latest state, including the last progress update.
+    pub fn subscribe(&self) -> watch::Receiver<Value> {
+        self.status.subscribe()
+    }
+
+    pub fn local_feed(&self) -> Option<&Path> {
+        match &self.service {
+            Channel::Local(dir) => Some(dir),
+            Channel::Secure(..) => None,
+        }
+    }
+
+    fn publish(&self, next: Value) {
+        self.status.send_if_modified(|status| {
+            if *status == next {
+                return false;
+            }
+            *status = next;
+            true
+        });
+    }
+
+    fn progress(status: &watch::Sender<Value>, fraction: f64) {
+        status.send_modify(|current| current["progress"] = json!(fraction));
     }
 
     pub async fn poll(&self) -> Result<Value> {
@@ -137,24 +160,14 @@ impl Updater {
     fn failure(&self, err: &anyhow::Error) {
         let mut status = self.state("error");
         status["error"] = json!(err.to_string());
-        *self.status.lock() = status;
+        self.publish(status);
     }
 
     async fn check(&self, force: bool) -> Result<Value> {
         let mut cache = self.cache.lock().await;
-        if self.status.lock()["state"] == "restarting" {
+        if self.status.borrow()["state"] == "restarting" {
             return Ok(self.status());
         }
-        if !force && let Some(last) = cache.checked {
-            let after = match self.service {
-                Channel::Secure(_, _) => Duration::from_secs(3600),
-                _ => Duration::from_secs(3),
-            };
-            if last.elapsed() < after {
-                return Ok(self.status());
-            }
-        }
-        cache.checked = Some(Instant::now());
         let result = self.check_channel(&mut cache, force).await;
         if let Err(e) = &result {
             cache.staged = None;
@@ -172,14 +185,14 @@ impl Updater {
                 if !path.try_exists().context("Update folder unavailable.")? {
                     cache.staged = None;
                     cache.fingerprint = None;
-                    *self.status.lock() = self.state("current");
+                    self.publish(self.state("current"));
                     return Ok(());
                 }
                 manifest::read(&path, MANIFEST_LIMIT)
                     .context("Could not open the local update manifest.")?
             }
             Channel::Secure(url, http) => {
-                *self.status.lock() = self.state("checking");
+                self.publish(self.state("checking"));
                 let mut response = http
                     .get(url.clone())
                     .send()
@@ -213,14 +226,14 @@ impl Updater {
                 return Ok(());
             }
         }
-        *self.status.lock() = self.state("checking");
+        self.publish(self.state("checking"));
         let signed = Manifest::verify(&manifest, &self.info)?;
         cache.fingerprint = Some(fingerprint.clone());
         cache.refused = None;
         let release = &signed.release;
         if release.build <= self.info.build {
             cache.staged = None;
-            *self.status.lock() = self.state("current");
+            self.publish(self.state("current"));
             return Ok(());
         }
         if !force {
@@ -229,7 +242,7 @@ impl Updater {
         let mut state = self.state("preparing");
         state["available"] = json!(release.build);
         state["version"] = json!(release.version);
-        *self.status.lock() = state.clone();
+        self.publish(state.clone());
         if cache.staged.as_ref().is_none_or(|s| {
             s.manifest.release != *release || !s.dir.path().join(bundle::STAGED_BUNDLE).exists()
         }) {
@@ -262,7 +275,7 @@ impl Updater {
                             n += used as u64;
                             ensure!(n <= length, "Update larger than expected.");
                             file.write_all(&buffer[..used])?;
-                            status.lock()["progress"] = json!(0.60 * n as f64 / length as f64);
+                            Self::progress(&status, 0.60 * n as f64 / length as f64);
                         }
                         Ok(file)
                     })
@@ -290,8 +303,7 @@ impl Updater {
                         n += bytes.len() as u64;
                         ensure!(n <= release.size, "Update larger than expected.");
                         remote.write_all(&bytes).await?;
-                        self.status.lock()["progress"] =
-                            json!(0.60 * n as f64 / release.size as f64);
+                        Self::progress(&self.status, 0.60 * n as f64 / release.size as f64);
                     }
                     file = remote.into_std().await;
                 }
@@ -299,7 +311,7 @@ impl Updater {
             let (app, info, status) = (self.app.clone(), self.info.clone(), self.status.clone());
             let prepared = tokio::task::spawn_blocking(move || -> Result<Prepared> {
                 let next = bundle::unpack(file, dir.path(), &signed.release)?;
-                status.lock()["progress"] = json!(0.85);
+                Self::progress(&status, 0.85);
                 bundle::verify(&app, &info, &next, &signed.release)?;
                 manifest::bounded_write(&dir.path().join("latest.json"), &manifest)?;
                 Ok(Prepared {
@@ -316,7 +328,7 @@ impl Updater {
         state["progress"] = json!(1.0);
         state["elapsed_ms"] = json!(started.elapsed().as_millis());
         state["state"] = json!("ready");
-        *self.status.lock() = state;
+        self.publish(state);
         Ok(())
     }
 
@@ -341,7 +353,7 @@ impl Updater {
             return Err(e);
         }
         state["state"] = json!("restarting");
-        *self.status.lock() = state.clone();
+        self.publish(state.clone());
         Ok(state)
     }
 }
@@ -378,6 +390,21 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn progress_from_blocking_work_wakes_a_slow_reader_with_the_latest_value() -> Result<()> {
+        let (status, mut reader) = watch::channel(json!({"state":"preparing","progress":0.0}));
+        let writer = status.clone();
+        tokio::task::spawn_blocking(move || {
+            Updater::progress(&writer, 0.30);
+            Updater::progress(&writer, 0.60);
+        })
+        .await?;
+        assert!(reader.has_changed()?);
+        assert_eq!(reader.borrow_and_update()["progress"], 0.60);
+        assert!(!reader.has_changed()?);
+        Ok(())
+    }
+
     fn local_updater(tmp: &TempDir, build: u64) -> Result<Updater> {
         let root = tmp.path().canonicalize()?;
         let feed = root.join("Updates");
@@ -388,12 +415,11 @@ mod tests {
             root,
             service: Channel::Local(feed),
             cache: tokio::sync::Mutex::new(Cache {
-                checked: None,
                 fingerprint: None,
                 refused: None,
                 staged: None,
             }),
-            status: Arc::new(Mutex::new(json!({"state":"idle"}))),
+            status: watch::Sender::new(json!({"state":"idle"})),
         })
     }
 
@@ -452,30 +478,29 @@ mod tests {
         let updater = local_updater(&tmp, 1)?;
         let feed = updater.root.join("Updates");
         let archive = publish(&updater, 2, b"not an archive")?;
-        // Skip the pause between checks.
-        let poll = async || {
-            updater.cache.lock().await.checked = None;
-            updater.poll().await
-        };
-        assert!(poll().await.is_err());
-        let error = updater.status();
+        // Feed notifications can arrive back-to-back, including after replacement.
+        let mut status = updater.subscribe();
+        assert!(updater.poll().await.is_err());
+        assert!(status.has_changed()?);
+        let error = status.borrow_and_update().clone();
         assert_eq!(error["state"], "error");
         // Without its archive, a second attempt would end in another error.
         fs::remove_file(&archive)?;
-        assert_eq!(poll().await?, error);
+        assert_eq!(updater.poll().await?, error);
+        assert!(!status.has_changed()?);
         // The feed folder may be away for a while.
         let (latest, away) = (feed.join("latest.json"), feed.join("away"));
         fs::rename(&latest, &away)?;
-        assert_eq!(poll().await?["state"], "current");
+        assert_eq!(updater.poll().await?["state"], "current");
         fs::rename(&away, &latest)?;
-        assert_eq!(poll().await?, error);
+        assert_eq!(updater.poll().await?, error);
         assert!(updater.refresh().await.is_err());
         assert_ne!(updater.status(), error);
         // An incomplete feed is read again, and so is a new manifest.
-        assert!(poll().await.is_err());
+        assert!(updater.poll().await.is_err());
         publish(&updater, 2, b"another archive")?;
-        assert!(poll().await.is_err());
-        assert_eq!(poll().await?["state"], "error");
+        assert!(updater.poll().await.is_err());
+        assert_eq!(updater.poll().await?["state"], "error");
         Ok(())
     }
 }

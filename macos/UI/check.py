@@ -12,10 +12,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from load import BUNDLE, call, launch, wait_for
 
 
-def interface(home, steps, *, accessibility=False, timeout=45):
+def interface(home, steps, *, accessibility=False, timeout=45, arguments=()):
     script = home / "smoke.json"
     script.write_text(json.dumps(steps + [{"cmd": "quit"}]))
-    ui = launch(home, "Helix", HELIX_UI_SMOKE=str(script), HELIX_UI_CHECK_AX="1" if accessibility else "0")
+    ui = launch(home, "Helix", arguments=arguments, HELIX_UI_SMOKE=str(script),
+                HELIX_UI_CHECK_AX="1" if accessibility else "0")
     try:
         status = ui.wait(timeout=timeout)
     finally:
@@ -723,9 +724,12 @@ def changes_view(home):
         thread = call(home, "thread.create", project=project, title="Review folder")["id"]
         for trusted in (True, False):
             call(home, "project.trust", project=project, trusted=trusted)
+            # AppKit can remember Git from a previous fixture even with a fresh HOME.
+            # Start with Review so the trusted folder has to override that choice.
             report = interface(home, [{"cmd": "show", "thread": thread}, {"cmd": "keys", "keys": []},
                                       {"cmd": "layout", "action": "tab", "args": {"group": "changes"}},
-                                      {"cmd": "probe", "seconds": 1}, {"cmd": "inspect"}], accessibility=True)
+                                      {"cmd": "probe", "seconds": 1}, {"cmd": "inspect"}], accessibility=True,
+                               arguments=("-HelixChangesView", "review"))
             labels = report[-2]["labels"]
             assert ("Commit" in labels) == trusted and ("Review…" in labels) != trusted, labels
     print("Passed Git in trusted folders and Review with a working copy")
@@ -883,6 +887,31 @@ def chat_shortcuts_and_paste(home):
     print("Passed Chat, Find, Close Tab, Stop, Queue After Current Task, Wake and TIFF paste")
 
 
+def custom_theme(home):
+    # A theme accepted by the service must survive the first Mac refresh.
+    thread = call(home, "thread.create", title="Custom theme")["id"]
+    theme = {"id": "tide", "name": "Tide", "light": {"mint": "#004466"}, "dark": {"mint": "#88CCEE"}}
+    args = {"op": "set", "theme": "tide", "custom_theme": theme, "accent": "#C93096", "accent_send": True}
+    call(home, "send", thread=thread, text="fixture:" + json.dumps([[{"name": "config", "args": args}], ["Done."]]))
+    wait_for(lambda: call(home, "snapshot", thread=thread)["runs"][-1]["status"] == "completed",
+             "Theme update did not finish")
+    assert call(home, "snapshot")["appearance"]["theme"] == "tide"
+    draft = "Keep this draft across a theme change."
+    rows = interface(home, [
+        {"cmd": "show", "thread": thread},
+        {"cmd": "compose", "draft": True, "text": draft},
+        {"cmd": "inspect"},
+        {"cmd": "snapshot"},
+        {"cmd": "style", "id": "instrument"},
+        {"cmd": "editor", "expect": draft},
+    ])
+    assert rows[3]["appearance"]["theme"] == "tide", "The Mac discarded a valid custom theme"
+    assert rows[2]["theme"] == "tide"
+    saved = call(home, "snapshot")["appearance"]
+    assert saved["theme"] == "instrument" and saved["accent"] == "#C93096" and saved["accent_send"]
+    print("Passed custom theme activation, draft retention and appearance sync")
+
+
 def main():
     bundle = plistlib.loads((BUNDLE / "Contents/Info.plist").read_bytes())
     if not bundle.get("HelixFixture") or bundle["CFBundleIdentifier"] != "org.helix.desktop.fixture":
@@ -897,6 +926,7 @@ def main():
             standalone(home)
             scenario(home)
             chat_shortcuts_and_paste(home)
+            custom_theme(home)
             call(home, "stop")
             assert service.wait(timeout=15) == 0
         finally:

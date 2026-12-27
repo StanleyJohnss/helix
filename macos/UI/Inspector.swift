@@ -250,13 +250,19 @@ import SwiftUI
             .font(.callout).foregroundStyle(.secondary)
         // The totals already say everything about a single task.
         let listed = runs.count > 1 || runs.contains { $0["gmail"] is String } ? runs.reversed() : []
-        let names = Dictionary(HelixActivityItem.items(.subagent, in: session).map { ($0.run, $0.title) }) { first, _ in first }
+        let agents = Dictionary(HelixActivityItem.items(.subagent, in: session).map { ($0.run, $0) }) { first, _ in first }
         if !listed.isEmpty { Divider() }
         ForEach(listed, id: \.recordID) { run in
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
-                    Text(verbatim: run.string("parent").isEmpty ? "Task" : names[run.recordID] ?? "Agent")
-                        .fontWeight(.medium).lineLimit(1)
+                    if run.string("parent").isEmpty {
+                        Text("Task").fontWeight(.medium)
+                    } else {
+                        let item = agents[run.recordID] ?? HelixActivityItem(
+                            kind: .subagent, record: run, thread: run.string("thread"), in: session)
+                        if let identity = item.identity { HelixAgentEmblem(agent: identity) }
+                        item.heading.lineLimit(1).help(item.label).accessibilityLabel(item.label)
+                    }
                     Spacer()
                     if ["ready", "running"].contains(run.string("status")) {
                         let work = run.string("parent").isEmpty ? HelixWorkingStatus.background(in: session) : ""

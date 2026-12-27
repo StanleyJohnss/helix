@@ -1,8 +1,7 @@
 import AppKit
 import UserNotifications
 
-/// macOS notifications for work the user is not watching. macOS asks for
-/// permission only after a click on Allow or Enable, never by itself.
+/// macOS asks for permission only after a click on Allow or Enable.
 @MainActor
 final class HelixNotices: ObservableObject {
     enum Mode: String, CaseIterable {
@@ -40,7 +39,11 @@ final class HelixNotices: ObservableObject {
     }
 
     private var center: UNUserNotificationCenter? {
+        #if HELIX_UI_TESTING
+        nil
+        #else
         Bundle.main.bundleIdentifier == nil ? nil : .current()
+        #endif
     }
 
     func refresh() {
@@ -68,6 +71,32 @@ final class HelixNotices: ObservableObject {
         guard mode == .all, let id = thread["id"] as? String, let run = thread["last_run"] as? String else { return }
         post(run, thread["status"] as? String == "failed" ? "Task failed" : "Task finished",
              thread["title"] as? String ?? "", ["thread": id])
+    }
+
+    enum UsageReset {
+        case regular(Date)
+        case banked
+        case scheduled(Date, URL?)
+    }
+
+    /// Reset alerts have their own opt-in, independent of the chat picker.
+    func reset(_ id: String, _ event: UsageReset) {
+        let title, body: String
+        var info = ["reset": id]
+        let stamp = Date.FormatStyle.dateTime.month(.abbreviated).day().hour().minute()
+        switch event {
+        case .regular(let date):
+            title = "Usage limits reset"
+            body = "Reset announced \(date.formatted(stamp))."
+        case .banked:
+            title = "Banked reset available"
+            body = "Open ChatGPT Usage to redeem your reset credit."
+        case .scheduled(let date, let link):
+            title = "Usage reset scheduled"
+            body = "Scheduled for \(date.formatted(stamp))."
+            info["announcement"] = link?.absoluteString
+        }
+        post("reset." + id, title, body, info)
     }
 
     private func post(_ id: String, _ title: String, _ body: String, _ info: [String: String]) {

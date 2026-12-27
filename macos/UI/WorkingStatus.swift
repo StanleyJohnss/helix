@@ -87,6 +87,7 @@ private struct HelixCountdown: View {
     let wait: HelixWait
     let progress: HelixRunProgress
     let state: HelixState
+    private(set) var awaited: HelixActivityItem?
     /// A wait costs nothing unless agents work through it.
     let quiet: Bool
 
@@ -102,7 +103,8 @@ private struct HelixCountdown: View {
         case "waiting" where wait.forAnswer:
             (progress, state) = (.init(label: "Waiting for your answer"), .ask)
         case "waiting":
-            (progress, state) = (.init(label: wait.title(naming: Self.awaited(run, in: session)), detail: wait.note), .wait)
+            awaited = Self.target(run, in: session)
+            (progress, state) = (.init(label: wait.title(naming: awaited?.label), detail: wait.note), .wait)
         case "running" where Self.offline(run, in: session):
             (progress, state) = (.init(label: "Waiting for the connection"), .queue)
         case let status:
@@ -117,12 +119,11 @@ private struct HelixCountdown: View {
         return last?.object("data").string("phase") == "offline"
     }
 
-    /// The agent or command a wait names, by its title.
-    private static func awaited(_ run: HelixObject, in session: HelixSession) -> String? {
+    private static func target(_ run: HelixObject, in session: HelixSession) -> HelixActivityItem? {
         let parts = run.string("wait_for").split(separator: ":", maxSplits: 1).map(String.init)
         guard parts.count == 2, let kind = ["child": HelixActivityItem.Kind.subagent, "job": .command][parts[0]],
               let row = session.snapshot.rows(kind.rawValue).first(where: { $0.recordID == parts[1] }) else { return nil }
-        return HelixActivityItem(kind: kind, record: row, thread: run.string("thread")).title
+        return HelixActivityItem(kind: kind, record: row, thread: run.string("thread"), in: session)
     }
 }
 
@@ -149,6 +150,9 @@ private struct HelixCountdown: View {
         let agents = session.snapshot.rows("subagents").filter { $0.string("status") == "running" }
         let commands = session.snapshot.rows("background_commands").filter { $0.string("status") == "running" }
         if agents.count + commands.count == 1, let item = agents.first ?? commands.first {
+            if !agents.isEmpty {
+                return HelixActivityItem(kind: .subagent, record: item, thread: session.threadID ?? "", in: session).label
+            }
             let title = item.object("event").object("data").string("title")
             if !title.isEmpty { return title }
         }
@@ -175,7 +179,13 @@ private struct HelixCountdown: View {
                 Image(systemName: "moon.zzz")
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(Color.helixOutput)
-                Text(timed ? "Sleeping" : wait.reason).lineLimit(1)
+                if let identity = status.awaited?.identity {
+                    HelixAgentEmblem(agent: identity, size: 14)
+                    Text("Waiting for \(identity.name)").lineLimit(1)
+                        .accessibilityLabel(status.progress.label)
+                } else {
+                    Text(timed ? "Sleeping" : wait.reason).lineLimit(1)
+                }
                 if let deadline = wait.wake {
                     HelixCountdown(deadline: deadline).foregroundStyle(Color.helixOutput)
                 }
@@ -193,7 +203,7 @@ private struct HelixCountdown: View {
         .help("Show wait details or wake Helix")
         .accessibilityHint("Show wait details or wake Helix")
         .popover(isPresented: $details, arrowEdge: .top) {
-            summary(wait, progress: status.progress)
+            summary(status)
         }
         .accessibilityAction(named: "Wake") { session.wake(run) }
     }
@@ -203,6 +213,7 @@ private struct HelixCountdown: View {
             Button { if open == nil { details.toggle() } else { toggle() } } label: {
                 HStack(spacing: 9) {
                     HelixStrand(state: status.state)
+                    if let identity = status.awaited?.identity { HelixAgentEmblem(agent: identity, size: 14) }
                     Text(verbatim: status.progress.label).lineLimit(1).foregroundStyle(Color.helixOutput)
                     Group {
                         if status.quiet { Text("no model requests").lineLimit(1) }
@@ -229,7 +240,7 @@ private struct HelixCountdown: View {
             // A click opens the steps, so the status keeps another way in.
             .accessibilityAction(named: "Show Task Status") { details = true }
             .contextMenu { if open != nil { Button("Show Task Status") { details = true } } }
-            .popover(isPresented: $details, arrowEdge: .top) { summary(status.wait, progress: status.progress) }
+            .popover(isPresented: $details, arrowEdge: .top) { summary(status) }
             if session.connected && (paused || (waiting && status.wait.canWake)) {
                 wakeButton
             }
@@ -246,8 +257,7 @@ private struct HelixCountdown: View {
             .help(paused ? "Resume this task" : "Continue now without stopping background work")
     }
 
-    /// Every running agent and command has its own way in. Titles give way
-    /// to the strands, and the strands to a count, as the room gets smaller.
+    /// Keep the marks when the names don't fit. Fall back to a count in tight spaces.
     private func chips(_ items: [HelixActivityItem]) -> some View {
         ViewThatFits(in: .horizontal) {
             if items.count < 4 { HStack(spacing: 4) { ForEach(items) { HelixWorkChip(item: $0, titled: true, open: open) } } }
@@ -267,11 +277,15 @@ private struct HelixCountdown: View {
 
     private func open(_ item: HelixActivityItem) { session.showActivity(item) }
 
-    private func summary(_ wait: HelixWait, progress: HelixRunProgress) -> some View {
+    private func summary(_ status: HelixRunStatus) -> some View {
+        let wait = status.wait, progress = status.progress
         let busy = HelixActivityItem.items(.subagent, in: session).filter(\.running)
             + HelixActivityItem.items(.command, in: session).filter(\.running)
         return VStack(alignment: .leading, spacing: 11) {
-            Text(verbatim: progress.label).font(type.heading(14))
+            HStack(spacing: 6) {
+                if let identity = status.awaited?.identity { HelixAgentEmblem(agent: identity) }
+                Text(verbatim: progress.label).font(type.heading(14))
+            }
             if !progress.detail.isEmpty && (!waiting || progress.detail != wait.note) {
                 Text(verbatim: progress.detail).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             }
@@ -319,9 +333,11 @@ private struct HelixWorkChip: View {
 
     var body: some View {
         Button { open(item) } label: {
-            HStack(spacing: 7) {
-                HelixStrand(state: .run, hue: item.hue)
-                if titled { Text(verbatim: item.title.count > 24 ? item.title.prefix(23) + "…" : item.title).fixedSize() }
+            HStack(spacing: item.kind == .command ? 7 : 4) {
+                if let identity = item.identity { HelixAgentEmblem(agent: identity, size: 14) }
+                else { HelixStrand(state: .run, hue: item.hue) }
+                if titled { Text(verbatim: item.name.count > 24 ? item.name.prefix(23) + "…" : item.name).fixedSize() }
+                if item.kind == .subagent { HelixStrand(state: .run, hue: item.hue) }
             }
             .font(type.regular(12.5))
             .foregroundStyle(hover ? Color.helixConversation : .helixOutput)
@@ -333,7 +349,7 @@ private struct HelixWorkChip: View {
         .buttonStyle(.plain)
         .onHover { hover = $0 }
         .modifier(HelixEntrance(active: true))
-        .help(item.title)
-        .accessibilityLabel(item.title + ", working")
+        .help(item.label)
+        .accessibilityLabel(item.label + ", working")
     }
 }

@@ -11,7 +11,7 @@ struct TranscriptPlace {
 
 /// What the views around the list have to know about it.
 @MainActor @Observable final class HelixTranscriptState {
-    /// The latest message is well below the window.
+    /// The reader has left the end of the chat.
     fileprivate(set) var away = false
     @ObservationIgnored fileprivate weak var transcript: HelixTranscript?
     @ObservationIgnored fileprivate var pass = 0
@@ -32,7 +32,7 @@ struct HelixTranscriptList: View {
         let _ = state.pass += 1
         TranscriptHost(session: session, threadID: threadID, draft: draft, state: state, pass: state.pass)
             .background { if shown { HelixBackdrop(color: .helixCanvas, decor: true) } }
-            .overlay(alignment: .bottomTrailing) {
+            .overlay {
                 if shown { TranscriptJump(state: state, passage: session.reading != nil) }
             }
             .clipped()
@@ -46,16 +46,16 @@ private struct TranscriptJump: View {
     var body: some View {
         GeometryReader { area in
             if (state.away || passage) && area.size.height >= 104 {
-                // Use the existing margin. Neither cover the text nor resize the viewport.
-                let margin = max(28, (area.size.width - 744) / 2)
+                // The list and the symmetrically padded composer share the
+                // center of the chat column, even with either sidebar open.
+                let bounds = area.frame(in: .local)
+                let margin = max(TranscriptView.margin, (bounds.width - TranscriptView.column) / 2)
                 let side: CGFloat = margin >= 44 ? 30 : 24
                 HelixIconButton("arrow.down", "Jump to latest", size: side, circular: true) { state.jump() }
                     .background(Color.helixSurface, in: Circle())
                     .overlay(Circle().strokeBorder(Color.helixComposerLine))
                     .shadow(color: .black.opacity(0.08), radius: 4, y: 1)
-                    .padding(.trailing, max((margin - side) / 2, margin - side - 10))
-                    .padding(.bottom, 7)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                    .position(x: bounds.midX, y: bounds.maxY - 7 - side / 2)
             }
         }
     }
@@ -88,6 +88,7 @@ private struct TranscriptHost: NSViewRepresentable {
         var record: HelixObject = [:], other: HelixObject = [:]
         var parts: [TranscriptPart] = []
         var pieces: MarkdownPieces?
+        var parsing: DispatchWorkItem?
         /// Reads an answer into its parts.
         var read: (() -> Void)?
     }
@@ -192,7 +193,7 @@ private struct TranscriptHost: NSViewRepresentable {
             if opened { seeking?.cancel(); seeking = nil; located = nil }
             // The place is already in the draft. This empties the view.
             self.draft = nil
-            view.clear()
+            view.clear(switching: !self.thread.isEmpty && thread != self.thread)
             (self.thread, self.draft, self.look) = (thread, draft, look)
             view.look = look
             pinned = draft.pinned
@@ -266,8 +267,8 @@ private struct TranscriptHost: NSViewRepresentable {
         dirty = false
     }
 
-    /// A reply that only grew. Its row takes the new record, and its text reaches the
-    /// list once it is read. False if anything else may have changed.
+    /// Take the last version of each row in this display frame. A snapshot
+    /// catching up to a preview needs no second parse or redraw.
     private func stream(_ records: [HelixObject]?) -> Bool {
         guard let session, let draft, let memory, let source, !dirty, session.current, session.threadID == thread, session.reading == nil,
               draft.pinned == pinned, let records, !records.isEmpty else { return false }
@@ -278,8 +279,16 @@ private struct TranscriptHost: NSViewRepresentable {
         var changed: [Int] = []
         for record in records {
             let id = record.number("id")
-            guard let index = rows.lastIndex(where: { $0.record.number("id") == id && $0.id.hasPrefix("event-") }) else { return false }
+            guard let index = rows.lastIndex(where: { $0.record.number("id") == id && $0.id.hasPrefix("event-") }) else {
+                // Child text belongs to the agent's own transcript. The
+                // parent's card changes on stage transitions and completion.
+                if record.object("data").flag("streaming"),
+                   session.run(id: record.string("run"))?.string("parent").isEmpty == false { continue }
+                return false
+            }
             let old = rows[index].record
+            if old.string("text").utf8.count == record.string("text").utf8.count,
+               (old as NSDictionary).isEqual(to: record) { continue }
             switch rows[index].kind {
             case .note, .answer: break
             default: return false
@@ -337,11 +346,11 @@ private struct TranscriptHost: NSViewRepresentable {
             draft.visibleRow = place.row
             draft.place = place
         }
-        let away = view.gap > 60
+        let away = !view.following
         if let state, state.away != away {
             DispatchQueue.main.async { [weak self, weak state] in
                 guard let self, let state else { return }
-                state.away = self.view.gap > 60
+                state.away = !self.view.following
             }
         }
     }
@@ -418,9 +427,11 @@ private struct TranscriptHost: NSViewRepresentable {
     func jump() {
         seeking?.cancel()
         seeking = nil
+        // Leaving a passage can refresh the list synchronously, even in
+        // the live chat. Keep the old position until follow measures the jump.
+        session?.leavePassage()
         draft?.pinned = true
         pinned = true
-        session?.leavePassage()
         view.canFollow = true
         view.follow()
     }
@@ -518,6 +529,7 @@ private struct TranscriptHost: NSViewRepresentable {
         case .note, .answer:
             let item = row.record, data = item.object("data")
             let commentary = item.string("kind") == "commentary", streaming = data.flag("streaming")
+            if !streaming, old?.record.object("data").flag("streaming") == true { view.finishReveals(in: row.id) }
             let actionsHeight: CGFloat = commentary || streaming ? 0 : 28
             if voiceOver || !native {
                 estimate = MarkdownBlock.height(item.string("text")) + actionsHeight + (commentary ? 0 : 4)
@@ -540,14 +552,17 @@ private struct TranscriptHost: NSViewRepresentable {
                     case .table(let grid, let gap, let lead): .table(grid, gap: gap, lead: lead)
                     case .hosted(let view): .hosted(view)
                     }
-                    return TranscriptPart(entry: entry, inset: row.inset, at: at, content: content)
+                    return TranscriptPart(entry: entry, inset: row.inset, at: at, streaming: streaming, content: content)
                 }
             }
             if let old, old.read == nil, source != nil {
-                // It is on screen and goes on. Its new text is read aside.
+                // The row contains the whole reply so far. Skip queued parses
+                // of older prefixes and reject an obsolete result already in flight.
+                old.parsing?.cancel()
                 made.parts = old.parts
-                pieces.read(text, citations: citations, streaming: streaming) { [weak memory, weak made] blocks in
+                made.parsing = pieces.read(text, citations: citations, streaming: streaming) { [weak memory, weak made] blocks in
                     guard let memory, let made, memory.rows[row.id] === made else { return }
+                    made.parsing = nil
                     let parts = cut(blocks)
                     // Another chat may be open by now. This one still has to be complete.
                     if let owner = memory.owner, owner.memory === memory { owner.show(parts, for: made, row: row.id) } else { made.parts = parts }

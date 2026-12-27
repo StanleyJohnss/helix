@@ -227,11 +227,11 @@ async fn route(app: Weak<Service>, origin: &str, request: Request<Incoming>) -> 
 
 /// Stream a cursor, never an unbounded transcript. A reconnect sees the
 /// current cursor immediately. The browser reuses windowed event deltas.
-fn events(app: App, expires: i64) -> Reply {
+pub(super) fn events(app: App, expires: i64) -> Reply {
     let stream = stream::unfold((app, None), move |(app, previous)| async move {
         if let Some(cursor) = previous {
-            // A streaming response can change many times per frame.
-            tokio::time::sleep(Duration::from_millis(125)).await;
+            // Read the newest cursor on demand. The phone already folds updates
+            // received during a snapshot into one follow-up read.
             let wait = commands::dispatch(
                 &app,
                 "snapshot.wait",

@@ -15,6 +15,23 @@ struct HelixAgentHistory {
     private(set) var hasEarlier = false
     private(set) var loaded = false
 
+    /// Borrow only the growing text of an entry already in this agent's
+    /// page. Its own transcript still supplies the rows and page boundaries.
+    @MainActor mutating func preview(_ records: [HelixObject], for run: String) -> Bool {
+        var changed = false
+        for record in records where record.string("run") == run && record.object("data").flag("streaming") {
+            let id = record.number("id")
+            guard let index = events.lastIndex(where: { $0.number("id") == id }),
+                  let entry = entries.lastIndex(where: { $0.id == id }), entries[entry].operations.isEmpty else { continue }
+            let next = HelixStream.reconcile(events[index], with: record)
+            guard next.string("text").utf8.count > events[index].string("text").utf8.count else { continue }
+            events[index] = next
+            entries[entry] = Entry(event: next)
+            changed = true
+        }
+        return changed
+    }
+
     mutating func merge(_ page: HelixObject, for item: HelixActivityItem, before: Int64?, following: Bool) throws {
         guard item.kind == .subagent, page.string("thread") == item.thread, page.string("run") == item.run,
               events.isEmpty || events.first?.string("run") == item.run,
@@ -127,6 +144,10 @@ struct HelixAgentHistory {
             conversation
         }
         .task(id: revision) { await load(before: nil) }
+        .onReceive(stream.changed) { records in
+            guard selected, item.active, let records, records.contains(where: { $0.string("run") == item.run }) else { return }
+            if history.preview(records, for: item.run) { latestPage += 1 }
+        }
         .task(id: before) {
             guard let boundary = before else { return }
             await load(before: boundary)
@@ -143,6 +164,8 @@ struct HelixAgentHistory {
             guard !Task.isCancelled, selected else { return }
             guard let page = response as? HelixObject else { throw CocoaError(.coderReadCorrupt) }
             try history.merge(page, for: item, before: boundary, following: following && before == nil)
+            // A page read can finish behind the latest frame.
+            if item.active { _ = history.preview(session.events, for: item.run) }
             if boundary == nil { latestPage += 1 }
             if failedBefore == nil || boundary != nil {
                 error = nil
@@ -262,8 +285,14 @@ struct HelixAgentHistory {
         } else if kind == "user" || kind == "answer" {
             bubble("You", text, copy: true)
         } else if kind == "assistant" || kind == "commentary" {
-            HelixMarkdown(text: text, citations: data.rows("citations"),
-                          commentary: kind == "commentary", streaming: data.flag("streaming"), answeredAt: event.answeredAt)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 5) {
+                    if let identity = item.identity { HelixAgentEmblem(agent: identity, size: 14) }
+                    Text(verbatim: item.name).font(type.medium(12)).foregroundStyle(Color.helixOutput)
+                }
+                HelixMarkdown(text: text, citations: data.rows("citations"),
+                              commentary: kind == "commentary", streaming: data.flag("streaming"), answeredAt: event.answeredAt)
+            }
         } else if kind == "summary" {
             HelixReasoningSummary(event: event, expanded: expanded, toggle: toggle)
         } else if kind == "error" {
@@ -273,7 +302,7 @@ struct HelixAgentHistory {
                 $0.string("run") == item.run && $0.recordID == event.questionID
             }
             let titles = question?.rows("items").map { $0.string("title") }.joined(separator: "\n")
-            bubble("Question", titles ?? text)
+            bubble("Question from " + item.name, titles ?? text)
         } else if kind == "status", ["waiting", "resume", "timer", "offline"].contains(data.string("phase")) {
             HelixWakeEvent(event: event)
         } else if let operation = HelixOperation(event, runStatus: item.status), !operation.usesToolRow {

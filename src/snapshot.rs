@@ -260,8 +260,13 @@ fn build(
     } else {
         "thread=?1"
     };
+    // A child result can outlive both its assignment page and the recent activity list.
     let query = format!(
         "SELECT json_object('id',id,'thread',thread,'parent',parent,'root_run',root_run,'status',status,'revision',revision,
+        'name',CASE WHEN parent IS NOT NULL THEN (
+            SELECT json_extract(e.data,'$.name') FROM events e WHERE e.run=runs.id AND e.kind='activity'
+            AND json_extract(e.data,'$.tool')='agent' ORDER BY e.id LIMIT 1
+        ) END,
         'model',model,'context_window',context_window,
         'started',started,'ended',ended,'mode',mode,'effort',effort,
         'changes',json((SELECT preview FROM workspace_changes WHERE run=runs.id)),
@@ -339,7 +344,7 @@ fn build(
     })?;
     let bytes: i64 = db.query_row("SELECT bytes FROM archive_size", [], |r| r.get(0))?;
     let profiles = app.profiles.lock();
-    let mut reply = json!({"cursor":cursor,"update":app.updates.state(),"events_after":after,
+    let mut reply = json!({"instance":app.instance,"cursor":cursor,"update":app.updates.state(),"events_after":after,
         "runs_after":runs_after,"lists_after":lists_after,"page_events":history::MAX_EVENTS,"has_earlier":after.is_none().then_some(page.earlier),
         "thread":thread,"wake":*app.wake.lock(),"provider":profiles["provider"],
         "gmail":profiles["gmail"],"bytes":bytes,"fixture":app.fixture});
@@ -355,6 +360,9 @@ fn build(
     reply["events"] = Value::Array(page.events);
     reply["kept"] = Value::Array(page.kept);
     reply["context_state"] = context;
+    if let Ok(config) = settings {
+        reply["appearance"] = config.appearance();
+    }
     reply["subagents"] = subagents;
     reply["background_commands"] = background_commands;
     reply["followups"] = followups;

@@ -21,7 +21,7 @@ enum SettingsPane: String, CaseIterable {
     var summary: String {
         switch self {
         case .overview: "Your ChatGPT account, Mac permissions and optional services."
-        case .appearance: "Window theme, Dock icon, chat text and cards in empty chats."
+        case .appearance: "Theme, accent, Dock icon, chat text and cards in empty chats."
         case .instructions: "What Helix should know or do in every chat, scheduled task and subagent."
         case .prompts: "Messages you send often. Type / in the message field to use one."
         case .chatgpt: "The account and plan your requests use."

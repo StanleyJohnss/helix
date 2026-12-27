@@ -1,5 +1,5 @@
 //! Detailed tool references, optionally narrowed to one operation or surface.
-use super::{AGENT_TITLE, definitions};
+use super::{AGENT_NAME, AGENT_TITLE, definitions};
 use crate::{App, Result, Run, Value, agents, artifact, config, documents, json, required, s};
 
 // Keep the full reference for callers without a topic or with an unknown one.
@@ -73,9 +73,21 @@ pub(super) async fn lookup(app: &App, r: &Run, a: &Value) -> Result<Value> {
             "note":"Briefly tell the user what you will do next in their language. Omit private details."
         }),
         "config" => json!({
-            "get":"Read the global preferences with {}. See memory stats for the effective window, which also respects the model limit.",
-            "set":"Only when the owner explicitly asks. Supply one or both fields. Changes persist and apply on the next request or delegation. Zero max_subagents disables new agents. Keep selected context within context_window using memory edits. Supply auto_compact:false to fail a request that would not fit instead of leaving out the oldest work.",
-            "agents":"Queued, running, waiting and paused agents count until finished. Zero disables new agents.",
+            "get":"Use {} or {op:'get'} for global settings and the active custom_theme, if any. Use {op:'get',custom_theme:'id'} to read another custom theme without switching. Appearance fields may be absent before the Mac app first connects.",
+            "set":"Only the interactive lead, only when the owner explicitly asks. Supply op:'set' and the fields to change. Settings persist across all chats. Appearance changes apply in the app as soon as active edits allow.",
+            "context_window":"Positive integer in tokens. Applies to new requests. See memory stats for the effective model limit. Keep selected context within the window using memory edits.",
+            "auto_compact":"Set false to fail oversized requests instead of dropping the oldest work.",
+            "max_subagents":"Nonnegative integer per task. Queued, running, waiting and paused agents count until finished. Zero disables new agents.",
+            "theme":"An installed theme ID. A direct choice turns off system pairing.",
+            "built_in_themes":config::BUILT_INS,
+            "mode":"system, light or dark. Single-mode themes keep this choice for other themes.",
+            "accent":"Use theme for the authored default, system for the Mac accent, a preset below or #RRGGBB.",
+            "accents":config::ACCENTS,
+            "accent_send":"Boolean. Tint the Send button with the accent. False keeps the theme's Send color.",
+            "custom_theme":"Complete Helix theme object. Use a unique id without path separators. Saves or replaces that custom theme in ~/.helix/themes. Preserve unrelated fields when editing. Include theme with the same id to activate it. Missing colors inherit Instrument.",
+            "palettes":"Set modes to both, light or dark. Each light or dark object accepts #RRGGBB for canvas, side (sidebar), surface, well, ink, output, muted, mint, bubble, send, sendInk and syntax.{string,literal,keyword,name,removed}. Keep text contrast at least 4.5:1.",
+            "style":"Choose corner (round, painted, cut), radius (0 for square), texture (none, grain, scanlines, grid, halftone, dots, fiber, fineGrain), mark (none, stripe, ticks, brackets, doubleRule, bar) and font families textFace, headFace, monoFace.",
+            "example":{"op":"set","custom_theme":{"id":"tide","name":"Tide","modes":"both","light":{"mint":"#005C6A"},"dark":{"mint":"#67DFD4"}},"theme":"tide","accent":"theme","accent_send":true},
             "defaults":config::Config::default(),
         }),
         "memory" => {
@@ -110,6 +122,7 @@ pub(super) async fn lookup(app: &App, r: &Run, a: &Value) -> Result<Value> {
         "extensions" => helix_extensions::help(),
         "agent" => {
             let mut help = json!({"task":"Give the subagent a concrete assignment, including the user’s constraints.",
+               "name":format!("{AGENT_NAME} Optional, up to 32 characters. Examples include Scout and Beacon."),
                "title":AGENT_TITLE,"files":"Optional array of relevant file paths. They guide the subagent in the shared workspace.","budget":"Optional positive number of model decisions, taken from your remaining budget. Defaults to half of what you can share; you keep one request to read results. Unused requests return to you when the agent ends.","workspace":"shared (default) edits the caller’s directory directly. Use fork or {mode:'fork',from?:snapshotOrForkId} for an independent APFS copy. Omitting from copies the current directory.",
                "results":"Wait for child:ID. A fork receipt gives fork, path and base_snapshot. The child event adds result_snapshot and changes. Inspect workspace fork diff, then apply selected files or discard when idle."});
             agents::help(app, r, &mut help).await?;

@@ -201,7 +201,7 @@ struct MarkdownBlock: Equatable {
 /// The parser gives up on the offsets of a line that continues a list item or
 /// a quote without its indent, and its column can then point past the end of
 /// the source. Foundation traps when it converts such a position.
-private struct MarkdownLines {
+struct MarkdownLines {
     private let source: String
     private var starts = [0]
 
@@ -238,15 +238,19 @@ extension HelixMarkdown {
         let replaced = cleaned.utf8.contains(0)
         let readable = replaced ? String(String.UnicodeScalarView(
             cleaned.unicodeScalars.map { $0 == "\0" ? "\u{FFFD}" : $0 })) : cleaned
-        let (source, formulas) = MarkdownMath.extract(readable, streaming: streaming)
+        let (raw, formulas) = MarkdownMath.extract(readable, streaming: streaming)
+        var source = raw
         let tasks = source.contains("[ ] ") || source.contains("[x] ") || source.contains("[X] ")
         let options = AttributedString.MarkdownParsingOptions(
             allowsExtendedAttributes: false, interpretedSyntax: .full,
             failurePolicy: .returnPartiallyParsedIfPossible,
-            appliesSourcePositionAttributes: !sources.isEmpty || tasks || checkpoint != nil
+            appliesSourcePositionAttributes: !sources.isEmpty || tasks || checkpoint != nil || streaming && (source.last == "`" || source.last == "~")
         )
-        guard let parsed = try? AttributedString(markdown: source, options: options) else {
+        guard var parsed = try? AttributedString(markdown: source, options: options) else {
             return [MarkdownBlock(kind: .paragraph, content: AttributedString(cleaned), nesting: .init())]
+        }
+        if streaming, let preview = MarkdownTail.preview(source, parsed: parsed, options: options) {
+            (source, parsed) = preview
         }
         let lines = tasks || checkpoint != nil || !sources.isEmpty ? MarkdownLines(source) : MarkdownLines("")
         var references = MarkdownReferences(source: source, lines: lines, sources: sources, parsed: parsed)
@@ -255,6 +259,7 @@ extension HelixMarkdown {
         var listed = Set<Int>()
         var markerDigits: [Int: Int] = [:]
         var table: (id: Int, nesting: MarkdownBlock.Nesting, data: MarkdownBlock.Table)?
+        var boundary: (start: String.Index, count: Int)?
 
         func finishTable() {
             guard let current = table else { return }
@@ -300,22 +305,15 @@ extension HelixMarkdown {
 
             // A plain top-level paragraph starting on a fresh line after a
             // blank line cannot still be part of the preceding list or fence.
-            if let checkpoint, components.count == 1, case .paragraph = kind,
+            if checkpoint != nil, components.count == 1, case .paragraph = kind,
                let position = parsed[range].runs.first?.markdownSourcePosition,
                let raw = lines.range(position),
                source[raw].first?.isLetter == true, source[..<raw.lowerBound].hasSuffix("\n\n") {
-                // A formula and its placeholder have the same number of scalars.
-                let before = source[..<raw.lowerBound]
-                let text = formulas.isEmpty && !replaced ? String(before) : String(String.UnicodeScalarView(
-                    original.unicodeScalars.prefix(before.unicodeScalars.count)))
-                checkpoint(text.utf8.count, result.count)
+                boundary = (raw.lowerBound, result.count)
             }
             var inline = references.consume(range, in: parsed)
             if !formulas.isEmpty, let display = MarkdownMath.insert(formulas, next: &formula, in: &inline), case .paragraph = kind {
                 kind = .formula(display)
-            }
-            if streaming, range.upperBound == parsed.endIndex, case .paragraph = kind {
-                hidePendingDestination(source, in: &inline)
             }
             if let tableID, let column, columns.indices.contains(column), row >= 0 {
                 if table == nil {
@@ -342,6 +340,18 @@ extension HelixMarkdown {
             result.append(MarkdownBlock(kind: kind, content: inline, nesting: nesting))
         }
         finishTable()
+        // Resolve just the last safe boundary. Recounting the scalars before
+        // every paragraph is quadratic. A formula and its placeholder, like
+        // a NUL and its replacement, have the same number of scalars.
+        if let checkpoint, let boundary {
+            let before = source[..<boundary.start]
+            if formulas.isEmpty && !replaced {
+                checkpoint(before.utf8.count, boundary.count)
+            } else {
+                let end = original.unicodeScalars.prefix(before.unicodeScalars.count).endIndex
+                checkpoint(original.utf8.distance(from: original.startIndex, to: end), boundary.count)
+            }
+        }
         MarkdownCallout.mark(&result)
         for i in result.indices {
             if let id = result[i].nesting.orderedListID, let digits = markerDigits[id] {
@@ -349,24 +359,6 @@ extension HelixMarkdown {
             }
         }
         return result
-    }
-
-    /// A partial destination can wrap over several lines and even become a
-    /// clickable autolink before the closing parenthesis arrives. Keep only
-    /// its label in the preview. The completed answer always uses the source.
-    private static func hidePendingDestination(_ source: String, in text: inout AttributedString) {
-        guard let split = source.range(of: "](", options: .backwards) else { return }
-        let url = source[split.upperBound...]
-        guard !url.contains(where: { $0.isWhitespace || $0 == ")" }),
-              ["https://", "http://"].contains(where: { $0.hasPrefix(url) || url.hasPrefix($0) }),
-              let start = source[..<split.lowerBound].lastIndex(of: "["),
-              source[..<start].last != "\\", source[..<start].last != "!" else { return }
-        let label = source[source.index(after: start)..<split.lowerBound]
-        guard !label.isEmpty, !label.contains(where: { $0.isNewline || $0 == "]" }),
-              let range = text.range(of: String(source[start...]), options: [.backwards, .anchored]),
-              !text[range].runs.contains(where: { $0.inlinePresentationIntent?.contains(.code) == true })
-        else { return }
-        text.replaceSubrange(range, with: AttributedString(label))
     }
 }
 

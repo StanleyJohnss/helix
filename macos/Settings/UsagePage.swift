@@ -1,7 +1,13 @@
 import WebKit
 
 @MainActor
-enum UsagePage {
+final class UsagePage: NSObject, WKScriptMessageHandler {
+    private static let world = WKContentWorld.world(name: "org.helix.desktop.usage")
+    private weak var web: WKWebView?
+    private let name = "helixUsage_" + UUID().uuidString
+    private let observedAt: Date
+    private let update: ([UsageSource.Window]) -> Void
+
     static func isUsage(_ url: URL?) -> Bool {
         guard let url, url.scheme?.lowercased() == "https", url.user == nil, url.password == nil,
               url.host?.lowercased() == "chatgpt.com", url.port == nil || url.port == 443 else { return false }
@@ -11,13 +17,48 @@ enum UsagePage {
             || ((path == "/" || path.isEmpty) && hash == "settings/usage")
     }
 
-    static func read(_ web: WKWebView, observedAt: Date) async throws -> [UsageSource.Window] {
-        guard isUsage(web.url) else { return [] }
-        let raw = try await web.callAsyncJavaScript(
-            visibleLimits, arguments: [:], in: nil,
-            contentWorld: WKContentWorld.world(name: "org.helix.desktop.usage")
-        )
-        guard isUsage(web.url), let rows = raw as? [[String: Any]] else { return [] }
+    init(_ web: WKWebView, observedAt: Date, update: @escaping ([UsageSource.Window]) -> Void) {
+        self.observedAt = observedAt
+        self.update = update
+        super.init()
+        guard Self.isUsage(web.url) else { return }
+        self.web = web
+        let controller = web.configuration.userContentController
+        controller.add(self, contentWorld: Self.world, name: name)
+        // Subscribe and read in one script, including in offscreen views where
+        // requestAnimationFrame may not run. Only changed readings cross IPC.
+        web.callAsyncJavaScript("""
+            const read = () => { \(Self.visibleLimits) };
+            let previous;
+            function publish() {
+                const limits = read();
+                const value = JSON.stringify(limits);
+                if (value === previous) return;
+                previous = value;
+                webkit.messageHandlers[name]?.postMessage(limits);
+            }
+            const observer = new MutationObserver(publish);
+            globalThis[name] = observer;
+            observer.observe(document, {childList:true, subtree:true, characterData:true, attributes:true});
+            publish();
+            """, arguments: ["name": name], in: nil, in: Self.world, completionHandler: nil)
+    }
+
+    func cancel() {
+        guard let web else { return }
+        self.web = nil
+        web.configuration.userContentController.removeScriptMessageHandler(forName: name, contentWorld: Self.world)
+        web.callAsyncJavaScript("globalThis[name]?.disconnect(); delete globalThis[name];",
+                                arguments: ["name": name], in: nil, in: Self.world, completionHandler: nil)
+    }
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let web, message.webView === web, message.frameInfo.isMainFrame, Self.isUsage(web.url),
+              let rows = message.body as? [[String: Any]] else { return }
+        update(windows(rows))
+    }
+
+    private func windows(_ rows: [[String: Any]]) -> [UsageSource.Window] {
         return rows.compactMap { row in
             guard let name = row["period"] as? String, let period = UsageSource.Period(rawValue: name),
                   let remaining = row["remaining"] as? Double, (0...100).contains(remaining) else { return nil }

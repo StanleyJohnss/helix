@@ -9,6 +9,7 @@ pub mod copy;
 mod process;
 mod scratch;
 mod within;
+pub use process::{has_exited, wait_for_exit};
 pub use scratch::Scratch;
 pub use within::resolve_within;
 
@@ -307,7 +308,7 @@ impl Worker {
                 None => std::future::pending().await,
             }
         };
-        let exit = group.exited();
+        let exit = wait_for_exit(group.child.id().context("Missing job process")?);
         tokio::pin!(exit, deadline, relay);
         let mut collected = None;
         let mut closed = false;
@@ -316,7 +317,7 @@ impl Worker {
                 biased;
                 _ = cancel.cancelled() => break Some("cancelled"),
                 _ = &mut deadline => break Some("timeout"),
-                finished = &mut exit => { finished??; break None; }
+                finished = &mut exit => { finished?; break None; }
                 result = &mut capture, if collected.is_none() => {
                     let result = result?;
                     let full = result.full;

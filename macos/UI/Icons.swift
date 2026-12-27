@@ -149,21 +149,25 @@ struct HelixGlyph: View {
 
     var body: some View {
         if let icon {
-            Canvas { context, canvas in
-                let scale = canvas.width / 16, shapes = icon.shapes
-                context.scaleBy(x: scale, y: scale)
-                // Small sizes keep the same visual weight.
-                let style = StrokeStyle(lineWidth: size < 13 ? 1.7 : size < 15 ? 1.5 : 1.4, lineCap: .round, lineJoin: .round)
-                context.stroke(shapes.line, with: .foreground, style: style)
-                context.fill(shapes.fill, with: .foreground)
-                context.opacity = 0.55
-                context.stroke(shapes.faint, with: .foreground, style: style)
-            }
-            .frame(width: size, height: size)
-            .accessibilityHidden(true)
+            Self.drawing(icon.shapes, size: size)
         } else {
             Image(systemName: symbol).font(.system(size: size * 0.8, weight: .medium))
                 .frame(minWidth: size, minHeight: size)
         }
+    }
+
+    static func drawing(_ shapes: (line: Path, fill: Path, faint: Path), size: CGFloat) -> some View {
+        Canvas { context, canvas in
+            let scale = canvas.width / 16
+            context.scaleBy(x: scale, y: scale)
+            // Small sizes keep the same visual weight.
+            let style = StrokeStyle(lineWidth: size < 13 ? 1.7 : size < 15 ? 1.5 : 1.4, lineCap: .round, lineJoin: .round)
+            context.stroke(shapes.line, with: .foreground, style: style)
+            context.fill(shapes.fill, with: .foreground)
+            context.opacity = 0.55
+            context.stroke(shapes.faint, with: .foreground, style: style)
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
     }
 }

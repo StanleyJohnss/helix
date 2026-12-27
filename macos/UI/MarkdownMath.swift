@@ -52,7 +52,9 @@ indirect enum MarkdownMath: Equatable {
                 j += input[j] == "\\" && !has(mark, at: j) ? 2 : 1
             }
             gaveUp[mark.description] = j
-            return nil
+            // A virtual closer at the very end lets a live formula use the
+            // same parser as the finished reply. Never cross a paragraph.
+            return streaming && (lines || j >= input.count) ? input.count : nil
         }
         func take(_ start: Int, _ body: Range<Int>, _ end: Int, display: Bool) {
             var text = String.UnicodeScalarView()
@@ -97,21 +99,30 @@ indirect enum MarkdownMath: Equatable {
                     j += 1
                 }
                 if run == count { i = j }
+                else if streaming, !input[i...].contains("\n") { break }
                 continue
             }
+            // An opening token by itself has no ink or height.
+            if streaming, (i + 1 == input.count && c == "$" && (i == 0 || input[i - 1].properties.isWhitespace)) ||
+                (i + 2 == input.count && (has("$$", at: i) || has("\\(", at: i) || has("\\[", at: i))) {
+                output.removeLast(input.count - i)
+                break
+            }
             if has("\\(", at: i), let end = close("\\)", from: i + 2, lines: false) {
-                take(i, i + 2..<end, end + 2, display: false)
-            } else if has("\\[", at: i), let end = close("\\]", from: i + 2, lines: true) ?? (streaming ? input.count : nil) {
+                take(i, i + 2..<end, min(end + 2, input.count), display: false)
+            } else if has("\\[", at: i), let end = close("\\]", from: i + 2, lines: true) {
                 take(i, i + 2..<end, min(end + 2, input.count), display: true)
-            } else if has("$$", at: i), let end = close("$$", from: i + 2, lines: true) ?? (streaming ? input.count : nil), end > i + 2 {
-                take(i, i + 2..<end, min(end + 2, input.count), display: true)
+            } else if has("$$", at: i), let end = close("$$", from: i + 2, lines: true), end > i + 2 {
+                // The first half of a closing pair is not part of the formula.
+                let partial = end == input.count && input.last == "$"
+                take(i, i + 2..<(partial ? end - 1 : end), min(end + 2, input.count), display: true)
             } else if c == "$", !has("$$", at: i), let end = close("$", from: i + 1, lines: false), formula(input, i, end) {
-                take(i, i + 1..<end, end + 1, display: false)
+                take(i, i + 1..<end, min(end + 1, input.count), display: false)
             } else {
                 i += c == "\\" ? 2 : 1
             }
         }
-        guard !spans.isEmpty else { return (source, []) }
+        guard !spans.isEmpty || output.count != input.count else { return (source, []) }
         var text = String.UnicodeScalarView()
         text.append(contentsOf: output)
         return (String(text), spans)
@@ -160,7 +171,7 @@ indirect enum MarkdownMath: Equatable {
     private static func formula(_ input: [Unicode.Scalar], _ start: Int, _ end: Int) -> Bool {
         let body = input[(start + 1)..<end]
         guard let first = body.first, let last = body.last, body.count <= 400, !body.contains("\n"),
-              !first.properties.isWhitespace, !last.properties.isWhitespace,
+              !first.properties.isWhitespace, end == input.count || !last.properties.isWhitespace,
               end + 1 >= input.count || !("0"..."9").contains(input[end + 1]) else { return false }
         if body.contains(where: { "\\^_={}<>".unicodeScalars.contains($0) }) { return true }
         // A lone variable such as $x$ or $n + 1$, never "$5 and $6".
@@ -757,13 +768,26 @@ private struct FormulaDrawing: NSViewRepresentable {
 struct MarkdownFormula: View {
     let source: String
     @Environment(\.helixType) private var type
+    @Environment(\.helixStreamingMarkdown) private var streaming
     @State private var layout: FormulaLayout?
+
+    // A chat keeps its parts but gives up their views when it closes.
+    // Reopening a formula must not start at the height of a single line.
+    private static let measured: NSCache<NSString, FormulaLayout> = {
+        let cache = NSCache<NSString, FormulaLayout>()
+        cache.countLimit = 64
+        return cache
+    }()
 
     var body: some View {
         let key = FormulaKey(source: source, size: type.size + 3)
+        let known = layout?.key == key ? layout : Self.measured.object(forKey: source as NSString)
+        let drawing = known?.key == key ? known : layout
         let ink = Color.helixConversation
         Group {
-            if let layout, layout.key == key {
+            // Keep the measured prefix while the worker lays out the next
+            // terms. A one-line TeX preview would collapse a tall formula.
+            if let layout = drawing, layout.key.size == key.size, source.utf8.starts(with: layout.key.source.utf8) {
                 let formula = FormulaDrawing(layout: layout, ink: ink)
                     .frame(width: ceil(layout.box.width) + 4, height: ceil(layout.box.height) + 4)
                 ViewThatFits(in: .horizontal) {
@@ -771,20 +795,24 @@ struct MarkdownFormula: View {
                     ScrollView(.horizontal) { formula.padding(.bottom, 8) }.fixedSize(horizontal: false, vertical: true)
                 }
             } else {
-                Text(verbatim: source).lineLimit(1).foregroundStyle(ink)
+                Text(verbatim: streaming ? " " : source).lineLimit(1).foregroundStyle(ink)
             }
         }
         .padding(.vertical, 4)
         .task(id: key) {
             guard layout?.key != key else { return }
+            if let known, known.key == key { layout = known; return }
             let task = Task.detached(priority: .userInitiated) { FormulaLayout(key) }
             let result = await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
-            if !Task.isCancelled { layout = result }
+            if !Task.isCancelled {
+                Self.measured.setObject(result, forKey: source as NSString)
+                layout = result
+            }
         }
         .textSelection(.disabled)
         .contentShape(Rectangle())
         .contextMenu { Button("Copy LaTeX") { HelixFormat.copy(source.trimmingCharacters(in: .whitespacesAndNewlines)) } }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Formula: " + (layout?.key == key ? layout?.label ?? source : source))
+        .accessibilityLabel("Formula: " + (drawing?.key == key ? drawing?.label ?? source : source))
     }
 }

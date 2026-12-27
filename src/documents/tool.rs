@@ -3,7 +3,10 @@
 use super::*;
 use serde_json::Map;
 use std::{
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     time::Instant,
 };
 
@@ -69,6 +72,36 @@ fn location(args: &Value) -> Result<Option<Location>> {
         Some(at) => Location::parse(at).map(Some),
         None => Ok(None),
     }
+}
+
+/// One deadline covers the whole folder. The last worker closes the channel,
+/// including if it unwinds. The thread scope joins them all on either path.
+fn search_workers(
+    count: usize,
+    stop: &CancellationToken,
+    limit: Duration,
+    search: impl Fn() + Sync,
+) {
+    let runtime = tokio::runtime::Handle::current();
+    let start = Instant::now();
+    std::thread::scope(|scope| {
+        let (running, done) = mpsc::channel::<()>();
+        for _ in 0..count {
+            let (running, search, runtime) = (running.clone(), &search, &runtime);
+            scope.spawn(move || {
+                // PDF helpers listen for child exits on the service runtime.
+                let _runtime = runtime.enter();
+                search();
+                drop(running);
+            });
+        }
+        drop(running);
+        if let Err(mpsc::RecvTimeoutError::Timeout) =
+            done.recv_timeout(limit.saturating_sub(start.elapsed()))
+        {
+            stop.cancel();
+        }
+    });
 }
 
 struct Call {
@@ -280,44 +313,34 @@ impl Call {
         let stop = self.cancel.child_token();
         type Found = (usize, Result<(Vec<Match>, usize)>);
         let found: Mutex<Vec<Found>> = Mutex::default();
-        let start = Instant::now();
-        std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..files.len().min(4))
-                .map(|_| {
-                    scope.spawn(|| {
-                        while !stop.is_cancelled() {
-                            let index = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(path) = files.get(index) else {
-                                break;
-                            };
-                            let result = super::read(path).and_then(|bytes| {
-                                // Folder searches pass over pictures and binaries.
-                                let kind = helix_documents::kind(path, &bytes);
-                                if !single && matches!(kind, Kind::Image | Kind::Mesh | Kind::Other)
-                                {
-                                    return Ok((Vec::new(), usize::MAX));
-                                }
-                                let found =
-                                    search_file(&self.app, path, &bytes, query, limit, &stop)?;
-                                // Matches give Astra places it may edit by.
-                                let documents = &self.app.documents;
-                                if found.1 > 0 && documents.seen(&self.run.thread, path).is_none() {
-                                    documents.saw(&self.run.thread, path, &digest(&bytes));
-                                }
-                                Ok(found)
-                            });
-                            found.lock().push((index, result));
-                        }
-                    })
-                })
-                .collect();
-            while !workers.iter().all(|worker| worker.is_finished()) {
-                if start.elapsed() > FOLDER_TIME && !single {
-                    stop.cancel();
-                }
-                std::thread::sleep(Duration::from_millis(10));
+        let search = || {
+            while !stop.is_cancelled() {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(path) = files.get(index) else {
+                    break;
+                };
+                let result = super::read(path).and_then(|bytes| {
+                    // Folder searches pass over pictures and binaries.
+                    let kind = helix_documents::kind(path, &bytes);
+                    if !single && matches!(kind, Kind::Image | Kind::Mesh | Kind::Other) {
+                        return Ok((Vec::new(), usize::MAX));
+                    }
+                    let found = search_file(&self.app, path, &bytes, query, limit, &stop)?;
+                    // Matches give Astra places it may edit by.
+                    let documents = &self.app.documents;
+                    if found.1 > 0 && documents.seen(&self.run.thread, path).is_none() {
+                        documents.saw(&self.run.thread, path, &digest(&bytes));
+                    }
+                    Ok(found)
+                });
+                found.lock().push((index, result));
             }
-        });
+        };
+        if single {
+            search();
+        } else {
+            search_workers(files.len().min(4), &stop, FOLDER_TIME, search);
+        }
         ensure!(!self.cancel.is_cancelled(), "Cancelled");
         partial |= stop.is_cancelled();
         let mut found = found.into_inner();
@@ -733,4 +756,24 @@ pub async fn execute(
         sources::screen(app, r, id, &mut out).await?;
     }
     Ok(out)
+}
+
+#[tokio::test]
+async fn folder_deadline_cancels_and_joins_each_worker() {
+    tokio::task::spawn_blocking(|| {
+        let stop = CancellationToken::new();
+        let finished = AtomicUsize::new(0);
+        search_workers(2, &stop, Duration::ZERO, || {
+            // Like a PDF helper, stay in the search until its owner cancels.
+            tokio::runtime::Handle::current().block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), stop.cancelled())
+                    .await
+                    .expect("The folder deadline did not stop the search");
+            });
+            finished.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(finished.into_inner(), 2);
+    })
+    .await
+    .unwrap();
 }

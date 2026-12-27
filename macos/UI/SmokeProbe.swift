@@ -3,7 +3,7 @@ import AppKit
 import QuartzCore
 import SwiftUI
 
-/// Watches the real window while the normal poller drives it. Unlike
+/// Watches the real window while the service subscription drives it. Unlike
 /// `measure`, it forces no snapshots, so the numbers are what a reader gets.
 @MainActor final class HelixSmokeProbe: NSObject {
     private let session: HelixSession
@@ -156,7 +156,7 @@ import SwiftUI
             CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes)
         }
 
-        // A driven window has no poller of its own.
+        // Scripted windows normally refresh only between commands.
         session.start()
         let cpu = Self.cpu(), start = CACurrentMediaTime(), instructions = HelixPerf.instructions()
         let first = still ? picture() : nil

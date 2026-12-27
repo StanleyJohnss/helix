@@ -169,16 +169,6 @@ enum HelixDialog: Identifiable {
 
 extension Transport: HelixDocumentService {}
 
-/// A streamed reply changes only the events of the open chat. Such a snapshot
-/// reaches the views that observe this and leaves the rest of the window alone.
-/// A view that reads events has to observe it.
-@MainActor final class HelixStream: ObservableObject {
-    static let shared = HelixStream()
-    /// After such a snapshot was taken in, with the records that differ if they are
-    /// known. The chat's list draws it without SwiftUI.
-    let changed = PassthroughSubject<[HelixObject]?, Never>()
-}
-
 /// Keep stable indexes across event-only updates. Each projection can be
 /// observed independently. Session still publishes the complete snapshot.
 @MainActor final class HelixLibrary: ObservableObject {
@@ -212,7 +202,7 @@ extension Transport: HelixDocumentService {}
     @Published private(set) var currentRuns: [HelixObject] = []
     private(set) var runPositions: [String: Int] = [:]
     private(set) var rootPositions: [Int] = []
-    private(set) var agentHues: [String: HelixHue] = [:]
+    private(set) var agents = HelixAgentIndex()
 
     func receive(_ snapshot: HelixObject) {
         let priorCount = currentRuns.count
@@ -220,7 +210,7 @@ extension Transport: HelixDocumentService {}
         if snapshot["runs_after"] as? NSNumber == nil || currentRuns.count < priorCount {
             runPositions.removeAll()
             rootPositions.removeAll()
-            agentHues.removeAll()
+            agents = HelixAgentIndex()
         }
         // Run IDs, parents and insertion order are immutable within a chat.
         for index in runPositions.count..<currentRuns.count {
@@ -229,23 +219,31 @@ extension Transport: HelixDocumentService {}
             if run.string("parent").isEmpty {
                 rootPositions.append(index)
             } else {
-                agentHues[run.recordID] = HelixHue.agent(agentHues.count)
+                agents.append(run.recordID)
             }
         }
     }
 }
 
-/// The service remains authoritative for all run state. Only navigation,
-/// drafts and view preferences are local to the interface.
+/// The service remains authoritative for all run state. Navigation and
+/// drafts are local to the interface.
 @MainActor final class HelixSession: ObservableObject {
     let transport = Transport()
     /// The last snapshot changed nothing but events.
     private var streamed = false
+    /// A preview only appends text to rows the transcript already has.
+    private var appendingText = false
     /// What a reply says has not changed, so that nothing compares it, and the only
     /// records that did. For the next snapshot.
     private var carried: Set<String> = [], revised: [HelixObject]?
     private(set) var snapshot: HelixObject = [:] {
         willSet {
+            // Inspectors and status labels observe event metadata. Only the
+            // transcript needs an update while the same row grows.
+            if appendingText && !HelixPerf.publishAll {
+                streamed = true
+                return
+            }
             streamed = Self.onlyEvents(change: snapshot, to: newValue, besides: carried)
             if streamed { HelixStream.shared.objectWillChange.send() } else { objectWillChange.send() }
         }
@@ -254,7 +252,7 @@ extension Transport: HelixDocumentService {}
             defer {
                 HelixPerf.end("derive", began)
                 let revised = revised
-                (carried, self.revised) = ([], nil)
+                (carried, self.revised, appendingText) = ([], nil, false)
                 if streamed { HelixStream.shared.changed.send(revised) }
             }
             if streamed {
@@ -284,8 +282,6 @@ extension Transport: HelixDocumentService {}
     var rootPositions: [Int] { runIndex.rootPositions }
     private(set) var events: [HelixObject] = []
     private(set) var snapshotVersion: UInt64 = 0
-    /// An agent keeps its color after it leaves the recent activity list.
-    var agentHues: [String: HelixHue] { runIndex.agentHues }
     @Published private(set) var page: HelixPage = .home {
         didSet {
             if page == .scheduled { scheduleState.receive(snapshot) }
@@ -295,7 +291,9 @@ extension Transport: HelixDocumentService {}
     private(set) var scheduleState = PlannerViewState()
     @Published private(set) var lastThread: String?
     @Published private(set) var offline: String?
-    @Published private(set) var stopped = false
+    @Published private(set) var stopped = false {
+        didSet { if stopped { HelixIntents.sessionChanged.send() } }
+    }
     @Published private(set) var loadingEarlier = false
     @Published private(set) var loadingLater = false
     @Published private var passage: HelixPassage? {
@@ -428,6 +426,38 @@ extension Transport: HelixDocumentService {}
     @Published var controlsInset: CGFloat = 0
     private let pastes = HelixPastedFiles()
     let appearance = HelixAppearance()
+    private var appearanceSync: HelixAppearanceSync?
+    private var savingAppearance = false
+
+    func observeAppearance(defaults: UserDefaults?) {
+        let sync = HelixAppearanceSync(appearance, defaults: defaults)
+        sync.changed = { [weak self] in self?.saveAppearance() }
+        appearanceSync = sync
+    }
+
+    // Serialize rapid selections. A concurrent config edit returns its new
+    // revision so only the outstanding local fields need another write.
+    private func saveAppearance() {
+        guard !savingAppearance, connected, !restarting, let sync = appearanceSync else { return }
+        savingAppearance = true
+        Task {
+            defer { savingAppearance = false }
+            do {
+                while connected, !restarting, let patch = sync.nextUpdate() {
+                    let base = patch.number("revision")
+                    guard let result = try await transport.send("appearance.set", patch) as? HelixObject,
+                          result["revision"] is NSNumber, result.number("revision") != base
+                    else { throw CocoaError(.coderReadCorrupt) }
+                    sync.receive(result, replyTo: base)
+                }
+            } catch {
+                if connected, !restarting, !working.contains("stop") {
+                    failure = "Helix couldn’t sync your appearance settings. " + error.localizedDescription
+                }
+            }
+        }
+    }
+
     var typography: HelixTypography {
         get { appearance.typography }
         set { appearance.typography = newValue }
@@ -493,19 +523,27 @@ extension Transport: HelixDocumentService {}
     @Published private var pendingChats: [String: HelixObject] = [:]
     private var pendingStates: [String: HelixObject] = [:]
     private var savingStates = Set<String>()
-    private var poller: Task<Void, Never>?
-    /// Ends when the service has something new. Cancel it to poll sooner.
-    private var snapshotWait: Task<Void, Error>?
+    private var following = false
+    private var subscribedThread: String?
+    private var subscription: Task<Void, Never>?
+    private var retry: Task<Void, Never>?
+    private var retryDelay = 40
     private var generation = 0
     private var fetched = false
-    private var pollInFlight = false
-    private var needsReload = false
+    private var refreshing = false
+    /// While a read is in flight, remember the strongest pending request.
+    private var refreshAgain: Bool?
     private var knownQuestions: Set<String> = []
     private var cursor: Int64?
     /// The snapshot that `projects` and `threads` reflect. Unlike `cursor`, it
     /// stays valid when another chat is opened.
     private var listCursor: Int64?
     private var selectionFile: URL { Transport.root.appendingPathComponent("selected-thread") }
+
+    deinit {
+        subscription?.cancel()
+        retry?.cancel()
+    }
 
     var provider: HelixObject { snapshot.object("provider") }
     var gmail: HelixObject { snapshot.object("gmail") }
@@ -654,7 +692,7 @@ extension Transport: HelixDocumentService {}
     }
 
     // The title bar or a pending question can create the draft before this
-    // chat's first snapshot. Later polls must preserve deliberate edits.
+    // chat's first snapshot. Later snapshots must preserve deliberate edits.
     private func loadSelection(_ draft: HelixDraft) {
         guard !draft.selectionLoaded else { return }
         draft.selectionLoaded = true
@@ -674,44 +712,100 @@ extension Transport: HelixDocumentService {}
 
     func start() {
         connectWorkspace()
+        stopListening()
+        following = true
+        generation += 1
         cursor = nil
         listCursor = nil
         updateHealthy = false
         stopped = false
         offline = nil
-        // The first snapshot may bring nothing but events.
         refreshMenu()
         transport.start()
-        poller?.cancel()
-        snapshotWait?.cancel()
-        poller = Task { [weak self] in
-            while let self, !Task.isCancelled && !self.stopped {
-                let started = ContinuousClock.now
-                await self.refresh()
-                let updating = ["checking", "downloading", "deferred"].contains(self.update.string("status"))
-                let searching = self.active?.string("stage") == "search"
-                if self.offline != nil {
-                    try? await Task.sleep(for: .seconds(2))
-                } else if searching || (!self.hasActiveWork && !updating), let cursor = self.cursor {
-                    // Wake on sources instead of sleeping through the result. Keep
-                    // the usual active refresh deadline for time-based changes.
-                    let wait = Task { [transport = self.transport] in
-                        _ = try await transport.send("snapshot.wait", ["cursor": cursor, "hold_ms": searching ? 300 : 3_600_000])
-                    }
-                    self.snapshotWait = wait
-                    do {
-                        try await wait.value
-                        // Bound refreshes even when unrelated jobs write constantly.
-                        if !searching { try? await Task.sleep(for: .milliseconds(50)) }
-                        try? await Task.sleep(until: started.advanced(by: .milliseconds(searching ? 33 : 300)))
-                    } catch {
-                        try? await Task.sleep(for: .milliseconds(searching ? 300 : 2_000))
-                    }
-                } else {
-                    try? await Task.sleep(for: .milliseconds(300))
+        Task { await refresh(force: true) }
+    }
+
+    private func stopListening() {
+        subscription?.cancel()
+        subscription = nil
+        retry?.cancel()
+        retry = nil
+        following = false
+    }
+
+    /// Open after the first snapshot and update health handshake. A change
+    /// during connection setup is detected by the initial cursor comparison.
+    private func listen() {
+        guard following, !stopped, !restarting, connected, cursor != nil,
+              subscription == nil || subscribedThread != threadID else { return }
+        retry?.cancel()
+        retry = nil
+        subscription?.cancel()
+        subscribedThread = threadID
+        let instance = snapshot.number("instance")
+        subscription = Task { [weak self, transport, threadID] in
+            do {
+                try await transport.subscribe(thread: threadID) { [weak self] frames in
+                    guard let self, self.threadID == threadID else { throw CancellationError() }
+                    await self.receive(frames, for: threadID, from: instance)
                 }
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.reconnect()
             }
         }
+    }
+
+    private func reconnect() {
+        guard following, !stopped, !restarting else { return }
+        subscription?.cancel()
+        subscription = nil
+        generation += 1
+        updateHealthy = false
+        cursor = nil
+        listCursor = nil
+        retry?.cancel()
+        // Only a lost connection backs off. A healthy idle socket never wakes.
+        let delay = retryDelay
+        retryDelay = min(2000, delay * 2)
+        retry = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+            await self?.refresh(force: true)
+        }
+    }
+
+    private func receive(_ frames: [HelixPush], for thread: String?, from instance: Int64) async {
+        guard snapshot.number("instance") == instance else { return reconnect() }
+        var refreshWindow = false, full = false
+        for frame in frames {
+            switch frame {
+            case let .ready(service, at):
+                guard service == instance else { return reconnect() }
+                retryDelay = 40
+                full = cursor != at
+            case let .changed(at):
+                if at > (cursor ?? 0) { refreshWindow = true }
+            case let .checkpoint(at, _, run, _) where at > (cursor ?? 0):
+                // An agent has a separately paged transcript. Only an open
+                // detail view needs its timeline, including events off this page.
+                if activityPresented, case let .activity(item) = activityPanel,
+                   item.kind == .subagent, item.run == run { refreshWindow = true }
+            case .clock: full = true
+            default: break
+            }
+        }
+        if full || refreshWindow { await refresh(force: full) }
+        let edits = await HelixStream.preview(frames) {
+            guard !Task.isCancelled, let cursor, threadID == thread, current, !composingNewChat,
+                  snapshot.number("instance") == instance else { return nil }
+            return (events, cursor)
+        } resync: {
+            await refresh(force: true)
+        }
+        guard let edits, !edits.revised.isEmpty else { return }
+        appendingText = true
+        revised = edits.revised
+        snapshot["events"] = edits.events
     }
 
     func reload() {
@@ -732,6 +826,7 @@ extension Transport: HelixDocumentService {}
            let next = transport.sendNow("snapshot", args, within: .milliseconds(12)) as? HelixObject,
            (try? take(next, args: args, force: false)) == true {
             if let info = next["update"] as? HelixObject { receiveUpdate(info) }
+            listen()
             return
         }
         Task { await refresh() }
@@ -740,21 +835,34 @@ extension Transport: HelixDocumentService {}
     /// Never apply a reply to a thread selected after the request was sent.
     func refresh(force: Bool = false) async {
         guard !stopped && !restarting else { return }
-        guard !pollInFlight else { needsReload = true; return }
-        pollInFlight = true
+        guard !refreshing else { refreshAgain = force || refreshAgain == true; return }
+        refreshing = true
         defer {
-            pollInFlight = false
-            if needsReload {
-                needsReload = false
-                Task { await refresh() }
+            refreshing = false
+            if let force = refreshAgain {
+                refreshAgain = nil
+                Task { await refresh(force: force) }
+            } else {
+                listen()
             }
         }
         let requestGeneration = generation
         let args = snapshotArguments(force: force)
         do {
-            let value = try await transport.send("snapshot", args)
-            guard requestGeneration == generation, !stopped, let next = value as? HelixObject,
+            // A thread switch cancels its subscription, but this reply can
+            // carry the only install handoff. Finish the read independently.
+            let value = try await Task { try await transport.send("snapshot", args) }.value
+            guard !stopped, let next = value as? HelixObject else { return }
+            // A concurrent page switch can invalidate the transcript, but the
+            // verified installer hands off to this process exactly once.
+            if next.object("update").string("status") == "installing" {
+                receiveUpdate(next.object("update"))
+                return
+            }
+            let wasConnected = connected
+            guard requestGeneration == generation,
                   try take(next, args: args, force: force) else { return }
+            if !wasConnected || !updateHealthy { HelixIntents.sessionChanged.send() }
             if !updateHealthy, next["update"] != nil {
                 _ = try await transport.send("update.healthy")
                 updateHealthy = true
@@ -775,10 +883,9 @@ extension Transport: HelixDocumentService {}
             guard requestGeneration == generation, !stopped, !Task.isCancelled else { return }
             cursor = nil
             listCursor = nil
-            // Another request failed while the poller was idle. Retry soon.
-            snapshotWait?.cancel()
             offline = error.localizedDescription
             refreshMenu()
+            reconnect()
         }
     }
 
@@ -816,6 +923,19 @@ extension Transport: HelixDocumentService {}
         }
         let merging = HelixPerf.mark()
         (carried, revised) = ([], nil)
+        // A command can also request a full window while the subscription
+        // stays open. Preserve only previews from this exact service and chat.
+        if subscription != nil, current, threadID == next.string("thread"),
+           next.number("instance") == snapshot.number("instance") {
+            var rows = next.rows("events")
+            for index in rows.indices where rows[index].object("data").flag("streaming") {
+                let event = rows[index]
+                if let preview = events.last(where: { $0.number("id") == event.number("id") }) {
+                    rows[index] = HelixStream.reconcile(event, with: preview)
+                }
+            }
+            next["events"] = rows
+        }
         // The window below leaves out changes to events it does not hold.
         revisePassage(next)
         if let since = (next["lists_after"] as? NSNumber)?.int64Value {
@@ -862,6 +982,7 @@ extension Transport: HelixDocumentService {}
                     .filter { visible.contains($0.string("artifact_id")) }
             }
         } else if current, threadID == next.string("thread"), next.flag("has_earlier"),
+                  next.number("instance") == snapshot.number("instance"),
                   let first = next.rows("events").first?.number("id") {
             // Only retain a prefix if the pages have a known shared event.
             // A connection gap larger than a page must not hide a hole.
@@ -1023,7 +1144,7 @@ extension Transport: HelixDocumentService {}
         }
     }
 
-    /// A normal poll may have advanced the tail while this page was loading.
+    /// A snapshot may have advanced the tail while this page was loading.
     /// Always join against the current head, never a saved snapshot.
     @discardableResult
     func loadEarlier() async -> Bool {
@@ -1205,6 +1326,7 @@ extension Transport: HelixDocumentService {}
         snapshot = new
         keepingLists = false
         keepingRuns = false
+        if let preferences = new["appearance"] as? HelixObject { appearanceSync?.receive(preferences) }
         joinPassage()
         // Only the open chat's events have changed.
         if streamed, fetched, current { return markViewed() }
@@ -1369,6 +1491,9 @@ extension Transport: HelixDocumentService {}
             if case .chat(let id) = target, pendingChats[id] != nil {
                 clearTranscript()
             }
+            subscription?.cancel()
+            subscription = nil
+            listCursor = nil
             page = target
             if open, threadID != nil { openPanel() }
             reloadNow()
@@ -1949,8 +2074,7 @@ extension Transport: HelixDocumentService {}
         working.insert("stop")
         Task {
             defer { working.remove("stop"); refreshMenu() }
-            poller?.cancel()
-            snapshotWait?.cancel()
+            stopListening()
             generation += 1
             transport.suspend()
             do {
@@ -1980,7 +2104,7 @@ extension Transport: HelixDocumentService {}
 extension HelixSession {
     /// As after Stop Helix Service, which asks first.
     func pretendStopped() {
-        poller?.cancel()
+        stopListening()
         generation += 1
         stopped = true
         refreshMenu()
@@ -2077,8 +2201,7 @@ extension HelixSession {
         }
         restarting = true
         generation += 1
-        poller?.cancel()
-        snapshotWait?.cancel()
+        stopListening()
     }
 
     func resumeAfterFailedRestart() -> Bool {

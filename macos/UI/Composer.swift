@@ -270,6 +270,7 @@ struct HelixComposer: View {
                 .frame(maxWidth: .infinity).padding(.bottom, 8)
         } else if empty {
             HelixProjectBar(session: session, draft: draft, threadID: threadID).id(threadID)
+                .helixLocalAccent(HelixStyle.current.colors.sidebarAccent)
                 .padding(.bottom, 20)
                 .background {
                     let shape = HelixShape(18, .continuous, top: true)
@@ -317,6 +318,7 @@ struct HelixComposer: View {
                 controls(answering: false)
             }
         }
+        .helixLocalAccent(HelixStyle.current.colors.surfaceAccent)
         .disabled(draft.sending)
         .padding(.horizontal, 8).padding(.top, session.selectedQuestion != nil || tight ? 10 : 16).padding(.bottom, 8)
         .background {
@@ -325,7 +327,8 @@ struct HelixComposer: View {
                         x: lift?.x ?? 0, y: lift?.y ?? 2)
         }
         .overlay {
-            border.strokeBorder(hoveringFiles ? Color.helixMint : focused && !answering ? .helixConversation.opacity(0.25) : .helixComposerLine,
+            let focus = HelixStyle.current.overridesAccent ? Color.helixSurfaceMint : .helixConversation.opacity(0.25)
+            border.strokeBorder(hoveringFiles ? Color.helixSurfaceMint : focused && !answering ? focus : .helixComposerLine,
                                 lineWidth: hoveringFiles ? 2 : max(1, HelixStyle.current.frame))
                 .helixMotion(HelixMotion.quick, value: focused)
                 .allowsHitTesting(false)
@@ -860,7 +863,7 @@ struct HelixMessageEditor: NSViewRepresentable {
         text.textContainer?.lineFragmentPadding = 0
         text.font = type.editor
         text.textColor = NSColor(Color.helixConversation)
-        text.insertionPointColor = NSColor(Color.helixMint)
+        text.insertionPointColor = NSColor(Color.helixSurfaceMint)
         text.string = draft.text
         if let selection = draft.themeSelection {
             draft.themeSelection = nil
@@ -880,7 +883,7 @@ struct HelixMessageEditor: NSViewRepresentable {
         coordinator.parent = self
         text.isEditable = !draft.sending
         text.textColor = NSColor(Color.helixConversation)
-        text.insertionPointColor = NSColor(Color.helixMint)
+        text.insertionPointColor = NSColor(Color.helixSurfaceMint)
         if !text.hasMarkedText(), text.font != type.editor {
             text.font = type.editor
             coordinator.invalidateMeasurement()
@@ -953,8 +956,8 @@ struct HelixMessageEditor: NSViewRepresentable {
             layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: all)
             layout.removeTemporaryAttribute(.foregroundColor, forCharacterRange: all)
             for tag in HelixScreenTags.matches(in: text.string, count: count) {
-                layout.addTemporaryAttributes([.backgroundColor: NSColor(Color.helixMint.opacity(0.18)),
-                                               .foregroundColor: NSColor(Color.helixAccentText)],
+                layout.addTemporaryAttributes([.backgroundColor: NSColor(Color.helixSurfaceMint.opacity(0.18)),
+                                               .foregroundColor: NSColor(Color.helixSurfaceAccentText)],
                                               forCharacterRange: tag.range)
             }
         }

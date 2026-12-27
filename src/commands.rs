@@ -41,9 +41,17 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
     if cmd == "snapshot.wait" {
         return wait_for_change(app, a).await;
     }
+    if cmd == "thread.wait" {
+        return wait_for_result(app, required(a, "thread")?).await;
+    }
     if matches!(
         cmd,
-        "instructions.get" | "instructions.set" | "prompt.list" | "prompt.save" | "prompt.delete"
+        "instructions.get"
+            | "instructions.set"
+            | "prompt.list"
+            | "prompt.save"
+            | "prompt.delete"
+            | "appearance.set"
     ) {
         let app = app.clone();
         let cmd = cmd.to_owned();
@@ -51,6 +59,7 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
         return tokio::task::spawn_blocking(move || {
             let _activity = app.updates.activity()?;
             match cmd.as_str() {
+                "appearance.set" => config::sync_appearance(&app, args),
                 "instructions.get" => guidance::settings(&app.home),
                 "instructions.set" => app.instruction_writer.save(&app, &id, &args),
                 _ => prompts::command(&app, &cmd, &args),
@@ -58,7 +67,7 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
         })
         .await?;
     }
-    let _activity = if cmd == "broker.next" {
+    let _activity = if matches!(cmd, "broker.next" | "remote.wait") {
         None
     } else {
         Some(app.updates.activity()?)
@@ -1085,6 +1094,22 @@ fn control(
         _ => bail!("Unknown run control"),
     }
     Ok(json!({}))
+}
+
+/// An open question can coexist with independent work. Return only when
+/// the owner is needed or the task is no longer running. Arm before reading
+/// so the final commit cannot slip between the query and the await.
+async fn wait_for_result(app: &App, thread: &str) -> Result<Value> {
+    loop {
+        let changed = app.push.state.notified();
+        let result = chats::result(&app.db.lock(), thread)?;
+        match s(&result["status"]) {
+            "ready" | "running" => {}
+            "waiting" if result["questions"].as_array().is_none_or(Vec::is_empty) => {}
+            _ => return Ok(result),
+        }
+        changed.await;
+    }
 }
 
 /// Answer once a snapshot would differ from the one at `cursor`. An idle

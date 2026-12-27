@@ -13,7 +13,7 @@ Call `help` with `{"name":"workspace","topic":"code"}` for a Code Mode example a
 | `patch` | `patch` is a unified diff for one existing UTF-8 project file. Supply `--- a/path` and `+++ b/path`. Each hunk must still match at its old location. Atomic replacement follows a symbolic link to its target and preserves basic permission bits. Other hard links keep the original file. Extended attributes and ACLs may change. |
 | `image` | `path` names a PNG, JPEG, WebP or GIF up to 12 MiB. Helix decodes the image in the foreground and returns the original bytes, dimensions and MIME type. |
 | `fetch` | Pass `tool: "cargo"` to download Rust dependencies. Helix runs `cargo fetch` in your home directory with the project’s manifest, skipping the project’s Cargo configuration. |
-| `wait_file` | `path` names a regular file. The file and its parent directory can appear after registration. Two matching observations 250 ms apart report readiness. A writer that pauses longer can appear finished. Prefer a final rename by the producer. |
+| `wait_file` | `path` names a regular file. Helix watches the nearest existing directory for missing folders and the file. After 250 ms without writes, Helix reopens the path and verifies the same file version. A writer that pauses longer can appear finished. Prefer a final rename by the producer. |
 
 All six operations accept an optional `fork` ID. The service selects the corresponding directory before launch. Local Code Mode helpers and nested calls, including extensions, inherit that directory. A nested workspace call can select another fork. The `jobs` list retains each job’s fork after completion.
 
@@ -147,7 +147,7 @@ Selection runs while copying the transcript and costs CPU for large text files. 
 
 Add `# CCM_FULL` to a Bash command or `// CCM_FULL` to a Code Mode script to keep the usual head and tail. This respects the existing preview limit. Use [memory read or recall](../memory/README.md#planning-a-batch) with the returned `source_id` to check the original.
 
-The project picker and patch helper exclude the app, update channel and service database as direct targets. These checks do not constrain arbitrary Bash commands. Each job has a process group. The helper monitors the service and the service stops the group before reaping its leader. Cancellation never uses a PID loaded from disk. A process that creates its own session can outlive the job. On completion, timeout or cancellation, Helix saves the output already in the pipes and closes its read ends without waiting for detached writers.
+The project picker and patch helper exclude the app, update channel and service database as direct targets. These checks do not constrain arbitrary Bash commands. Each job has a process group. The helper subscribes to the service’s exit with macOS kqueue and stops its group if the service dies. On normal completion the service stops the group before reaping its leader. Cancellation never uses a PID loaded from disk. A process that creates its own session can outlive the job. On completion, timeout or cancellation, Helix saves the output already in the pipes and closes its read ends without waiting for detached writers.
 
 ## Verification
 

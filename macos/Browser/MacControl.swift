@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Combine
 import ScreenCaptureKit
 
 struct HelixMacFocus<Element: Equatable>: Equatable {
@@ -85,7 +86,10 @@ final class HelixMacControl {
     private let inactiveApp = HelixBrowserError("The requested app is not in front. Check status, then focus the intended app before reading it again.")
     private let focusError = HelixBrowserError("The app, window or field changed. Read the foreground window again.")
 
+    private let resetActivation = PassthroughSubject<Void, Never>()
+
     func reset() {
+        resetActivation.send()
         pointer?.dismiss()
         selections = nil
         observed = nil
@@ -173,13 +177,26 @@ final class HelixMacControl {
             guard active() else { throw CancellationError() }
             application = try await NSWorkspace.shared.openApplication(at: url, configuration: configuration)
         }
-        // An accepted request does not guarantee foreground ownership.
-        for _ in 0..<80 {
-            guard active(), !application.isTerminated else { break }
+        // An accepted request does not guarantee foreground ownership. Watch
+        // first, then check so an activation during registration isn't lost.
+        let (changes, signal) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let events = application.publisher(for: \.isActive, options: .new)
+            .merge(with: application.publisher(for: \.isFinishedLaunching, options: .new),
+                   application.publisher(for: \.isTerminated, options: .new),
+                   NSWorkspace.shared.publisher(for: \.frontmostApplication, options: .new).map { $0 === application })
+            .sink { _ in signal.yield(()) }
+        let reset = resetActivation.sink { signal.finish() }
+        let deadline = Task {
+            try await Task.sleep(for: .seconds(2))
+            signal.finish()
+        }
+        defer { deadline.cancel(); events.cancel(); reset.cancel() }
+        var iterator = changes.makeAsyncIterator()
+        while active(), !application.isTerminated {
             if application.isFinishedLaunching && Self.foregroundPID(bundle) == application.processIdentifier {
                 return ["ok": true, "bundle": bundle, "pid": application.processIdentifier, "active": true]
             }
-            try await Task.sleep(for: .milliseconds(25))
+            guard await iterator.next() != nil else { break }
         }
         return ["ok": false, "outcome_unknown": true, "error": "The app didn’t take focus. Check status before sending input."]
     }

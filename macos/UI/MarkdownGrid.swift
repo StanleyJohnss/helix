@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 
 /// The cells of a table, laid out by TextKit. A table that grows keeps those
@@ -32,6 +33,8 @@ import SwiftUI
         let align: MarkdownBlock.Table.Alignment
         private let face: Face
         private(set) lazy var text = MarkdownNative.cell(content, header: face.header, align: align, type: face.type)
+        /// The space that gives an empty cell its height is not a prefix.
+        fileprivate var value: String { content.characters.isEmpty ? "" : text.string }
         private let single: CGFloat?
         fileprivate let natural: CGFloat
         private var layout: NSTextLayoutManager?
@@ -76,8 +79,13 @@ import SwiftUI
             return layout
         }
 
-        fileprivate func draw(at origin: NSPoint, width: CGFloat, in context: CGContext) {
+        fileprivate func draw(at origin: NSPoint, width: CGFloat, in context: CGContext, ink: MarkdownPace?) {
             let layout = lay(width)
+            // Identical cells share a layout. Limit its temporary ink to this draw.
+            if let ink, let storage {
+                MarkdownRendering(layout: layout, storage: storage).paint(ink, at: CACurrentMediaTime(), refresh: true)
+            }
+            defer { if ink != nil { layout.invalidateRenderingAttributes(for: layout.documentRange) } }
             layout.enumerateTextLayoutFragments(from: layout.documentRange.location, options: [.ensuresLayout]) { fragment in
                 let place = fragment.layoutFragmentFrame.origin
                 fragment.draw(at: CGPoint(x: origin.x + place.x, y: origin.y + place.y), in: context)
@@ -147,6 +155,8 @@ import SwiftUI
     private var rowsHeight: CGFloat = 0, sideways = false
     private var rows: [Band] = []
     private var spare: [Row] = []
+    private var fading: [Band] = []
+    private var clock: CADisplayLink?
     /// The part of this view that is near the window. Nothing for all of it.
     private var near: ClosedRange<CGFloat>?
     private let page = MarkdownGridPage()
@@ -176,6 +186,7 @@ import SwiftUI
     var holds: Bool { (scroll?.contentView.bounds.minX ?? 0) > 0.5 }
 
     func reuse() {
+        finishReveal()
         leave()
         (measured, near) = (nil, nil)
         // The same table may come back, with a height that is known.
@@ -183,11 +194,14 @@ import SwiftUI
         scroll?.contentView.scroll(to: .zero)
     }
 
-    func show(_ grid: MarkdownGrid, gap: CGFloat, lead: CGFloat, open: OpenURLAction?) {
+    func show(_ grid: MarkdownGrid, gap: CGFloat, lead: CGFloat, open: OpenURLAction?,
+              reveal: MarkdownTextView.Reveal = .none, now: TimeInterval = CACurrentMediaTime()) {
         self.open = open
         let content = grid.content
         if gap != self.gap || lead != self.lead { (self.gap, self.lead, measured) = (gap, lead, nil) }
-        guard self.grid !== grid || shown != grid.version else { return }
+        let first = self.grid !== grid || reveal == .first
+        if first || reveal == .none { finishReveal() }
+        guard first || shown != grid.version else { return }
         (self.grid, shown, measured) = (grid, grid.version, nil)
         while rows.count > content.rows.count {
             let row = rows.removeLast()
@@ -196,13 +210,79 @@ import SwiftUI
         }
         for (index, cells) in content.rows.enumerated() {
             if index == rows.count { rows.append(Band()) }
-            rows[index].show(cells, line: index == content.rows.count - 1 ? .none : index == 0 ? .head : .plain,
-                             heading: index == 0 ? nil : content.rows[0])
+            let row = rows[index]
+            let old = first ? [] : row.cells
+            row.show(cells, line: index == content.rows.count - 1 ? .none : index == 0 ? .head : .plain,
+                     heading: index == 0 ? nil : content.rows[0])
+            if reveal != .none {
+                if row.view != nil { animate(row, from: old, at: now) }
+                else if old.isEmpty { row.arrived = now }
+            }
         }
         if let edited {
-            if edited.cells.indices.contains(column) { text.show(edited.cells[column].text) } else { leave() }
+            if edited.cells.indices.contains(column) { text.show(edited.cells[column].text, reveal: reveal) } else { leave() }
         }
         needsLayout = true
+    }
+
+    /// Mounted rows share a clock. Only changed cells need rendering attributes.
+    private func animate(_ row: Band, from old: [MarkdownGrid.Cell], at now: TimeInterval) {
+        let idle = row.ink.isEmpty
+        if old.count > row.cells.count { row.ink = row.ink.filter { row.cells.indices.contains($0.key) } }
+        for (index, cell) in row.cells.enumerated() {
+            let previous = old.indices.contains(index) ? old[index] : nil
+            guard previous !== cell else { continue }
+            let prefix = previous?.value ?? "", next = cell.value
+            guard next.utf8.starts(with: prefix.utf8) else { row.ink[index] = nil; continue }
+            if next.utf16.count > prefix.utf16.count {
+                row.ink[index, default: MarkdownPace()].append(next, after: prefix.utf16.count, now: now)
+            }
+        }
+        if idle, !row.ink.isEmpty {
+            fading.append(row)
+            row.view?.needsDisplay = true
+            startClock()
+        } else if !idle, row.ink.isEmpty {
+            fading.removeAll { $0 === row }
+        }
+    }
+
+    private func startClock() {
+        if clock == nil, window != nil, !fading.isEmpty {
+            clock = MarkdownRendering.clock(for: self, selector: #selector(frame(_:)))
+        }
+    }
+
+    @objc private func frame(_ sender: CADisplayLink) {
+        let now = CACurrentMediaTime()
+        fading.removeAll { row in
+            row.view?.needsDisplay = true
+            for index in row.ink.keys {
+                _ = row.ink[index]?.retire(at: now)
+                if row.ink[index]?.spans.isEmpty == true { row.ink[index] = nil }
+            }
+            return row.ink.isEmpty
+        }
+        if fading.isEmpty { clock?.invalidate(); clock = nil }
+    }
+
+    func finishReveal() {
+        clock?.invalidate()
+        clock = nil
+        for row in fading { row.ink = [:]; row.view?.needsDisplay = true }
+        fading = []
+        for row in rows { row.arrived = nil }
+        if edited != nil { text.finishReveal() }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { finishReveal() } else { startClock() }
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        finishReveal()
     }
 
     func height(width: CGFloat) -> CGFloat {
@@ -302,6 +382,10 @@ import SwiftUI
         } else {
             let view = spare.popLast() ?? Row()
             (view.band, row.view) = (row, view)
+            if let start = row.arrived {
+                row.arrived = nil
+                if CACurrentMediaTime() - start < MarkdownPace.window + MarkdownReveal.duration { animate(row, from: [], at: start) }
+            }
             view.needsDisplay = true
             // The text view stays above the rows.
             if text.superview === page { page.addSubview(view, positioned: .below, relativeTo: text) } else { page.addSubview(view) }
@@ -371,6 +455,8 @@ import SwiftUI
         enum Line { case none, head, plain }
 
         private(set) var cells: [MarkdownGrid.Cell] = []
+        var arrived: TimeInterval?
+        var ink: [Int: MarkdownPace] = [:]
         private(set) var line = Line.none
         private var widths: [CGFloat] = [], spacing: CGFloat = 0, padding: CGFloat = 0
         private(set) var heading: [MarkdownGrid.Cell]?
@@ -452,7 +538,7 @@ import SwiftUI
             let line = band.line
             for index in band.cells.indices where index != band.edited {
                 guard let frame = band.frame(of: index) else { continue }
-                band.cells[index].draw(at: frame.origin, width: frame.width, in: context)
+                band.cells[index].draw(at: frame.origin, width: frame.width, in: context, ink: band.ink[index])
             }
             guard line != .none else { return }
             let thick: CGFloat = line == .head ? 1 : 0.5

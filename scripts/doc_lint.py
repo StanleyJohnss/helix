@@ -22,6 +22,9 @@ def protocol():
     arms = re.findall(r'(?m)^\s*("[\w.-]+"(?:\s*\|\s*"[\w.-]+")*)\s*=>', dispatch)
     guards = re.findall(r'matches!\(\s*cmd\s*,([^)]*)\)', dispatch)
     commands = set(re.findall(r'"([\w.-]+)"', " ".join(arms + guards)))
+    # The subscription and update handshake own their sockets directly.
+    ipc_server = (ROOT / "src/ipc.rs").read_text()
+    commands.update(re.findall(r'\bif\s+cmd\s*==\s*"([\w.-]+)"\s*\{', ipc_server))
     commands.update(re.findall(r'\bcmd\s*==\s*"([\w.-]+)"', dispatch))
     for prefix, cases in re.findall(
         r'cmd\.strip_prefix\("(\w+\.)"\)\s*\{[^{}]*?matches!\(op,([^)]*)\)', dispatch

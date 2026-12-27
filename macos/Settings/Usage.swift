@@ -73,6 +73,7 @@ struct HelixUsageControl: View {
     let compact: Compaction?
     private let showMemory: (() -> Void)?
     @Binding private var selected: Meter?
+    @ObservedObject private var website = UsageWebsite.shared
     @Environment(\.helixWindowVisible) private var visible
     @State private var active = NSApp.isActive
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -115,6 +116,7 @@ struct HelixUsageControl: View {
     }
 
     var body: some View {
+        let refresh = visible && active ? website.nextRefresh(for: account) : nil
         HStack(spacing: 0) {
             if account != nil || !runs.isEmpty {
                 TimelineView(.explicit(report.ticks)) { _ in
@@ -141,12 +143,8 @@ struct HelixUsageControl: View {
         .onAppear { active = NSApp.isActive }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in active = true }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in active = false }
-        .task(id: visible && active ? account : nil) {
-            guard visible, active, let account else { return }
-            while !Task.isCancelled {
-                if NSApp.isActive { UsageWebsite.shared.refresh(account, maxAge: 300) }
-                do { try await Task.sleep(for: .seconds(60)) } catch { return }
-            }
+        .task(id: refresh) {
+            if let refresh { await website.refreshWhenDue(refresh) }
         }
     }
 
@@ -235,6 +233,7 @@ struct HelixUsageControl: View {
                         UsageBar(limit: limit, now: now, fill: .helixMint)
                     }
                 }
+                ResetNoticeRow(hasPlan: hasPlan, selected: $selected)
                 if let chat {
                     if hasPlan { Divider() }
                     chatDetails(chat)
@@ -247,6 +246,7 @@ struct HelixUsageControl: View {
             .meterPanel()
         }
         .onAppear {
+            ResetMonitor.shared.refresh()
             if let account { UsageWebsite.shared.refresh(account, maxAge: 60) }
         }
     }
@@ -370,6 +370,65 @@ struct HelixUsageControl: View {
             Text(value).multilineTextAlignment(.trailing)
                 .contentTransition(.numericText())
                 .helixMotion(HelixMotion.quick, value: value)
+        }
+    }
+}
+
+@MainActor
+private struct ResetNoticeRow: View {
+    let hasPlan: Bool
+    @Binding var selected: HelixUsageControl.Meter?
+    @ObservedObject private var resets = ResetMonitor.shared
+    @State private var lastTick = Date.now
+    @State private var hovering = false
+
+    var body: some View {
+        if let notice = resets.presentation(at: .now) {
+            let next = min(notice.expiresAt, lastTick + 60)
+            if hasPlan { Divider() }
+            HStack(spacing: 4) {
+                if let url = notice.link {
+                    Button {
+                        #if !HELIX_UI_TESTING
+                        selected = nil
+                        NSWorkspace.shared.open(url)
+                        #endif
+                    } label: {
+                        HStack(spacing: 6) {
+                            if notice.kind == .banked {
+                                Circle().fill(Color.helixMint).frame(width: 6, height: 6).accessibilityHidden(true)
+                            }
+                            Text(notice.text)
+                            if notice.kind == .scheduled {
+                                Image(systemName: "arrow.up.right").font(.caption).accessibilityHidden(true)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 22, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(hovering ? Color.helixConversation : .helixMuted)
+                    .onHover { hovering = $0 }
+                    .help(notice.kind == .banked ? "Open ChatGPT Usage" : "Open the reset announcement")
+                } else {
+                    Text(notice.text).frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if notice.dismissible {
+                    HelixIconButton("xmark", "Dismiss reset notice", size: 22, glyphSize: 12) {
+                        resets.dismiss(notice.id)
+                    }
+                }
+            }
+            .font(.system(size: 12))
+            .lineLimit(1)
+            .minimumScaleFactor(0.9)
+            .foregroundStyle(Color.helixMuted)
+            .task(id: next) {
+                // Personal readings can expire before a reset announcement does.
+                do { try await Task.sleep(for: .seconds(next.timeIntervalSinceNow)) } catch { return }
+                lastTick = .now
+            }
+            if !hasPlan { Divider() }
         }
     }
 }

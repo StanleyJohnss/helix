@@ -138,6 +138,7 @@ import SwiftUI
         verifyCitationBoundary()
         verifyProviderCitation()
         verifyPartialLink()
+        verifyStreamingTail()
         verifyStreamReplacement()
         verifyReplyFlow()
         verifyFormulas()
@@ -249,6 +250,13 @@ import SwiftUI
         }
         let listCode = HelixMarkdown.parse("- ~~~text\n  [x] literal\n  ~~~")
         guard listCode.first?.text == "[x] literal" else { fail("Task formatting changed a code sample.") }
+
+        // Recover the byte offset in the original text only once. Rebuilding
+        // every earlier prefix makes a stream of short formulas quadratic.
+        let prefix = String(repeating: "Вычислите $x^2$ 👩‍💻.\n\n", count: 64)
+        var offsets: [Int] = []
+        _ = HelixMarkdown.parse(prefix + "Next **part", streaming: true) { offset, _ in offsets.append(offset) }
+        guard offsets == [prefix.utf8.count] else { fail("A stream needs only the last safe source offset.") }
     }
 
     static func verifyBreaks() {
@@ -276,12 +284,61 @@ import SwiftUI
     }
 
     static func verifyPartialLink() {
-        let source = "См. [сводку](https://example.invalid/report"
-        let pending = HelixMarkdown.parse(source, streaming: true).first
+        let label = "См. [**сводку** (PDF)", source = label + "](https://example.invalid/report"
+        let stream = MarkdownStream()
         let ready = HelixMarkdown.parse(source + ")").first
-        guard pending?.text == ready?.text, pending?.content.runs.allSatisfy({ $0.link == nil }) == true,
-              ready?.content.runs.last?.link?.path == "/report" else {
-            fail("A streaming reply exposed an incomplete URL or jumped when the link closed.")
+        for part in [label, label + "]", label + "](", label + "](htt", source, source + "/[a]", source + " \"Отчёт за"] {
+            let pending = stream.blocks(part, sources: [], streaming: true).first
+            guard pending?.text == ready?.text, pending?.content.runs.allSatisfy({ $0.link == nil }) == true else {
+                fail("A streaming reply exposed a partial link: \(part)")
+            }
+        }
+        guard stream.blocks(source + ")", sources: [], streaming: true).first == ready,
+              ready?.content.runs.last?.link?.path == "/report" else { fail("A completed link lost its destination.") }
+        let reference = "[ref]: https://example.org\n\nRead [ref]"
+        guard stream.blocks(reference, sources: [], streaming: true) == HelixMarkdown.parse(reference) else {
+            fail("A complete reference link lost its destination in the preview.")
+        }
+    }
+
+    static func verifyStreamingTail() {
+        let stream = MarkdownStream()
+        func preview(_ text: String) -> [MarkdownBlock] { stream.blocks(text, sources: [], streaming: true) }
+        func finished(_ text: String) -> [MarkdownBlock] { MarkdownParsed.of(text, sources: []).blocks }
+
+        for (start, closing) in [("Итог **приве́т 👩🏽‍💻", "**"), ("## *Заголовок", "*"), ("См. `a_b **x** $z", "`"),
+                                 ("**Начало\nсередина\nконец", "**"), ("Площадь $x^2", "$"), ("$$x^2", "$$"),
+                                 ("```swift\nlet x = \"**текст\"\n", "```")] {
+            let expected = finished(start + closing)
+            for count in 0...closing.count {
+                let source = start + closing.prefix(count)
+                guard preview(source) == expected else { fail("Unstable stream at \(source.debugDescription).") }
+            }
+            guard stream.blocks(start, sources: [], streaming: false) == finished(start) else {
+                fail("An unfinished construct changed the final answer: \(start)")
+            }
+        }
+        let prefix = "Начало\n\n", header = "| Имя | Значение |", grid = header + "\n|---|---|"
+        for tail in ["#", "## ", "`", "``", "```sw", "- ```swift\n", "~~", "**`", "$", "$$", "| Им", header, header + "\n--", header + "\n|---|:"] {
+            guard preview(prefix + tail) == finished(prefix) else { fail("A partial block flashed in \(tail.debugDescription).") }
+        }
+        guard preview(grid + "\n|") == finished(grid),
+              preview(grid + "\n| А | **раз") == finished(grid + "\n| А | **раз** |") else {
+            fail("An incomplete table row escaped the table.")
+        }
+        let title = "Имя | Значение"
+        for divider in ["--", "---|"] {
+            guard preview(title + "\n" + divider) == finished(title) else { fail("A possible table title changed height.") }
+        }
+        for literal in ["2 * 3, $5 and $6", "\\*literal and `**code`", "a_b_c[0]", "**a *nested***", "> [!TIP]\nUse this.",
+                        "Open /tmp/_report",
+                        "```text\n**x\n| a\n[test](http://foo", "    ```swift\n    x\n    `", "[word](unclosed then more prose"] {
+            guard preview(literal) == finished(literal) else { fail("Streaming changed a literal: \(literal)") }
+        }
+        let before = "Пример 👩‍💻", pending = before + " **слово"
+        let mark = MarkdownSource((0, ["url": "https://example.org", "start_index": 0, "end_index": before.unicodeScalars.count]))!
+        guard stream.blocks(pending, sources: [mark], streaming: true) == HelixMarkdown.parse(pending + "**", sources: [mark]) else {
+            fail("Preview styling moved a citation.")
         }
     }
 

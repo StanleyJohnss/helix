@@ -201,7 +201,10 @@ impl Diagnostics {
 
     pub fn ipc(&self, cmd: &str, elapsed: Duration, result: &Result<Value>) {
         // Long polls intentionally wait for work. An error is still useful.
-        let poll = matches!(cmd, "snapshot.wait" | "broker.next");
+        let poll = matches!(
+            cmd,
+            "snapshot.wait" | "broker.next" | "thread.wait" | "remote.wait"
+        );
         let us = elapsed.as_micros() as u64;
         if !poll {
             self.peak_ipc.fetch_max(us, Ordering::Relaxed);
@@ -247,6 +250,8 @@ fn command(cmd: &str) -> &'static str {
     const KNOWN: &[&str] = &[
         "snapshot",
         "snapshot.wait",
+        "thread.wait",
+        "remote.wait",
         "broker.next",
         "broker.reply",
         "send",

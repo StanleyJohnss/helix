@@ -171,6 +171,52 @@ async fn next_cursor(reader: &mut BufReader<TcpStream>) -> Result<i64> {
 }
 
 #[tokio::test]
+async fn a_waiting_event_stream_sends_the_latest_cursor_without_a_timer() -> Result<()> {
+    use http_body_util::BodyExt;
+
+    let (_tmp, app, _) = crate::tests::setup().await?;
+    let mut stream = web::events(app.clone(), now() + DEVICE_LIFETIME).into_body();
+    stream.frame().await.context("Missing initial cursor")??;
+    let mut next = stream.frame();
+    assert!(futures_util::poll!(&mut next).is_pending());
+    app.changed();
+    app.changed();
+    let std::task::Poll::Ready(Some(frame)) = futures_util::poll!(&mut next) else {
+        bail!("Cursor update did not wake the event stream");
+    };
+    let cursor = app.cursor.load(Ordering::Acquire);
+    assert_eq!(
+        frame?.into_data().unwrap(),
+        format!("data: {{\"cursor\":{cursor}}}\n\n")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_scan_completes_both_pending_and_late_invitation_waits() -> Result<()> {
+    let (_tmp, app, _) = crate::tests::setup().await?;
+    let phone = Phone::enable(&app).await?;
+    let link = local(&app, "remote.pair", json!({})).await?;
+    let token = required(&link, "pair_url")?.split_once("#pair=").unwrap().1;
+    let watch = || local(&app, "remote.wait", json!({"pair_id":link["pair_id"]}));
+    let mut waiting = std::pin::pin!(watch());
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    let paired = phone
+        .call("/api/pair", Some(json!({"token":token,"name":"Phone"})))
+        .await?;
+    assert_eq!(paired.status, 200);
+    for status in [
+        timeout(Duration::from_secs(5), waiting).await??,
+        timeout(Duration::from_secs(5), watch()).await??,
+    ] {
+        assert!(status["pair_id"].is_null() && status.get("pair_url").is_none());
+        assert_eq!(status["devices"][0]["name"], "Phone");
+    }
+    local(&app, "remote.set", json!({"enabled":false})).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn revoke_disconnects_active_streams_and_cancels_unused_invitations() -> Result<()> {
     let (_tmp, app, run) = crate::tests::setup().await?;
     let mut phone = Phone::enable(&app).await?;
@@ -185,7 +231,15 @@ async fn revoke_disconnects_active_streams_and_cancels_unused_invitations() -> R
     assert!(next_cursor(&mut events).await? > first);
     let link = local(&app, "remote.pair", json!({})).await?;
     let token = required(&link, "pair_url")?.split_once("#pair=").unwrap().1;
+    let mut waiting = std::pin::pin!(local(
+        &app,
+        "remote.wait",
+        json!({"pair_id":link["pair_id"]})
+    ));
+    assert!(futures_util::poll!(&mut waiting).is_pending());
     local(&app, "remote.revoke", json!({})).await?;
+    let status = timeout(Duration::from_secs(5), waiting).await??;
+    assert!(status["pair_id"].is_null() && status["devices"] == json!([]));
     let mut tail = String::new();
     timeout(Duration::from_secs(5), events.read_to_string(&mut tail)).await??;
     assert_eq!(phone.call("/api/snapshot", None).await?.status, 401);
@@ -463,6 +517,12 @@ async fn expired_invitations_and_sessions_never_reopen_access() -> Result<()> {
         .split_once("#pair=")
         .unwrap()
         .1;
+    let mut waiting = std::pin::pin!(local(
+        &app,
+        "remote.wait",
+        json!({"pair_id":invitation["pair_id"]}),
+    ));
+    assert!(futures_util::poll!(&mut waiting).is_pending());
     app.remote
         .0
         .lock()
@@ -472,6 +532,9 @@ async fn expired_invitations_and_sessions_never_reopen_access() -> Result<()> {
         .as_mut()
         .unwrap()
         .expires = now();
+    app.power.signal();
+    let status = timeout(Duration::from_secs(5), waiting).await??;
+    assert!(status["pair_id"].is_null() && status["pair_expires"].is_null());
     assert_eq!(
         phone
             .call("/api/pair", Some(json!({"token":token,"name":"Old"})))

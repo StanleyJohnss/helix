@@ -3,13 +3,13 @@ use anyhow::{Context, Result, ensure};
 use std::{
     env,
     io::{self, Error},
-    mem::MaybeUninit,
     path::PathBuf,
     process::ExitStatus,
 };
 use tokio::{
     io::AsyncWriteExt,
     process::{Child, ChildStdin, Command},
+    signal::unix::{self, SignalKind},
     sync::mpsc,
     task::JoinHandle,
 };
@@ -37,6 +37,39 @@ pub(super) fn helper() -> Result<PathBuf> {
         "Install helix-worker beside the service"
     );
     Ok(path)
+}
+
+/// Inspect a direct child without reaping it. Its PID must remain reserved
+/// until the caller has stopped any helpers in the same process group.
+pub fn has_exited(pid: u32) -> io::Result<bool> {
+    loop {
+        // SAFETY: waitid writes to the supplied siginfo_t. A zero PID means
+        // WNOHANG found no exit to report.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            let flags = libc::WEXITED | libc::WNOWAIT | libc::WNOHANG;
+            if libc::waitid(libc::P_PID, pid, &mut info, flags) == 0 {
+                return Ok(info.si_pid() != 0);
+            }
+        }
+        let error = Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// Wait for a direct child, leaving cleanup and reaping to its owner.
+pub async fn wait_for_exit(pid: u32) -> io::Result<()> {
+    // Register before checking the child. SIGCHLD may cover several exits
+    // or belong to another job entirely.
+    let mut exits = unix::signal(SignalKind::child())?;
+    while !has_exited(pid)? {
+        if exits.recv().await.is_none() {
+            return Err(Error::other("Lost child process notifications"));
+        }
+    }
+    Ok(())
 }
 
 pub(super) struct Group {
@@ -77,34 +110,6 @@ impl Group {
             pid,
             child,
             writer,
-        })
-    }
-
-    // Observe exit without reaping the group leader. The kernel reserves its
-    // PID until group cleanup, including on cancellation and dropped futures.
-    pub fn exited(&self) -> JoinHandle<io::Result<()>> {
-        let pid = self.pid;
-        tokio::task::spawn_blocking(move || {
-            loop {
-                let mut info = MaybeUninit::<libc::siginfo_t>::uninit();
-                // SAFETY: waitid writes to the supplied siginfo_t and waits only
-                // for the directly spawned child.
-                let status = unsafe {
-                    libc::waitid(
-                        libc::P_PID,
-                        pid as libc::id_t,
-                        info.as_mut_ptr(),
-                        libc::WEXITED | libc::WNOWAIT,
-                    )
-                };
-                if status == 0 {
-                    return Ok(());
-                }
-                let error = Error::last_os_error();
-                if error.kind() != io::ErrorKind::Interrupted {
-                    return Err(error);
-                }
-            }
         })
     }
 

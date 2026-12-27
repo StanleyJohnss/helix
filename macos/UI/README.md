@@ -6,6 +6,8 @@ The Rust desktop launcher links the AppKit and SwiftUI client as one object. The
 
 In the default [Instrument](../../docs/design/instrument/CONCEPT.md) theme, Astra uses sky blue. Agents take cobalt, iris, rose and moss in launch order and keep their color throughout the app. Commands stay neutral. The strand’s shape shows the state.
 
+Choose a [theme and accent](../../docs/design/themes/README.md) in **Settings → Appearance**, or ask Astra to “use Washi in dark mode and tint Send teal.” Only the lead in an interactive chat can change these preferences on your request. To create a theme, ask Astra to save it under a new ID and select it. Reusing an existing custom ID replaces that theme. A change that would interrupt an edit waits until you finish.
+
 | Shape | State |
 |---|---|
 | Rotating arc, with short neutral dashes for a command | Running |
@@ -56,7 +58,9 @@ The [ChatGPT plan preview](https://developers.openai.com/siwc/token-sharing-open
 
 ## Context and subagents
 
-Each agent has a card in the chat. Its title and optional role sit above the current action or a preview of the result. Hover over a running agent to stop it. Stopping an agent leaves its edits in the project. Click the card to see the full assignment, conversation and result in **Activity**.
+Look for the same name and emblem on an agent’s card, questions and results. Astra can give the agent a short English name such as **Scout**. The task title stays in your chat’s language. If there’s no name, including in older chats, Helix uses the emblem’s name. The first 20 agents in a chat all have different emblems.
+
+The card shows the task and optional role above the current action or a preview of the result. The mark beside the timer shows the agent’s state. Hover over a running agent to stop it. Stopping an agent leaves its edits in the project. Click the card to see the full assignment, conversation and result in **Activity**. Press ⇧⌘K and type the name or task title to find it in **Quick Open**.
 
 Ask Astra to “set the context window to 300,000 tokens and allow two subagents” or change either value separately. The interactive lead can update both settings across all chats. New requests and delegations use the current settings. The service creates `~/Library/Application Support/org.helix.desktop/config.json` with these defaults.
 
@@ -67,7 +71,9 @@ Ask Astra to “set the context window to 300,000 tokens and allow two subagents
 }
 ```
 
-The context ring and memory reminders use the smaller of the local token budget and the known model window. Astra manages context with memory edits. Actual usage can exceed the budget between readings. The provider sets its own limits. If a request would not fit, Helix [leaves out the oldest work](../../docs/runtime.md#how-astra-manages-working-memory) and shows **Compacted context**. Add `"auto_compact": false` to let the task fail instead. An older version of Helix does not know this setting and then uses the defaults for all of them. Each lead counts unfinished agents, including paused and waiting ones. Lowering the limit keeps existing work running. Set it to zero to stop new delegations.
+The Mac app also syncs `theme`, `mode`, `accent` and `accent_send` to this file. The service tracks an appearance revision and whether the current theme belongs to a system pair. Custom themes stay in `~/.helix/themes/`. Older Helix versions that reject unknown fields use their default limits when they encounter a newer config.
+
+The context ring and memory reminders use the smaller of the local token budget and the known model window. Astra manages context with memory edits. Actual usage can exceed the budget between readings. The provider sets its own limits. If a request would not fit, Helix [leaves out the oldest work](../../docs/runtime.md#how-astra-manages-working-memory) and shows **Compacted context**. Add `"auto_compact": false` to let the task fail instead. Each lead counts unfinished agents, including paused and waiting ones. Lowering the limit keeps existing work running. Set it to zero to stop new delegations.
 
 ### Agent types
 
@@ -89,7 +95,7 @@ The names are part of each request in a chat’s lead agent, and descriptions ar
 
 ## Work and waits
 
-Scroll up to read an earlier part of a reply. **Jump to latest** appears in the right margin without changing the height of the conversation. Click it or scroll back to the end to follow new output.
+Scroll up even slightly to pause automatic scrolling and keep your place while the reply grows. **Jump to latest** appears centered above the message field without changing the height of the conversation. Click it or scroll all the way to the bottom to follow new output again.
 
 The line at the start of a turn shows its state. Elapsed time appears after the first full second, just as it does for agents and commands. A shorter turn ends with **Worked**, **Failed** or **Stopped**. **Thinking** covers request preparation, reasoning and the wait for the model’s next text or action. **Working** means a tool, web search, command or agent is running. A chevron means you can click the line to show or hide the steps. Use its shortcut menu for **Show Task Status**. When the line has no chevron, click it for task status. Open a command to see the actual input and result. Public reasoning summaries from the provider appear as expandable headings. Progress updates use the same text color as your messages. Select text to copy it. Steps keep Astra’s labels after they finish. A group shows the last named action and the step count. If any steps failed, the count appears on the right, for example `1 failed`. If Astra didn’t name the action, Helix uses a public reasoning heading or the types of work, such as Git and file searches. The time below a finished reply uses your Mac’s time zone. Hover over it for the date and seconds. Older replies use the recorded message time. New text fades in as the reply arrives. With Reduce Motion or VoiceOver enabled, each update appears immediately. Reduce Motion also stops the turning strands and pulsing action icons.
 
@@ -168,6 +174,8 @@ In an unscheduled chat, hover over the message that started a turn and choose **
 - ⌘1 returns to the chat, ⌘2 opens **Schedules**, ⌘3 jumps to the next chat waiting for an answer, even if **Needs You** is hidden, and ⌘4 toggles **Archived Chats**.
 - ⌘B toggles the left sidebar and ⇧⌘B toggles Workspace. With Workspace focused, ⌘W closes the selected tab. In Astra’s Browser, ⌘W hides the window. Native notification permission is requested only when you choose **Enable Notifications…** in the Helix menu or **Allow…** in **Settings → Background**. That page also chooses what Helix reports: questions and tasks over a minute that finish or fail while another app is in front, only what needs you, or nothing. A click opens the chat. Stopped tasks, subagents and tasks that ended while the interface was not running are not reported. The app sends the notifications, so it must be running; its window can be closed.
 
+[Unscheduled limit resets](../Settings/README.md#unscheduled-limit-resets) have a separate switch in **Settings → Background**. They’re off by default and work even with **Chat notifications** set to **Off**. Click a reset alert to open the announcement or ChatGPT Usage.
+
 ## Updates
 
 **Helix → Check for Updates…** checks the configured source. A local-only build looks for signed packages prepared on this Mac. When a verified update is ready, an up arrow appears beside your name or in the title bar if the sidebar is hidden. Click it to update and restart Helix. If work is active, Helix waits until it can pause safely. You can cancel the queued restart until the installer takes over.
@@ -178,11 +186,13 @@ A restart saves unsent draft text, attachment paths, unanswered free-text choice
 
 `scripts/build.sh --fixture` builds a separate application with a deterministic provider. It needs `HELIX_FIXTURE=1` and `HELIX_HOME` pointing to a private temporary directory. The normal build excludes the smoke driver and ignores these overrides.
 
+`macos/UI/Tests/check-agent-icons.sh` checks emblem bounds, assignment across reloads and fallback names without launching the app.
+
 Run `macos/UI/Tests/check-effort.sh` for the picker geometry regression, `macos/UI/Tests/check-sections.sh` for chat sections, `macos/UI/Tests/check-list-merge.sh` for changed chat and project lists, `macos/UI/Tests/check-daily.sh` for the daily cards, `macos/UI/Tests/check-markdown.sh` for rendering, `macos/UI/Tests/check-source-icons.sh` for icon request privacy, reuse and fallback and `macos/UI/Tests/check-theme.sh` for theme contrast and persistence. Run `/usr/bin/python3 -B macos/UI/check.py` after the fixture build. The title bar check measures controls while the window is hidden. Add `--offscreen` to omit that check. It creates a private temporary service and tests first use without a project, private workspace creation, changes of project, marked text, draft isolation, a single Return submission, Command-B with the editor focused, question buttons and draft recovery after a skip, the menu bar template, recorded task edits and undo in a non-Git folder, a pending question beyond the initial activity page, artifact retention and unread results, scrolling through a long answer, stable viewport height during paging, inline tools, subagents and the update checkpoint. The accessibility checks start without restoring macOS windows from previous fixture runs. They still exercise Helix’s own state handoff without replacing the bundle. It does not verify VoiceOver or a hardware IME.
 
 `macos/UI/Tests/keyboard.py` sends keys, clicks and drags only to the fixture window. It checks Quick Open, saved prompts, a schedule sheet, questions, the narrow sidebar, inspector resizing and reset, Workspace resizing, project file search and the DevTools shortcut on a local page. The fixture stays inactive, so for Quick Open it asks the key monitor itself. Name a check to run it alone.
 
-The fixture-only smoke driver reads a JSON array from `$HELIX_HOME/smoke.json` when `HELIX_UI_SMOKE` points to that exact file. Results go to `smoke-results.json` in the same directory. It can capture only its own window content, inspect in-process accessibility labels and exercise its own text editor. No desktop screenshots, global keystrokes or system permission changes are needed. `quit` ends the interface, whereas `stop` asks the service to exit. The [load experiment](../../docs/load.md) uses this path.
+The fixture-only smoke driver reads a JSON array from `$HELIX_HOME/smoke.json` when `HELIX_UI_SMOKE` points to that exact file. Results go to `smoke-results.json` in the same directory. It can capture only its own window content, inspect in-process accessibility labels and exercise its own text editor. Use `{"cmd":"capture","surface":"sheet","name":"editor"}` to inspect an open theme editor. No desktop screenshots, global keystrokes or system permission changes are needed. `quit` ends the interface, whereas `stop` asks the service to exit. The [load experiment](../../docs/load.md) uses this path.
 
 ### Smoothness
 
@@ -196,6 +206,12 @@ scripts/build.sh --fixture --release
 The scenarios are `stream`, `reading`, `typing`, `agents`, `switching`, `opening`, `returning`, `scrolling` and `waiting`. Each prints one JSON line, `returning` prints one before and one after. `main_cpu_ms` is the processor time of the main thread. `update_ms` covers the passes that took in a snapshot or changed the chat, and `slowest` splits the longest of them by phase. `busy_ms` lists how long each pass of the main run loop took, and `busy_over_16` counts the passes longer than one frame at 60 Hz. `key_ms` runs from the moment a key was due to its text on screen, `open_ms` from choosing a chat to its first drawing. `opening` goes through three long chats several times and lists every opening in `opened_ms`. `height_drops` and `backward_shifts` list jumps of the page, and `gap_max` is its largest distance from the end.
 
 The chat is an AppKit list (`TranscriptView.swift`, filled by `TranscriptCells.swift`). Prose, code and tables are AppKit views (`MarkdownNative.swift`, `MarkdownCode.swift`, `MarkdownGrid.swift`); formulas, diagrams, views and the other rows are SwiftUI, each in a cell of its own. SwiftUI also draws code and tables inside quotes, framed code blocks and headings in Palatino or fonts with extra leading. VoiceOver gets the SwiftUI version of everything. Only the parts near the window have views, as do only the rows near it in a table of more than 60; the other parts have a guessed or measured height. The place of the reader is one line of one part, kept in the same pass as every change (`TranscriptLayout.swift`). Streamed text goes from the stream to the list without a SwiftUI update, and is parsed on another thread. With VoiceOver on, every part has its view.
+
+TextKit 2 lays out the full update immediately, so you can select and copy it while the letters fade in. A display link runs only while ink is changing. New bursts accelerate the remaining letters, and finishing a reply or switching chats ends the fade. The Markdown preview hides unfinished delimiters while the source is arriving. When the stream ends, Helix parses the complete reply again, including any unmatched delimiters.
+
+When you switch chats, the conversation fades in at its saved position. Recent messages stay in place and the composer stays visible. Helix reuses measured formulas so returning to a chat does not briefly shrink them to a single line. Reduce Motion and VoiceOver skip the transition and show new text immediately.
+
+`macos/UI/Tests/check-native-markdown.sh` checks the timing, selection and copied text, and compares line breaks and heights with SwiftUI across all twelve themes. `macos/UI/Tests/fuzz-markdown.sh` exercises the parser with seeded input split between Unicode scalars.
 
 `macos/UI/Tests/check-transcript.sh` makes random changes to the layout and checks that the reader's line never moves. `macos/UI/Tests/transcript.py` checks the list in the fixture window: returning to a chat, growth, a streamed reply against rows made anew, resizing, steps, sources, clicks in rows, code blocks and tables, long tables, scroll bars that become visible, selection, keyboard scrolling, sending, views, earlier pages, VoiceOver (with `HELIX_UI_VOICEOVER=1`, a fixture switch) and one composer for all chats, whose commands, popovers and hover stay with their chat. It also checks the service entry of the status menu. Name a check to run it alone.
 
