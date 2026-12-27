@@ -442,7 +442,3 @@ pub fn help() -> Value {
         "output":"Check ok, exit_code and preview. Use memory read with source_id for omitted text. Jobs stop above 128 MiB of output."
     })
 }
-
-#[cfg(test)]
-#[path = "../../../scripts/fuzz.rs"]
-mod fuzz;

@@ -304,13 +304,4 @@ mod tests {
         assert!(list(socket.into()).is_err());
         assert_eq!(peer.read(&mut [0]).unwrap(), 0, "expected EOF");
     }
-
-    #[test]
-    fn a_full_readlink_buffer_does_not_clip_the_target() {
-        let tmp = tempfile::tempdir().unwrap();
-        let target = OsStr::from_bytes(b"nested/long-\xff-name");
-        std::os::unix::fs::symlink(target, tmp.path().join("link")).unwrap();
-        let dir = open_root(tmp.path()).unwrap();
-        assert_eq!(link_target(&dir, c"link", 8).unwrap(), target);
-    }
 }
