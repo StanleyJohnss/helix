@@ -127,11 +127,12 @@ impl<'a> Delivery<'a> {
     }
 
     fn release(&mut self) -> Result<()> {
-        if self.offered.is_some() {
+        if let Some(offer) = &self.offered {
             if !self.transition("steering", "queued")? {
                 self.transition("accepted", "queued")?;
             }
-            self.offered.take().unwrap().revoke.cancel();
+            offer.revoke.cancel();
+            self.offered = None;
         }
         Ok(())
     }

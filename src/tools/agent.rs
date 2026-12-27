@@ -1,0 +1,139 @@
+//! Reserve the parent’s budget and publish a child in its chosen workspace.
+use crate::{
+    App, CancellationToken, Connection, Context, Result, Run, Value, agents, bail, config, ensure,
+    event, json, now, params, required, workspace,
+};
+
+pub(super) async fn spawn_child(
+    app: &App,
+    parent: &Run,
+    id: &str,
+    args: &Value,
+    progress: Option<String>,
+    cancel: &CancellationToken,
+) -> Result<Value> {
+    let task = required(args, "task")?;
+    ensure!(task.len() <= 65536, "Subtask is too large");
+    // The tree is one lead and its direct children. A child cannot delegate.
+    ensure!(
+        parent.parent.is_none(),
+        "Subagents cannot start other agents"
+    );
+    let requested = match args.get("budget").filter(|v| !v.is_null()) {
+        Some(value) => Some(
+            value
+                .as_i64()
+                .filter(|n| *n > 0)
+                .context("Use a positive budget")?,
+        ),
+        None => None,
+    };
+    let files = args["files"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let config = &args["workspace"];
+    let kind = agents::chosen(app, parent, args).await?;
+    // Check before cloning, then check again in the transaction that
+    // reserves the budget. Concurrent Code Mode calls can fill the last slot.
+    fn available(db: &Connection, limit: usize, parent: &Run) -> Result<i64> {
+        ensure!(
+            limit > 0,
+            "Subagents are disabled. Continue the task yourself."
+        );
+        let active: usize = db.query_row(
+            "SELECT count(*) FROM runs WHERE parent=? AND status IN ('ready','running','waiting','paused')",
+            [&parent.id],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            active < limit,
+            "This task has {active} unfinished subagents (limit {limit}). Use wait with {{for:'child'}} or continue independently."
+        );
+        // Earlier calls of this turn may have reserved or returned requests.
+        let current = Run::get(db, &parent.id)?;
+        // The lead keeps at least one request to read its children's results.
+        let remaining = current.budget - current.turns - 1;
+        ensure!(
+            remaining > 0,
+            "No request budget left to share with an agent"
+        );
+        Ok(remaining)
+    }
+    let limit = config::load(&app.root)?.max_subagents;
+    available(&app.db.lock(), limit, parent)?;
+    let publish = {
+        let (app, parent, id, cancel) =
+            (app.clone(), parent.clone(), id.to_owned(), cancel.clone());
+        let (task, files) = (task.to_owned(), files.to_vec());
+        let title = args["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(str::to_owned)
+            .or(progress);
+        move |db: &Connection, mut receipt: Value, limit: usize| {
+            ensure!(!cancel.is_cancelled(), "Cancelled");
+            parent.check(db)?;
+            let remaining = available(db, limit, &parent)?;
+            let id = id.as_str();
+            // A linked folder selected for one Code Mode invocation is not
+            // the child's primary workspace or its snapshot baseline.
+            let cwd = receipt["path"]
+                .as_str()
+                .or_else(|| parent.cwd.to_str().filter(|_| parent.folder.is_none()));
+            let fork = receipt["fork"].as_str().or(parent.fork.as_deref());
+            let budget = requested.map_or((remaining / 2).max(1), |n| n.min(remaining));
+            // Reserve the child's share so the lead and all children together
+            // never exceed the lead's original budget.
+            let reserved = db.execute(
+                "UPDATE runs SET budget=budget-?1 WHERE id=?2 AND budget-turns-?1>=1",
+                params![budget, parent.id],
+            )?;
+            ensure!(
+                reserved == 1,
+                "Not enough request budget left to start an agent"
+            );
+            db.execute(
+            "INSERT INTO runs(id,thread,parent,root_run,cwd,account,gmail,mode,effort,model,context_window,grants,status,started,budget,instructions,scheduled,fork)
+             SELECT ?1,thread,id,root_run,coalesce(?5,cwd),account,gmail,mode,effort,model,context_window,'[]','ready',?2,?3,instructions,scheduled,?6 FROM runs WHERE id=?4",
+            params![id, now(), budget, parent.id, cwd, fork],
+        )?;
+            if let Some(kind) = &kind {
+                db.execute(
+                    "UPDATE runs SET instructions=?1,effort=coalesce(?2,effort) WHERE id=?3",
+                    params![kind.instructions(&parent.instructions), kind.effort, id],
+                )?;
+                receipt["type"] = json!(kind.name);
+            }
+            let child = Run::get(db, id)?;
+            child
+                .history(db, &app.root)
+                .assignment(&parent.id, &task, &files)?;
+            event(
+                db,
+                id,
+                "activity",
+                &task,
+                json!({"tool":"agent","parent":parent.id,"title":title,"fork":child.fork,"type":receipt["type"]}),
+            )?;
+            receipt["child"] = json!(id);
+            receipt["budget"] = json!(budget);
+            Ok(receipt)
+        }
+    };
+    let result = if config.is_null() || config == "shared" {
+        workspace::baseline(app, parent, cancel).await?;
+        let (_publication, settings) = config::snapshot(&app.root);
+        let limit = settings?.max_subagents;
+        app.transaction(|db| publish(db, json!({"workspace":"shared"}), limit))?
+    } else if config == "fork" || config["mode"] == "fork" {
+        let mut fork = workspace::agent_fork(app, parent, id, config, cancel, publish).await?;
+        fork["workspace"] = json!("fork");
+        fork
+    } else {
+        bail!("Use workspace shared, fork or {{mode:'fork',from?:id}}")
+    };
+    app.dispatch.notify_one();
+    Ok(result)
+}

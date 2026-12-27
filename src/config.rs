@@ -141,8 +141,10 @@ fn change(app: &Service, r: &Run, mut args: Value, stopped: &CancellationToken) 
     let _write = WRITES.lock();
     let path = app.root.join(FILE);
     let before = Stamp::read(&path);
-    let mut next = json!(load(&app.root)?);
-    next.as_object_mut().unwrap().append(fields);
+    let mut next = serde_json::to_value(load(&app.root)?)?;
+    next.as_object_mut()
+        .context("Expected config fields")?
+        .append(fields);
     let config: Config = serde_json::from_value(next)?;
     ensure!(config.context_window > 0, "context_window must be positive");
     let temp = stage(&app.root, &config)?.into_temp_path();

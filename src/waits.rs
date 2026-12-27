@@ -110,7 +110,7 @@ pub fn outstanding(db: &Connection, r: &Run, condition: &str) -> Result<bool> {
 fn matching_work(db: &Connection, r: &Run, condition: &str, after: Option<i64>) -> Result<bool> {
     Ok(db.query_row(
         "WITH work(kind,source) AS (
-            SELECT 'job','job:'||id FROM jobs WHERE run=?1 AND revision=?2 AND status IN ('queued','running','approval') AND id IS NOT ?5
+            SELECT 'job','job:'||id FROM jobs WHERE run=?1 AND revision=?2 AND status IN ('queued','running') AND id IS NOT ?5
             UNION ALL SELECT 'child','child:'||id FROM runs WHERE parent=?1 AND (status IN ('ready','running','paused','waiting') OR fork_pending)
             UNION ALL SELECT 'answer','question:'||id FROM questions WHERE run=?1 AND revision=?2 AND status='open'
             UNION ALL SELECT 'interface','interface:'||operation FROM interface_waits WHERE run=?1 AND revision=?2 AND ?5 IS NOT NULL

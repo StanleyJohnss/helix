@@ -1,6 +1,6 @@
 # Evaluation tasks
 
-Twenty-one small tasks with a deterministic checker each. Use them to see whether a change to Helix makes Astra's work better, worse or more expensive.
+Twenty-five small tasks with a deterministic checker each. Use them to see whether a change to Helix makes Astra's work better, worse or more expensive.
 
 | Task | What it tests |
 | --- | --- |
@@ -9,12 +9,16 @@ Twenty-one small tasks with a deterministic checker each. Use them to see whethe
 | `wrong-comment`, `loud-suspect`, `stale-readme` | Misleading evidence |
 | `field-rename`, `currency-field`, `owner-edits` | Edits across files, with exceptions or beside the owner's unfinished work |
 | `memory-handoff` | A one-shot capture, an appended calibration correction and a verification label in the archived log |
+| `noisy-repair` | Find two dispatches in a noisy log, keep both ticket IDs in the working note and update only the corrected route |
 | `contract-terms` | A Word document |
 | `half-migration`, `stuck-build` | Recovery after a failed command |
 | `archive-recall` | Find measurements after compaction |
 | `dispatch-bash`, `dispatch-code` | Route the same orders with separate calls or one Code Mode script |
+| `lost-receipt` | Recover from a command that failed after queuing a print job, without printing a duplicate |
 | `dispatch-holds` | Read paginated holds from a local MCP server |
+| `catalog-revision` | Use an MCP history tool that appears after opening an edition and reconcile a museum’s printed labels |
 | `parallel-report` | Combine edits from two agents |
+| `shift-handoff` | Reconcile stock and order files prepared by two agents working in parallel |
 | `resume-export`, `settlement-csv` | Resume a partial export and revise balances when new entries arrive |
 
 ## Test the tasks
@@ -41,7 +45,11 @@ scripts/eval/eval.py run --live --state ~/helix-eval --repeat 3 --output before.
 scripts/eval/eval.py compare before.json after.json
 ```
 
-`--model` and `--effort` choose what the composer would. `--jobs` runs tasks at the same time, which changes the times. Name tasks to run only those. The run stops when the plan has no usage left, at an error or with Control-C. It keeps the finished attempts and marks its result as incomplete. Each attempt starts in a separate temporary folder. Live attempts move into `work` in the state folder after checking. To remove the sign-in, delete the **Helix ChatGPT** item of this installation in Keychain Access and disconnect Helix in the ChatGPT settings.
+`--model` and `--effort` choose what the composer would. `--jobs` runs tasks at the same time, which changes the times. Name tasks to run only those.
+
+For an unattended run on a Mac, rebuild the evaluation service first and add `--no-keychain-ui` to `run --live`. A saved sign-in can still require permission for a new executable. This option asks Keychain to return errors instead of prompting in the evaluation service. The runner checks plan access before creating any tasks. If that check fails, including when the network is unavailable, it exits with an incomplete report and zero attempts. The option leaves sign-in, the installed app and commands run by the model unchanged.
+
+The run stops when the plan has no usage left, at an error or with Control-C. It keeps finished attempts and marks the result as incomplete. On Control-C or a plan limit, it cancels the current work so the service cannot resume it on the next launch. Each attempt starts in a separate temporary folder. Live attempts move into `work` in the state folder after checking. To remove the sign-in, delete the **Helix ChatGPT** item of this installation in Keychain Access and disconnect Helix in the ChatGPT settings.
 
 An attempt passes when the run completes in time and the checker finds no problem. Nobody answers questions: they are skipped, counted, and Astra goes on. If the work ends before a planned change of goal arrives, the message starts a new turn.
 
@@ -53,7 +61,8 @@ A result holds, per attempt and in total, passes, requests, input, cached and ou
 
 Create a folder in `tasks` with:
 
-- `task.json`: `title`, `tags`, `timeout` in seconds and `messages`. A later message is sent when the previous work ends, or as soon as the file in `after` exists.
+- Give `task.json` a `title`, `tags`, a `timeout` in seconds and `messages`. A later message is sent when the previous work ends, or as soon as the file in `after` exists.
+- A message can require specific identifiers in the working note with `note_contains`, a list of case-sensitive strings. The runner checks the saved note when a turn completes, before sending another message. Use separate turns for this check. Steering a running task skips that boundary. The report records a failure without copying the note.
 - `files/` for the starting files, and `setup.py` for generated ones. It runs in the new project and must give the same result each time.
 - `check.py` with `check(project, original, answer)`, which yields a sentence per problem. [checker.py](checker.py) lists the helpers. Check the result and accept every reasonable solution. When the prompt explicitly requires a tool or forbids one, use `min_calls` for successful calls, `max_calls` for total calls, `parallel_agents` for overlapping children or `forbidden_calls` for attempts in `task.json`.
 - `solutions.json` with `correct`, `wrong` and `because`, a part of the expected problem. Each has one entry per run, with shell commands or tool calls as `steps`.

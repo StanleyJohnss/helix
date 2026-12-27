@@ -27,6 +27,7 @@ static CSP: LazyLock<HeaderValue> = LazyLock::new(|| {
         .and_then(|(_, rest)| rest.split_once("</script>"))
         .map_or("", |(js, _)| js);
     let hash = STANDARD.encode(Sha256::digest(script));
+    // The fixed policy and the single-line Base64 digest are printable ASCII.
     HeaderValue::from_str(&format!(
         "default-src 'none'; script-src 'sha256-{hash}'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; manifest-src 'self'; frame-ancestors 'none'; form-action 'none'; base-uri 'none'"
     )).expect("Base64 script digest")

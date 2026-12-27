@@ -51,9 +51,12 @@ pub(crate) fn handoff(app: &Path, root: &Path, stage: &Path) -> Result<()> {
         child
             .stdin
             .take()
-            .unwrap()
+            .context("Missing update helper input pipe.")?
             .write_all(&serde_json::to_vec(&plan)?)?;
-        let mut pipe = child.stdout.take().unwrap();
+        let mut pipe = child
+            .stdout
+            .take()
+            .context("Missing update helper confirmation pipe.")?;
         let mut fd = libc::pollfd {
             fd: pipe.as_raw_fd(),
             events: libc::POLLIN,

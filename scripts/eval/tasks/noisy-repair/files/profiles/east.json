@@ -1,0 +1,7 @@
+{
+  "queues": {
+    "labels": {"timeout_ms": 800, "retries": 2},
+    "receipts": {"timeout_ms": 900, "retries": 1}
+  },
+  "audit": true
+}

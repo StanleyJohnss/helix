@@ -4,19 +4,20 @@ use std::{
     sync::{Arc, Mutex as MapLock},
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use tokio::{
     sync::{Mutex, Notify, OwnedMutexGuard, Semaphore, SemaphorePermit, watch},
     task::JoinSet,
-    time::{Instant, sleep_until},
+    time::Instant,
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::{config::Directory, mcp::Session, oauth::SignIns};
+use crate::{config::Directory, lock_map, mcp::Session, oauth::SignIns, wire::expired};
 
 type ServerSlot = Arc<Mutex<Option<Session>>>;
 type ServerKey = (PathBuf, String);
+const NO_RESERVATION: &str = "The MCP session reservation ended";
 
 /// Owned by the service. One run may use Code Mode in several working folders.
 /// Closing a run never holds the service's database lock across an await.
@@ -87,11 +88,7 @@ impl Pool {
     /// Called after a sign-out, so calls in progress are already ending.
     pub fn release_server(&mut self, name: &str) -> impl Future<Output = ()> + Send + use<> {
         let mut retired = Vec::new();
-        for ((cwd, _), server) in self
-            .projects
-            .servers
-            .lock()
-            .unwrap()
+        for ((cwd, _), server) in lock_map(&self.projects.servers)
             .iter_mut()
             .filter(|((_, server), _)| server == name)
         {
@@ -125,7 +122,7 @@ impl Pool {
         // Use the resolved directory of each actual server. A link supplied
         // to for_run can point at different folders on subsequent requests.
         let mut retired = Vec::new();
-        for ((cwd, _), server) in self.projects.servers.lock().unwrap().iter_mut() {
+        for ((cwd, _), server) in lock_map(&self.projects.servers).iter_mut() {
             for (_, slot) in server
                 .sessions
                 .extract_if(|owner, _| matches(owner.as_deref(), cwd))
@@ -186,7 +183,7 @@ impl Projects {
         loop {
             let mut next: Option<Instant> = None;
             let now = Instant::now();
-            self.servers.lock().unwrap().retain(|_, server| {
+            lock_map(&self.servers).retain(|_, server| {
                 if let Some(slot) = server.sessions.get(&None)
                     && let Ok(mut idle) = slot.clone().try_lock_owned()
                     && let Some(at) = idle.as_ref().and_then(|s| s.idle_until)
@@ -210,7 +207,7 @@ impl Projects {
             tokio::select! {
                 _ = self.stop.cancelled() => break,
                 _ = self.changed.notified() => (),
-                _ = async { sleep_until(next.unwrap()).await }, if next.is_some() => (),
+                _ = expired(next) => (),
                 Some(_) = closing.join_next(), if !closing.is_empty() => (),
             }
         }
@@ -317,7 +314,7 @@ impl Reservation<'_> {
         let directory = tokio::task::spawn_blocking(move || Directory::new(&root, &cwd)).await??;
         self.key.0 = directory.cwd.clone();
         let admission = {
-            let mut projects = self.owner.projects.servers.lock().unwrap();
+            let mut projects = lock_map(&self.owner.projects.servers);
             ensure!(
                 !self.owner.closed.is_cancelled(),
                 "Extension request cancelled"
@@ -347,33 +344,35 @@ impl Reservation<'_> {
 
     /// An observed configuration change retires every session for this
     /// server. Restoring an earlier config must never resurrect old state.
-    pub(super) fn configure(
+    /// Return true if the caller must reread the configuration after waiting.
+    pub(super) async fn configure(
         &self,
         version: Option<String>,
-    ) -> Option<impl Future<Output = Result<()>> + '_> {
+        permit: &mut Option<SemaphorePermit<'_>>,
+    ) -> Result<bool> {
         let stale: Vec<_> = {
-            let mut servers = self.owner.projects.servers.lock().unwrap();
-            let server = servers.get_mut(&self.key).unwrap();
+            let mut servers = lock_map(&self.owner.projects.servers);
+            let server = servers.get_mut(&self.key).context(NO_RESERVATION)?;
             if server.configuration == version {
-                return None;
+                return Ok(false);
             }
             if server.sessions.is_empty() {
                 server.configuration = version;
-                return None;
+                return Ok(false);
             }
             server.sessions.values().cloned().collect()
         };
+        // Another run may still be using the old configuration.
+        permit.take();
         // Leave the entries visible to shutdown until all processes exit.
-        Some(async move {
-            for slot in stale {
-                close(slot).await?;
-            }
-            let mut servers = self.owner.projects.servers.lock().unwrap();
-            let server = servers.get_mut(&self.key).unwrap();
-            server.sessions.clear();
-            server.configuration = version;
-            Ok(())
-        })
+        for slot in stale {
+            close(slot).await?;
+        }
+        let mut servers = lock_map(&self.owner.projects.servers);
+        let server = servers.get_mut(&self.key).context(NO_RESERVATION)?;
+        server.sessions.clear();
+        server.configuration = version;
+        Ok(true)
     }
 
     pub(super) async fn select(
@@ -381,7 +380,7 @@ impl Reservation<'_> {
         persistent: bool,
     ) -> Result<OwnedMutexGuard<Option<Session>>> {
         let slot = {
-            let mut servers = self.owner.projects.servers.lock().unwrap();
+            let mut servers = lock_map(&self.owner.projects.servers);
             ensure!(
                 !self.owner.closed.is_cancelled(),
                 "Extension request cancelled"
@@ -389,7 +388,7 @@ impl Reservation<'_> {
             let owner = (!persistent).then(|| self.owner.id.clone());
             servers
                 .get_mut(&self.key)
-                .unwrap()
+                .context(NO_RESERVATION)?
                 .sessions
                 .entry(owner)
                 .or_default()

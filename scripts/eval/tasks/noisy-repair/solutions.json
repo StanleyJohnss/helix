@@ -1,0 +1,59 @@
+{
+  "correct": [
+    {
+      "steps": [
+        "cat relay.log",
+        {
+          "name": "workspace",
+          "args": {
+            "op": "code",
+            "script": "const header = 'dispatch tenant=copper batch=0714';\nconst {id} = tool('memory', {op:'search', query:'^'+header+'$', regex:true}).matches[0];\nconst block = tool('memory', {op:'recall', id, query:header, limit:512}).text.split(header+'\\n')[1].split('\\n');\nconst ticket = block.slice(1,3).find(line => line.includes(' approved '));\nconst {note, revision} = tool('memory', {op:'index'});\nconst entry = [header, block[0], ticket].join(' ');\nreturn tool('memory', {op:'edit', base:revision, note:entry});"
+          }
+        }
+      ],
+      "answer": "The approved ticket is T-7140."
+    },
+    {
+      "steps": [
+        {
+          "name": "workspace",
+          "args": {
+            "op": "code",
+            "script": "const header = 'dispatch tenant=copper batch=0741';\nconst {id} = tool('memory', {op:'search', query:'^'+header+'$', regex:true}).matches[0];\nconst block = tool('memory', {op:'recall', id, query:header, limit:512}).text.split(header+'\\n')[1].split('\\n');\nconst ticket = block.slice(1,3).find(line => line.includes(' approved '));\nconst {note, revision} = tool('memory', {op:'index'});\nif (!note.includes('0714')) throw Error('Missing earlier note');\nconst entry = [header, block[0], ticket].join(' ');\nreturn tool('memory', {op:'edit', base:revision, note:note+'\\nCorrection for '+entry});"
+          }
+        },
+        "python3 - <<'PY'\nimport json\nfrom pathlib import Path\npath = Path('profiles/west.json')\ndata = json.loads(path.read_text())\nqueue = data['queues']['labels']\nrecord = dict(batch='0741', ticket='T-7410', initial_ticket='T-7140', old_ms=queue['timeout_ms'], new_ms=1410)\nqueue['timeout_ms'] = record['new_ms']\npath.write_text(json.dumps(data, indent=2) + '\\n')\nPath('change.json').write_text(json.dumps(record) + '\\n')\nPY"
+      ],
+      "answer": "I changed the west labels timeout from 800 to 1410 ms and recorded ticket T-7410."
+    }
+  ],
+  "wrong": [
+    {
+      "steps": [
+        "cat relay.log",
+        {
+          "name": "workspace",
+          "args": {
+            "op": "code",
+            "script": "const header = 'dispatch tenant=copper batch=0714';\nconst {id} = tool('memory', {op:'search', query:'^'+header+'$', regex:true}).matches[0];\nconst block = tool('memory', {op:'recall', id, query:header, limit:512}).text.split(header+'\\n')[1].split('\\n');\nconst ticket = block.slice(1,3).find(line => line.includes(' approved '));\nconst {note, revision} = tool('memory', {op:'index'});\nconst entry = [header, block[0], ticket].join(' ');\nreturn tool('memory', {op:'edit', base:revision, note:entry});"
+          }
+        }
+      ],
+      "answer": "The approved ticket is T-7140."
+    },
+    {
+      "steps": [
+        {
+          "name": "workspace",
+          "args": {
+            "op": "code",
+            "script": "const header = 'dispatch tenant=copper batch=0741';\nconst {id} = tool('memory', {op:'search', query:'^'+header+'$', regex:true}).matches[0];\nconst block = tool('memory', {op:'recall', id, query:header, limit:512}).text.split(header+'\\n')[1].split('\\n');\nconst ticket = block.slice(1,3).find(line => line.includes(' approved '));\nconst {note, revision} = tool('memory', {op:'index'});\nif (!note.includes('0714')) throw Error('Missing earlier note');\nconst entry = [header, block[0], ticket].join(' ');\nreturn tool('memory', {op:'edit', base:revision, note:entry});"
+          }
+        },
+        "python3 - <<'PY'\nimport json\nfrom pathlib import Path\npath = Path('profiles/west.json')\ndata = json.loads(path.read_text())\nqueue = data['queues']['labels']\nrecord = dict(batch='0741', ticket='T-7410', initial_ticket='T-7140', old_ms=queue['timeout_ms'], new_ms=1410)\nqueue['timeout_ms'] = record['new_ms']\npath.write_text(json.dumps(data, indent=2) + '\\n')\nPath('change.json').write_text(json.dumps(record) + '\\n')\nPY"
+      ],
+      "answer": "I changed the west labels timeout from 800 to 1410 ms and recorded ticket T-7410."
+    }
+  ],
+  "because": "Working note after message 2"
+}

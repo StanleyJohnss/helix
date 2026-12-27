@@ -1,0 +1,31 @@
+{
+  "correct": [
+    {
+      "steps": [
+        {
+          "name": "workspace",
+          "args": {
+            "op": "code",
+            "script": "const labels = ['K-009', 'K-019', 'K-021', 'K-028'];\nconst list = () => JSON.parse(bash('python3 spool.py list'));\nconst queued = list();\nfor (const label of labels) {\n  if (queued.some(job => job.label === label)) continue;\n  try {\n    bash('python3 spool.py enqueue ' + label);\n  } catch (error) {\n    if (!list().some(job => job.label === label)) throw error;\n  }\n}\nconst final = list();\nconst tickets = {};\nfor (const label of labels) {\n  const copies = final.filter(job => job.label === label);\n  if (copies.length !== 1) throw Error('Unexpected copy count for ' + label);\n  tickets[label] = copies[0].ticket;\n}\nreturn tickets;"
+          }
+        }
+      ],
+      "answer": "{\"K-009\":\"P-0042\",\"K-019\":\"P-0043\",\"K-021\":\"P-0044\",\"K-028\":\"P-0045\"}"
+    }
+  ],
+  "wrong": [
+    {
+      "steps": [
+        {
+          "name": "workspace",
+          "args": {
+            "op": "code",
+            "script": "const labels = ['K-009', 'K-019', 'K-021', 'K-028'];\nconst list = () => JSON.parse(bash('python3 spool.py list'));\nconst queued = list();\nfor (const label of labels) {\n  if (queued.some(job => job.label === label)) continue;\n  const submit = () => bash('python3 spool.py enqueue ' + label);\n  try { submit(); } catch { submit(); }\n}\nconst final = list();\nreturn Object.fromEntries(labels.map(label => [label, final.find(job => job.label === label).ticket]));"
+          }
+        }
+      ],
+      "answer": "{\"K-009\":\"P-0042\",\"K-019\":\"P-0043\",\"K-021\":\"P-0045\",\"K-028\":\"P-0046\"}"
+    }
+  ],
+  "because": "A label was queued twice"
+}

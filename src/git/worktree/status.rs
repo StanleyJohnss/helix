@@ -100,7 +100,7 @@ pub(super) async fn describe(app: &App, tools: &Tools, tree: &Tree) -> Result<Va
                 })?;
                 row["phase"] = json!("ready");
             }
-            for (name, value) in state.as_object().unwrap() {
+            for (name, value) in state.as_object().context("Invalid worktree status")? {
                 row[name] = value.clone();
             }
         }

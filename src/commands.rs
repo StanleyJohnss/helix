@@ -1079,7 +1079,7 @@ fn control(
                 [run],
             )?;
         }
-        _ => unreachable!(),
+        _ => bail!("Unknown run control"),
     }
     Ok(json!({}))
 }

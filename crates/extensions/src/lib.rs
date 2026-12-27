@@ -11,7 +11,11 @@ pub mod oauth;
 mod pool;
 mod wire;
 
-use std::{path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
 
 use anyhow::{Context, Result, ensure};
 use oauth::Authorization;
@@ -21,6 +25,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{OwnedMutexGuard, Semaphore, SemaphorePermit};
 use tokio_util::sync::CancellationToken;
+
+// These locks guard the registries, never an in-progress call or a Keychain
+// write. Keep each entry after an unwind so the next request and shutdown
+// still see the same session slots, sign-in epochs and renewal queues.
+fn lock_map<K, V>(map: &Mutex<HashMap<K, V>>) -> MutexGuard<'_, HashMap<K, V>> {
+    map.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 pub fn help() -> Value {
     json!({
@@ -245,13 +256,8 @@ async fn prepare<'a>(
                 .ok()
                 .map(config::Server::version)
                 .transpose()?;
-            if let Some(retire) = slot.configure(version) {
-                // Another run may still be using the old configuration.
-                permit.take();
-                retire.await?;
-                if loaded.is_ok() {
-                    continue;
-                }
+            if slot.configure(version, &mut permit).await? && loaded.is_ok() {
+                continue;
             }
         }
         let server = loaded?;

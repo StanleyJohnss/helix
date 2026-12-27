@@ -5,7 +5,7 @@ use super::*;
 use futures_util::SinkExt;
 use std::{
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 use tokio::{
     sync::{mpsc, oneshot},
@@ -39,33 +39,33 @@ type Socket = WebSocketStream<reqwest::Upgraded>;
 const LIFETIME: Duration = Duration::from_secs(60 * 60);
 const IDLE: Duration = Duration::from_secs(15 * 60);
 
+type Parked = HashMap<String, (Lane, tokio_util::sync::DropGuard)>;
+
 #[derive(Default)]
-pub(crate) struct Pool(Mutex<HashMap<String, (Lane, tokio_util::sync::DropGuard)>>);
+pub(crate) struct Pool(Mutex<Parked>);
 
 impl Provider {
     /// Release the idle connection immediately when a run exits.
     pub fn finish_run(&self, account: &str, run: &str) {
         if let Ok(account) = self.0.state.get(account) {
-            account
-                .session
-                .sockets
-                .0
-                .lock()
-                .expect("sockets")
-                .remove(run);
+            account.session.sockets.parked().remove(run);
         }
     }
 }
 
 impl Pool {
+    fn parked(&self) -> MutexGuard<'_, Parked> {
+        // Only whole lanes enter or leave the map. All socket I/O happens
+        // after checkout, so a poisoned lock cannot expose a half-read frame.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn park(session: &Arc<crate::state::Session>, run: String, lane: Lane) {
         let expires = lane.expires;
         let released = CancellationToken::new();
         session
             .sockets
-            .0
-            .lock()
-            .expect("sockets")
+            .parked()
             .insert(run.clone(), (lane, released.clone().drop_guard()));
         let signed_out = session.end.clone();
         let session = Arc::downgrade(session);
@@ -76,7 +76,7 @@ impl Pool {
                 _ = signed_out.cancelled() => (),
             }
             if let Some(session) = session.upgrade() {
-                let mut pool = session.sockets.0.lock().expect("sockets");
+                let mut pool = session.sockets.parked();
                 if !released.is_cancelled() {
                     pool.remove(&run);
                 }
@@ -113,6 +113,7 @@ impl Prefix {
         let mut count = 0;
         let mut hash = Sha256::new();
         for item in items {
+            // A JSON Value is already representable and the hash writer is infallible.
             serde_json::to_writer(&mut hash, item).expect("JSON value");
             count += 1;
         }
@@ -184,18 +185,30 @@ pub(super) struct Replay {
 }
 
 impl Replay {
-    pub(super) fn finish(&mut self, terminal: &mut Terminal) {
-        if terminal.failure.is_none() {
-            let response = &mut terminal.event["response"];
-            if !self.output.is_empty() {
-                self.output
-                    .append(response["output"].as_array_mut().expect("validated output"));
-                response["output"] = Value::Array(std::mem::take(&mut self.output));
-            }
-            if !self.steers.is_empty() {
-                response["helix_steers"] = Value::Array(std::mem::take(&mut self.steers));
-            }
+    pub(super) fn finish(&mut self, terminal: &mut Terminal) -> Result<()> {
+        if terminal.failure.is_some() || (self.output.is_empty() && self.steers.is_empty()) {
+            return Ok(());
         }
+        let response = terminal
+            .event
+            .get_mut("response")
+            .and_then(Value::as_object_mut)
+            .context("Invalid ChatGPT completion.")?;
+        if !self.output.is_empty() {
+            let output = response
+                .get_mut("output")
+                .and_then(Value::as_array_mut)
+                .context("Invalid ChatGPT completion output.")?;
+            self.output.append(output);
+            std::mem::swap(output, &mut self.output);
+        }
+        if !self.steers.is_empty() {
+            response.insert(
+                "helix_steers".into(),
+                Value::Array(std::mem::take(&mut self.steers)),
+            );
+        }
+        Ok(())
     }
 
     async fn extend(
@@ -206,7 +219,10 @@ impl Replay {
         steer: Option<Steer>,
     ) -> Result<()> {
         let mut event = json!({"type":"helix.partial","index":self.output.len(),"output":output});
-        let input = body["input"].as_array_mut().expect("prepared input");
+        let input = body
+            .get_mut("input")
+            .and_then(Value::as_array_mut)
+            .context(MISSING_INPUT)?;
         input.extend_from_slice(output);
         self.output.extend_from_slice(output);
         if let Some(steer) = steer {
@@ -370,9 +386,7 @@ impl Turn<'_> {
         let session = &self.account.session;
         let mut lane = session
             .sockets
-            .0
-            .lock()
-            .expect("sockets")
+            .parked()
             .remove(&steering.run)
             .map(|(lane, _)| lane)
             .filter(|lane| lane.model == self.model.slug && lane.expires > Instant::now())
@@ -388,10 +402,15 @@ impl Turn<'_> {
             && !matches!(self.model.capabilities.steering, Availability::Unavailable);
         if supported {
             for retry in [false, true] {
+                let fields = body
+                    .as_object()
+                    .context("Expected a ChatGPT request object.")?;
+                let input = fields
+                    .get("input")
+                    .and_then(Value::as_array)
+                    .context(MISSING_INPUT)?;
                 let mut connection = lane.connected.take().filter(|c| c.grant == grant);
-                let delta = connection
-                    .as_ref()
-                    .and_then(|c| c.delta(body["input"].as_array().unwrap()));
+                let delta = connection.as_ref().and_then(|c| c.delta(input));
                 if delta.is_none() && connection.as_ref().is_some_and(|c| c.pending.is_some()) {
                     connection = None;
                 }
@@ -414,11 +433,8 @@ impl Turn<'_> {
                 // ChatGPT plan routes reject stream_id.
                 let frame = Command::Create {
                     previous_response_id: delta.as_ref().map(|_| connection.previous.as_str()),
-                    input: delta
-                        .unwrap_or_else(|| body["input"].as_array().unwrap().iter().collect()),
-                    settings: body
-                        .as_object()
-                        .unwrap()
+                    input: delta.unwrap_or_else(|| input.iter().collect()),
+                    settings: fields
                         .iter()
                         .filter(|(k, _)| !matches!(k.as_str(), "input" | "stream"))
                         .map(|(k, v)| (k.as_str(), v))
@@ -483,7 +499,7 @@ impl Turn<'_> {
                 Some(msg) = steering.inbox.recv(), if active.is_some() && sent.is_none() && eligible && terminal.is_none() => {
                     if msg.revoke.is_cancelled() { continue; }
                     let frame = Command::Steer {
-                        previous_response_id: active.as_deref().expect("active response"),
+                        previous_response_id: active.as_deref().context("Missing active response.")?,
                         input:&msg.input,
                     }.frame()?;
                     sent = Some(msg);
@@ -598,20 +614,17 @@ impl Turn<'_> {
                     send(self.events, event).await?;
                 }
                 Some("response.steer.pending") => {
+                    let id = accepted.take().context("Unexpected pending steering ID.")?;
                     ensure!(
                         event["reason"] == "waiting_for_required_input"
-                            && accepted.is_some()
-                            && event["steer"]["id"] == json!(accepted),
+                            && event["steer"]["id"] == id,
                         "Unexpected pending steering ID."
                     );
                     let msg = sent.take().context("Missing steering input.")?;
                     let done = terminal
                         .as_ref()
                         .context("Missing response for pending steering.")?;
-                    connection.pending = Some((
-                        accepted.take().expect("verified steering ID"),
-                        Prefix::new(&msg.input),
-                    ));
+                    connection.pending = Some((id, Prefix::new(&msg.input)));
                     event["helix_id"] = json!(msg.id);
                     send(self.events, event).await?;
                     replay.steers.push(json!({
@@ -692,7 +705,7 @@ impl Turn<'_> {
             {
                 if eligible {
                     connection.previous = active.context("Missing active response.")?;
-                    let input = body["input"].as_array().expect("prepared input");
+                    let input = body["input"].as_array().context(MISSING_INPUT)?;
                     connection.prefix =
                         Prefix::new(input.iter().chain(output(&done.event["response"])));
                 } else if output(&done.event["response"]).is_empty() {

@@ -92,7 +92,9 @@ pub async fn read(app: &App, args: Value) -> Result<Value> {
     tokio::task::spawn_blocking(move || {
         let mut reader = app.snapshots.lock();
         let Reader { db, lists, edits } = &mut *reader;
-        if db.is_none() {
+        let reader = if let Some(reader) = db {
+            reader
+        } else {
             let conn = Connection::open_with_flags(
                 app.root.join("history.sqlite3"),
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -106,9 +108,8 @@ pub async fn read(app: &App, args: Value) -> Result<Value> {
                 CREATE TEMP TABLE dirty(name TEXT PRIMARY KEY,version INTEGER);",
             )?;
             conn.execute_batch(include_str!("reader.sql"))?;
-            *db = Some(conn);
-        }
-        let reader = db.as_mut().expect("opened snapshot reader");
+            db.insert(conn)
+        };
         let (publication, settings) = config::snapshot(&app.root);
         let writer = app.db.lock();
         drop(publication);

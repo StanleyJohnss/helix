@@ -456,8 +456,12 @@ impl Shadow {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
-        let mut input = BufWriter::new(child.stdin.take().unwrap());
         let written = (|| -> Result<()> {
+            let stdin = child
+                .stdin
+                .take()
+                .context("Missing Git fast-import input pipe")?;
+            let mut input = BufWriter::new(stdin);
             for name in files {
                 let Ok(file) = fs::OpenOptions::new()
                     .read(true)
@@ -478,7 +482,6 @@ impl Shadow {
             input.flush()?;
             Ok(())
         })();
-        drop(input);
         let status = child.wait()?;
         written?;
         ensure!(status.success(), "Cannot pack the workspace files");

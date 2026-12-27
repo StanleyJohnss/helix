@@ -40,7 +40,7 @@ fn font(name: &str) -> Result<Font> {
     let wanted = plain(name);
     ensure!(!wanted.is_empty(), "Name a font.");
     let known = KNOWN.get_or_init(Mutex::default);
-    if let Some(font) = known.lock().unwrap().get(&wanted) {
+    if let Some(font) = crate::lock_cache(known).get(&wanted) {
         return Ok(font.clone());
     }
     let mut family = None;
@@ -81,7 +81,7 @@ fn font(name: &str) -> Result<Font> {
             if full || (family.is_none() && face.is_regular() && is(name_id::FAMILY)) {
                 let found: Font = Arc::new((data.clone(), i));
                 if full {
-                    known.lock().unwrap().insert(wanted, found.clone());
+                    crate::lock_cache(known).insert(wanted, found.clone());
                     return Ok(found);
                 }
                 family = Some(found);
@@ -94,7 +94,7 @@ fn font(name: &str) -> Result<Font> {
              Menlo and Arial usually are."
         )
     })?;
-    known.lock().unwrap().insert(wanted, found.clone());
+    crate::lock_cache(known).insert(wanted, found.clone());
     Ok(found)
 }
 

@@ -201,7 +201,8 @@ async fn execute(
         .context("It could not start")?;
     let mut group = Group(child.id().map(|id| id as i32));
     let mut stdin = child.stdin.take().context("Missing input")?;
-    let (out, err) = (child.stdout.take(), child.stderr.take());
+    let out = child.stdout.take().context("Missing hook output pipe")?;
+    let err = child.stderr.take().context("Missing hook error pipe")?;
     let input = input.to_string();
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
     let status = {
@@ -210,13 +211,7 @@ async fn execute(
             let _ = stdin.write_all(input.as_bytes()).await;
             drop(stdin);
         };
-        let streams = async {
-            tokio::join!(
-                write,
-                read(out.expect("piped"), &mut stdout),
-                read(err.expect("piped"), &mut stderr)
-            )
-        };
+        let streams = async { tokio::join!(write, read(out, &mut stdout), read(err, &mut stderr)) };
         tokio::pin!(streams);
         let mut open = true;
         let status = loop {

@@ -31,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     config::{self, Server, expand},
     http::Http,
+    lock_map,
     wire::{Wire, deadline},
 };
 use callback::Callback;
@@ -284,7 +285,7 @@ impl SignIns {
             }
             if saved.is_ok() && change == Change::Account {
                 state.refusals.retain(|(server, _), _| *server != name);
-                let mut epochs = owner.epochs.lock().unwrap();
+                let mut epochs = lock_map(&owner.epochs);
                 if let Some(previous) = epochs.insert(name, CancellationToken::new()) {
                     previous.cancel();
                 }
@@ -302,10 +303,7 @@ impl SignIns {
         Access {
             owner: self.clone(),
             name: name.to_owned(),
-            epoch: self
-                .epochs
-                .lock()
-                .unwrap()
+            epoch: lock_map(&self.epochs)
                 .entry(name.to_owned())
                 .or_default()
                 .clone(),
@@ -569,10 +567,7 @@ impl SignIns {
         cause: Cause,
     ) -> Result<String> {
         let name = &access.name;
-        let turn = self
-            .renewals
-            .lock()
-            .unwrap()
+        let turn = lock_map(&self.renewals)
             .entry(name.clone())
             .or_default()
             .clone();
@@ -1013,4 +1008,25 @@ pub(super) fn check_fuzzed_options(server: &Server, port: u64, rng: &mut crate::
         assert!(parsed.insufficient);
         assert_eq!(parsed.scope.as_deref(), Some("read list"));
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn sign_out_still_cancels_existing_sessions_after_a_registry_panic() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let owner = SignIns::with(root.path(), Arc::new(Memory::default()), |_| {
+        bail!("Unexpected browser request")
+    });
+    let previous = owner.access("reports");
+    let epochs = &owner.epochs;
+    let interrupted = std::panic::catch_unwind(|| {
+        let _guard = epochs.lock().unwrap();
+        panic!("Interrupted registry update");
+    });
+    assert!(interrupted.is_err());
+
+    let _ = owner.logout("reports").await?;
+    assert!(previous.epoch().is_cancelled());
+    assert!(!owner.access("reports").epoch().is_cancelled());
+    Ok(())
 }

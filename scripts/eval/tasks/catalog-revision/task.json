@@ -1,0 +1,11 @@
+{
+  "title": "Reconcile printed museum labels with a revised catalog",
+  "tags": ["mcp", "revisions"],
+  "min_calls": {"extensions.call": 5},
+  "timeout": 900,
+  "messages": [
+    {
+      "text": "We have already printed the gallery labels in proof.json. Open the edition named in the proof on the local catalog MCP server. Use its history tool for every accession once the edition is open. Keep accession numbers as exact strings. Ignore drafts, then take the highest numeric revision for each accession. Write replacements.json as a JSON array in proof order with only changed captions and withdrawals. Each entry must contain exactly accession, revision (an integer) and caption (the new text or null for a withdrawal). Leave the proof, integration and server’s lookup log intact."
+    }
+  ]
+}

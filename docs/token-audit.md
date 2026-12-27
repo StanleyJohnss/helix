@@ -60,6 +60,8 @@ The original audit measured about 8.3 KB, including 2,143 bytes of instructions 
 
 With the [updated behavior instructions](../src/behavior.md), the first request in the `short_chat` fixture measured 9,771 bytes. Instructions used 3,590 bytes, tool definitions 5,826, the envelope 305 and the message 50. This follow-up measures the serialized request only. It does not measure how often Astra finishes a task or how well it responds to corrections.
 
+On 27 December, the fixture at `67c16e2` exceeded the budgets after the addition of subtask titles. Shortening the [agent and title descriptions](../src/tools.rs) reduced the first request from 10,319 to 10,237 bytes. The complete tools array fell from 6,230 to 6,148 bytes, or from 6,273 to 6,191 with `video_read`. Both runs used 3,758 bytes of instructions. The argument names, types and order stayed the same.
+
 ## Fixed here
 
 - **False successes in the audit.** All eight scripted code edits used an unsupported patch format and both spreadsheet reads had invalid addresses. The scripts now check the resulting file after every unified diff and require both reads to return the actual value of B249.
@@ -98,7 +100,7 @@ A process that starts its own session with `setsid` outlives cancellation, as th
 - Real cache hits, token counts and the provider's prompt order. These need live requests.
 - Whether the plan route accepts `prompt_cache_key`. The original build omitted it. The live runs below used [per-chat cache keys](../crates/provider/README.md#service-contract).
 - Mac control capture on real windows. Only the simulated window checks ran, without Accessibility permission.
-- Remote MCP servers. Helix lists a server's tools before each call. That takes about a millisecond locally and one more round trip for a remote server.
+- Remote MCP latency. Helix now [caches tool lists per session](../crates/extensions/README.md#session-lifetime) over both stdio and HTTP. For protocol `2026-07-28`, the first page to expire determines when to refresh the list. If any page omits `ttlMs` or sets it to zero, each call still needs a fresh `tools/list` and at least one extra round trip. Legacy lists have no time limit. Explicit tool or schema lookups and change notices trigger a refresh. [Loopback tests](../crates/extensions/tests/cache.rs) check request counts without measuring a remote server.
 
 ## Live tool selection, 27 December 2026
 

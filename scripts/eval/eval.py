@@ -84,9 +84,10 @@ def check(task, project, original, answer):
 class Service:
     """A Helix service with its own data folder."""
 
-    def __init__(self, home, program, live):
+    def __init__(self, home, program, live, *, no_keychain_ui=False):
         # Projects can't be inside the data folder.
         self.home, self.program, self.live = home / "data", program, live
+        self.no_keychain_ui = no_keychain_ui
         self.process = None
         self.stop = threading.Event()
 
@@ -95,6 +96,8 @@ class Service:
         if self.live:
             env = {k: v for k, v in os.environ.items() if not k.startswith("HELIX_")}
             env["HELIX_HOME"] = str(self.home)
+            if self.no_keychain_ui:
+                env["HELIX_EVAL_NO_KEYCHAIN_UI"] = "1"
         else:
             env = dict(HELIX_HOME=str(self.home), HELIX_FIXTURE="1", HOME=str(self.home),
                        PATH="/usr/bin:/bin:/usr/sbin:/sbin", LANG="en_US.UTF-8")
@@ -211,6 +214,15 @@ def peak_agents(events):
     return peak
 
 
+def note_contains(service, thread, run, required):
+    """Check explicit identifiers without recording the working note in the report."""
+    revisions = service.call("memory.history", thread=thread, run=run)["revisions"]
+    if not revisions:
+        return False
+    saved = service.call("memory.history", thread=thread, run=run, revision=revisions[0]["revision"])
+    return all(part in saved["note"] for part in required)
+
+
 def attempt(service, task, project, options, solution=None):
     """Send the task's messages and wait for the work to end."""
     folder = service.call("project.create", name="Project", path=str(project))
@@ -232,16 +244,29 @@ def attempt(service, task, project, options, solution=None):
     started = time.monotonic()
     end = started + task.get("timeout", 900)
     root = send(messages.pop(0))
+
+    def stop(reason):
+        # Service shutdown leaves active runs eligible for recovery. Cancel this
+        # attempt before judge moves its project out of the working directory.
+        service.call_open("cancel", "already ended", run=root)
+        raise reason
+
     skipped = set()
     problem = None
+    note_problem = None
     while True:
         if service.stop.wait(0.5 if service.live else 0.1):
-            raise RuntimeError("Stopped")
+            stop(RuntimeError("Stopped"))
         state = service.call("snapshot", thread=thread)
         runs = {run["id"]: run for run in state["runs"]}
         over = all(run["status"] in ENDED for run in runs.values())
         if state["provider"].get("usage_limited") is True:
-            raise Limit("The ChatGPT plan has no usage left")
+            stop(Limit("The ChatGPT plan has no usage left"))
+        if over and runs[root]["status"] == "completed":
+            number = len(task["messages"]) - len(messages)
+            required = task["messages"][number - 1].get("note_contains")
+            if required and not note_contains(service, thread, root, required):
+                note_problem = note_problem or f"Working note after message {number} lacks a required identifier"
         if messages and problem is None:
             after = messages[0].get("after", {}).get("file")
             if over and runs[root]["status"] == "completed":
@@ -287,7 +312,7 @@ def attempt(service, task, project, options, solution=None):
                 tool_calls=calls, completed_calls=completed, model_turns=turns,
                 peak_agents=peak_agents(state["events"]),
                 agents=sum(run["parent"] is not None for run in runs.values())), \
-        answers[-1] if answers else "", problem
+        answers[-1] if answers else "", problem or note_problem
 
 
 def judge(service, task, work, options, solution=None):
@@ -431,18 +456,29 @@ def solutions(tasks, kind):
 def run(args):
     tasks = [load(name) for name in dict.fromkeys(args.tasks) or names()]
     began = datetime.datetime.now(datetime.timezone.utc)
+    if args.no_keychain_ui and not args.live:
+        raise SystemExit("--no-keychain-ui requires --live")
     if args.live:
         if args.state is None:
             raise SystemExit("Add --state with the folder of the evaluation sign-in")
         home = state(args.state)
         work = home / "work" / began.strftime("%Y%m%d-%H%M%S")
-        with Service(home, programs(home / "bin", True), True) as service:
+        with Service(home, programs(home / "bin", True), True, no_keychain_ui=args.no_keychain_ui) as service:
             provider = service.call("snapshot")["provider"]
             if not provider.get("connected"):
                 raise SystemExit("Sign in first: scripts/eval/eval.py sign-in --state FOLDER")
-            print(f"{len(tasks) * args.repeat} attempts will use your ChatGPT plan.", flush=True)
-            attempts, stopped = play(service, tasks, work, args)
             model = args.model or provider["model"]
+            try:
+                if args.no_keychain_ui:
+                    # The snapshot uses cached registration metadata. Check actual
+                    # access with the same usage request the service makes at startup.
+                    service.call("provider.limits", account=provider["account"], if_stale=True)
+            except (RuntimeError, OSError) as error:
+                print(f"Stopped before the first attempt. {error}", file=sys.stderr)
+                attempts, stopped = {task["name"]: [] for task in tasks}, True
+            else:
+                print(f"{len(tasks) * args.repeat} attempts will use your ChatGPT plan.", flush=True)
+                attempts, stopped = play(service, tasks, work, args)
     else:
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="he-") as path:
             home = Path(path).resolve()
@@ -663,6 +699,8 @@ def main():
         command.add_argument("--repeat", type=positive, default=1, help="attempts per task")
         command.add_argument("--live", action="store_true",
                              help="use the ChatGPT plan instead of the sample solutions")
+        command.add_argument("--no-keychain-ui", action="store_true",
+                             help="check live plan access without a Keychain dialog before starting tasks")
         command.add_argument("--state", type=Path, help="folder of the live service")
         command.add_argument("--model")
         command.add_argument("--effort")

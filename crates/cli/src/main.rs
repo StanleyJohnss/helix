@@ -186,7 +186,7 @@ fn run(options: &Options) -> Result<i32> {
         ),
         Action::Status => status(&link, chat, options.json),
         Action::Wait => {
-            let id = chat.unwrap();
+            let id = chat.context("Pass one chat ID.")?;
             // A full ID needs no lookup, so waiting can begin while the
             // service is away. Neither starts it.
             let thread = if uuid::Uuid::parse_str(id).is_ok() {
@@ -316,7 +316,9 @@ fn start(link: &Link, options: &Options, text: &str) -> Result<String> {
                 }
             }
             if args["mode"] == "persistent" {
-                args.as_object_mut().unwrap().remove("effort");
+                args.as_object_mut()
+                    .context("Expected task options")?
+                    .remove("effort");
             }
             link.send("send", args)?;
         }
