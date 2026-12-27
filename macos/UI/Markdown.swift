@@ -89,6 +89,7 @@ private struct MarkdownAnswer: View, Equatable {
     // under the cursor. Keep the leading page and interactive blocks inline.
     // Only extend the last run so streaming preserves IDs and selections.
     private func groups(_ blocks: [MarkdownBlock], parsed: MarkdownParsed?) -> [SectionGroup] {
+        let images = MarkdownImage.pages(in: blocks)
         // VoiceOver keeps the SwiftUI text, one element for each block.
         if nativeText && !voiceOver && !HelixPerf.voiceOver {
             let segments = parsed?.segments(type: type, memo: memo)
@@ -98,7 +99,7 @@ private struct MarkdownAnswer: View, Equatable {
                 if segment.text != nil { return SectionGroup(id: index, hosted: false, sections: [], native: segment) }
                 let drawn = !streaming || index < blocks.count - 1
                 let section = MarkdownSection(block: blocks[index], previous: index > 0 ? blocks[index - 1] : nil,
-                                              type: type, drawn: drawn, reveals: [])
+                                              type: type, drawn: drawn, reveals: [], image: images[index])
                 return SectionGroup(id: index, hosted: false, sections: [section])
             }
         }
@@ -110,10 +111,10 @@ private struct MarkdownAnswer: View, Equatable {
             // A diagram appears once its source is complete.
             let drawn = !streaming || index < blocks.count - 1
             let section = MarkdownSection(block: block, previous: previous, type: type, drawn: drawn,
-                                          reveals: animate ? reveals[index] ?? [] : [])
+                                          reveals: animate ? reveals[index] ?? [] : [], image: images[index])
             let hosted: Bool
             switch block.kind {
-            case .code, .table, .formula: hosted = false
+            case .image, .code, .table, .formula: hosted = false
             default: hosted = index >= 24
             }
             if hosted, let last = groups.indices.last, groups[last].hosted, groups[last].sections.count < 48 {
@@ -180,6 +181,7 @@ private struct MarkdownAnswer: View, Equatable {
             ?? memo.segments(blocks, type: type)
         var kept: [Int: MarkdownCode] = [:], keptGrids: [Int: MarkdownGrid] = [:]
         defer { (codes, grids) = (kept, keptGrids) }
+        let images = MarkdownImage.pages(in: blocks)
         var pieces = segments.map { segment -> Piece in
             let index = segment.blocks.lowerBound
             if segment.text != nil {
@@ -188,9 +190,10 @@ private struct MarkdownAnswer: View, Equatable {
             // A diagram appears once its source is complete.
             let drawn = !streaming || index < blocks.count - 1
             let section = MarkdownSection(block: blocks[index], previous: index > 0 ? blocks[index - 1] : nil,
-                                          type: type, drawn: drawn, reveals: [])
+                                          type: type, drawn: drawn, reveals: [], image: images[index])
             var hasher = Hasher()
             hasher.combine(segment.content)
+            if let image = images[index] { hasher.combine(image.galleryID); hasher.combine(image.index) }
             let block = blocks[index], nesting = block.nesting
             let bare = nesting.quoteIDs.isEmpty && nesting.callout == nil && nesting.marker ?? "" == ""
             // The room a list gives its marker, as in `MarkdownSection`.
@@ -314,11 +317,13 @@ private struct MarkdownSection: View, Equatable {
     let type: HelixTypography
     let drawn: Bool
     let reveals: [MarkdownReveal]
+    let image: MarkdownImage.Page?
     fileprivate let gap: CGFloat
     let continuedQuotes: Int
 
     init(block: MarkdownBlock, previous: MarkdownBlock?, type: HelixTypography, drawn: Bool,
-         reveals: [MarkdownReveal]) {
+         reveals: [MarkdownReveal], image: MarkdownImage.Page?) {
+        self.image = image
         self.block = block
         self.reveals = reveals
         self.type = type
@@ -386,6 +391,8 @@ private struct MarkdownSection: View, Equatable {
                 .foregroundStyle(Color.helixConversation)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
+        case .image:
+            if let image { MarkdownImagePreview(page: image) }
         case .table(let table):
             MarkdownTableView(table: table)
         case .divider:

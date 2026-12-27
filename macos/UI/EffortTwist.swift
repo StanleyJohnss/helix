@@ -165,7 +165,7 @@ struct HelixWinding {
     }
 
     /// A round bead in every theme. It takes the color of the place it is at.
-    func knob(_ context: GraphicsContext, size: CGSize, diameter: CGFloat) {
+    func knob(_ context: GraphicsContext, size: CGSize, diameter: CGFloat, focused: Bool) {
         let middle = size.height / 2
         let grown = diameter + press * 2
         func disc(_ wide: CGFloat) -> Path {
@@ -175,7 +175,7 @@ struct HelixWinding {
         let colors = Self.colors(night: night >= 0.6, dark: true)
         let shading = Self.shading(colors, width: size.width)
         var halo = context
-        halo.opacity = 0.2 * press + 0.12 * energy
+        halo.opacity = (focused ? 0.16 : 0) + 0.2 * press + 0.12 * energy
         halo.fill(disc(grown + 8 + energy * 8), with: shading)
         for wave in waves where wave.age < 0.55 {
             let t = wave.age / 0.55
@@ -281,6 +281,7 @@ struct HelixWindingTrack: View {
     let stop: String
     let stretch: CGFloat
     let held: Bool
+    let focused: Bool
     let size: CGSize
     let knob: CGFloat
     let night: CGFloat
@@ -298,7 +299,7 @@ struct HelixWindingTrack: View {
                                    held: held, turning: turning, still: reduceMotion)
             Canvas { context, _ in
                 context.translateBy(x: Self.bleed, y: Self.bleed)
-                Self.paint(context, coil, size: size, knob: knob, dark: scheme == .dark)
+                Self.paint(context, coil, size: size, knob: knob, dark: scheme == .dark, focused: focused)
             }
             .onChange(of: timeline.date) {
                 if motion.settled { live = false; motion.rest() }
@@ -317,11 +318,11 @@ struct HelixWindingTrack: View {
 
     private func wake() { if !reduceMotion { live = true } }
 
-    static func paint(_ context: GraphicsContext, _ coil: HelixWinding, size: CGSize, knob: CGFloat, dark: Bool) {
+    static func paint(_ context: GraphicsContext, _ coil: HelixWinding, size: CGSize, knob: CGFloat, dark: Bool, focused: Bool) {
         var coil = coil
         coil.line = max(1.6, HelixStyle.current.strand * 1.25)
         coil.draw(context, size: size, rest: coil.night >= 0.6 ? .white.opacity(0.45) : .helixMuted.opacity(0.5), night: coil.night, dark: dark)
-        coil.knob(context, size: size, diameter: knob)
+        coil.knob(context, size: size, diameter: knob, focused: focused)
     }
 }
 

@@ -674,6 +674,7 @@ import SwiftUI
         hasher.combine(values.accessibilityReduceTransparency)
         hasher.combine(values.helixWindowVisible)
         hasher.combine(values.helixType)
+        hasher.combine(values.helixImages.roots)
         hasher.combine(values.controlActiveState)
         hasher.combine(values.isEnabled)
         hasher.combine(values.locale)

@@ -517,6 +517,36 @@ async fn wait_for_run(app: &App, id: &str, done: impl Fn(&str) -> bool) -> Resul
     }
 }
 
+#[tokio::test]
+async fn a_tool_only_first_turn_names_the_chat_before_the_final_answer() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let app = Service::open(tmp.path().canonicalize()?, true).await?;
+    let script = json!([[{"name":"wait","args":{"for":"timer","seconds":600}}]]);
+    let args = json!({"thread":uuid(),"mode":"persistent","auto_title":true,"text":format!("fixture:{script}")});
+    let started = commands::handle(&app, "chat.start", &args, &uuid()).await?;
+    let run = required(&started, "run")?;
+    let dispatch = tokio::spawn(runtime::dispatch(app.clone()));
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        wait_for_run(&app, run, |status| status == "waiting").await?;
+        loop {
+            let moved = app.moved.notified();
+            let title = find(
+                &app.db.lock(),
+                "SELECT title FROM threads WHERE id=?",
+                [s(&args["thread"])],
+            )?;
+            if title.as_deref() == Some("Fixture chat title") {
+                return Ok::<_, anyhow::Error>(());
+            }
+            moved.await;
+        }
+    })
+    .await;
+    app.shutdown.cancel();
+    dispatch.await?;
+    result.context("The waiting chat kept its first message as its title")?
+}
+
 /// The shell connects after it starts and waits until the test drops its end.
 fn held_command(tmp: &Path) -> Result<(tokio::net::UnixListener, String)> {
     let socket = tmp.join("job.sock");

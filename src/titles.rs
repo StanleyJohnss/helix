@@ -294,7 +294,12 @@ async fn run(app: &App, owner: &str) -> Result<()> {
 }
 
 pub fn after_response(app: &App, r: &Run, response: &Value) {
-    if r.scheduled || r.parent.is_some() || r.revision != 1 || answer(response).is_none() {
+    if r.scheduled || r.parent.is_some() || r.revision != 1 {
+        return;
+    }
+    // The first turn may only call tools and wait indefinitely. If capacity
+    // was unavailable then, keep the original opportunity at the final answer.
+    if r.turns > 0 && answer(response).is_none() {
         return;
     }
     let app = app.clone();
