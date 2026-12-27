@@ -426,9 +426,11 @@ private struct TranscriptHost: NSViewRepresentable {
     func jump() {
         seeking?.cancel()
         seeking = nil
+        // Leaving a passage can refresh the list synchronously, even in
+        // the live chat. Keep the old position until follow measures the jump.
+        session?.leavePassage()
         draft?.pinned = true
         pinned = true
-        session?.leavePassage()
         view.canFollow = true
         view.follow()
     }
