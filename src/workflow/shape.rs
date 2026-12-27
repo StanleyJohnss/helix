@@ -105,6 +105,3 @@ fn clipped(mut text: String) -> String {
     }
     text
 }
-
-#[cfg(test)]
-mod tests;

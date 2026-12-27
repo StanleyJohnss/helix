@@ -48,6 +48,3 @@ Under **Past tasks**, choose **Delete task…** in the details or the row’s co
 ## Local checks
 
 - Run `macos/Planner/Tests/verify.sh` to check the task folder default, account bindings, original revision, wall time and Persistent availability for new and existing tasks.
-- Build with `scripts/build.sh --fixture`, then run `python3 -B macos/Planner/Tests/briefing.py`. A private temporary copy drives the hidden interface through its command harness, quits it and seeds three missed daily deadlines in the stopped test database. The service starts one briefing without a window. A restart restores the question, two exact lines of real shell output and the selected state of all four interactive views. The test checks the answer and the single recorded result, verifies that Gmail only searched, and cancels the simulated wake.
-
-The briefing check substitutes ChatGPT, Gmail, web search and power events. It changes neither the Mac clock nor service registration. The latest due minute is 17 minutes before the test minute. Measured delay includes seconds spent starting the service. The [calendar checks](../../crates/calendar/README.md) use a fixed clock for exact timing, daylight saving transitions and revision changes.

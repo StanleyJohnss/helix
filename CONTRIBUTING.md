@@ -8,7 +8,7 @@ Please follow the [code of conduct](CODE_OF_CONDUCT.md) in project discussions a
 
 Submit code you have the right to share under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`). Identify any third-party material in your pull request and include its license and required notices.
 
-The project owner has approved distributing the Helix icon, logo, illustrations and sample screenshots with the source code. See [third-party notices](docs/README.md#performance-and-licensing) for bundled components.
+The project owner has approved distributing the Helix icon, logo, illustrations and sample screenshots with the source code. See [third-party notices](docs/README.md#licensing) for bundled components.
 
 ## Report a problem
 
@@ -58,20 +58,14 @@ Besides the [build requirements](README.md#build-from-source), the checks use
 - rustup with the `rustfmt` and `clippy` components
 - ripgrep for the memory and service tests. Install it with `brew install ripgrep` or [use the copy that the build compiles](docs/progress.md#reproduce)
 - Node.js for the Chrome extension check
-- an unlocked desktop session for the checks that open windows
 
-Run [the same checks as CI](.github/workflows/ci.yml) on a Mac with [scripts/check.sh](scripts/check.sh). The default runs `--rust` and `--native`. Use `--full` to include all three additional checks.
+Run [scripts/check.sh](scripts/check.sh) locally on a Mac before opening a pull request. With no arguments it runs both groups in order. Include the results and any checks you skipped in the pull request.
 
-- `--deny` needs cargo-deny 0.22.3. It checks advisories, licenses, sources and duplicate versions against [the workspace policy](deny.toml). Unmaintained crates and duplicates produce warnings.
-- `--smoke` runs 200 seeds per fuzz target by default. Set `HELIX_FUZZ_SEEDS` to change the count.
-- `--fixture` builds a separate release fixture, reports elapsed time and binary sizes, compiles the Workspace checks and runs isolated service scenarios. Size and time budgets produce warnings. Cargo timings are under `target/fixture/cargo-timings/`.
+- `--rust` checks formatting, runs Clippy with warnings treated as errors, then tests the workspace. Clippy and tests use all features and the locked dependencies.
+- `--native` checks protocol coverage, versions and Markdown links, then runs the wake helper, artifact isolation, Chrome extension, Mac access, remote web client and schedule checks. The headless WebKit control needs working TCP and WebRTC. The log identifies cases where UDP or DNS traffic could not be observed. Run `macos/Artifacts/Tests/verify.sh` separately to require a working UDP control.
 
-The native checks and `python3 -B scripts/mutations.py` use headless WebKit. Both require a working TCP connection and WebRTC peer on the control page. The log identifies cases where UDP or DNS traffic could not be observed. Run `macos/Artifacts/Tests/verify.sh` separately to require a working UDP control.
+Keep tests focused on risks to accounts, processes, stored state and user files, core format round trips and regressions for observed bugs. Use deterministic fixtures and one case per rule.
 
-Choose the checks that match your change.
-
-- For Rust changes, start with `cargo fmt --all -- --check` and run the relevant tests from the [verification log](docs/progress.md#reproduce).
-- When you change a parser of mail, documents, service messages or replies, run `scripts/fuzz.sh`. It is seeded: a failure names the case to replay.
 - For the desktop app, use `scripts/build.sh --fixture --release` and the matching [isolated checks](desktop/README.md#isolated-checks). Use sample accounts and disposable data for tests that could change mail, files, credentials or schedules.
 - For documentation, check the rendered page, links and commands. Describe what you actually verified and where you used fixtures.
 

@@ -12,7 +12,7 @@ import time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
-from load import BUNDLE, call, wait_for
+from fixture import BUNDLE, call, wait_for
 
 
 def quiet(*args):

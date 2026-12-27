@@ -4,15 +4,15 @@ Helix 0.3.7 is the current version of the [Rust service](../Cargo.toml) and the 
 
 20 December 2026 · Apple silicon · macOS 27.0.1 · Rust 1.98.0 · Swift 6.4 in Swift 5 language mode for the app.
 
-The initial checkpoint was [`6085e890f`](https://github.com/StanleyJohnss/helix/commit/6085e890f6741cf113912069df3f8f967558e61b). The first integrated path was project creation, a test response, a real command, then a UI restart with the same service and saved result. The [Rust service](../src/main.rs) owns the inbox, SQLite, recovery, questions, calendar and execution. [Workspace crates](../crates/) implement providers, storage, tools, extensions and the updater. The [desktop launcher](../desktop/) links the [native macOS client](../macos/UI/README.md). The [GPUI trial](gpui.md) explains the accessibility finding and the additional Swift build step.
+The initial checkpoint was [`6085e890f`](https://github.com/StanleyJohnss/helix/commit/6085e890f6741cf113912069df3f8f967558e61b). The first integrated path was project creation, a test response, a real command, then a UI restart with the same service and saved result. The [Rust service](../src/main.rs) owns the inbox, SQLite, recovery, questions, calendar and execution. [Workspace crates](../crates/) implement providers, storage, tools, extensions and the updater. The [desktop launcher](../desktop/) links the [native macOS client](../macos/UI/README.md).
 
 ## Tool selection, 27 December 2026
 
-[Live tool comparison](token-audit.md#live-tool-selection-27-december-2026) with GPT-6.3 Astra on a ChatGPT plan. The installed app completed both local browser tasks at high effort. The canvas task needed a second drag call. The service now accepts the first call’s two endpoints. A Rust regression test checks the request reaching the broker. A separate WebKit window check exercised real path gestures.
+Live tool comparison with GPT-6.3 Astra on a ChatGPT plan. The installed app completed both local browser tasks at high effort. The canvas task needed a second drag call. The service now accepts the first call’s two endpoints. A Rust regression test checked the request reaching the broker. A separate WebKit window check exercised real path gestures.
 
 ## Mid-turn steering, 26 December 2026
 
-The [provider tests](../crates/provider/src/tests/steering.rs) use a private Unix socket to simulate Responses WebSocket and HTTP SSE. They cover automatic continuation, client tool input, failed and withdrawn offers, reconnects, plan refusals and the Persistent HTTP path. Service tests use a real SQLite inbox and a fixture model. They check the order of messages and tool results, a send racing completion, recovery, and a Code Mode script that receives a message during a nested tool call.
+The [provider tests](../crates/provider/src/tests/steering.rs) simulate steering and reconnects over a private Unix socket. The service checks use a real SQLite inbox and a fixture model to verify that pending input survives a restart and reaches the model after required tool results.
 
 The separate evaluation registration could not authorize Keychain access without interaction (OSStatus `-25293`). The fixed-effort `gpt-6.3-astra` check stopped before inference. Persistent uses the same registration and was not dispatched. There is no live result for WebSocket admission, `response.steer`, HTTP fallback or cache share from this check. See [transport behavior](openai.md#mid-turn-steering).
 
@@ -22,7 +22,7 @@ The integration covered 65 pull requests since 0.1.0. The 0.2.0 build was checke
 
 - Rust formatting passed. The release workspace suite passed 853 tests, with five ignored. Two filtered child runs also passed and are excluded from that count.
 - A clean `scripts/build.sh --fixture --release` passed ad hoc signature and interface checks. The bundle included the GPL and third-party notices. The staged fixture update had a higher build number and reported 0.2.0 in both the manifest and the archived app.
-- [The 3D viewer check](../macos/Workspace/Tests/check-solid.sh) ran with the fixture service and five example models. The [sheet example](../crates/cad/examples/sheet.rs) reproduced the [gearbox illustration](images/gearbox.png) byte for byte. The [print check](../crates/cad/examples/check.rs) flagged the underside of the crank arm.
+- The 3D viewer check ran with the fixture service and five example models. The sheet example reproduced the [gearbox illustration](images/gearbox.png) byte for byte. The print check flagged the underside of the crank arm.
 
 These release checks used isolated data. They did not exercise a personal installation, live accounts, a hardware wake, Intel or macOS 14.4.
 
@@ -44,11 +44,11 @@ These checks exercised the named Mac or public network boundary. Plan requests u
 
 A signed local update preserved the ChatGPT sign-in, development signer and update channel on macOS 27.3.1. GPT-6.3 Astra used the built-in browser in a separate Space for a form, a canvas drag, changing visual targets and Cloudflare’s interactive test widget. Each task produced one submission and a matching receipt while its page was hidden. Switching to the browser window during a game and returning to chat did not interrupt input. The model reached level 14 of [I'm Not a Robot](https://neal.fun/not-a-robot/) over multiple runs. The widget used a [Cloudflare test key](https://developers.cloudflare.com/turnstile/troubleshooting/testing/). The game opened directly in that earlier series.
 
-On the same unlocked Mac, the model edited a disposable AppKit form and reported its preview code. A variant hid the app after a click. The service recorded the click once and returned an observation error without reading the app that took focus. The personal Chrome profile was not attached. The extension had separate isolated tests. See the [measurements](load.md#browser-and-mac-controls-26-december-2026) and [live checks](../macos/Browser/README.md#live-astra-checks).
+On the same unlocked Mac, the model edited a disposable AppKit form and reported its preview code. A variant hid the app after a click. The service recorded the click once and returned an observation error without reading the app that took focus. The personal Chrome profile was not attached. The extension had separate isolated tests.
 
-[Follow-up runs](load.md#follow-up-runs-on-the-installed-app) used the installed app with the same model and plan. Astra read an image returned from Code Mode, held two keys together, filled three native fields and completed a two-tab order after availability changed. The receiving fixtures checked each submission and receipt. A separate playback fixture confirmed that pausing task media stopped both the page and its embedded player.
+Follow-up runs used the installed app with the same model and plan. Astra read an image returned from Code Mode, held two keys together, filled three native fields and completed a two-tab order after availability changed. The receiving fixtures checked each submission and receipt. A separate playback fixture confirmed that pausing task media stopped both the page and its embedded player.
 
-In a [later series](load.md#continued-game-on-the-installed-app), the game showed a live access check. With permission, Astra used its visible confirmation control and the site opened. This one observation cannot establish access on other sites. Across several chats Astra progressed from level 14 to level 22, including both parking stages and a task that used secondary clicks. In separate local exercises it read a tooltip without pressing the tile, transferred a record between the browser and a Mac form, and kept a note while omitting four old screenshots from the next request.
+In a later series, the game showed a live access check. With permission, Astra used its visible confirmation control and the site opened. This one observation cannot establish access on other sites. Across several chats Astra progressed from level 14 to level 22, including both parking stages and a task that used secondary clicks. In separate local exercises it read a tooltip without pressing the tile, transferred a record between the browser and a Mac form, and kept a note while omitting four old screenshots from the next request.
 
 ### Working memory, 26 December 2026
 
@@ -95,7 +95,7 @@ The two remaining requests used the new descriptions. Astra chose `{"for":"timer
 | --- | --- |
 | [Account and inference](../crates/provider/README.md) | A local HTTP issuer, callback and in-memory credential vault exercised state, OIDC validation, refresh, cancellation, catalog choice, usage, retries, a cited search and native deadline continuity. Requests carry the actual catalog ID and role. An unavailable effort fails before committing a new chat. The adapter never switches to a paid API. |
 | [Chat](../macos/UI/README.md) | The isolated app rendered a scripted stream, grouped real commands, an error, a background result, two synthetic web queries and their source grids. The model button and picker kept their dimensions across all effort levels, including Persistent. Command-B toggled the sidebar with an active draft. In a hidden window, button clicks skipped a question, restored the draft after restart, changed the choice and submitted a mixed response once. A long thread retained questions, interactive objects and the leading visible event while loading another page. Native Markdown checks covered Cyrillic headings, tables, citations, nested lists, code, links and incomplete streams. Changing the font and size kept the active editor and multilingual draft. |
-| [Standalone chats](../scripts/project_scope.py) | A project containing the test app ran a command. The attachment reader refused the app’s update files. A new draft stayed out of SQLite and the sidebar until the first accepted send. Rejected sends rolled back. A simulated title request was charged once to the original conversation, and manual names and deletions survived late results. Project moves retained the draft and workspace files. |
+| Standalone chats | A project containing the test app ran a command. The attachment reader refused the app’s update files. A new draft stayed out of SQLite and the sidebar until the first accepted send. Rejected sends rolled back. A simulated title request was charged once to the original conversation, and manual names and deletions survived late results. Project moves retained the draft and workspace files. |
 | [Activity](../macos/UI/README.md) | An agent inherited its task’s effort, read the shared project sample and returned its own result. The transcript stayed open beside the browser. Opening the panel retained editor focus and moving to a new draft cleared the old agent. A live command kept its output and lost its process controls on completion. Tests covered foreign cursors and transcript isolation. |
 | [Limit indicator](../macos/Settings/README.md) | Synthetic response headers and events exercised session isolation, reset times, expiry and invalid values. The in-app countdown passed day/hour, hour/minute and minute-only boundaries. Opening the native panel causes no request. |
 | [Screen Recording](../macos/Browser/README.md) | Injected preflight and ScreenCaptureKit results covered delayed access, a stale negative, refusal and revocation. Launch Services restarted only the test interface with its original socket, standalone chat and multilingual draft. No saved action was sent. |
@@ -107,48 +107,21 @@ The two remaining requests used the new descriptions. Astra chose `{"for":"timer
 | [Morning briefing](../macos/Planner/README.md) | Three missed dates became one run with the UI closed. The fixed clock measured 17 minutes of lateness. The bundled scenario recovered an Ask, two exact shell lines and four saved views. It used simulated ChatGPT, search, Gmail and power events. An agent created a daily task in a chat without a project. The task kept its files across restart and a second run while another schedule had a separate folder. A separate test isolated a failed calendar history write from other due work. |
 | [Wake](../macos/System/README.md) | Local XPC, caller identity rejection, event ownership and cancellation used a fake power queue. The background panel separates a running service, automatic startup at macOS login and wake. The ad hoc helper passed temporary installation, replacement and removal checks with simulated launchd and power events. |
 | [Update](../crates/updater/README.md) | A fixture from before the access changes restored an unsent draft and Persistent selection. Separate idle and busy runs checked window acknowledgment, one command completion, and a fresh command after the update. A changed archive and a downgrade failed verification. A broken UI restored the original signed bundle and test project. A startup transaction retired obsolete tool prompts and moved live child work to the project, preserving ordinary pending questions. |
-| [Load](load.md) | Real app processes with a scripted provider ran 1, 5 and 20 tasks. The test measured CPU, process-tree memory, pressure and frame latency. No tracked processes survived shutdown. |
+| Load | Real app processes with a scripted provider ran 1, 5 and 20 tasks. The test measured CPU, process-tree memory, pressure and frame latency. No tracked processes survived shutdown. |
 
 ## Reproduce
 
-The initial workspace check passed 178 Rust tests, formatting and Clippy with warnings treated as errors. Scripted runs used optimized test bundles.
-
-If a test reports that rustup cannot choose a Cargo version in a temporary home, run the test suite with the installed toolchain first on the command’s path. This leaves your shell settings unchanged.
+Run [the local checks](../CONTRIBUTING.md#check-your-work) from the repository root. If `rg` is missing, build the fixture first. The Rust check uses the bundled copy when ripgrep is not on your path. It also puts the installed Rust toolchain on the path for tests with temporary home directories.
 
 ```sh
-PATH="$(dirname "$(rustup which cargo)"):$PATH" cargo test --release --locked --workspace --all-features -j 4
+scripts/check.sh
 ```
 
-The memory and service tests search with ripgrep. If `rg` is not installed, run `scripts/build.sh --fixture --release` first and put the copy it compiles on the path of the test command.
+Recovery, update, rollback and installation checks are separate. The fixture uses a scripted provider and its own update channel. Use an unlocked Mac for checks that open windows.
 
 ```sh
-export PATH="$PWD/target/helix-tools/$(uname -m)-14.4/bin:$PATH"
-```
-
-Run from the repository root. The fixture commands create private temporary profiles. Only the normal app is for personal use.
-
-```sh
-cargo fmt --all -- --check
-cargo clippy --release --locked --workspace --all-targets --all-features -j 4 -- -D warnings
-cargo test --release --locked --workspace --all-features -j 4
-cargo run --release --locked -p helix-memory --example memory_experiment
-macos/UI/Tests/check-effort.sh
-macos/UI/Tests/check-markdown.sh
-macos/Settings/test.sh
-macos/System/test.sh
-macos/Planner/Tests/verify.sh
-macos/Artifacts/Tests/verify.sh
-node macos/Browser/Tests/extension.mjs
-/usr/bin/python3 -B macos/Browser/Tests/check.py
-/usr/bin/python3 -B macos/Browser/Tests/check.py --access
-/usr/bin/python3 -B macos/Browser/Tests/check.py --window
-
 scripts/build.sh --fixture --release
-/usr/bin/python3 -B macos/UI/check.py
-/usr/bin/python3 -B scripts/project_scope.py
-/usr/bin/python3 -B macos/Planner/Tests/briefing.py
 /usr/bin/python3 -B scripts/recovery.py
-/usr/bin/python3 -B scripts/load.py
 scripts/build.sh --fixture --release --update
 /usr/bin/python3 -B scripts/update_smoke.py
 /usr/bin/python3 -B scripts/update_smoke.py --busy

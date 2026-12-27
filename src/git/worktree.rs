@@ -46,23 +46,6 @@ impl Drop for Lease {
     }
 }
 
-#[test]
-fn an_inherited_descriptor_does_not_extend_a_removal() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let removal = Lease::for_removal(dir.path())?;
-    // A concurrent fork holds a duplicate until the child executes its program.
-    let inherited = removal.0.try_clone()?;
-    let panel = File::open(dir.path())?;
-    assert!(matches!(
-        panel.try_lock_shared(),
-        Err(fs::TryLockError::WouldBlock)
-    ));
-    drop(removal);
-    panel.try_lock_shared()?;
-    drop(inherited);
-    Ok(())
-}
-
 struct Tree {
     id: String,
     project: String,

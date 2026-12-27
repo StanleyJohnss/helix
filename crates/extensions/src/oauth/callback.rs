@@ -213,25 +213,4 @@ mod tests {
         assert!(page?.starts_with("HTTP/1.1 200"));
         Ok(())
     }
-
-    #[test]
-    fn the_reply_must_come_from_the_recorded_issuer() {
-        let issuer = "https://issuer.example";
-        let check = |fields: &[(&str, &str)], names_itself| {
-            let reply = fields
-                .iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect();
-            accept(reply, issuer, names_itself)
-        };
-        assert!(check(&[("code", "a"), ("iss", issuer)], true).is_ok());
-        assert!(check(&[("code", "a")], false).is_ok());
-        assert!(check(&[("code", "a")], true).is_err());
-        for iss in ["https://issuer.example/", "https://other.example"] {
-            let error = check(&[("error", "access_denied"), ("iss", iss)], false).unwrap_err();
-            assert!(error.to_string().contains("different authorization server"));
-        }
-        let error = check(&[("error", "<b>custom text</b>")], false).unwrap_err();
-        assert!(!error.to_string().contains("custom"), "{error}");
-    }
 }

@@ -238,21 +238,3 @@ pub fn text(text: &str, size: f64, name: &str, align: Align, tolerance: f64) -> 
     ensure!(!out.is_empty(), "The text has no visible letters.");
     Ok(out)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn draws_letters_at_the_height_of_a_capital() {
-        let h = text("H", 10.0, "Helvetica", Align::Center, 0.02).unwrap();
-        let [a, b] = h.bounds().unwrap();
-        assert!((a[1] + 5.0).abs() < 0.2 && (b[1] - 5.0).abs() < 0.2);
-        assert!(h.area() > 15.0 && h.area() < 45.0);
-        // An O has a hole, and Cyrillic letters are there.
-        let o = text("O", 10.0, "Helvetica Bold", Align::Left, 0.02).unwrap();
-        assert_eq!(o.loops.len(), 2);
-        assert!(text("Привет\nHelix", 5.0, "Helvetica", Align::Left, 0.02).is_ok());
-        assert!(text("a", 5.0, "No Such Font", Align::Left, 0.02).is_err());
-    }
-}

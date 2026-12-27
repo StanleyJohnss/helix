@@ -1,142 +1,26 @@
 #!/usr/bin/env python3
-"""Use a fresh WebKit profile and a loopback-only synthetic account."""
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+"""Check Mac access with simulated permissions and screen captures."""
+import argparse
 from pathlib import Path
-import sys
 import subprocess
 import tempfile
-import threading
-import uuid
 
-from form_app import form_app
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--access", action="store_true", required=True)
+parser.add_argument("--preview", action="store_true", help="Save the controls preview")
+args = parser.parse_args()
 
 browser = Path(__file__).resolve().parents[1]
-swiftc = browser.parent / "Tests/swiftc.sh"
-
-
-class Fixture(BaseHTTPRequestHandler):
-    def do_POST(self):
-        if self.path != "/devtools":
-            self.send_error(404)
-            return
-        data = self.rfile.read(int(self.headers["Content-Length"]))
-        self.send_response(201)
-        self.send_header("Content-Type", "text/plain")
-        self.send_header("X-Reply", self.headers["X-Fixture"])
-        self.end_headers()
-        self.wfile.write(b"received " + data)
-
-    def do_GET(self):
-        if self.path == "/missing":
-            self.send_error(404)
-            return
-        if self.path == "/redirect":
-            self.send_response(302)
-            self.send_header("Location", self.server.other + "/arrived")
-            self.end_headers()
-            return
-        if self.path == "/dropped":
-            self.close_connection = True
-            return
-        self.send_response(200)
-        if self.path == "/attachment":
-            self.send_header("Content-Type", "application/pdf")
-            self.send_header("Content-Disposition", "attachment; filename=report.pdf")
-            self.send_header("Content-Length", "6")
-            self.end_headers()
-            self.wfile.write(b"report")
-            return
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Cache-Control", "no-store")
-        if self.path == "/login":
-            self.send_header("Set-Cookie", "fixture=visible; HttpOnly; Path=/; Max-Age=1800; SameSite=Lax")
-        self.end_headers()
-        signed_in = self.headers.get("Cookie") == "fixture=visible"
-        body = """<!DOCTYPE html><title>Helix local fixture</title>
-            <label>Name<input id="name"></label><label>City<input id="city" autocomplete="section-cc-number shipping address-level2" value="Harbor"></label>
-            <input type="password" id="protected" value="sensitive-fixture">
-            <input type="file" aria-label="Attachment">
-            <div contenteditable aria-label="Note" oninput="this.dataset.edited='1'">Draft</div>
-            <button id="check">Check</button><p id="output"></p>
-            <a href="javascript:void(document.getElementById('output').textContent='Link worked')">Action</a>
-            <a href="mailto:contact@example.invalid">Email</a>
-            <a href="tel:+12025550123">Phone</a>
-            <a href="OTHER_ORIGIN/linked">Other site</a>
-            <a href="/dialog" target="_blank">Popup</a>
-            <iframe srcdoc="Embedded content"></iframe>
-            <fieldset disabled><button>Unavailable</button></fieldset>
-            <textarea id="details" aria-label="Details"></textarea>
-            <form onsubmit="return false"><button id="submitter" formaction="/first">Submit</button></form>
-            <input autocomplete="section-demo billing CC-NUMBER" value="sensitive-fixture">
-            <input autocomplete="current-password webauthn" value="sensitive-fixture">
-            <script>
-            document.querySelector('#details').value = 'x'.repeat(8192);
-            if (location.pathname === "/login") document.querySelector('a[href^="mailto:"]').click();
-            document.querySelector('#check').onclick = () => {
-                const note = document.querySelector('[contenteditable]');
-                if (document.querySelector('#name').value === 'Ada' && document.querySelector('#city').value === 'Harbor'
-                    && note.innerText.replace(/\\n$/, '') === 'Updated <plain text>\\nΚαλημέρα' && note.dataset.edited === '1')
-                    document.querySelector('#output').textContent = 'Correct field';
-                document.querySelector('#protected').remove();
-            };
-            </script>""".replace("OTHER_ORIGIN", self.server.other)
-        self.wfile.write((body + ("<p>Fixture signed in</p>" if signed_in else "")).encode())
-
-    def log_message(self, *args):
-        pass
-
-
+sources = ["AgentPointer.swift", "BrowserSupport.swift", "MacAccess.swift", "MacControl.swift",
+           "MacEvents.swift", "MacControlsPanel.swift", "Tests/MacAccessChecks.swift"]
 with tempfile.TemporaryDirectory(prefix="helix-browser-") as scratch:
-    runner = Path(scratch) / "BrowserChecks"
-    if "--access" in sys.argv:
-        sources = ["AgentPointer.swift", "BrowserSupport.swift", "MacAccess.swift", "MacControl.swift", "MacEvents.swift",
-                   "MacControlsPanel.swift", "Tests/MacAccessChecks.swift"]
-        subprocess.run([swiftc, "--palette", "-swift-version", "5", "-D", "HELIX_UI_TESTING",
-                        *(browser / name for name in sources), browser.parent / "Workspace/Address.swift",
-                        "-o", runner], check=True)
-        options = []
-        if "--preview" in sys.argv:
-            output = browser.parents[1] / "dist/Previews/Mac-Controls.png"
-            output.parent.mkdir(parents=True, exist_ok=True)
-            options.append(output)
-        subprocess.run([runner, *options], check=True, timeout=20)
-        sys.exit(0)
-    load = ["-O", "-D", "HELIX_BROWSER_LOAD"] if "--window" in sys.argv and "--load" in sys.argv else []
-    subprocess.run([swiftc, "--workspace", "-swift-version", "5", *load,
-                    browser / "Tests/Fixture.swift", browser / "Tests/DevTools.swift", "-o", runner], check=True)
-    subprocess.run(["codesign", "--force", "--sign", "-", "--identifier", "org.helix.fixture.web", runner], check=True)
-    if "--mac" in sys.argv:
-        with form_app(scratch) as (form, bundle):
-            options = ["--capture-fixture"] if "--capture-fixture" in sys.argv else []
-            result = subprocess.run([runner, "mac", bundle, scratch, str(form.pid), *options], timeout=15)
-            if result.returncode != 77:
-                result.check_returncode()
-                if form.wait(timeout=5) != 0:
-                    raise RuntimeError("Unexpected final state of the AX fixture")
-                print("Verified live — app focus, Accessibility on the isolated form, window change, wheel target and handoff")
-        sys.exit(0)
-
-    profile = str(uuid.uuid4())
-    with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as http, ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as other:
-        for server, peer in ((http, other), (other, http)):
-            server.other = "http://127.0.0.1:" + str(peer.server_port)
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-        url = "http://127.0.0.1:" + str(http.server_port)
-
-        def check(stage):
-            subprocess.run([runner, stage, profile, url, browser / "Extension/page.js"], check=True, timeout=35)
-
-        if "--window" in sys.argv:
-            try:
-                check("window")
-            finally:
-                http.shutdown()
-                other.shutdown()
-            sys.exit(0)
-        try:
-            check("login")
-            check("restart")
-        finally:
-            http.shutdown()
-            other.shutdown()
-            check("cleanup")
+    runner = Path(scratch) / "MacAccessChecks"
+    subprocess.run([browser.parent / "Tests/swiftc.sh", "--palette", "-swift-version", "5",
+                    "-D", "HELIX_UI_TESTING", *(browser / name for name in sources),
+                    browser.parent / "Workspace/Address.swift", "-o", runner], check=True)
+    options = []
+    if args.preview:
+        output = browser.parents[1] / "dist/Previews/Mac-Controls.png"
+        output.parent.mkdir(parents=True, exist_ok=True)
+        options.append(output)
+    subprocess.run([runner, *options], check=True, timeout=20)

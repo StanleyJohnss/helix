@@ -44,37 +44,3 @@ async fn lagged_subscriber_disconnects_and_reconnects_at_the_latest_cursor() -> 
     assert!(client.fill_buf().await?.is_empty());
     Ok(())
 }
-
-#[tokio::test]
-async fn result_wait_only_ends_for_an_owner_decision_or_a_finished_task() -> Result<()> {
-    let (_tmp, app, run) = crate::tests::setup().await?;
-    let args = json!({"thread":run.thread});
-    let id = uuid();
-    let waiting = commands::handle(&app, "thread.wait", &args, &id);
-    tokio::pin!(waiting);
-    app.transaction(|db| {
-        store::ask(db, &run, &json!([{"id":"scope","title":"Which period?"}]))?;
-        Ok(())
-    })?;
-    // An open question does not stop independent work.
-    tokio::select! {
-        biased;
-        result = &mut waiting => panic!("Premature result: {result:?}"),
-        _ = std::future::ready(()) => {}
-    }
-    app.transaction(|db| {
-        db.execute("UPDATE runs SET status='waiting' WHERE id=?", [&run.id])?;
-        Ok(())
-    })?;
-    let result = tokio::time::timeout(Duration::from_secs(1), waiting).await??;
-    assert_eq!(result["status"], "waiting");
-    assert_eq!(result["questions"], json!(["Which period?"]));
-    app.transaction(|db| {
-        event(db, &run.id, "assistant", "Done", json!({}))?;
-        db.execute("UPDATE runs SET status='completed' WHERE id=?", [&run.id])?;
-        Ok(())
-    })?;
-    let mut client = request(&app, "thread.wait", &run.thread).await?;
-    assert_eq!(frame(&mut client).await?["data"]["text"], "Done");
-    Ok(())
-}

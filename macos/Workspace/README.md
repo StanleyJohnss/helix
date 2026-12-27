@@ -36,12 +36,4 @@ Choose **Terminal** to start an interactive login shell in the current working f
 
 ## Check the panel
 
-Run the following from the repository root with disposable test data. The keyboard and 3D checks use the isolated [fixture build](../../desktop/README.md#isolated-checks).
-
-```sh
-macos/Workspace/Tests/check-terminal.sh
-macos/Workspace/Tests/check-workspace.sh
-scripts/build.sh --fixture --release
-/usr/bin/python3 -B macos/UI/Tests/keyboard.py workspace_search browser_resize
-macos/Workspace/Tests/check-solid.sh "dist/.fixture.noindex/Helix Fixture.app/Contents/MacOS/helix-service"
-```
+Use the [fixture build](../../desktop/README.md#isolated-checks) and a disposable project. Open a file from search, resize the panel, then switch between the file, Terminal and Changes. Check that the terminal stays in the intended project and Changes shows only its edits.

@@ -86,4 +86,4 @@ Once enabled, Helix checks [Codex Resets](https://codex-resets.com) about every 
 
 ## Checks
 
-Run `macos/Settings/test.sh` to check account switching, cancellation, stopped-service behavior, background switches, usage timing and reset alerts. Run `python3 macos/Browser/Tests/check.py --access` for the permission checks. Both use synthetic data and leave real account and system permissions unchanged.
+Run `macos/Settings/test.sh` to exercise the remote web client in WebKit with simulated service replies. Run `python3 macos/Browser/Tests/check.py --access` for the permission checks. Both use synthetic data and leave real account and system permissions unchanged.

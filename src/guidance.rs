@@ -205,11 +205,6 @@ pub fn names(db: &Connection) -> Result<Vec<&'static str>> {
     Ok(names)
 }
 
-#[cfg(test)]
-pub fn project(db: &Connection, app: &Service, original: &Path, cwd: &Path) -> Result<String> {
-    Ok(read_project(app, original, cwd, &names(db)?))
-}
-
 pub fn read_project(app: &Service, original: &Path, cwd: &Path, names: &[&str]) -> String {
     let mut dirs = vec![cwd];
     // A working copy may have its own .git. Locate the repository above

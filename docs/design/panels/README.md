@@ -21,6 +21,5 @@ The [first mockup](index.html) shows the original layout. The app now puts custo
 1. `Layout.swift`: order, hidden groups, row height, tabs, tab per chat (last 200) in `layout.json`, saved before it is shown, with an unreadable file kept aside as `sections.json` does. Icon and color are optional fields in `sections.json`. No database change.
 2. `Sidebar.swift` draws groups in their saved order. `SidebarSections.swift` and `SidebarRows.swift` handle section controls, chats and projects.
 3. `Inspector.swift` draws the tabs, `SessionInspector.swift` restores the selection for each chat and `Window.swift` handles panel width.
-4. Checks: `check-sections.sh` extended with order, hiding, old files and tab memory; captures in every theme; `ui.sh`; one Opus review.
 
 Drag also works from the keyboard and VoiceOver through Move Up and Move Down. Reduce Motion turns the reorder animation off.

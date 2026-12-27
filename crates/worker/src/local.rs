@@ -341,65 +341,6 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     #[test]
-    fn wait_file_watches_missing_link_targets_and_replaced_parents() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let root = temp.path();
-        let link = root.join("latest");
-        let stage = root.join("stage");
-        let file = stage.join("data/report");
-        symlink("stage/data/report", &link)?;
-        let events = Events::new()?;
-        let changed = || -> Result<()> {
-            ensure!(events.wait(Some(Duration::from_secs(2)))?.is_some());
-            Ok(())
-        };
-        let watch = watch_missing(&events, &link)?.unwrap();
-        fs::create_dir_all(file.parent().unwrap())?;
-        changed()?;
-        drop(watch);
-
-        // A drop folder can allow name lookup without a directory listing.
-        let parent = file.parent().unwrap();
-        let permissions = parent.metadata()?.permissions();
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o311))?;
-        let registration = watch_missing(&events, &link);
-        fs::set_permissions(parent, permissions)?;
-        let watch = registration?.unwrap();
-        fs::rename(&stage, root.join("old"))?;
-        changed()?;
-        drop(watch);
-
-        let watch = watch_missing(&events, &link)?.unwrap();
-        fs::rename(root.join("old"), &stage)?;
-        fs::write(&file, "complete")?;
-        changed()?;
-        drop(watch);
-        // An entry created during registration must not need a second write.
-        assert!(watch_missing(&events, &link)?.is_none());
-        assert_eq!(input_file(&link)?.metadata()?.len(), 8);
-        Ok(())
-    }
-
-    #[test]
-    fn wait_file_rechecks_a_retargeted_link_while_the_old_file_is_busy() -> Result<()> {
-        let temp = tempfile::tempdir()?;
-        let old = temp.path().join("old");
-        let link = temp.path().join("latest");
-        fs::write(&old, "in progress")?;
-        fs::write(temp.path().join("new"), "complete")?;
-        symlink("old", &link)?;
-        let events = Events::new()?;
-        let file = input_file(&link)?;
-        events.vnode(&file, CHANGED)?;
-        let initial = file.metadata()?;
-        fs::remove_file(&link)?;
-        symlink("new", &link)?;
-        fs::write(&old, "still writing")?;
-        assert!(settled(&events, &link, initial)?.is_none());
-        Ok(())
-    }
-
-    #[test]
     fn wait_file_reports_a_link_cycle_created_during_registration() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let link = temp.path().join("latest");

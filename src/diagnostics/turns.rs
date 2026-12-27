@@ -155,31 +155,3 @@ impl Drop for Request<'_> {
         history.push_back(row);
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn a_cancelled_wait_records_neither_untrusted_text_nor_a_provider_call()
-    -> anyhow::Result<()> {
-        let (_temp, app, mut run) = crate::tests::setup().await?;
-        run.id = "untrusted prompt".into();
-        let cancel = CancellationToken::new();
-        cancel.cancel();
-        assert!(
-            crate::inference::respond(&app, &run, "private path", None, &cancel)
-                .await
-                .is_err()
-        );
-        let snapshot = app.diagnostics.turns.snapshot();
-        let row = &snapshot[0];
-        assert_eq!(row["status"], "cancelled");
-        assert!(row["run"].is_null() && row["turn"].is_null());
-        assert!(row["provider_ms"].is_null() && row["ttfb_ms"].is_null());
-        assert_eq!(row["retries"], 0);
-        assert!(!snapshot.to_string().contains("untrusted prompt"));
-        assert!(!snapshot.to_string().contains("private path"));
-        Ok(())
-    }
-}

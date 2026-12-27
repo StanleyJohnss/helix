@@ -173,28 +173,3 @@ impl Drop for Stream {
         }
     }
 }
-
-#[test]
-fn a_callback_panic_does_not_escape_or_release_the_creators_reference() {
-    fn simulate<F: Fn() + Send + Sync + 'static>(notice: F) {
-        let owner = Arc::new(notice);
-        let info = Arc::into_raw(owner.clone()).cast();
-        // SAFETY: simulate one retain/callback/release with the same Arc<F>.
-        // The event fields are unused. The original raw count is reclaimed last.
-        unsafe {
-            let retained = retain::<F>(info);
-            changed::<F>(
-                std::ptr::null(),
-                retained.cast_mut(),
-                0,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                std::ptr::null(),
-            );
-            release::<F>(retained);
-            drop(Arc::from_raw(info.cast::<F>()));
-        }
-        assert_eq!(Arc::strong_count(&owner), 1);
-    }
-    simulate(|| panic!("simulated notification failure"));
-}

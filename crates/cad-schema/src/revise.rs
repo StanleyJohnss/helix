@@ -270,3 +270,37 @@ pub fn compare_with(
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::{Model, revise};
+
+    const MODEL: &str = r#"{
+      "schema_version": 1, "title": "Lid — β",
+      "params": {
+        "width": {"value": 12, "min": 1, "label": "Width (㎜)"},
+        "half": "width / 2"
+      },
+      "parts": [{"id": "lid", "shape": {"op": "box", "size": ["width", "half", 1]}}]
+    }"#;
+
+    #[test]
+    fn parameter_edit_round_trips_without_reformatting_the_document() {
+        let source = format!("\u{feff}{MODEL}\n");
+        let edited = revise::set(&source, &[("width".into(), 12.125)]).unwrap();
+        assert_eq!(edited, source.replacen("12", "12.125", 1));
+        let parsed = Model::parse(&edited).unwrap();
+        let params = serde_json::to_value(&parsed.params).unwrap();
+        assert_eq!(params[0]["label"], "Width (㎜)");
+        assert_eq!(params[1]["formula"], "width / 2");
+        assert_eq!(params[1]["value"], 6.0625);
+        let changes = revise::compare(&source, &edited).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].at, "param=width");
+        let revert = changes[0].revert.unwrap();
+        assert_eq!(
+            revise::set(&edited, &[("width".into(), revert)]).unwrap(),
+            source
+        );
+    }
+}

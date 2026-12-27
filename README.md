@@ -39,4 +39,4 @@ For regular use, [set up Apple Development signing](desktop/README.md#signing-an
 > [!IMPORTANT]
 > Open trusted projects only. Shell commands and MCP servers can access files outside the working copy and use your network. Helix stores history locally and can send file contents and tool output to the model.
 
-[Mac guide](macos/UI/README.md) · [Command line](desktop/README.md#the-helix-command) · [Performance](docs/load.md) · [Report a bug](https://github.com/StanleyJohnss/helix/issues/new/choose) · [Security](SECURITY.md) · [GPL-3.0-only](LICENSE)
+[Mac guide](macos/UI/README.md) · [Command line](desktop/README.md#the-helix-command) · [Local checks](CONTRIBUTING.md#check-your-work) · [Report a bug](https://github.com/StanleyJohnss/helix/issues/new/choose) · [Security](SECURITY.md) · [GPL-3.0-only](LICENSE)

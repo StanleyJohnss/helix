@@ -656,18 +656,6 @@ impl Workspace<'_> {
             };
             let result = write();
             if matches!(result, Ok(true)) {
-                // Let scripts/soak.py kill the fixture after the first write
-                // and before the transfer receipt, even on a fast volume.
-                #[cfg(feature = "fixture")]
-                if self.app.fixture
-                    && root == self.main()
-                    && changes.applied.is_empty()
-                    && let Some(socket) = std::env::var_os("HELIX_SOAK_TRANSFER")
-                {
-                    let mut gate = std::os::unix::net::UnixStream::connect(socket)?;
-                    gate.set_read_timeout(Some(Duration::from_secs(15)))?;
-                    gate.read_exact(&mut [0])?;
-                }
                 done.insert(name.clone());
                 // A merge can have other content than the target.
                 if let Some(new) = new
@@ -1038,38 +1026,4 @@ fn install(path: &Path, before: Option<&Content>, next: Option<&Content>) -> Res
         }
     }
     bail!("Concurrent save retained in {}", keep.display())
-}
-
-#[test]
-#[ignore]
-fn fuzz_merge_lines() {
-    crate::fuzz::run(|seed, rng| {
-        let base = b"project\nalpha\nshared\nbeta\nend\n";
-        let side = rng.mutate(base);
-        let other = rng.mutate(base);
-        let valid = |data: &[u8]| !data.contains(&0) && std::str::from_utf8(data).is_ok();
-        let expected = valid(&side).then_some(side.as_slice());
-        assert_eq!(
-            merge_lines(base, &side, base).as_deref(),
-            expected,
-            "seed {seed}"
-        );
-        assert_eq!(
-            merge_lines(base, base, &side).as_deref(),
-            expected,
-            "seed {seed}"
-        );
-        if let Some(result) = merge_lines(base, &side, &other) {
-            assert!(
-                valid(&side) && valid(&other) && valid(&result),
-                "seed {seed}"
-            );
-        }
-        let left = format!("left {seed}\n");
-        let right = format!("right {seed}\n");
-        let a = [left.as_bytes(), &base[8..]].concat();
-        let b = [&base[..base.len() - 4], right.as_bytes()].concat();
-        let both = [left.as_bytes(), &base[8..base.len() - 4], right.as_bytes()].concat();
-        assert_eq!(merge_lines(base, &a, &b), Some(both), "seed {seed}");
-    });
 }

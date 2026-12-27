@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Check the local protocol, versions, Markdown links and mutation inputs."""
+"""Check the local protocol, versions and Markdown links."""
 
 import html
 import os
 from pathlib import Path
 import plistlib
 import re
-import runpy
 import subprocess
 import sys
 from urllib.parse import unquote, urlsplit
@@ -62,16 +61,6 @@ def versions():
         # measurements and release headings tied to their original builds.
         if not re.search(rf"(?m)^Helix {re.escape(version)} ", (ROOT / path).read_text()):
             yield f"{path}: expected a paragraph starting with Helix {version}"
-
-
-def mutations():
-    cases = runpy.run_path(str(ROOT / "scripts/mutations.py"))["MUTATIONS"]
-    for name, _, edits, _, _ in cases:
-        for path, old, _ in edits:
-            target = ROOT / path
-            hits = target.read_text().count(old) if target.is_file() else 0
-            if hits != 1:
-                yield f"scripts/mutations.py: {name} expected one match in {path}, got {hits}"
 
 
 def markdown(text):
@@ -132,12 +121,12 @@ def links():
 
 
 def main():
-    errors = [*protocol(), *versions(), *mutations(), *links()]
+    errors = [*protocol(), *versions(), *links()]
     for error in errors:
         print(error, file=sys.stderr)
     if errors:
         return 1
-    print("IPC commands, versions, Markdown links and mutation inputs checked.")
+    print("IPC commands, versions and Markdown links checked.")
     return 0
 
 

@@ -68,9 +68,6 @@ cause a second one that day, and neither can a flight west. Deleting a chat used
 - What remains: a hostile paste could still bend the wording of one sentence.
   It cannot act or send anything anywhere.
 
-**Checks.** `cargo test -p helix tips` covers the switch, the data sent, one request a
-day, deletion and the reply rules. `check-daily.sh` covers the order of pages.
-
 ## Proposal: news
 
 **Source.** Four options:

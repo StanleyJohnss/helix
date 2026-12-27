@@ -4,7 +4,7 @@ The most important question for Helix is whether the agent is still solving the 
 
 ## First build
 
-The [verification log](progress.md) tracks what works and what remains unverified. In the [GPUI experiment](gpui.md), the native input field and web page were missing from the window’s accessibility tree. Helix therefore uses AppKit and SwiftUI linked directly to Rust. When a new local build is ready, the service [checks the update](../crates/updater/README.md) in the background. The owner chooses when to restart.
+The [verification log](progress.md) tracks what works and what remains unverified. In the GPUI experiment, the native input field and web page were missing from the window’s accessibility tree. Helix therefore uses AppKit and SwiftUI linked directly to Rust. When a new local build is ready, the service [checks the update](../crates/updater/README.md) in the background. The owner chooses when to restart.
 
 ## Decisions for the first implementation
 
@@ -35,7 +35,7 @@ The [verification log](progress.md) tracks what works and what remains unverifie
 
 These were the starting points for the first build. When testing changes a decision, record why and what the change costs.
 
-- **Window.** Start with [GPUI](https://docs.rs/gpui/latest/gpui/) in Rust. Test native WebKit integration, text input, selection, VoiceOver and a long conversation immediately. GPUI may introduce breaking changes before 1.0. A small AppKit bridge is acceptable. Keep the backend in Rust. See the [window host decision](gpui.md) for the outcome.
+- **Window.** Start with [GPUI](https://docs.rs/gpui/latest/gpui/) in Rust. Test native WebKit integration, text input, selection, VoiceOver and a long conversation immediately. GPUI may introduce breaking changes before 1.0. A small AppKit bridge is acceptable. Keep the backend in Rust.
 - **Execution.** Use Tokio, SQLite and files. Network, disk and process workloads need different limits. Measure the whole process tree. Choosing a language alone guarantees no savings.
 - **Edits.** Keep targeted patching available on demand. Compare an ordinary edit with editing and verifying in a single call. An agent can use a script it writes for the task. Installing it permanently is a separate decision.
 - **User data.** Store data locally. Chats in the same project can share records they have permission to read. Before introducing automatic cleanup, define retention rules, show disk usage and offer explicit deletion. Never silently delete evidence.

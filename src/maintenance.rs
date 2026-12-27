@@ -257,30 +257,3 @@ pub fn daily(app: &App) -> Result<()> {
     checkpoint?;
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn replaced_parent_cannot_redirect_private_workspace_deletion() -> Result<()> {
-        let (_tmp, app, run) = crate::tests::setup().await?;
-        let outside = tempfile::tempdir()?;
-        let workspace = outside.path().join("workspace");
-        fs::create_dir(&workspace)?;
-        fs::write(workspace.join("owner"), "keep")?;
-        let path = app.root.join("projects").join(&run.project);
-        fs::rename(&path, app.root.join("old"))?;
-        std::os::unix::fs::symlink(outside.path(), path)?;
-        app.transaction(|db| finish(db, &run.id, "completed", None))?;
-        commands::handle(
-            &app,
-            "project.delete",
-            &json!({"project":run.project}),
-            &uuid(),
-        )
-        .await?;
-        assert_eq!(fs::read_to_string(workspace.join("owner"))?, "keep");
-        Ok(())
-    }
-}

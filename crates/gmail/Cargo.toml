@@ -22,6 +22,3 @@ getrandom = "0.4"
 security-framework = "3.7"
 mail-parser = { version = "1.0.6", features = ["full_encoding"] }
 mail-builder = { version = "2.0.2", default-features = false }
-
-[dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }

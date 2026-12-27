@@ -63,9 +63,7 @@ Choose from twelve [themes](design/themes/README.md) in **View → Theme** or pr
 
 The screenshots show sample data.
 
-## Performance and licensing
-
-The [load report](load.md#idle-memory-of-an-installed-app) covers idle memory and CPU. The [token audit](token-audit.md) measures request sizes with a simulated provider.
+## Licensing
 
 Helix uses [GPL-3.0-only](../LICENSE). Third-party components retain their own licenses. The app includes the [Inter font license](../assets/macos/Fonts/Inter-OFL.txt) and the licenses of ripgrep, the Rust standard library and linked crates in `Contents/Resources`. See the [notice collector](../scripts/notices.py).
 
@@ -73,14 +71,14 @@ Helix uses [GPL-3.0-only](../LICENSE). Third-party components retain their own l
 
 The [Rust service](../src/main.rs) owns runs, recovery, schedules and side effects. The [AppKit and SwiftUI client](../macos/UI/) connects through a [local protocol](ipc.md). The service can continue after you quit the interface.
 
-The design documents below describe intended behavior. For what has been tested, see the [verification log](progress.md), [context benchmark](context-benchmark.md) and [local context report](context-report.md).
+The design documents below describe intended behavior. For what has been tested, see the [verification log](progress.md) and [live context measurements](context-benchmark.md).
 
 | Area | Design documents |
 | --- | --- |
 | Goals and scope | [Product](product.md) · [Acceptance criteria](acceptance.md) · [Original implementation brief](launch.md) |
 | Runs, cancellation and recovery | [Runtime](runtime.md) · [Scheduling](schedules.md) |
 | Models and tools | [ChatGPT integration](openai.md) · [Integrations](integrations.md) |
-| Desktop | [Conversation design](experience.md) · [Instrument](design/instrument/CONCEPT.md) · [Window host experiment](gpui.md) |
+| Desktop | [Conversation design](experience.md) · [Instrument](design/instrument/CONCEPT.md) |
 | Security history | [Work log](SECURITY_LOG.md) · [Report a security issue](../SECURITY.md) |
 
 The [evaluation tasks](../scripts/eval/README.md) measure the quality and cost of whole tasks.

@@ -4,9 +4,6 @@
 //! nor an extension passes project, thread, sharing, path or role parameters.
 
 mod archive;
-#[cfg(test)]
-#[path = "../../../benches/hot_paths/memory.rs"]
-mod benchmarks;
 mod context;
 pub mod media;
 mod plan;
