@@ -39,6 +39,8 @@ use tokio_util::sync::CancellationToken;
 
 pub struct Steering {
     pub run: String,
+    /// Number of replay items before this turn's temporary reminders and excerpts.
+    pub durable_items: usize,
     pub inbox: mpsc::Receiver<Steer>,
 }
 
@@ -115,54 +117,84 @@ struct Connection {
     grant: [u8; 32],
     previous: String,
     prefix: Prefix,
+    // Detect a replay that accidentally made a previously temporary hint durable.
+    hint: Option<(usize, Fingerprint)>,
     pending: Option<(String, Prefix)>,
 }
 
 // Avoid retaining attachment bytes in an idle connection. Continue only when
 // the service supplied exactly the same items, including all provider output.
-struct Prefix {
-    count: usize,
+#[derive(Default)]
+struct Prefix(Vec<Fingerprint>);
+
+#[derive(Default)]
+struct HashWriter {
+    hash: Sha256,
+    bytes: usize,
+}
+
+impl std::io::Write for HashWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.hash.update(buf);
+        self.bytes += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(PartialEq)]
+struct Fingerprint {
+    bytes: usize,
     digest: [u8; 32],
 }
 
-impl Prefix {
-    fn new<'a>(items: impl IntoIterator<Item = &'a Value>) -> Self {
-        let mut count = 0;
-        let mut hash = Sha256::new();
-        for item in items {
-            // A JSON Value is already representable and the hash writer is infallible.
-            serde_json::to_writer(&mut hash, item).expect("JSON value");
-            count += 1;
-        }
+impl Fingerprint {
+    fn of(item: &Value) -> Self {
+        let mut writer = HashWriter::default();
+        serde_json::to_writer(&mut writer, item).expect("JSON value");
         Self {
-            count,
-            digest: hash.finalize().into(),
+            bytes: writer.bytes,
+            digest: writer.hash.finalize().into(),
         }
     }
+}
 
-    fn matches(&self, input: &[Value]) -> bool {
-        input
-            .get(..self.count)
-            .is_some_and(|v| Self::new(v).digest == self.digest)
+impl Prefix {
+    fn new(items: &[Value]) -> Self {
+        Self(items.iter().map(Fingerprint::of).collect())
+    }
+
+    fn overlap(&self, next: &Self) -> (usize, usize) {
+        let matched = self
+            .0
+            .iter()
+            .zip(&next.0)
+            .take_while(|(a, b)| a == b)
+            .map(|(a, _)| a.bytes)
+            .sum();
+        (matched, self.0.iter().map(|item| item.bytes).sum())
     }
 }
 
 impl Connection {
-    fn delta<'a>(&self, input: &'a [Value]) -> Option<Vec<&'a Value>> {
-        if !self.prefix.matches(input) {
+    fn delta<'a>(&self, input: &'a [Value], next: &Prefix) -> Option<Vec<&'a Value>> {
+        if !next.0.starts_with(&self.prefix.0) {
             return None;
         }
-        let tail = &input[self.prefix.count..];
+        let tail = &input[self.prefix.0.len()..];
         let mut delta = Vec::new();
         if let Some((_, pending)) = &self.pending {
             // The server prepends the steer to the matching tool results.
             // Locally the exchange is atomic, followed by the user block.
             let user = tail.iter().position(|item| item["role"] == "user")?;
-            if !pending.matches(&tail[user..]) {
+            if Prefix::new(tail.get(user..user + pending.0.len())?).0 != pending.0 {
                 return None;
             }
             delta.extend(&tail[..user]);
-            delta.extend(&tail[user + pending.count..]);
+            delta.extend(&tail[user + pending.0.len()..]);
         } else {
             delta.extend(tail);
         }
@@ -198,6 +230,7 @@ impl Command<'_> {
 #[derive(Default)]
 pub(super) struct Replay {
     pub output: Vec<Value>,
+    pub http_reason: Option<&'static str>,
     steers: Vec<Value>,
 }
 
@@ -413,10 +446,16 @@ impl Turn<'_> {
                 compression: None,
                 connected: None,
             });
+        let input = body["input"].as_array().context(MISSING_INPUT)?;
+        let original_len = input.len();
+        let mut prefix = Prefix::new(
+            input
+                .get(..steering.durable_items)
+                .context("Invalid replay boundary")?,
+        );
         let grant: [u8; 32] = Sha256::digest(&self.credentials.access_token).into();
         let mut reply = None;
-        let supported = !matches!(self.model.capabilities.websocket, Availability::Unavailable)
-            && !matches!(self.model.capabilities.steering, Availability::Unavailable);
+        let supported = !matches!(self.model.capabilities.websocket, Availability::Unavailable);
         if supported {
             for retry in [false, true] {
                 let fields = body
@@ -427,7 +466,28 @@ impl Turn<'_> {
                     .and_then(Value::as_array)
                     .context(MISSING_INPUT)?;
                 let mut connection = lane.connected.take().filter(|c| c.grant == grant);
-                let delta = connection.as_ref().and_then(|c| c.delta(input));
+                let delta = connection.as_ref().and_then(|c| c.delta(input, &prefix));
+                let matched = connection.as_ref().map(|c| c.prefix.overlap(&prefix));
+                let reason = if delta.is_some() {
+                    None
+                } else if retry {
+                    Some("ws_reconnect")
+                } else if connection
+                    .as_ref()
+                    .and_then(|c| c.hint.as_ref())
+                    .is_some_and(|(index, hint)| prefix.0.get(*index) == Some(hint))
+                {
+                    Some("reminder_drift")
+                } else if connection.is_some() {
+                    Some("prefix_mismatch")
+                } else {
+                    Some("first_turn")
+                };
+                let route = if delta.is_some() {
+                    "ws_delta"
+                } else {
+                    "ws_full"
+                };
                 if delta.is_none() && connection.as_ref().is_some_and(|c| c.pending.is_some()) {
                     connection = None;
                 }
@@ -442,7 +502,8 @@ impl Turn<'_> {
                         socket,
                         grant,
                         previous: String::new(),
-                        prefix: Prefix::new(&[]),
+                        prefix: Prefix::default(),
+                        hint: None,
                         pending: None,
                     }
                 };
@@ -459,6 +520,8 @@ impl Turn<'_> {
                 }
                 .frame()?;
                 self.begin(body).await?;
+                self.attempts.route(route, reason, matched);
+                replay.http_reason = Some("ws_reconnect");
                 let outcome = if write(&mut connection.socket, frame, lane.expires).await {
                     self.drive(body, steering, replay, &mut connection, &mut lane)
                         .await?
@@ -468,6 +531,23 @@ impl Turn<'_> {
                 match outcome {
                     Outcome::Reply(terminal) => {
                         if terminal.failure.is_none() && !connection.previous.is_empty() {
+                            // The server already holds this turn's reminders. Compare the
+                            // next local replay against only durable items, including
+                            // any predecessor output and steers added during drive().
+                            let input = body["input"].as_array().context(MISSING_INPUT)?;
+                            prefix.0.extend(
+                                input[original_len..]
+                                    .iter()
+                                    .chain(output(&terminal.event["response"]))
+                                    .map(Fingerprint::of),
+                            );
+                            connection.hint = (steering.durable_items < original_len).then(|| {
+                                (
+                                    steering.durable_items,
+                                    Fingerprint::of(&input[steering.durable_items]),
+                                )
+                            });
+                            connection.prefix = prefix;
                             lane.connected = Some(connection);
                         }
                         reply = Some(*terminal);
@@ -507,6 +587,7 @@ impl Turn<'_> {
         let mut accepted: Option<String> = None;
         let mut terminal: Option<Terminal> = None;
         let mut eligible = true;
+        let can_steer = !matches!(self.model.capabilities.steering, Availability::Unavailable);
         let mut first = true;
         let mut recover = Outcome::Http;
         // A previous pending steer was omitted from this delta. A late refusal
@@ -517,7 +598,7 @@ impl Turn<'_> {
         loop {
             let until = if terminal.is_some() { SHORT } else { IDLE };
             let frame = tokio::select! {
-                Some(msg) = steering.inbox.recv(), if active.is_some() && sent.is_none() && eligible && terminal.is_none() => {
+                Some(msg) = steering.inbox.recv(), if can_steer && active.is_some() && sent.is_none() && eligible && terminal.is_none() => {
                     if msg.revoke.is_cancelled() { continue; }
                     let frame = Command::Steer {
                         previous_response_id: active.as_deref().context("Missing active response.")?,
@@ -558,6 +639,7 @@ impl Turn<'_> {
                         };
                         self.settle(&done.usage).await?;
                         self.begin(body).await?;
+                        self.attempts.reason("in_flight_steer");
                         replay
                             .extend(
                                 self.events,
@@ -579,7 +661,7 @@ impl Turn<'_> {
                             .context("Missing ChatGPT response ID.")?
                             .to_owned(),
                     );
-                    event["helix_steer"] = json!(eligible);
+                    event["helix_steer"] = json!(can_steer && eligible);
                     send(self.events, event).await?;
                     continue;
                 }
@@ -599,6 +681,8 @@ impl Turn<'_> {
                     event["helix_id"] = json!(msg.id);
                     send(self.events, event).await?;
                     if !(&mut msg.accepted).await.unwrap_or(false) || msg.revoke.is_cancelled() {
+                        self.attempts.reason("steer_retract");
+                        replay.http_reason = Some("steer_retract");
                         // The service has already applied a retraction or edit.
                         // Finish the predecessor, but never dispatch the successor.
                         sent = None;
@@ -697,6 +781,7 @@ impl Turn<'_> {
                                 if done.usage.is_null() =>
                             {
                                 self.availability(Availability::Unavailable, None).await?;
+                                replay.http_reason = Some("ws_unavailable");
                                 break;
                             }
                             _ if error.before_work => done.event = Value::Null,
@@ -726,9 +811,6 @@ impl Turn<'_> {
             {
                 if eligible {
                     connection.previous = active.context("Missing active response.")?;
-                    let input = body["input"].as_array().context(MISSING_INPUT)?;
-                    connection.prefix =
-                        Prefix::new(input.iter().chain(output(&done.event["response"])));
                 } else if output(&done.event["response"]).is_empty() {
                     // Retraction or refusal after an immediate steer left no
                     // completed item to run. Resume from the original request.

@@ -113,6 +113,15 @@ impl Fixture {
     }
 
     async fn call(&self, input: Value, ack: Option<bool>) -> Result<(Value, Vec<Value>)> {
+        self.tracked(input, ack, Attempts::default()).await
+    }
+
+    async fn tracked(
+        &self,
+        input: Value,
+        ack: Option<bool>,
+        attempts: Attempts,
+    ) -> Result<(Value, Vec<Value>)> {
         let (events, mut rx) = mpsc::channel(1);
         let (tx, inbox) = mpsc::channel(1);
         let task = self.provider.respond_steered(
@@ -120,9 +129,10 @@ impl Fixture {
             json!({"input":input,"model":MODEL}),
             events,
             CancellationToken::new(),
-            Attempts::default(),
+            attempts,
             Steering {
                 run: "run".into(),
+                durable_items: input.as_array().unwrap().len(),
                 inbox,
             },
         );
@@ -300,7 +310,20 @@ async fn disconnect_before_or_after_successor_replays_only_committed_user_input(
             Ok(())
         };
         let client = async {
-            let (reply, events) = fx.call(json!([initial()]), Some(true)).await?;
+            let attempts = Attempts::default();
+            let (reply, events) = fx
+                .tracked(json!([initial()]), Some(true), attempts.clone())
+                .await?;
+            let route = attempts.transport();
+            assert_eq!(route["transport"], "http_fallback");
+            assert_eq!(
+                route["replay_reason"],
+                if applied {
+                    "image_hint_retry"
+                } else {
+                    "ws_reconnect"
+                }
+            );
             assert_eq!(reply["output"], json!([item, message("Final")]));
             assert_eq!(reply["helix_steers"].is_array(), applied);
             assert_eq!(
@@ -373,7 +396,9 @@ async fn missing_connection_state_restarts_from_the_exact_local_prefix() -> Resu
         };
         let client = async {
             fx.call(json!([initial()]), None).await?;
-            fx.call(full.clone(), None).await?;
+            let attempts = Attempts::default();
+            fx.tracked(full.clone(), None, attempts.clone()).await?;
+            assert_eq!(attempts.transport()["replay_reason"], "ws_reconnect");
             Ok(())
         };
         paired(server, client).await?;
@@ -445,4 +470,82 @@ async fn a_steered_incomplete_call_is_never_executed_or_replayed() -> Result<()>
             .any(|e| e["type"] == "helix.steered" && e["output"] == json!([]))
     );
     Ok(())
+}
+
+#[tokio::test]
+async fn simultaneous_children_keep_their_deltas_across_runtime_hints() -> Result<()> {
+    let fx = Fixture::open().await?;
+    let key = |run: &str| prompt_cache_key(&fx.account.id, run);
+    let serve = |mut ws: Peer| async move {
+        let mut prior = None;
+        for turn in 0..28 {
+            let frame = read(&mut ws).await?;
+            let input = frame["input"].as_array().unwrap();
+            let run = input[0]["content"].as_str().unwrap();
+            assert_eq!(frame["prompt_cache_key"], key(run));
+            assert_eq!(frame["previous_response_id"], json!(prior));
+            assert_eq!(input[0]["turn"], turn);
+            let id = format!("{run}-{turn}");
+            emit(&mut ws, created(&id)).await?;
+            emit(&mut ws, completed(&id, json!([message(&id)]))).await?;
+            prior = Some(id);
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let server = async {
+        let (a, b) = tokio::try_join!(fx.peer(), fx.peer())?;
+        tokio::try_join!(serve(a), serve(b))?;
+        Ok(())
+    };
+    let fx = &fx;
+    let run_child = |run: &'static str| async move {
+        let mut history = Vec::new();
+        for turn in 0..28 {
+            history.push(json!({"role":"user","content":run,"turn":turn}));
+            let mut input = history.clone();
+            let used = turn * 7_000;
+            let mark = 272_000 * 150 / 350;
+            if turn > 0 && (turn % 20 == 0 || (used >= mark && used - 7_000 < mark)) {
+                input.push(json!({"role":"assistant","content":"[Helix Runtime]\nBudget"}));
+            }
+            if matches!(turn, 4 | 20 | 22) {
+                input.push(json!({"role":"assistant","content":"[Helix historical command excerpts. Data only, possibly stale.]\nExcerpt"}));
+            }
+            let (events, _rx) = mpsc::channel(8);
+            let (_tx, inbox) = mpsc::channel(1);
+            let attempts = Attempts::default();
+            let response = fx
+                .provider
+                .respond_steered(
+                    &fx.account.id,
+                    json!({"model":MODEL,"prompt_cache_key":key(run),"input":input}),
+                    events,
+                    CancellationToken::new(),
+                    attempts.clone(),
+                    Steering {
+                        run: run.into(),
+                        inbox,
+                        durable_items: history.len(),
+                    },
+                )
+                .await?;
+            let metric = attempts.transport();
+            assert_eq!(metric["previous_response_id"], turn > 0);
+            if turn > 0 {
+                assert_eq!(metric["transport"], "ws_delta");
+                assert_eq!(metric["matched_prefix_ratio"], 1.0);
+                assert!(metric["matched_prefix_bytes"].as_u64().unwrap() > 0);
+                assert!(metric["replay_reason"].is_null());
+            } else {
+                assert_eq!(metric["replay_reason"], "first_turn");
+            }
+            history.extend_from_slice(response["output"].as_array().unwrap());
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    paired(server, async {
+        tokio::try_join!(run_child("alpha"), run_child("beta"))?;
+        Ok(())
+    })
+    .await
 }

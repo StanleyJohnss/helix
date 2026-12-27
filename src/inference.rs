@@ -223,9 +223,15 @@ pub fn request(r: &Run, db: &Connection, app: &Service) -> Result<Value> {
         RequestFiles::read(app, r, agents::project(db, r)?)?,
         r.context(db, &app.root)?.input()?,
     )
+    .map(|(body, _)| body)
 }
 
-fn assemble(r: &Run, db: &Connection, files: RequestFiles, mut input: Vec<Value>) -> Result<Value> {
+fn assemble(
+    r: &Run,
+    db: &Connection,
+    files: RequestFiles,
+    mut input: Vec<Value>,
+) -> Result<(Value, usize)> {
     folders::context(db, r, &mut input)?;
     if let Some(message) = files.guidance {
         input.insert(0, message);
@@ -281,6 +287,8 @@ fn assemble(r: &Run, db: &Connection, files: RequestFiles, mut input: Vec<Value>
     instructions.push_str(&format!(
         "\nOn long tasks, manage working context within {window} tokens with memory. Use plan to select old outputs and edit to hide them in batches to preserve the cache. Read originals by ID instead of guessing."
     ));
+    // Only the suffix added here and by auto_recall is absent from local replay.
+    let durable_items = input.len();
     reminders(db, r, &mut input, window, source, settings.err())?;
     let mut tools = files.tools;
     let mut body = json!({
@@ -307,7 +315,7 @@ fn assemble(r: &Run, db: &Connection, files: RequestFiles, mut input: Vec<Value>
     if r.effort.as_deref() != Some("none") {
         body["reasoning"]["summary"] = json!("auto");
     }
-    Ok(body)
+    Ok((body, durable_items))
 }
 
 fn deadline(v: &Value) -> Option<i64> {
@@ -322,13 +330,11 @@ async fn provider(
     request: Value,
     sender: mpsc::Sender<Value>,
     cancel: &CancellationToken,
-    inbox: Option<mpsc::Receiver<helix_provider::Steer>>,
+    inbox: Option<helix_provider::Steering>,
     attempts: helix_provider::Attempts,
 ) -> Result<Value> {
     if let Some(p) = &app.provider {
-        if let Some(inbox) = inbox
-            && r.parent.is_none()
-        {
+        if let Some(steering) = inbox {
             return p
                 .respond_steered(
                     &r.account,
@@ -336,10 +342,7 @@ async fn provider(
                     sender,
                     cancel.clone(),
                     attempts,
-                    helix_provider::Steering {
-                        run: r.id.clone(),
-                        inbox,
-                    },
+                    steering,
                 )
                 .await;
         }
@@ -612,14 +615,14 @@ fn intake(
     files: RequestFiles,
     input: Vec<Value>,
 ) -> Result<(
-    Value,
+    (Value, usize),
     Option<helix_memory::ReadPlan>,
     context_samples::Change,
 )> {
     let revision = r.history(db, root).revision()?;
     let change = context_samples::change(db, r, root, revision, &input)?;
     let body = assemble(r, db, files, input)?;
-    let input = body["input"].as_array().context("Missing replay")?;
+    let input = body.0["input"].as_array().context("Missing replay")?;
     let recall = r.history(db, root).prepare_auto_recall(input)?;
     Ok((body, recall, change))
 }
@@ -648,7 +651,7 @@ pub async fn respond(
     let mut research = research;
     let mut queued = uploads::Intake::default();
     let mut excerpts = helix_memory::Excerpts::default();
-    let (mut request, recall, base, started) = loop {
+    let ((mut request, durable_items), recall, base, started) = loop {
         ensure!(!cancel.is_cancelled(), "Cancelled");
         // Owner instructions can change while we read the attachments.
         // Reload on every pass and reject a stale read before consuming mail.
@@ -662,7 +665,7 @@ pub async fn respond(
             r.check(db)?;
             ensure!(!cancel.is_cancelled(), "Cancelled");
             let (body, recall, change) = match research.take() {
-                Some(query) => (query, None, context_samples::Change::default()),
+                Some(query) => ((query, 0), None, context_samples::Change::default()),
                 None => {
                     if generation != app.instruction_writer.generation() {
                         return Ok(None);
@@ -725,7 +728,11 @@ pub async fn respond(
             request,
             sender,
             cancel,
-            Some(inbox),
+            Some(helix_provider::Steering {
+                run: r.id.clone(),
+                inbox,
+                durable_items,
+            }),
             attempts.clone(),
         )
         .await
@@ -1012,6 +1019,54 @@ fn record_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn replay_boundary_precedes_both_budget_notes_and_recalled_excerpts() -> Result<()> {
+        let (_tmp, app, mut r) = crate::tests::setup().await?;
+        r.turns = 20;
+        r.context_window = Some(272_000);
+        let ((mut request, boundary), recall, _) = app.transaction(|db| {
+            for used in [116_570, 116_571] {
+                db.execute(
+                    "INSERT INTO requests(id,run,revision,kind,started_ms,status,input,attempts)
+                    VALUES(?,?,1,'model',0,'completed',?,1)",
+                    params![uuid(), r.id, used],
+                )?;
+            }
+            let memory = r.history(db, &app.root);
+            let bytes = b"Old output with hidden_marker";
+            let id = memory.archive_bytes("output", bytes, "bash", false)?;
+            memory.signal(
+                "job",
+                &json!({"kind":"job","data":{"source_id":id,"bytes":bytes.len(),"preview":"Old"}}),
+            )?;
+            memory.user("question", "Where was hidden_marker?")?;
+            intake(
+                db,
+                &r,
+                &app.root,
+                RequestFiles::read(&app, &r, None)?,
+                memory.input()?,
+            )
+        })?;
+        sources::auto_recall(
+            &app,
+            &r,
+            recall.context("Expected recall")?,
+            &mut request,
+            &CancellationToken::new(),
+        )
+        .await?;
+        let input = request["input"].as_array().unwrap();
+        assert_eq!(input.len(), boundary + 2);
+        assert_eq!(input[boundary - 1]["role"], "user");
+        let notes = s(&input[boundary]["content"]);
+        assert!(
+            notes.contains("Remaining local request budget") && notes.contains("116571/272000")
+        );
+        assert!(s(&input[boundary + 1]["content"]).contains("Old output with hidden_marker"));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn acknowledged_tail_survives_restart_as_interrupted_commentary() -> Result<()> {
