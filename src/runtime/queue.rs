@@ -184,13 +184,11 @@ fn claim(app: &App) -> Result<()> {
                 // (such as `caffeinate` or a dev server) running and stoppable.
                 if status == "completed" && parent.is_none() {
                     app.release_run(&id);
+                    if let Some(provider) = &app.provider {
+                        provider.handoff(&account, &id);
+                    }
                 } else {
                     app.cancel_tasks(&id);
-                }
-                if let Some(provider) = &app.provider
-                    && !account.is_empty()
-                {
-                    provider.finish_run(&account, &id);
                 }
             }
             // Keep deletion from removing the run before its sessions are released.

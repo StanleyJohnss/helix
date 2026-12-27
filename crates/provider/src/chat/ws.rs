@@ -58,41 +58,108 @@ type Socket = WebSocketStream<reqwest::Upgraded>;
 const LIFETIME: Duration = Duration::from_secs(60 * 60);
 const IDLE: Duration = Duration::from_secs(15 * 60);
 
-type Parked = HashMap<String, (Lane, tokio_util::sync::DropGuard)>;
+const PING_INTERVAL: Duration = Duration::from_secs(30);
+
+struct Parked {
+    scope: Option<String>,
+    finished: bool,
+    resume: tokio_util::sync::DropGuard,
+    ready: oneshot::Receiver<Lane>,
+}
 
 #[derive(Default)]
-pub(crate) struct Pool(Mutex<Parked>);
+pub(crate) struct Pool(Mutex<HashMap<String, Parked>>);
 
 impl Provider {
-    /// Release the idle connection immediately when a run exits.
-    pub fn finish_run(&self, account: &str, run: &str) {
-        if let Ok(account) = self.0.state.get(account) {
+    /// Run IDs are unique across registrations. Cancellation can arrive
+    /// after the service deleted a run or while it holds a write transaction.
+    pub fn finish_run(&self, run: &str) {
+        for account in self.0.state.all() {
             account.session.sockets.parked().remove(run);
+        }
+    }
+
+    /// Only a completed lead can hand a socket to the next run. Never
+    /// transfer a pending steer or a lane without an explicit history key.
+    pub fn handoff(&self, account: &str, run: &str) {
+        if let Ok(account) = self.0.state.get(account) {
+            let mut pool = account.session.sockets.parked();
+            if let Some(mut parked) = pool.remove(run)
+                && parked.scope.is_some()
+            {
+                pool.retain(|_, entry| !entry.finished || entry.scope != parked.scope);
+                parked.finished = true;
+                pool.insert(run.to_owned(), parked);
+            }
         }
     }
 }
 
 impl Pool {
-    fn parked(&self) -> MutexGuard<'_, Parked> {
-        // Only whole lanes enter or leave the map. All socket I/O happens
-        // after checkout, so a poisoned lock cannot expose a half-read frame.
+    fn parked(&self) -> MutexGuard<'_, HashMap<String, Parked>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn park(session: &Arc<crate::state::Session>, run: String, lane: Lane) {
-        let expires = lane.expires;
+    async fn checkout(&self, run: &str, scope: Option<&str>) -> Option<(Lane, bool)> {
+        let entry = {
+            let mut pool = self.parked();
+            if let Some(parked) = pool.remove(run) {
+                parked
+            } else {
+                let scope = scope?;
+                let previous = pool
+                    .iter()
+                    .find(|(_, p)| p.finished && p.scope.as_deref() == Some(scope))?
+                    .0
+                    .clone();
+                pool.remove(&previous)?
+            }
+        };
+        // Only the idle task reads the socket until it gives up ownership.
+        // Cancellation while waiting also drops the receiver and socket.
+        drop(entry.resume);
+        Some((entry.ready.await.ok()?, entry.finished))
+    }
+
+    fn park(
+        session: &Arc<crate::state::Session>,
+        run: String,
+        scope: Option<String>,
+        mut lane: Lane,
+    ) {
         let released = CancellationToken::new();
-        session
-            .sockets
-            .parked()
-            .insert(run.clone(), (lane, released.clone().drop_guard()));
+        let (send, ready) = oneshot::channel();
+        let transferable = lane.connected.as_ref().is_some_and(|c| c.pending.is_none());
+        session.sockets.parked().insert(
+            run.clone(),
+            Parked {
+                scope: scope.filter(|_| transferable),
+                finished: false,
+                resume: released.clone().drop_guard(),
+                ready,
+            },
+        );
         let signed_out = session.end.clone();
         let session = Arc::downgrade(session);
+        let expires = lane.expires;
+        lane.cold_reason = None;
         tokio::spawn(async move {
-            tokio::select! {
-                _ = released.cancelled() => return,
-                _ = sleep_until(expires) => (),
-                _ = signed_out.cancelled() => (),
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = signed_out.cancelled() => break,
+                    _ = sleep_until(expires) => break,
+                    // Consume an already queued close or late steer failure
+                    // before handing the socket back to a waiting request.
+                    reason = lane.keep_alive(&session), if lane.connected.is_some() => {
+                        lane.connected = None;
+                        lane.cold_reason = Some(reason);
+                    }
+                    _ = released.cancelled() => {
+                        let _ = send.send(lane);
+                        return;
+                    }
+                }
             }
             if let Some(session) = session.upgrade() {
                 let mut pool = session.sockets.parked();
@@ -109,6 +176,56 @@ struct Lane {
     expires: Instant,
     compression: Option<String>,
     connected: Option<Connection>,
+    cold_reason: Option<&'static str>,
+}
+
+impl Lane {
+    async fn keep_alive(
+        &mut self,
+        session: &std::sync::Weak<crate::state::Session>,
+    ) -> &'static str {
+        let Some(connection) = &mut self.connected else {
+            return "ws_idle_drop";
+        };
+        let socket = &mut connection.socket;
+        let mut waiting = false;
+        let mut next = Instant::now() + PING_INTERVAL;
+        loop {
+            tokio::select! {
+                biased;
+                frame = socket.next() => match frame {
+                    // Tungstenite queues the Pong on read, including its payload.
+                    Some(Ok(Message::Ping(_))) => {
+                        if !matches!(timeout_at(next, socket.flush()).await, Ok(Ok(()))) {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(data))) => if data.is_empty() { waiting = false; },
+                    Some(Ok(Message::Text(data))) => {
+                        let Ok(event) = serde_json::from_str::<Value>(&data) else { break };
+                        match event["type"].as_str() {
+                            Some("codex.rate_limits" | "rate_limits") => {
+                                if let Some(session) = session.upgrade() {
+                                    session.limits.event(&event, &self.model);
+                                }
+                            }
+                            Some("response.steer.failed") => return "steer_retract",
+                            _ => break,
+                        }
+                    }
+                    _ => break,
+                },
+                _ = sleep_until(next) => {
+                    next = Instant::now() + PING_INTERVAL;
+                    if waiting || !write(socket, Message::Ping(Default::default()), next).await {
+                        break;
+                    }
+                    waiting = true;
+                }
+            }
+        }
+        "ws_idle_drop"
+    }
 }
 
 struct Connection {
@@ -434,18 +551,38 @@ impl Turn<'_> {
         replay: &mut Replay,
     ) -> Result<Option<Terminal>> {
         let session = &self.account.session;
-        let mut lane = session
+        let scope = body[super::CACHE_KEY]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let grant: [u8; 32] = Sha256::digest(&self.credentials.access_token).into();
+        let parked = session
             .sockets
-            .parked()
-            .remove(&steering.run)
-            .map(|(lane, _)| lane)
-            .filter(|lane| lane.model == self.model.slug && lane.expires > Instant::now())
-            .unwrap_or_else(|| Lane {
+            .checkout(&steering.run, scope.as_deref())
+            .await;
+        let handoff = parked.as_ref().is_some_and(|(_, finished)| *finished);
+        let mut lane = match parked {
+            Some((lane, _))
+                if lane.model == self.model.slug
+                    && lane.expires > Instant::now()
+                    && lane.connected.as_ref().is_none_or(|c| c.grant == grant) =>
+            {
+                lane
+            }
+            other => Lane {
                 model: self.model.slug.clone(),
                 expires: Instant::now() + LIFETIME,
                 compression: None,
                 connected: None,
-            });
+                cold_reason: other.map(|_| {
+                    if handoff {
+                        "new_run_same_thread"
+                    } else {
+                        "ws_reconnect"
+                    }
+                }),
+            },
+        };
         let input = body["input"].as_array().context(MISSING_INPUT)?;
         let original_len = input.len();
         let mut prefix = Prefix::new(
@@ -453,7 +590,6 @@ impl Turn<'_> {
                 .get(..steering.durable_items)
                 .context("Invalid replay boundary")?,
         );
-        let grant: [u8; 32] = Sha256::digest(&self.credentials.access_token).into();
         let mut reply = None;
         let supported = !matches!(self.model.capabilities.websocket, Availability::Unavailable);
         if supported {
@@ -465,13 +601,24 @@ impl Turn<'_> {
                     .get("input")
                     .and_then(Value::as_array)
                     .context(MISSING_INPUT)?;
-                let mut connection = lane.connected.take().filter(|c| c.grant == grant);
+                let mut connection = lane.connected.take();
                 let delta = connection.as_ref().and_then(|c| c.delta(input, &prefix));
                 let matched = connection.as_ref().map(|c| c.prefix.overlap(&prefix));
+                if handoff && delta.is_none() {
+                    connection = None;
+                    lane.compression = None;
+                    lane.cold_reason.get_or_insert("new_run_same_thread");
+                } else if delta.is_none()
+                    && connection.as_ref().is_some_and(|c| c.pending.is_some())
+                {
+                    connection = None;
+                }
                 let reason = if delta.is_some() {
                     None
                 } else if retry {
                     Some("ws_reconnect")
+                } else if lane.cold_reason.is_some() {
+                    lane.cold_reason
                 } else if connection
                     .as_ref()
                     .and_then(|c| c.hint.as_ref())
@@ -488,9 +635,6 @@ impl Turn<'_> {
                 } else {
                     "ws_full"
                 };
-                if delta.is_none() && connection.as_ref().is_some_and(|c| c.pending.is_some()) {
-                    connection = None;
-                }
                 let mut connection = if let Some(connection) = connection {
                     connection
                 } else {
@@ -568,7 +712,7 @@ impl Turn<'_> {
             body["image"]["context_compression"] = json!(compression);
         }
         if lane.connected.is_some() || lane.compression.is_some() {
-            Pool::park(session, steering.run.clone(), lane);
+            Pool::park(session, steering.run.clone(), scope, lane);
         }
         Ok(reply)
     }

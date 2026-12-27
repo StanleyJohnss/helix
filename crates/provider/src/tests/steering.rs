@@ -1,5 +1,6 @@
 //! A real WebSocket upgrade and framed messages over a private Unix socket.
 //! The ordinary HTTP fixture serves the catalog and every SSE recovery.
+mod parking;
 use super::*;
 use futures_util::{SinkExt, StreamExt};
 use tokio::{net::UnixStream, sync::oneshot, time::timeout};
