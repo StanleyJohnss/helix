@@ -20,7 +20,7 @@ enum SettingsPane: String, CaseIterable {
 
     var summary: String {
         switch self {
-        case .overview: "Your ChatGPT account, Mac permissions and optional services."
+        case .overview: "Your ChatGPT account, Mac permissions, chat preferences and optional services."
         case .appearance: "Theme, accent, Dock icon, chat text and cards in empty chats."
         case .instructions: "What Helix should know or do in every chat, scheduled task and subagent."
         case .prompts: "Messages you send often. Type / in the message field to use one."
@@ -143,6 +143,7 @@ final class HelixSettingsModel: ObservableObject {
 /// Settings take the place of the chat, beside their own sidebar.
 @MainActor
 struct HelixSettings: View {
+    @AppStorage(HelixDelivery.preferenceKey) private var followUpDelivery = HelixDelivery.nextSafe
     @ObservedObject private var model: HelixSettingsModel
     @ObservedObject private var service: SettingsService
     private let provider: HelixObject
@@ -194,6 +195,18 @@ struct HelixSettings: View {
                 HelixSetupForm(transport: model.transport, plan: model.plan, mail: model.mail, service: service,
                                reader: reader, manage: { model.select(.chatgpt) }, restart: SetupDestination.requestRestart)
                 Text(HelixSetupView.commandNotice).font(.callout).foregroundStyle(.secondary)
+            }
+            SettingsGroup("Chat") {
+                SettingsRow("Follow-ups during a task", detail: followUpDelivery == .nextSafe
+                            ? "Send as soon as possible without stopping work. This ends a timed wait early."
+                            : "Wait for the final reply or the end of a wait.") {
+                    Picker("Follow-ups during a task", selection: $followUpDelivery) {
+                        Text(HelixDelivery.nextSafe.title).tag(HelixDelivery.nextSafe)
+                        Text(HelixDelivery.afterTurn.title).tag(HelixDelivery.afterTurn)
+                    }
+                    .labelsHidden()
+                    .accessibilityIdentifier("helix.settings.followUpDelivery")
+                }
             }
             if !service.stopped { ServersPanel(session: model.servers) }
         case .appearance:

@@ -32,6 +32,7 @@ import SwiftUI
             .accessibilityIdentifier("helix.account.menu")
             .accessibilityHint("Opens account actions, Settings and appearance modes.")
             .accessibilityValue(account.title)
+            .preference(key: HelixKeepSidebarOpen.self, value: presented)
             .popover(isPresented: $presented, arrowEdge: .top) {
                 HelixAccountMenu(session: session) { presented = false }
             }

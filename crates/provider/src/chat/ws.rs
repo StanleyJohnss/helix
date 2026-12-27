@@ -479,6 +479,10 @@ impl Turn<'_> {
             }
         }
         if reply.is_none()
+            && !matches!(
+                self.model.capabilities.image_compression,
+                Availability::Unavailable
+            )
             && let Some(compression) = &lane.compression
         {
             body["image"]["context_compression"] = json!(compression);

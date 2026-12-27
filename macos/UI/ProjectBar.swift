@@ -1,11 +1,12 @@
 import SwiftUI
 
-/// The new-chat strip and the conversation breadcrumb share one picker.
+/// The new-chat strip and the conversation title share one picker.
 @MainActor struct HelixProjectBar: View {
     @ObservedObject var session: HelixSession
     @ObservedObject var draft: HelixDraft
     let threadID: String
-    var inHeader = false
+    var chatTitle: String?
+    private var inHeader: Bool { chatTitle != nil }
     @State private var hover = false
     @State private var pinned = false
     @FocusState private var focused: Bool
@@ -23,14 +24,22 @@ import SwiftUI
         return project?.folderHint ?? "Link this chat to a project"
     }
 
+    private var projectLabel: String {
+        if taskID != nil { return hint }
+        return project == nil ? "Choose project" : "Project, " + title
+    }
+
+    private func header(_ text: String) -> some View {
+        Text(verbatim: text).fontWeight(.medium).lineLimit(1).helixTitle(14)
+    }
+
     var body: some View {
-        if inHeader {
-            if let tree = session.worktree, let project {
-                VStack(alignment: .leading, spacing: 1) {
-                    trigger
-                    HelixWorktreeBadge(session: session, project: project, tree: tree)
-                }
-            } else { trigger }
+        if let chatTitle {
+            if !available && taskID == nil && project == nil {
+                header(chatTitle)
+            } else {
+                trigger
+            }
         } else {
             HStack(spacing: 4) {
                 trigger
@@ -78,27 +87,32 @@ import SwiftUI
             }
             pinned.toggle()
         } label: {
-            HStack(spacing: 6) {
-                if !inHeader || project == nil { HelixGlyph(.folder) }
-                if !inHeader || project != nil || taskID != nil {
-                    Text(title).lineLimit(1).truncationMode(.middle)
+            Group {
+                if let chatTitle {
+                    header(chatTitle)
+                } else {
+                    HStack(spacing: 6) {
+                        HelixGlyph(.folder)
+                        Text(title).lineLimit(1).truncationMode(.middle)
+                    }
+                    .font(.system(size: 13))
+                    .foregroundStyle(project != nil || taskID != nil || hover || pinned ? Color.helixConversation : Color.helixMuted)
                 }
             }
-            .font(.system(size: 13))
-            .foregroundStyle(project != nil || taskID != nil || hover || pinned ? Color.helixConversation : Color.helixMuted)
-            .frame(height: inHeader && session.worktree != nil ? 18 : 32)
+            .frame(height: 32)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .keyboardShortcut("p", modifiers: [.command, .shift])
-        .accessibilityLabel(taskID != nil ? hint : project == nil ? "Choose project" : "Project, " + title)
+        .accessibilityLabel(Text(verbatim: chatTitle ?? projectLabel))
         .accessibilityIdentifier("helix.project.choose")
-        .accessibilityValue(taskID == nil && project == nil ? "No project" : "")
+        .accessibilityValue(inHeader && project != nil ? projectLabel : taskID == nil && project == nil ? "No project" : "")
         .popover(isPresented: $pinned, arrowEdge: inHeader ? .top : .bottom) { choices.helixDismissiblePopover() }
         .disabled(!available && taskID == nil && !(inHeader && project != nil))
         .help(inHeader && project != nil ? project?.folderHint ?? hint : hint)
         .accessibilityHint(taskID != nil ? "Opens the task folder in Finder." : "Shows the available project actions.")
         .onChange(of: available) { _, enabled in if !enabled { dismiss() } }
+        .onDisappear { dismiss() }
     }
 
     private func dismiss() { pinned = false }
@@ -106,6 +120,11 @@ import SwiftUI
     private var choices: some View {
         VStack(alignment: .leading, spacing: 5) {
             if inHeader, let project {
+                Text(verbatim: title).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
+                if let tree = session.worktree {
+                    HelixWorktreeBadge(session: session, project: project, tree: tree, onOpen: dismiss)
+                }
+                Divider()
                 Button("New Chat in Project", systemImage: "square.and.pencil") {
                     dismiss()
                     session.newChat(in: project.recordID)
@@ -216,6 +235,7 @@ import SwiftUI
     @Environment(\.helixLocalAccent) private var localAccent
     let project: HelixObject
     let tree: HelixWorktree
+    var onOpen: () -> Void = {}
     @State private var latest: HelixWorktree.Status?
     @State private var revision = 0
     @Environment(\.helixType) private var type
@@ -224,7 +244,10 @@ import SwiftUI
         let status = latest?.id == tree.id ? latest : nil
         let branch = status?.checkedOut ?? tree.branch
         let label = [branch, status?.summary].compactMap { $0 }.joined(separator: ", ")
-        Button { session.dialog = .worktrees(project, draft: nil) } label: {
+        Button {
+            onOpen()
+            session.dialog = .worktrees(project, draft: nil)
+        } label: {
             HStack(spacing: 4) {
                 HelixGlyph(.split, size: 13)
                 Text(verbatim: branch).font(type.code(11)).lineLimit(1).truncationMode(.middle)

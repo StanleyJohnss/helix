@@ -244,7 +244,7 @@ struct HelixRow: Identifiable {
                         flushActions()
                         add(.agent(agent), "agent-" + agentID, agent.event, detail: true)
                     }
-                    if isRoot && kind == "job" && ["completed", "failed", "cancelled"].contains(data.string("status")) {
+                    if isRoot && kind == "job" && ["completed", "failed", "interrupted", "cancelled"].contains(data.string("status")) {
                         flushActions()
                         add(.returned(agent), "return-" + agentID, event, detail: true)
                     }

@@ -23,28 +23,48 @@ enum HelixHue: Int {
 /// What state the work is in. Shape carries the state, so it survives
 /// a color-blind reader, a grayscale screen and Reduce Motion.
 enum HelixState {
-    case run, wait, done, fail, stop, queue, ask
+    case think, run, wait, pause, done, fail, stop, interrupted, queue, ask
 
     init(_ status: String) {
         switch status {
         case "running": self = .run
-        case "waiting", "paused": self = .wait
+        case "waiting": self = .wait
+        case "paused": self = .pause
         case "completed": self = .done
         case "cancelled": self = .stop
-        case "failed", "interrupted": self = .fail
+        case "failed": self = .fail
+        case "interrupted": self = .interrupted
         default: self = .queue
         }
     }
 
     var label: String {
         switch self {
+        case .think: "Thinking"
         case .run: "Working"
         case .wait: "Waiting"
+        case .pause: "Paused"
+        case .interrupted: "Interrupted"
         case .done: "Done"
         case .fail: "Failed"
         case .stop: "Stopped"
         case .queue: "Queued"
         case .ask: "Needs an answer"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .think: "ellipsis.bubble"
+        case .run: "circle.dashed"
+        case .wait: "moon.zzz"
+        case .pause: "pause.fill"
+        case .done: "checkmark"
+        case .fail: "exclamationmark.triangle"
+        case .stop: "stop.circle"
+        case .interrupted: "slash.circle"
+        case .queue: "ellipsis"
+        case .ask: "circle.fill"
         }
     }
 }
@@ -73,91 +93,42 @@ struct HelixStrand: View {
 
     private var color: Color {
         if let onSelection { return onSelection }
-        if state == .ask { return .helixAmber }
-        if state == .wait && hue == .mint { return .helixMachine }
-        if hue == .mint, let localAccent { return localAccent }
-        // A broken strand is an ending. Only a failed command is an error.
-        return state == .fail && hue == .machine ? .helixBad : hue.color
+        switch state {
+        case .fail: return .helixBad
+        case .ask, .interrupted: return .helixAmber
+        case .think, .run, .done:
+            return hue == .mint ? localAccent ?? hue.color : .helixOutput
+        case .stop, .wait, .pause, .queue: return .helixMuted
+        }
     }
 
     var body: some View {
-        // Only state changes animate. A row that scrolls in shows its final shape.
-        ZStack {
-            if state == .run {
+        // The emblem identifies an agent. Only the overall activity ring turns.
+        Group {
+            if state == .run && hue == .mint && animateRunning && !reduceMotion {
                 HelixVisibleMotion { visible in
-                    HelixTurning(hue: hue, tone: color, moving: animateRunning && visible && !reduceMotion)
+                    HelixTurning(tone: color, moving: visible)
                 }
-                .transition(.scale(scale: 0.78).combined(with: .opacity))
-            } else if state == .ask {
-                Circle().fill(color).frame(width: 7, height: 7)
-                    .transition(.scale(scale: 0.6).combined(with: .opacity))
-            } else if state == .wait {
-                Image(systemName: "moon.zzz")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(color)
-                    .shadow(color: HelixStyle.current.glow ? color : .clear, radius: 2.5)
-                    .transition(.scale(scale: 0.78).combined(with: .opacity))
             } else {
-                HelixStrandMark(state: state, machine: hue == .machine)
-                    .stroke(color, style: StrokeStyle(lineWidth: HelixStyle.current.strand, lineCap: .round, lineJoin: .round))
-                    .shadow(color: HelixStyle.current.glow ? color : .clear, radius: 2.5)
-                    .overlay {
-                        if state == .stop {
-                            RoundedRectangle(cornerRadius: 1.2).fill(color).frame(width: 5, height: 5).offset(x: 4.2)
-                        }
-                    }
-                    .id(state)
-                    .transition(.asymmetric(insertion: .modifier(active: HelixDrawn(amount: 0), identity: HelixDrawn(amount: 1)),
-                                            removal: .opacity))
+                Image(systemName: state.symbol)
+                    .font(.system(size: state == .ask ? 6 : 12, weight: .medium))
+                    .foregroundStyle(color)
+                    .shadow(color: HelixStyle.current.glow ? color : .clear, radius: 2)
             }
         }
         .frame(width: 18, height: 12)
-        .helixMotion(.timingCurve(0.16, 1, 0.3, 1, duration: 0.45), value: state)
         .scaleEffect(large ? 2 : 1)
         .frame(width: large ? 36 : 18, height: large ? 24 : 12)
         .accessibilityHidden(true)
     }
 }
 
-/// Uncovers a mark from its leading edge, like a pen stroke.
-private struct HelixDrawn: ViewModifier {
-    let amount: CGFloat
-    func body(content: Content) -> some View {
-        content.mask(alignment: .leading) { Rectangle().padding(-3).scaleEffect(x: amount, y: 1, anchor: .leading) }
-    }
-}
-
-private struct HelixStrandMark: Shape {
-    let state: HelixState
-    let machine: Bool
-
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        func line(_ points: (CGFloat, CGFloat)...) {
-            path.move(to: CGPoint(x: points[0].0, y: points[0].1))
-            for point in points.dropFirst() { path.addLine(to: CGPoint(x: point.0, y: point.1)) }
-        }
-        switch state {
-        case .done: line((4.75, 6.4), (7.65, 9.3), (13.25, 2.9))
-        case .fail:
-            line((2, 7.5), (6.2, 7.5), (7.8, 3.9))
-            line((10, 8.4), (11.7, 4.8), (16, 4.8))
-        case .stop: line((2, 6), (8.5, 6))
-        case .queue:
-            for x: CGFloat in [4, 9, 14] { line((x, 6), (x + 0.01, 6)) }
-        case .run, .ask, .wait: break
-        }
-        return path.offsetBy(dx: rect.midX - 9, dy: rect.midY - 6)
-    }
-}
-
 private struct HelixTurning: NSViewRepresentable {
-    let hue: HelixHue
-    let tone: Color?
+    let tone: Color
     let moving: Bool
 
     func makeNSView(context: Context) -> StrandView { StrandView() }
-    func updateNSView(_ view: StrandView, context: Context) { view.configure(hue: hue, tone: tone, moving: moving) }
+    func updateNSView(_ view: StrandView, context: Context) { view.configure(tone: tone, moving: moving) }
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: StrandView, context: Context) -> CGSize? {
         nsView.intrinsicContentSize
     }
@@ -165,7 +136,6 @@ private struct HelixTurning: NSViewRepresentable {
     final class StrandView: NSView {
         private let track = CAShapeLayer()
         private let arc = CAShapeLayer()
-        private var hue: HelixHue?
         private var tone: Color?
         private let style = HelixStyle.current
         private var moving = false
@@ -214,9 +184,8 @@ private struct HelixTurning: NSViewRepresentable {
             paint()
         }
 
-        func configure(hue: HelixHue, tone: Color?, moving: Bool) {
-            guard hue != self.hue || tone != self.tone || moving != self.moving else { return }
-            self.hue = hue
+        func configure(tone: Color, moving: Bool) {
+            guard tone != self.tone || moving != self.moving else { return }
             self.tone = tone
             self.moving = moving
             paint()
@@ -224,14 +193,14 @@ private struct HelixTurning: NSViewRepresentable {
         }
 
         private func paint() {
-            guard let hue else { return }
+            guard let tone else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             track.opacity = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.30 : 0.18
-            let dash = hue == .machine ? [1.3, 3.2] : style.strandDash
+            let dash = style.strandDash
             arc.lineDashPattern = dash.isEmpty ? nil : dash.map { NSNumber(value: $0) }
             effectiveAppearance.performAsCurrentDrawingAppearance {
-                let color = NSColor(tone ?? hue.color).cgColor
+                let color = NSColor(tone).cgColor
                 track.strokeColor = color
                 arc.strokeColor = color
                 arc.shadowColor = color
@@ -248,7 +217,7 @@ private struct HelixTurning: NSViewRepresentable {
             let turn = CABasicAnimation(keyPath: "transform.rotation.z")
             turn.fromValue = 0
             turn.toValue = -2 * Double.pi
-            turn.duration = max(0.85, style.turn * 0.5)
+            turn.duration = max(0.85, style.turn)
             turn.timingFunction = CAMediaTimingFunction(name: .linear)
             turn.repeatCount = .infinity
             arc.add(turn, forKey: "turn")

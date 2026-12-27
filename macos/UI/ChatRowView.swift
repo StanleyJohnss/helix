@@ -118,13 +118,26 @@ import SwiftUI
             })
             .id(item.string("artifact_id") + "-\(item.number("revision"))")
         case .error:
-            Label {
-                Text(verbatim: prefix(child && !item.string("run").isEmpty, item) + item.string("text")).textSelection(.enabled)
-            } icon: {
-                Image(systemName: "exclamationmark.triangle").accessibilityHidden(true)
+            let data = item.object("data")
+            VStack(alignment: .leading, spacing: 8) {
+                Label {
+                    Text(verbatim: prefix(child && !item.string("run").isEmpty, item) + item.string("text")).textSelection(.enabled)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle").accessibilityHidden(true)
+                }
+                .foregroundStyle(Color.helixBad)
+                .accessibilityIdentifier("helix.chat.error." + row.id)
+                if !data.string("followup_id").isEmpty, ["undelivered", "superseded"].contains(data.string("status")) {
+                    Button("Add to Draft") { session.recoverFollowup(data, to: draft) }
+                        .buttonStyle(.helixSoft)
+                        .accessibilityIdentifier("helix.chat.redraft." + row.id)
+                        .accessibilityHint("Appends this message without sending it.")
+                    if !data.strings("files").isEmpty {
+                        Text("Attachments use the current files on your Mac. Check them before sending.")
+                            .font(type.regular(12)).foregroundStyle(Color.helixMuted)
+                    }
+                }
             }
-            .foregroundStyle(Color.helixBad)
-            .accessibilityIdentifier("helix.chat.error." + row.id)
         }
     }
 }
@@ -170,7 +183,7 @@ private struct HelixAgentRow: View {
         case "cancelled": return "Stopped · edits stay in project"
         case "failed", "interrupted":
             let error = agent.record.string("error")
-            return error.isEmpty ? agent.outcome : error
+            return error.isEmpty ? agent.state : agent.state + " · " + error
         default: return agent.active ? agent.state : agent.outcome
         }
     }
@@ -250,9 +263,10 @@ private struct HelixReturnRow: View {
     private var preview: String {
         switch result.string("status") {
         case "cancelled": return "Stopped. Edits stay in the project."
-        case "failed":
+        case "failed", "interrupted":
+            let state = HelixState(result.string("status")).label
             let reason = result.string("error")
-            return reason.isEmpty ? "Failed" : "Failed · " + reason
+            return reason.isEmpty ? state : state + " · " + reason
         default:
             let summary = result.string("summary").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !summary.isEmpty else { return "Returned without a summary" }

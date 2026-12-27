@@ -373,7 +373,7 @@ struct HelixThemeFile: Codable {
         style.frame = frame ?? 1
         style.strand = strand ?? 1.5
         style.strandDash = strandDash ?? []
-        style.turn = turn ?? 2
+        if let turn { style.turn = turn }
         // Avoid invalid font sizes and non-finite Core Graphics geometry.
         guard style.headScale > 0, style.headScale <= 10, style.radius >= 0, style.frame >= 0, style.strand > 0,
               style.turn.isFinite, style.turn > 0, style.strandDash.allSatisfy({ $0 > 0 }),

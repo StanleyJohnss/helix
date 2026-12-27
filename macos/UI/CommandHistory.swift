@@ -118,15 +118,6 @@ struct HelixOperation: Identifiable {
         return HelixStepKind.of(tool: data.string("tool", "workspace"), op: data.string("op"), activity: activity)
     }
 
-    var stepState: HelixStepState {
-        switch status {
-        case "running": .running
-        case "success": .success
-        case "failed": .failed
-        default: .idle
-        }
-    }
-
     var title: String {
         switch data.string("op") {
         case "code": return "Code Mode"
@@ -299,16 +290,14 @@ struct HelixLogButton: View {
         command ? "Command " + title : title + count
     }
 
-    private var ink: Color {
+    private func ink(active: Bool) -> Color {
         if hover || focused { return .helixConversation }
-        // A collapsed group reports activity through its icon's motion.
-        return active && group == nil ? .helixOutput : .helixMuted
+        return active ? .helixOutput : .helixMuted
     }
 
     private var row: some View {
         HStack(spacing: 0) {
-            HelixStepIcon(kind: kind, state: active ? .running : failed ? .failed : succeeded ? .success : .idle,
-                          color: ink)
+            HelixStepIcon(kind: kind, failed: failed, color: ink(active: active))
                 .frame(width: 18, height: 18)
             heading
             if showsChevron {
@@ -326,7 +315,7 @@ struct HelixLogButton: View {
             outcome
         }
         .frame(height: max(20, type.monoSize + 6))
-        .foregroundStyle(ink)
+        .foregroundStyle(ink(active: active && group == nil))
         .helixRowHover(hover || focused)
     }
 

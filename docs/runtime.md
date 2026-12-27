@@ -32,7 +32,8 @@ The service chooses when to deliver a message using the [IPC command](ipc.md#com
 
 - `next_safe` is the default. During a compatible response, [steering](../src/inference/steering.rs) submits the message over the active socket. Otherwise the next request takes it. A pending message and the start of each tool compete for the same database writer. Once a tool starts, it finishes. The service pairs all unstarted calls with a structured `deferred` result, commits the exchange, then reads the new input. A foreground Code Mode script can return early when a nested object reply contains `_user_message_pending: true`. The service leaves running scripts, jobs and agents alone. A waiting task resumes.
 - `after_turn` stays in the inbox through model calls and tool batches. It becomes eligible at the final answer or when the wait ends. It cannot wake a timer, a job or a subagent. **Send now** promotes it to `next_safe`.
-- **Interrupt and Send** uses the existing `steer` command. It advances the revision, cancels the current work and its descendants, and supersedes pending decisions.
+
+The separate `steer` command advances the revision, cancels the current work and its descendants, and supersedes pending decisions. The Mac composer uses `followup.queue` for both delivery modes.
 
 An edit or withdrawal can win until local intake or the server acknowledgement commits. If it wins against an in-flight offer, the provider discards the obsolete continuation. Withdrawal returns the latest text, selections and file paths. If a captured file changed or disappeared, Helix prepares a private draft copy outside the writer and leaves the original alone. The Mac client releases restored copies like pasted images.
 

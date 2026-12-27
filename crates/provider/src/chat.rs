@@ -330,6 +330,9 @@ impl Provider {
                             Some(OptionalFeature::CacheKey) => {
                                 model.capabilities.prompt_cache_key = Availability::Unavailable
                             }
+                            Some(OptionalFeature::ImageCompression) => {
+                                model.capabilities.image_compression = Availability::Unavailable
+                            }
                             Some(OptionalFeature::Speed) => {
                                 for tier in &mut model.speed_tiers {
                                     tier.refused |= body["service_tier"] == tier.id.as_str();
@@ -349,6 +352,14 @@ impl Provider {
                             )
                         {
                             model.capabilities.prompt_cache_key = Availability::Verified;
+                        }
+                        if body["image"]["context_compression"].is_string()
+                            && !matches!(
+                                model.capabilities.image_compression,
+                                Availability::Unavailable
+                            )
+                        {
+                            model.capabilities.image_compression = Availability::Verified;
                         }
                         if has_text(response) {
                             model.capabilities.chat = Availability::Verified;

@@ -179,6 +179,7 @@ private struct HelixListFrame: PreferenceKey {
                                        && !HelixQuickOpenState.shared.presented) { archive.browsing = false })
         .disabled(session.stopped)
         .onChange(of: filter) { foldedMatches.removeAll() }
+        .transformPreference(HelixKeepSidebarOpen.self) { $0 = $0 || naming != nil || styling != nil }
     }
 
     /// Search uses the underlying groups for both of these lists.

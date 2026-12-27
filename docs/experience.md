@@ -2,29 +2,32 @@
 
 [Instrument](design/instrument/CONCEPT.md) sets the visual direction. The interface is in English and conversations follow the user’s language. Keep interactions familiar, use space efficiently and make the hierarchy easy to scan. Helix has its own code, name and logo. The logo, Coil, is a four-color spiral.
 
-Each subagent has a name and a 16-point emblem. In the default theme, Astra uses sky blue. Agents get cobalt, iris, rose and moss in launch order and keep their color throughout the app. Commands use neutral colors. The strand’s shape shows the state separately from the emblem, so you can follow an agent in grayscale or with Reduce Motion on.
+Each subagent has a name and a 16-point emblem. In the default theme, Astra uses sky blue. Agents get cobalt, iris, rose and moss in launch order and keep their color throughout the app. Commands use neutral colors. The status symbol shows the state separately from the emblem, so you can follow an agent in grayscale or with Reduce Motion on.
 
-| Shape | State |
+| Symbol | State |
 |---|---|
-| Rotating arc, with short neutral dashes for a command | Running |
-| Sleep icon | Waiting or paused |
+| Speech bubble with three dots | Thinking |
+| Turning arc for the chat, dashed circle for agents and commands | Working or writing |
+| Moon with Zs | Waiting |
+| Two bars | Paused |
 | Checkmark | Done |
-| Broken strand | Failed or interrupted. Only commands turn red. |
-| Square at the end | Stopped |
-| Three dots | Queued |
-| Amber dot | Waiting for an answer |
+| Square inside a circle | Stopped |
+| Amber slashed circle | Interrupted |
+| Red warning triangle | Failed |
+| Three dots | Queued or reconnecting |
+| Amber dot | Needs an answer |
 
 Reduce Motion stops rotation. The canvas fills the window. A line separates the sidebar and side panel from the conversation.
 
 ## Chats and projects
 
-**New Chat** or ⌘N opens a local draft. The first successful send creates the chat. Reopening a draft for the same project preserves your text. Click **Choose project** or press ⇧⌘P to select a project. Before sending, click **×** to detach the draft. After sending, use the chat header to choose a folder or **Unlink Project**. To start another chat in a project, click **+** beside its name in the sidebar.
+**New Chat** or ⌘N opens a local draft. The first successful send creates the chat. Reopening a draft for the same project preserves your text. Click **Choose project** or press ⇧⌘P to select a project. Before sending, click **×** to detach the draft. After sending, click the chat title to choose a folder or **Unlink Project**. To start another chat in a project, click **+** beside its name in the sidebar.
 
 On a new installation the daily card starts hidden. Choose **View → Daily Card** to show it. **Settings → Appearance** contains **Workflow Suggestions** and **Daily tip from your chats**.
 
 ### Organize the sidebar
 
-Press ⌘B to show or hide the sidebar. Drag its edge to set the width between 220 and 380 points. Helix remembers your choice and starts at 264 points. The icons at the top open search, schedules and the archive. The search field takes the place of **New Chat** while you search.
+Press ⌘B to show or hide the sidebar. When hidden, hover over the left edge or sidebar button to open it over the chat. Move away to close it, or click the sidebar button to pin it. Drag its edge to set the width between 220 and 380 points. Helix remembers your choice and starts at 264 points. The icons at the top open search, schedules and the archive. The search field takes the place of **New Chat** while you search.
 
 Your own sections appear first by default, followed by **Needs You**, **Pinned**, **Projects** and **Chats**. Empty **Needs You** and **Pinned** groups stay hidden. Drag a heading onto another heading to reorder the groups, or choose **Move Up** or **Move Down** from its shortcut menu. Click the dot beside a section name to choose a color or icon. Pick the same icon again to restore the dot. Use **Section Color** for a built-in group. **Customize Sidebar** lets you hide groups, add **Running** and switch to compact rows.
 
@@ -64,9 +67,9 @@ When a task edits files, **Edited N files** shows the total lines added and remo
 
 The lead model picks a short English name such as **Scout**. The task title stays in the chat’s language. Each time an agent starts, Helix uses its run ID to pick one of the unused emblems in the chat. After all 20 have appeared, the full set is available again. Reopening a chat or loading older messages preserves each assignment. If the model omitted the name or the run predates names, Helix uses the English name of the emblem. Mobile Remote shows the same name.
 
-The chat card shows the emblem, name, task title and optional role. The strand sits beside the elapsed time. The second line shows the current action, then a preview of the result. Click the card or the result row to read the full assignment, messages, actions and reply. Jump to the latest message from the footer. Click **‹ Activity** or press Esc to return to your place in the list. The header and content move together, or switch immediately with Reduce Motion. Activity can stay open below the current Workspace tab.
+The chat card shows the emblem, name, task title and optional role. The status symbol sits beside the elapsed time. The second line shows the current action, then a preview of the result. Click the card or the result row to read the full assignment, messages, actions and reply. Jump to the latest message from the footer. Click **‹ Activity** or press Esc to return to your place in the list. The header and content move together, or switch immediately with Reduce Motion. Activity can stay open below the current Workspace tab.
 
-In the [native SwiftUI and AppKit window](../macos/UI/README.md), progress updates line up with the final reply. Messages you add during the turn show their send time. Actions sit slightly to the right. Each action has an icon that pulses while it runs. A single step keeps its label, search query or command preview. A group shows the latest action Astra named and a count, such as `Checking the build · 4 steps`. Without a label, Helix uses a public reasoning heading or lists the kinds of work. A count such as `1 failed` appears in plain text on the right. Expand the group to inspect each step. The same grouping keeps long subagent transcripts readable. A failed command shows its exit code until you open it. Click a command to see **Shell**, the original command, its output and exit status in the conversation. Large logs link to the saved source. Click an agent’s name to see its conversation and result.
+In the [native SwiftUI and AppKit window](../macos/UI/README.md), progress updates line up with the final reply. Messages you add during the turn show their send time. Actions sit slightly to the right. Step and group icons stay still while they run. A single step keeps its label, search query or command preview. A group shows the latest action Astra named and a count, such as `Checking the build · 4 steps`. Without a label, Helix uses a public reasoning heading or lists the kinds of work. A count such as `1 failed` appears in plain text on the right. Expand the group to inspect each step. The same grouping keeps long subagent transcripts readable. A failed command shows its exit code until you open it. Click a command to see **Shell**, the original command, its output and exit status in the conversation. Large logs link to the saved source. Click an agent’s name to see its conversation and result.
 
 Expand a search or its linked summary in the turn history. Searches and commands can share a group. Each query expands to show the links it returned. When you expand a search, Helix shows cached icons immediately. Otherwise it requests `/favicon.ico` from each visible site and also tries `/favicon.png` if the first request fails or takes longer than 400 ms. The first usable icon wins. The site sees your IP address. Helix omits cookies, the page path and the search query. Icons stay in memory. A letter or globe appears if the icon fails to load. Citations stay beside the claims they support even when the provider omits the connection to a specific query.
 
@@ -107,13 +110,13 @@ In **Settings → Appearance**, choose Instrument (the default), Gouache, Cyberp
 
 ## A single turn
 
-While a task runs, type a follow-up or add an attachment to reveal the menu beside Send. Return chooses **Send at Best Moment**. Choose **Queue After Current Task** with ⇧⌘Return or **Interrupt and Send** from the menu. **Stop** stays available.
+During a task, Return and the send button use **Send at Best Moment** by default. Choose **Queue After Current Task** in **Settings → Overview → Chat** or press ⇧⌘Return to queue one message. **Stop** stays available beside the send button.
 
 Questions and the wake control appear above the composer. **Sleeping** shows hours and minutes remaining, then minutes and seconds below one hour, then seconds alone in the final minute. When a task waits for a command or agent, the indicator shows the reason and a countdown if there is a deadline. While the indicator is above the composer, it replaces the status line in the chat. Groups of steps and any note about the next action stay in the chat.
 
 Click the indicator for details and **Wake**. **Wake & Send** resumes the same task with a new message. Background commands keep running. The wake reason stays in the history.
 
-The status line at the start of a turn shows elapsed time from the first full second. Shorter turns end with **Worked**, **Failed** or **Stopped**. Agent and command rows also omit durations under one second. **Thinking** covers request preparation, waiting for the model and its reasoning, also while something runs in the background. **Working** covers a tool call, search, command or subagent. **Writing a reply** and **Writing an update** cover streaming text. The turn’s steps start closed under the line. Click the line if it has a chevron to open the steps. Once Astra posts a progress update, the chat groups steps between updates. Each step stays in the same group from start to finish. Expand the group to follow a running command. A turn too long to load at once still shows your messages, its replies, errors and views; **Show earlier activity** loads the rest. Click the line to see task status when it has no chevron. Otherwise use the line’s shortcut menu. Reduce Motion stops the rotating strand and pulsing icons.
+The status line at the start of a turn shows elapsed time from the first full second. Shorter turns end with **Worked**, **Failed**, **Interrupted** or **Stopped**. Agent and command rows also omit durations under one second. **Thinking** covers request preparation, waiting for the model and its reasoning, also while something runs in the background. **Working** covers a tool call, search, command or subagent. **Writing a reply** and **Writing an update** cover streaming text. The turn’s steps start closed under the line. Click the line if it has a chevron to open the steps. Once Astra posts a progress update, the chat groups steps between updates. Each step stays in the same group from start to finish. Expand the group to follow a running command. A turn too long to load at once still shows your messages, its replies, errors and views; **Show earlier activity** loads the rest. Click the line to see task status when it has no chevron. Otherwise use the line’s shortcut menu. Reduce Motion stops the activity ring.
 
 Progress updates use the same text color as your messages and have equal spacing above and below. The timestamp and copy button appear only under the final reply. A public reasoning summary can appear inside a group of steps. Click its heading to read it. Private reasoning never reaches the interface.
 
