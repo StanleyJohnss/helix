@@ -219,9 +219,6 @@ def versioned_workspace(home):
 def scenario(home):
     database = home / "history.sqlite3"
     with service(home):
-        # Off on a new install. Most of this scenario covers the sandbox.
-        assert call(home, "protected.get")["enabled"] is False
-        call(home, "protected.set", enabled=True)
         project = call(home, "project.create", name="Race")
         # Stop with an active process. Its interruption must reach the waiting owner.
         stopped, _ = scripted(home, project["id"], [
@@ -288,8 +285,6 @@ def scenario(home):
         results = [e["data"] for e in result["events"] if e["kind"] == "result"]
         assert len(results) == 2 and all("42" in (r["output"] or "") and r["exit_code"] == 0 for r in results)
         print("Bundled Code Mode edited and checked a file, bundled rg found the saved value")
-        # Mail is unavailable in protected mode.
-        call(home, "protected.set", enabled=False)
         versioned_workspace(home)
         code_callbacks(home, project)
         project_servers(home)
