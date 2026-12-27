@@ -1,7 +1,10 @@
 //! Bind Code Mode callbacks to the same run and tool dispatcher as the model.
-use super::*;
+use crate::{
+    App, CancellationToken, HashMap, Result, Run, Value, bail, clip, ensure, followups, hooks,
+    json, params, runtime, sources, uuid, waits, workspace,
+};
 use helix_worker::ToolReply;
-use std::pin::Pin;
+use std::{pin::Pin, time::Instant};
 use tokio::sync::SemaphorePermit;
 
 type Slots<'a> = (Option<SemaphorePermit<'a>>, SemaphorePermit<'a>);

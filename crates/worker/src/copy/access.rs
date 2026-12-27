@@ -1,0 +1,264 @@
+//! Descriptor-relative filesystem operations shared by scans, edits and cleanup.
+
+use super::hex;
+use anyhow::{Result, ensure};
+use std::{
+    ffi::{CStr, CString, OsStr, OsString},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::ffi::{OsStrExt, OsStringExt},
+    },
+    path::Path,
+};
+
+pub(super) fn cstr(name: &OsStr) -> Result<CString> {
+    Ok(CString::new(name.as_bytes())?)
+}
+
+pub(super) fn last_error(what: &str) -> anyhow::Error {
+    anyhow::Error::new(std::io::Error::last_os_error()).context(what.to_owned())
+}
+
+/// Never follows a link in place of the folder itself. Resolve the owner's
+/// original first; the copy and its base are never links.
+pub(super) fn open_root(path: &Path) -> Result<OwnedFd> {
+    let path = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: valid path string; the result is checked.
+    let fd = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    ensure!(fd >= 0, last_error("Cannot open folder"));
+    // SAFETY: fd is a fresh descriptor we own.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+pub(super) fn open_at(
+    dir: &OwnedFd,
+    name: &OsStr,
+    flags: i32,
+    mode: libc::c_uint,
+) -> Result<OwnedFd> {
+    let name = cstr(name)?;
+    // SAFETY: valid descriptor and name; the result is checked.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            mode,
+        )
+    };
+    ensure!(fd >= 0, last_error("Cannot open file"));
+    // SAFETY: fd is a fresh descriptor we own.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+pub(super) fn open_subdir(dir: &OwnedFd, name: &OsStr) -> Result<OwnedFd> {
+    open_at(dir, name, libc::O_RDONLY | libc::O_DIRECTORY, 0)
+}
+
+/// Open the folder that holds `rel`, without following any symlink.
+pub(super) fn open_parent(root: &OwnedFd, rel: &Path, create: bool) -> Result<OwnedFd> {
+    let mut dir = dup(root)?;
+    let parts: Vec<&OsStr> = rel.iter().collect();
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        dir = match open_subdir(&dir, part) {
+            Ok(next) => next,
+            Err(_) if create && stat_at(&dir, part)?.is_none() => {
+                let name = cstr(part)?;
+                // SAFETY: valid descriptor and name.
+                if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o755) } != 0 {
+                    return Err(last_error("Cannot create folder"));
+                }
+                let created = open_subdir(&dir, part)?;
+                // The service runs with umask 077; new project folders get
+                // the usual permissions.
+                // SAFETY: valid descriptor.
+                if unsafe { libc::fchmod(created.as_raw_fd(), 0o755) } != 0 {
+                    return Err(last_error("Cannot set folder permissions"));
+                }
+                created
+            }
+            Err(error) => return Err(error),
+        };
+    }
+    Ok(dir)
+}
+
+pub(super) fn dup(fd: &OwnedFd) -> Result<OwnedFd> {
+    Ok(fd.try_clone()?)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    File,
+    Link,
+    Dir,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Meta {
+    pub(super) kind: Kind,
+    pub(super) size: u64,
+    mtime: (i64, i64),
+    pub(super) mode: u32,
+    pub(super) device: i32,
+}
+
+impl Meta {
+    pub(super) fn is_file(&self) -> bool {
+        self.kind == Kind::File
+    }
+
+    pub(super) fn exec(&self) -> bool {
+        self.mode & 0o111 != 0
+    }
+
+    pub(super) fn same_stat(&self, other: &Meta) -> bool {
+        self.kind == other.kind
+            && self.size == other.size
+            && self.mtime == other.mtime
+            && self.exec() == other.exec()
+    }
+}
+
+pub(super) fn stat_at(dir: &OwnedFd, name: &OsStr) -> Result<Option<Meta>> {
+    let name = cstr(name)?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: valid descriptor, name and output buffer.
+    if unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        let error = std::io::Error::last_os_error();
+        if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) {
+            return Ok(None);
+        }
+        return Err(error.into());
+    }
+    let kind = match st.st_mode & libc::S_IFMT {
+        libc::S_IFREG => Kind::File,
+        libc::S_IFLNK => Kind::Link,
+        libc::S_IFDIR => Kind::Dir,
+        _ => Kind::Other,
+    };
+    Ok(Some(Meta {
+        kind,
+        size: st.st_size as u64,
+        mtime: (st.st_mtime, st.st_mtime_nsec),
+        mode: u32::from(st.st_mode) & 0o7777,
+        device: st.st_dev,
+    }))
+}
+
+pub(super) fn names(dir: &OwnedFd) -> Result<Vec<OsString>> {
+    // A duplicate would share its position, so a second listing would be empty.
+    let fd = open_subdir(dir, OsStr::new("."))?;
+    // SAFETY: fdopendir takes ownership of the duplicated descriptor.
+    let stream = unsafe { libc::fdopendir(std::os::fd::IntoRawFd::into_raw_fd(fd)) };
+    ensure!(!stream.is_null(), last_error("Cannot list folder"));
+    let mut out = Vec::new();
+    loop {
+        // SAFETY: stream is a valid open directory stream; a null result
+        // means the end only while errno stays clear.
+        let entry = unsafe {
+            *libc::__error() = 0;
+            libc::readdir(stream)
+        };
+        if entry.is_null() {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(0) {
+                // SAFETY: closes the stream and its descriptor.
+                unsafe { libc::closedir(stream) };
+                return Err(anyhow::Error::new(error).context("Cannot list folder"));
+            }
+            break;
+        }
+        // SAFETY: d_name is NUL-terminated.
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+        if name != b"." && name != b".." {
+            out.push(OsString::from_vec(name.to_vec()));
+        }
+    }
+    // SAFETY: closes the stream and its descriptor.
+    unsafe { libc::closedir(stream) };
+    Ok(out)
+}
+
+pub(super) fn read_link_at(dir: &OwnedFd, name: &OsStr) -> Result<OsString> {
+    let name = cstr(name)?;
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: valid descriptor, name and buffer.
+    let len = unsafe {
+        libc::readlinkat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    ensure!(len >= 0, last_error("Cannot read link"));
+    buf.truncate(len as usize);
+    Ok(OsString::from_vec(buf))
+}
+
+/// FAT and exFAT keep no executable bit: every file there looks executable.
+pub(super) fn keeps_modes(dir: &OwnedFd) -> bool {
+    let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: the descriptor is open and fstatfs fills the struct when it
+    // returns 0. The name in it ends with a zero byte.
+    let kind = unsafe {
+        if libc::fstatfs(dir.as_raw_fd(), info.as_mut_ptr()) != 0 {
+            return true;
+        }
+        let info = info.assume_init();
+        CStr::from_ptr(info.f_fstypename.as_ptr()).to_owned()
+    };
+    !matches!(kind.to_bytes(), b"msdos" | b"exfat")
+}
+
+pub(super) fn unlink_at(dir: &OwnedFd, name: &OsStr, flags: i32) -> Result<()> {
+    let name = cstr(name)?;
+    // SAFETY: valid descriptor and name.
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flags) } != 0 {
+        return Err(last_error("Cannot delete file"));
+    }
+    Ok(())
+}
+
+pub(super) fn rename_at(dir: &OwnedFd, from: &OsStr, to: &OsStr, flags: u32) -> Result<()> {
+    let (from, to, fd) = (cstr(from)?, cstr(to)?, dir.as_raw_fd());
+    // SAFETY: valid descriptor and names.
+    if unsafe { libc::renameatx_np(fd, from.as_ptr(), fd, to.as_ptr(), flags) } != 0 {
+        return Err(last_error("Cannot replace file"));
+    }
+    Ok(())
+}
+
+pub(super) fn errno(error: &anyhow::Error) -> Option<i32> {
+    error.downcast_ref::<std::io::Error>()?.raw_os_error()
+}
+
+pub(super) fn spare_name() -> OsString {
+    OsString::from(format!(
+        ".helix-apply-{}-{}",
+        std::process::id(),
+        rand_suffix()
+    ))
+}
+
+pub(super) fn rand_suffix() -> String {
+    let mut bytes = [0u8; 8];
+    // SAFETY: fills the buffer.
+    unsafe { libc::arc4random_buf(bytes.as_mut_ptr().cast(), bytes.len()) };
+    hex(&bytes)
+}
