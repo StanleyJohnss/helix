@@ -490,9 +490,15 @@ private struct TranscriptHost: NSViewRepresentable {
         var other: HelixObject = [:], tag = "\(open) \(row.nested) ", estimate: CGFloat = 26, kept = false, at = row.record.number("at")
         switch row.kind {
         case .user:
+            // Sent bubbles already move with the composer as the draft clears.
+            // Skip the entrance used by incoming rows, including for follow-ups.
+            at = 0
             tag += "user \(HelixRewindAction.handler(session: session, row: row) != nil)"
             estimate = MarkdownBlock.height(row.record.string("text")) + 60
-        case .said: tag += "said"; estimate = MarkdownBlock.height(row.record.string("text")) + 39
+        case .said:
+            at = 0
+            tag += "said"
+            estimate = MarkdownBlock.height(row.record.string("text")) + 39
         case .step: tag += "step"
         case .note, .answer: tag += "answer"
         case .summary: tag += "summary"

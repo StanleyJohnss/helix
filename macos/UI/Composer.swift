@@ -474,7 +474,7 @@ struct HelixComposer: View {
         .frame(height: 30)
     }
 
-    /// One button. The arrow folds into the stop square when a run owns it.
+    /// Keep the arrow in place until the service owns the task.
     private func mainButton(stops: Bool) -> some View {
         let enabled = stops ? session.connected && !session.working.contains("control-" + (active?.recordID ?? "")) : canSend
         let queues = !stops && active != nil && followUpDelivery == .afterTurn
@@ -496,28 +496,25 @@ struct HelixComposer: View {
             if stops { if let active { session.stopTask(active) } } else { submit() }
         } label: {
             ZStack {
-                if draft.sending && active == nil {
-                    HelixStrand(state: .queue).frame(width: 30)
+                if stops {
+                    RoundedRectangle(cornerRadius: 3).frame(width: 10, height: 10)
+                        .frame(width: 30)
                 } else if wakes || queues {
                     ViewThatFits(in: .horizontal) {
                         Text(queues ? "Queue" : "Wake & Send").font(type.medium(12)).fixedSize().padding(.horizontal, 10)
                         HelixGlyph(.send).frame(width: 30)
                     }
                 } else {
-                    HelixGlyph(.send)
-                        .scaleEffect(stops ? 0.3 : 1).opacity(stops ? 0 : 1)
-                        .frame(width: 30)
+                    HelixGlyph(.send).frame(width: 30)
                 }
-                RoundedRectangle(cornerRadius: 3).frame(width: 10, height: 10)
-                    .scaleEffect(stops ? 1 : 0.2).opacity(stops ? 1 : 0)
             }
+            .helixMotion(HelixMotion.quick, value: stops)
             .foregroundStyle(enabled ? Color.helixSendInk : .helixMuted).frame(height: 30)
             .background(enabled ? Color.helixSend : Color.helixTint,
                         in: HelixShape(10, .continuous))
             .contentShape(Rectangle())
         }
-        .buttonStyle(HelixPressStyle())
-        .helixMotion(HelixMotion.spring, value: stops)
+        .buttonStyle(.plain)
         .disabled(!enabled)
         .accessibilityLabel(draft.sending && active == nil ? "Starting" : title)
         .help(stops ? "Stop task" : hint)
