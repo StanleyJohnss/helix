@@ -433,28 +433,6 @@ def inspector_resize(home):
     assert sizes == [376, 720, 652, 720, 472, 376], sizes
 
 
-def question_reply(home):
-    """A single choice waits for Send. A draft with a digit survives folding and appears with its prompt."""
-    thread = chat(home, "Range")
-    item = {"id": "range", "title": "Which days?", "options": ["Monday", "Tuesday"], "recommended": "Tuesday"}
-    script = [[{"name": "ask", "args": {"questions": [item]}}, {"name": "wait", "args": {"for": "answer"}}], ["Done."]]
-    call(home, "send", thread=thread, text="fixture:" + json.dumps(script))
-    view = {"cmd": "inspect"}
-
-    def press(control):
-        return {"cmd": "pressQuestion", "control": control}
-
-    rows = interface(home, {"cmd": "show", "thread": thread}, {"cmd": "wait", "status": "waiting"}, WIDE,
-                     press("option-0"), view, press("answer"), keys("w", "2", "escape"), press("expand"),
-                     press("submit"), {"cmd": "wait", "status": "completed"}, view)
-    pending, answered = [row for row in rows if "pending" in row]
-    assert pending["pending"] == 1 and not answered["pending"]
-    [question] = call(home, "snapshot", thread=thread)["questions"]
-    assert question["answers"] == {"range": "w2"}, question
-    # A folded run keeps its summary directly above the final reply.
-    assert answered["row_kinds"] == ["user", "question", "header", "answer"], answered["row_kinds"]
-
-
 def browser_address(home):
     """Command-L and Escape leave the draft and its insertion point intact, even after a second Command-L."""
     rows = interface(home, WIDE, {"cmd": "newChat"},
@@ -488,6 +466,28 @@ def document_find(home):
     expect(control(rows[10], "document.findStatus"), value="1 of 2")
     expect(control(rows[-1], "document.find"), value="Closed")
     assert not any(item["id"] == "helix.sidebar.searchField" for item in rows[10]["ax"])
+
+
+def question_reply(home):
+    """A single choice waits for Send. A draft with a digit survives folding and appears with its prompt."""
+    thread = chat(home, "Range")
+    item = {"id": "range", "title": "Which days?", "options": ["Monday", "Tuesday"], "recommended": "Tuesday"}
+    script = [[{"name": "ask", "args": {"questions": [item]}}, {"name": "wait", "args": {"for": "answer"}}], ["Done."]]
+    call(home, "send", thread=thread, text="fixture:" + json.dumps(script))
+    view = {"cmd": "inspect"}
+
+    def press(control):
+        return {"cmd": "pressQuestion", "control": control}
+
+    rows = interface(home, {"cmd": "show", "thread": thread}, {"cmd": "wait", "status": "waiting"}, WIDE,
+                     press("option-0"), view, press("answer"), keys("w", "2", "escape"), press("expand"),
+                     press("submit"), {"cmd": "wait", "status": "completed"}, view)
+    pending, answered = [row for row in rows if "pending" in row]
+    assert pending["pending"] == 1 and not answered["pending"]
+    [question] = call(home, "snapshot", thread=thread)["questions"]
+    assert question["answers"] == {"range": "w2"}, question
+    # A folded run keeps its summary directly above the final reply.
+    assert answered["row_kinds"] == ["user", "question", "header", "answer"], answered["row_kinds"]
 
 
 def browser_resize(home):
