@@ -130,11 +130,23 @@ fn feed(cmd: &mut Command, input: &[u8]) -> Result<Output> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    let mut stdin = child.stdin.take().unwrap();
     std::thread::scope(|scope| {
-        let writer = scope.spawn(move || stdin.write_all(input));
-        let output = child.wait_with_output()?;
-        let written = writer.join().unwrap();
+        let writer = child
+            .stdin
+            .take()
+            .context("Missing Git input pipe")
+            .and_then(|mut stdin| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || stdin.write_all(input))
+                    .context("Cannot start the Git input writer")
+            });
+        // Reap Git even if the writer could not start. Join the writer even
+        // if reading Git's output failed, so a panic cannot escape the scope.
+        let output = child.wait_with_output();
+        let written = writer?
+            .join()
+            .map_err(|_| anyhow::anyhow!("The Git input writer panicked"))?;
+        let output = output?;
         if output.status.success() {
             written?;
         }
@@ -150,7 +162,7 @@ fn entries(bytes: &[u8]) -> Result<BTreeMap<PathBuf, Entry>> {
     records(bytes)
         .map(|record| {
             let mut parts = record.splitn(2, |b| *b == b'\t');
-            let fields = std::str::from_utf8(parts.next().unwrap())?;
+            let fields = std::str::from_utf8(parts.next().context("Missing Git entry fields")?)?;
             let path = PathBuf::from(OsStr::from_bytes(parts.next().context("Missing Git path")?));
             let mut fields = fields.split_ascii_whitespace();
             let mode = u32::from_str_radix(fields.next().context("Missing Git mode")?, 8)?;
@@ -274,8 +286,14 @@ impl Shadow {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        let out = BufReader::new(child.stdout.take().unwrap());
-        Ok(Reader { child, out })
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.wait();
+            bail!("Missing Git cat-file output pipe");
+        };
+        Ok(Reader {
+            child,
+            out: BufReader::new(stdout),
+        })
     }
 
     /// Files of `to` whose names `from` does not have.
@@ -360,7 +378,12 @@ impl Reader {
             oid.bytes().all(|b| b.is_ascii_hexdigit()),
             "Invalid Git object"
         );
-        writeln!(self.child.stdin.as_mut().unwrap(), "{oid}")?;
+        let input = self
+            .child
+            .stdin
+            .as_mut()
+            .context("Missing Git cat-file input pipe")?;
+        writeln!(input, "{oid}")?;
         let mut line = String::new();
         self.out.read_line(&mut line)?;
         let size = line
@@ -368,9 +391,18 @@ impl Reader {
             .strip_prefix(&format!("{oid} blob "))
             .context("Missing workspace blob")?
             .parse::<usize>()?;
-        let mut data = vec![0; size + 1];
-        self.out.read_exact(&mut data)?;
-        ensure!(data.pop() == Some(b'\n'), "Invalid Git blob response");
+        // Include the separator, but grow the buffer only as bytes arrive.
+        // A corrupt length alone must never trigger a giant allocation.
+        let length = size.checked_add(1).context("Invalid Git blob length")?;
+        let mut data = Vec::new();
+        self.out
+            .by_ref()
+            .take(length as u64)
+            .read_to_end(&mut data)?;
+        ensure!(
+            data.len() == length && data.pop() == Some(b'\n'),
+            "Invalid Git blob response"
+        );
         Ok(data)
     }
 }

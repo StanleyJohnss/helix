@@ -920,7 +920,7 @@ fn install(path: &Path, before: Option<&Content>, next: Option<&Content>) -> Res
     }
     let dir = tempfile::Builder::new()
         .prefix(".helix-")
-        .tempdir_in(path.parent().unwrap())?;
+        .tempdir_in(path.parent().context("Missing workspace file parent")?)?;
     let staged = dir.path().join("source");
     if let Some(new) = next {
         if new.mode == 0o120000 {
@@ -963,14 +963,14 @@ fn install(path: &Path, before: Option<&Content>, next: Option<&Content>) -> Res
     if before.is_none() {
         // FAT moves "._source" along with "source" over the "._x" that was
         // just restored, so it has to hold the same attributes.
-        let sidecar = |path: &Path| {
+        let sidecar = |path: &Path| -> Result<PathBuf> {
             let mut name = OsStr::new("._").to_owned();
-            name.push(path.file_name().unwrap());
-            path.with_file_name(name)
+            name.push(path.file_name().context("Missing workspace filename")?);
+            Ok(path.with_file_name(name))
         };
-        let attributes = sidecar(path);
+        let attributes = sidecar(path)?;
         if attributes.symlink_metadata().is_ok_and(|m| m.is_file()) {
-            fs::write(sidecar(&staged), fs::read(attributes)?)?;
+            fs::write(sidecar(&staged)?, fs::read(attributes)?)?;
         }
         return match place(&staged, path) {
             Ok(()) => Ok(true),
