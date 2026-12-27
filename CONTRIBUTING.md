@@ -66,7 +66,7 @@ Run [the same checks as CI](.github/workflows/ci.yml) on a Mac with [scripts/che
 - `--smoke` runs 200 seeds per fuzz target by default. Set `HELIX_FUZZ_SEEDS` to change the count.
 - `--fixture` builds a separate release fixture, reports elapsed time and binary sizes, compiles the Workspace checks and runs isolated service scenarios. Size and time budgets produce warnings. Cargo timings are under `target/fixture/cargo-timings/`.
 
-The native checks use headless WebKit. If the control page cannot send UDP or DNS traffic, the log identifies which checks were inconclusive. Run `macos/Artifacts/Tests/verify.sh` separately to require a working UDP control.
+The native checks and `python3 -B scripts/mutations.py` use headless WebKit. Both require a working TCP connection and WebRTC peer on the control page. The log identifies cases where UDP or DNS traffic could not be observed. Run `macos/Artifacts/Tests/verify.sh` separately to require a working UDP control.
 
 Choose the checks that match your change.
 
