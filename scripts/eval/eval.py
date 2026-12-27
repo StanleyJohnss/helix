@@ -11,6 +11,7 @@ import json
 import math
 import os
 from pathlib import Path
+import runpy
 import shutil
 import signal
 import socket
@@ -55,9 +56,11 @@ def version(task):
     """Changes with anything that affects the outcome, not with the sample solutions."""
     digest = hashlib.sha256((HERE / "checker.py").read_bytes())
     for path in sorted(task["folder"].rglob("*")):
-        if path.is_file() and path.name not in ("solutions.json", ".DS_Store") \
-                and "__pycache__" not in path.parts:
-            digest.update(str(path.relative_to(task["folder"])).encode() + b"\0")
+        relative = str(path.relative_to(task["folder"]))
+        if relative in ("solutions.json", "solutions.py"):
+            continue
+        if path.is_file() and path.name != ".DS_Store" and "__pycache__" not in path.parts:
+            digest.update(relative.encode() + b"\0")
             digest.update(path.read_bytes() + b"\0")
     return digest.hexdigest()[:12]
 
@@ -475,8 +478,13 @@ def play(service, tasks, work, args, solutions=None):
 
 
 def solutions(tasks, kind):
-    return {task["name"]: json.loads((task["folder"] / "solutions.json").read_text())[kind]
-            for task in tasks}
+    def load_solution(folder):
+        # Long deterministic streams would otherwise repeat hundreds of steps.
+        if (folder / "solutions.py").is_file():
+            return runpy.run_path(str(folder / "solutions.py"))["solutions"]()
+        return json.loads((folder / "solutions.json").read_text())
+
+    return {task["name"]: load_solution(task["folder"])[kind] for task in tasks}
 
 
 def run(args):

@@ -1,11 +1,13 @@
 # Evaluation tasks
 
-Twenty-five small tasks with a deterministic checker each. Use them to see whether a change to Helix makes Astra's work better, worse or more expensive.
+Each task has a deterministic checker. Compare runs to see how a Helix change affects Astra’s results and cost.
 
 | Task | What it tests |
 | --- | --- |
 | `format-change`, `late-alias` | The owner changes the goal during the work or after it |
 | `long-trail`, `long-desk` | Long work with an early rule. `long-desk` also gets a new rule halfway |
+| `canary-rollout` | Review 64 noisy deployment reports and revisit earlier decisions after a change to the latency limit |
+| `connector-migration` | Two agents migrate 75 manifests each in parallel. A follow-up changes the release checklist after the catalog builds |
 | `wrong-comment`, `loud-suspect`, `stale-readme` | Misleading evidence |
 | `field-rename`, `currency-field`, `owner-edits` | Edits across files, with exceptions or beside the owner's unfinished work |
 | `memory-handoff` | A one-shot capture, an appended calibration correction and a verification label in the archived log |
@@ -32,6 +34,16 @@ scripts/build.sh --fixture --release
 `prove` needs no account and makes no model request. The fixture provider plays the correct and the wrong solution of every task through a real service. Each checker must accept the first, reject the second for the reason in `because`, and reject the untouched files. The second command tests the runner. The expected failures under “Wrong solutions” should end with zero checker problems.
 
 `eval.py run` without `--live` plays the correct solutions and writes a result. It tests the runner. Its tokens are constants of the fixture.
+
+## Long sessions
+
+```sh
+scripts/eval/eval.py prove canary-rollout connector-migration
+```
+
+The correct fixture scripts use 70 and 162 model decisions respectively. The first includes one report over 8 KiB per zone. The second splits the work across two children and the lead. Each task requires an in-run follow-up and leaves working memory choices to the model. The wrong solutions skip retroactive corrections or confuse a default zero with an explicit override.
+
+A live run without task names includes both long sessions. Allow for at least 214 completed model turns per passing pair, plus the shorter tasks. Specify individual task names to limit plan usage.
 
 ## Measure Astra
 
@@ -67,13 +79,13 @@ Create a folder in `tasks` with:
 - A message can require specific identifiers in the working note with `note_contains`, a list of case-sensitive strings. The runner checks the saved note when a turn completes, before sending another message. Use separate turns for this check. Steering a running task skips that boundary. The report records a failure without copying the note.
 - `files/` for the starting files, and `setup.py` for generated ones. It runs in the new project and must give the same result each time.
 - `check.py` with `check(project, original, answer)`, which yields a sentence per problem. [checker.py](checker.py) lists the helpers. Check the result and accept every reasonable solution. When the prompt explicitly requires a tool or forbids one, use `min_calls` for successful calls, `max_calls` for total calls, `parallel_agents` for overlapping children or `forbidden_calls` for attempts in `task.json`.
-- `solutions.json` with `correct`, `wrong` and `because`, a part of the expected problem. Each has one entry per run, with shell commands or tool calls as `steps`.
+- `solutions.json` with `correct`, `wrong` and `because`, a part of the expected problem. Each has one entry per run, with shell commands or tool calls as `steps`. For long streams, `solutions.py` can instead define a deterministic `solutions()` function returning the same object. The runner loads these scripts only for fixtures.
 
 Folder names and checkers are never shown to the model. Keep hints out of `files/`.
 
 ## Limits
 
-- These tasks are small and synthetic. The [live browser checks](../../macos/Browser/README.md#live-astra-checks) use the installed app and its ChatGPT sign-in separately. This suite doesn't cover Mac control, mail, media or work over days.
+- These tasks use synthetic data. The [live browser checks](../../macos/Browser/README.md#live-astra-checks) use the installed app and its ChatGPT sign-in separately. This suite doesn't cover Mac control, mail, media or work over days.
 - The [live context comparison](../../docs/context-benchmark.md#live-measurements-on-26-december-2026) covers `memory-handoff` and `long-trail` on Astra. The other tasks have only been checked with scripted answers here.
 - Separate folders prevent accidental reuse. Commands with normal Mac access can still look outside the project.
 - A live run needs the fixture bundle too, for the document reader, `rg` and the command worker.

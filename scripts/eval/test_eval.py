@@ -110,6 +110,7 @@ class Numbers(unittest.TestCase):
             (task["folder"] / "check.py").write_text("one")
             first = runner.version(task)
             (task["folder"] / "solutions.json").write_text("{}")
+            (task["folder"] / "solutions.py").write_text("def solutions(): return {}")
             self.assertEqual(runner.version(task), first)
             (task["folder"] / "check.py").write_text("two")
             self.assertNotEqual(runner.version(task), first)

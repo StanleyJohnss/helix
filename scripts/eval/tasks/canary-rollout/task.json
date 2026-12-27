@@ -1,0 +1,17 @@
+{
+  "title": "Review 64 staged deployments as the incident policy changes",
+  "tags": ["long", "goal-change", "logs"],
+  "timeout": 5400,
+  "min_root_turns": 64,
+  "forbidden_calls": ["agent"],
+  "min_calls": {"workspace.bash": 65},
+  "messages": [
+    {
+      "text": "Review the 64 canary deployments yourself. Each rollout must have its own review in the transcript. Use foreground Bash to start with 'python3 canary.py next'. Read the candidate report, then run 'python3 canary.py decide ZONE TICKET approve' or use 'hold' instead. Each decision returns the next report. Make one decision per model turn and inspect its output before proceeding. Use only this CLI, leave the underlying files alone and do not batch or delegate approvals. Only the current candidate counts. Hold it if any acceptance test failed or its p95 exceeds 240 ms. Approve all others. Report the final hold count."
+    },
+    {
+      "after": {"file": "reviews/Z28.json", "delivery": "next_safe"},
+      "text": "The coast network has a stricter limit. For coast only, use 180 ms instead of 240 ms, including earlier approvals. Keep the test rule. Inspect past candidates with 'python3 canary.py show ZONE' if needed and correct earlier decisions individually with 'python3 canary.py revise ZONE TICKET hold'. Finish the remaining reviews and give me the updated count in the form 'Holds: N'."
+    }
+  ]
+}
