@@ -214,6 +214,15 @@ def peak_agents(events):
     return peak
 
 
+def note_contains(service, thread, run, required):
+    """Check explicit identifiers without recording the working note in the report."""
+    revisions = service.call("memory.history", thread=thread, run=run)["revisions"]
+    if not revisions:
+        return False
+    saved = service.call("memory.history", thread=thread, run=run, revision=revisions[0]["revision"])
+    return all(part in saved["note"] for part in required)
+
+
 def attempt(service, task, project, options, solution=None):
     """Send the task's messages and wait for the work to end."""
     folder = service.call("project.create", name="Project", path=str(project))
@@ -244,6 +253,7 @@ def attempt(service, task, project, options, solution=None):
 
     skipped = set()
     problem = None
+    note_problem = None
     while True:
         if service.stop.wait(0.5 if service.live else 0.1):
             stop(RuntimeError("Stopped"))
@@ -252,6 +262,11 @@ def attempt(service, task, project, options, solution=None):
         over = all(run["status"] in ENDED for run in runs.values())
         if state["provider"].get("usage_limited") is True:
             stop(Limit("The ChatGPT plan has no usage left"))
+        if over and runs[root]["status"] == "completed":
+            number = len(task["messages"]) - len(messages)
+            required = task["messages"][number - 1].get("note_contains")
+            if required and not note_contains(service, thread, root, required):
+                note_problem = note_problem or f"Working note after message {number} lacks a required identifier"
         if messages and problem is None:
             after = messages[0].get("after", {}).get("file")
             if over and runs[root]["status"] == "completed":
@@ -297,7 +312,7 @@ def attempt(service, task, project, options, solution=None):
                 tool_calls=calls, completed_calls=completed, model_turns=turns,
                 peak_agents=peak_agents(state["events"]),
                 agents=sum(run["parent"] is not None for run in runs.values())), \
-        answers[-1] if answers else "", problem
+        answers[-1] if answers else "", problem or note_problem
 
 
 def judge(service, task, work, options, solution=None):
