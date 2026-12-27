@@ -266,8 +266,8 @@ private struct TranscriptHost: NSViewRepresentable {
         dirty = false
     }
 
-    /// A reply that only grew. Its row takes the new record, and its text reaches the
-    /// list once it is read. False if anything else may have changed.
+    /// Take the last version of each row in this display frame. A snapshot
+    /// catching up to a preview needs no second parse or redraw.
     private func stream(_ records: [HelixObject]?) -> Bool {
         guard let session, let draft, let memory, let source, !dirty, session.current, session.threadID == thread, session.reading == nil,
               draft.pinned == pinned, let records, !records.isEmpty else { return false }
@@ -280,6 +280,8 @@ private struct TranscriptHost: NSViewRepresentable {
             let id = record.number("id")
             guard let index = rows.lastIndex(where: { $0.record.number("id") == id && $0.id.hasPrefix("event-") }) else { return false }
             let old = rows[index].record
+            if old.string("text").utf8.count == record.string("text").utf8.count,
+               (old as NSDictionary).isEqual(to: record) { continue }
             switch rows[index].kind {
             case .note, .answer: break
             default: return false

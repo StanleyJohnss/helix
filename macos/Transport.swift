@@ -2,7 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 
-/// One connection per command, so OAuth, browser waits and a large response cannot block Stop.
+/// Each command and the live subscription have their own socket, so a large response cannot block Stop.
 @MainActor
 final class Transport {
     #if HELIX_UI_TESTING
@@ -142,11 +142,12 @@ final class Transport {
 
     /// Visiting Background must never start a stopped service, even when it
     /// disappears between the connection probe and the settings read.
-    func remoteStatus() async throws -> Any {
+    func remoteStatus(waitingFor pairID: String? = nil) async throws -> Any {
         guard !stopped else { throw LinkError.stopped }
         if case let .failure(error) = lease { throw error }
         let session = generation
-        let value = try await exchange("remote.get", [:])
+        let value = try await exchange(pairID == nil ? "remote.get" : "remote.wait",
+                                       pairID.map { ["pair_id": $0] } ?? [:])
         guard session == generation, !stopped else { throw LinkError.stopped }
         return value
     }
@@ -254,16 +255,37 @@ final class Transport {
         launched = .now
     }
 
+    /// A snapshot starts the service and completes the update handshake first.
+    /// Never relaunch it here or resume a stream from an old service instance.
+    func subscribe(thread: String?, receive: ([HelixPush]) async throws -> Void) async throws {
+        guard !stopped, case .success = lease else { throw LinkError.stopped }
+        let session = generation
+        let wire = LocalWire(root: Self.root, executable: service, paths: paths)
+        let stream = AsyncThrowingStream<[HelixPush], Error>(bufferingPolicy: .bufferingOldest(4)) { output in
+            output.onTermination = { [weak wire] _ in wire?.cancel() }
+            wire.subscribe(thread: thread, output: output)
+        }
+        defer { wire.cancel() }
+        try await withTaskCancellationHandler {
+            for try await batch in stream {
+                try Task.checkCancellation()
+                guard session == generation, !stopped else { throw LinkError.stopped }
+                try await receive(batch)
+            }
+            throw LinkError.disconnected
+        } onCancel: { wire.cancel() }
+    }
+
     private func exchange(_ cmd: String, _ args: [String: Any], id: String = UUID().uuidString.lowercased()) async throws -> Any {
         let wire = LocalWire(root: Self.root, executable: service, paths: paths)
-        let waiting = cmd == "broker.next" || cmd == "snapshot.wait"
+        let waiting = ["broker.next", "snapshot.wait", "thread.wait", "remote.wait"].contains(cmd)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 DispatchQueue.global(qos: waiting ? .utility : .userInitiated).async {
                     do {
                         let socket = try wire.request(cmd, args, id: id)
                         if waiting {
-                            wire.whenReadable(socket, continuation)
+                            wire.whenReadable(socket, continuation, indefinitely: cmd == "thread.wait")
                         } else {
                             continuation.resume(with: Result { try wire.finish(socket) })
                         }
@@ -472,11 +494,11 @@ private final class LocalWire: @unchecked Sendable {
     /// Keep a long poll off worker threads until the first byte or EOF.
     /// The cancel handler runs once, after dispatch no longer watches the
     /// descriptor. Cancellation, timeout and incoming data can race.
-    func whenReadable(_ fd: Int32, _ continuation: CheckedContinuation<Any, Error>) {
+    func whenReadable(_ fd: Int32, _ continuation: CheckedContinuation<Any, Error>, indefinitely: Bool) {
         let queue = DispatchQueue.global(qos: .utility)
         let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
         let timeout = DispatchSource.makeTimerSource(queue: queue)
-        timeout.schedule(deadline: .now() + 3_630)
+        timeout.schedule(deadline: indefinitely ? .distantFuture : .now() + 3_630)
         timeout.setEventHandler { [weak self] in self?.cancel() }
         source.setEventHandler { source.cancel() }
         source.setCancelHandler { [self] in
@@ -488,6 +510,34 @@ private final class LocalWire: @unchecked Sendable {
             timeout.activate()
             source.activate()
             if cancelled { source.cancel() }
+        }
+    }
+
+    func subscribe(thread: String?, output: AsyncThrowingStream<[HelixPush], Error>.Continuation) {
+        let queue = DispatchQueue(label: "org.helix.snapshot", qos: .userInitiated)
+        queue.async { [self] in
+            do {
+                let fd = try request("snapshot.subscribe", thread.map { ["thread": $0] } ?? [:],
+                                     id: UUID().uuidString.lowercased())
+                let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+                let reader = PushReader(queue: queue, output: output)
+                source.setEventHandler {
+                    do { try reader.read(fd) }
+                    catch {
+                        output.finish(throwing: error)
+                        source.cancel()
+                    }
+                }
+                source.setCancelHandler { [self] in
+                    release(fd)
+                    output.finish(throwing: LinkError.disconnected)
+                }
+                lock.withLock {
+                    waiting = source
+                    source.activate()
+                    if cancelled { source.cancel() }
+                }
+            } catch { output.finish(throwing: error) }
         }
     }
 
@@ -591,7 +641,7 @@ private final class LocalWire: @unchecked Sendable {
 
     /// JSONSerialization recurses per level and overflows this thread's stack
     /// before its own limit of 512. The service reads at most 128 levels.
-    private static func decodable(_ data: Data) -> Bool {
+    fileprivate static func decodable(_ data: Data) -> Bool {
         data.withUnsafeBytes { bytes in
             var depth = 0, quoted = false, escaped = false
             for byte in bytes {
@@ -629,5 +679,88 @@ private final class LocalWire: @unchecked Sendable {
             result.append(contentsOf: chunk.prefix(end))
             if end < n { return result }
         }
+    }
+}
+
+/// Frames are ordered within one connection. Offsets count UTF-8 bytes, just
+/// as in SQLite. An advancing cursor acknowledges a commit, never a preview.
+enum HelixPush: Sendable {
+    case ready(instance: Int64, cursor: Int64)
+    case changed(Int64)
+    case checkpoint(cursor: Int64, event: Int64?, bytes: Int)
+    case delta(event: Int64, run: String, offset: Int, text: String)
+    case clock
+}
+
+/// Owned by the socket's serial queue. Neither a busy main actor nor a burst
+/// of provider tokens may grow the queue without bound. On overflow the UI
+/// takes a new snapshot instead of dropping individual appends.
+private final class PushReader {
+    let queue: DispatchQueue
+    let output: AsyncThrowingStream<[HelixPush], Error>.Continuation
+    private var line = Data()
+    private var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+    private var cursor: Int64?
+    private var batch: [HelixPush] = []
+    private var nextFrame = DispatchTime.now()
+
+    init(queue: DispatchQueue, output: AsyncThrowingStream<[HelixPush], Error>.Continuation) {
+        self.queue = queue
+        self.output = output
+    }
+
+    func read(_ fd: Int32) throws {
+        let count = recv(fd, &buffer, buffer.count, MSG_DONTWAIT)
+        if count < 0, errno == EAGAIN || errno == EINTR { return }
+        guard count > 0 else { throw LinkError.disconnected }
+        var start = 0
+        for end in buffer[..<count].indices where buffer[end] == 10 {
+            line.append(contentsOf: buffer[start..<end])
+            guard line.count <= 64 * 1024, batch.count < 256 else { throw LinkError.size }
+            let frame = try decode(line)
+            line.removeAll(keepingCapacity: true)
+            start = end + 1
+            if batch.isEmpty {
+                // Coalesce a burst to one main-actor update per display frame.
+                // No display link or timer runs when there are no messages.
+                queue.asyncAfter(deadline: nextFrame) { [weak self] in self?.deliver() }
+            }
+            batch.append(frame)
+        }
+        line.append(contentsOf: buffer[start..<count])
+        guard line.count <= 64 * 1024 else { throw LinkError.size }
+    }
+
+    private func deliver() {
+        nextFrame = .now() + .milliseconds(16)
+        if case .dropped = output.yield(batch) { output.finish(throwing: LinkError.disconnected) }
+        batch.removeAll(keepingCapacity: true)
+    }
+
+    private func decode(_ line: Data) throws -> HelixPush {
+        guard LocalWire.decodable(line), let row = try JSONSerialization.jsonObject(with: line) as? [String: Any],
+              let type = row["type"] as? String else { throw LinkError.invalid }
+        guard let cursor else {
+            guard type == "ready", let instance = row["instance"] as? Int64,
+                  let at = row["cursor"] as? Int64, at >= instance else { throw LinkError.invalid }
+            self.cursor = at
+            return .ready(instance: instance, cursor: at)
+        }
+        if type == "clock" { return .clock }
+        let event = row["event"] as? Int64
+        if type == "delta" {
+            guard let event, let run = row["run"] as? String, let text = row["text"] as? String,
+                  let offset = row["offset"] as? Int, offset >= 0 else { throw LinkError.invalid }
+            return .delta(event: event, run: run, offset: offset, text: text)
+        }
+        guard let next = row["cursor"] as? Int64, cursor < Int64.max, next == cursor + 1 else {
+            throw LinkError.disconnected
+        }
+        self.cursor = next
+        if type == "changed" { return .changed(next) }
+        guard type == "checkpoint" else { throw LinkError.invalid }
+        if row["event"] == nil { return .checkpoint(cursor: next, event: nil, bytes: 0) }
+        guard let event, let bytes = row["bytes"] as? Int, bytes >= 0 else { throw LinkError.invalid }
+        return .checkpoint(cursor: next, event: event, bytes: bytes)
     }
 }

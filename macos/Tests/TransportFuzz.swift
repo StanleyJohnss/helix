@@ -150,6 +150,24 @@ private final class FakeService: @unchecked Sendable {
             _ = write(fd, bytes, bytes.count)
             return
         }
+        if request.range(of: Data("\"snapshot.subscribe\"".utf8)) != nil {
+            let gap = request.range(of: Data("\"gap\"".utf8)) != nil
+            let frames = [
+                #"{"type":"ready","instance":10,"cursor":11}"#,
+                #"{"type":"delta","run":"r","event":5,"offset":1,"text":"🌏"}"#,
+                #"{"type":"delta","run":"r","event":5,"offset":5,"text":"!"}"#,
+                #"{"type":"checkpoint","cursor":12,"event":5,"bytes":6}"#,
+                gap ? #"{"type":"changed","cursor":14}"# : #"{"type":"changed","cursor":13}"#
+            ]
+            // Split even the UTF-8 scalar. The client cancels on success or
+            // rejects the skipped cursor before the server closes the socket.
+            for var byte in (frames.joined(separator: "\n") + "\n").utf8 {
+                guard write(fd, &byte, 1) == 1 else { return }
+            }
+            var ready = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            _ = poll(&ready, 1, 5_000)
+            return
+        }
         if request.range(of: Data("\"regression.deep\"".utf8)) != nil {
             let deep = String(repeating: "{\"a\":", count: 500) + "1" + String(repeating: "}", count: 500)
             let bytes = Array("{\"ok\":true,\"data\":\(deep)}\n".utf8)
@@ -196,6 +214,38 @@ private final class FakeService: @unchecked Sendable {
 }
 
 @main @MainActor private struct TransportFuzz {
+    private enum Finished: Error { case received }
+
+    private static func stream(_ transport: Transport) async {
+        let row: HelixObject = ["id": 5, "run": "r", "kind": "assistant", "text": "A", "data": ["streaming": true]]
+        for gap in [true, false] {
+            var frames: [HelixPush] = []
+            do {
+                try await transport.subscribe(thread: gap ? "gap" : "fresh") { batch in
+                    frames += batch
+                    if batch.contains(where: { if case .changed = $0 { true } else { false } }) {
+                        throw Finished.received
+                    }
+                }
+            } catch Finished.received {
+                precondition(!gap && frames.count == 5)
+                let edits = HelixStream.Edits(frames, events: [row], cursor: 11)
+                precondition(!edits.missing && edits.revised.count == 1)
+                let preview = edits.events[0]
+                precondition(preview.string("text") == "A🌏!")
+                let repeated = HelixStream.Edits(frames, events: [preview], cursor: 12)
+                precondition(repeated.revised.isEmpty)
+                precondition(HelixStream.Edits(Array(frames.dropFirst(2)), events: [row], cursor: 11).missing)
+                precondition(HelixStream.reconcile(row, with: preview).string("text") == "A🌏!")
+                var done = row
+                done["data"] = [:] as HelixObject
+                precondition(HelixStream.reconcile(done, with: preview).string("text") == "A")
+            } catch {
+                precondition(gap && Transport.lostContact(error))
+            }
+        }
+    }
+
     static func main() async {
         let environment = ProcessInfo.processInfo.environment
         let start = environment["HELIX_FUZZ_START"].flatMap(UInt64.init) ?? 0
@@ -204,6 +254,7 @@ private final class FakeService: @unchecked Sendable {
         guard let home = environment["HELIX_HOME"], realpath(home, &resolved) != nil else { fatalError("set HELIX_HOME") }
         let service = FakeService(path: String(cString: resolved) + "/control.sock")
         let transport = Transport()
+        await stream(transport)
         var read = 0, refused: [String: Int] = [:]
         // Without this a harness that cannot reach its service would pass.
         do { _ = try await transport.send("regression.valid") } catch {
