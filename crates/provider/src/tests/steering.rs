@@ -25,6 +25,7 @@ fn initial() -> Value {
 fn update() -> Value {
     json!({"role":"user","content":[
         {"type":"input_text","text":"Use this file."},
+        {"type":"input_image","image_url":"data:image/png;base64,QQ=="},
         {"type":"input_file","filename":"sample.txt","file_data":"data:text/plain;base64,QQ=="}
     ]})
 }
@@ -268,6 +269,10 @@ async fn pending_steer_is_not_repeated_with_the_required_tool_output() -> Result
 async fn disconnect_before_or_after_successor_replays_only_committed_user_input() -> Result<()> {
     for applied in [false, true] {
         let fx = Fixture::open().await?;
+        if applied {
+            fx.http
+                .push(400, json!({"detail":"Unsupported parameter: image"}));
+        }
         fx.http.events(&[completed("c", json!([message("Final")]))]);
         let item = message("First");
         let server = async {
@@ -311,6 +316,21 @@ async fn disconnect_before_or_after_successor_replays_only_committed_user_input(
             let mut expected = vec![initial(), item.clone()];
             if applied {
                 expected.push(update());
+                let calls = fx.http.calls.lock().unwrap();
+                let [_, refused, retried] = calls.as_slice() else {
+                    bail!("Expected the catalog, one refusal and one retry");
+                };
+                assert_eq!(refused.auth, retried.auth);
+                let mut original = refused.json();
+                assert_eq!(
+                    original.as_object_mut().unwrap().remove("image"),
+                    Some(json!({"context_compression":"enabled"}))
+                );
+                assert_eq!(post, original);
+                assert_eq!(
+                    fx.provider.status()["capabilities"]["image_compression"],
+                    "Unavailable"
+                );
             }
             assert_eq!(post["input"], json!(expected));
             if !applied {

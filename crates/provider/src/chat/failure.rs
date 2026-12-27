@@ -258,6 +258,21 @@ impl Failure {
         if !self.unsupported(&detail) {
             return None;
         }
+        // Only the cache hint lives at the top level. A refusal of a
+        // screenshot in input[].content[] does not identify this option.
+        if self.before_work
+            && matches!(self.status, 400 | 422)
+            && body["image"]["context_compression"].is_string()
+            && (matches!(field, "image" | "image.context_compression")
+                || field.is_empty()
+                    && matches!(
+                        detail.trim_end_matches('.'),
+                        "unsupported parameter: image"
+                            | "unsupported parameter: image.context_compression"
+                    ))
+        {
+            return Some(OptionalFeature::ImageCompression);
+        }
         if body.get("service_tier").is_some()
             && (field == "service_tier"
                 || detail.contains("service_tier")

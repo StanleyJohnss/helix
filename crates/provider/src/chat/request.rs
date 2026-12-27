@@ -149,6 +149,7 @@ pub(super) enum OptionalFeature {
     Sources,
     Speed,
     CacheKey,
+    ImageCompression,
 }
 
 impl OptionalFeature {
@@ -196,6 +197,17 @@ impl OptionalFeature {
             }
             Self::Speed => return fields.remove("service_tier").is_some(),
             Self::CacheKey => return fields.remove(CACHE_KEY).is_some(),
+            Self::ImageCompression => {
+                let Some(image) = fields.get_mut("image").and_then(Value::as_object_mut) else {
+                    return false;
+                };
+                if image.remove("context_compression").is_none() {
+                    return false;
+                }
+                if image.is_empty() {
+                    fields.remove("image");
+                }
+            }
         }
         true
     }

@@ -163,6 +163,9 @@ pub(crate) struct Capabilities {
     /// A completed request accepted the field. Only usage can show a cache hit.
     #[serde(default)]
     pub prompt_cache_key: Availability,
+    /// HTTP recovery can reject the cache hint even when WebSocket returns it.
+    #[serde(default)]
+    pub image_compression: Availability,
     #[serde(default)]
     pub websocket: Availability,
     #[serde(default)]

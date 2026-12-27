@@ -181,6 +181,7 @@ impl Provider {
                             for feature in [
                                 &mut model.capabilities.websocket,
                                 &mut model.capabilities.steering,
+                                &mut model.capabilities.image_compression,
                             ] {
                                 if matches!(feature, Availability::Unavailable) {
                                     *feature = Availability::NotTested;
