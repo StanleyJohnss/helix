@@ -100,6 +100,15 @@ def growing(home):
     assert end["following"] and done["gap"] > first["gap"], (first["gap"], done["gap"])
 
 
+def near_end(home):
+    """A single point up stops following. Only scrolling all the way down resumes it."""
+    thread = smoothness.chat(home, "Near the end", 3)
+    up, close, end = interface(home, show(thread), WIDE, away(1), VIEW, away(40), away(20), VIEW, away(0), VIEW)
+    for distance, view in [(1, up), (20, close)]:
+        assert not view["following"] and abs(view["gap"] - distance) < 1, (view["following"], view["gap"])
+    assert end["following"] and abs(end["gap"]) < 1, end["gap"]
+
+
 def streaming(home):
     """A reply that grows changes its own row only. The list is then what making all of it anew gives."""
     thread = smoothness.chat(home, "Streaming", 2)
@@ -471,7 +480,7 @@ def run(home, *commands):
 
 
 CHECKS = {item.__name__: item for item in (
-    returning, top, growing, streaming, restarting, resizing, sources, steps, disclosures, leaving, sending, scrollkeys, pinned, blocks, rows, bars, hover, commentary, agent_cards, slash, popovers,
+    returning, top, growing, near_end, streaming, restarting, resizing, sources, steps, disclosures, leaving, sending, scrollkeys, pinned, blocks, rows, bars, hover, commentary, agent_cards, slash, popovers,
     views, answers, paging, voiceover, composer)}
 
 if __name__ == "__main__":

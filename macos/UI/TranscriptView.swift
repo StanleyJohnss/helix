@@ -340,10 +340,17 @@ struct TranscriptPart {
     /// How far the end is below the window.
     var gap: CGFloat { document.frame.height - contentView.bounds.maxY }
 
+    /// Allow only rounding to the nearest backing pixel. A one-pixel
+    /// movement away from the end belongs to the reader.
+    private var atEnd: Bool {
+        document.frame.height <= clipSize.height || gap <= 0.5 / (window?.backingScaleFactor ?? 1)
+    }
+
     override func tile() {
         super.tile()
         let size = contentView.bounds.size
         guard size != clipSize, size.width > 100, size.height > 0 else { return }
+        stopMotion()
         clipSize = size
         guard !working else { return DispatchQueue.main.async { [weak self] in self?.change { _ in } } }
         change { _ in }
@@ -351,13 +358,20 @@ struct TranscriptPart {
 
     // MARK: Changes
 
+    private enum Motion { case none, growth, jump }
+
     /// Applies a change, lays out what the window shows and scrolls, all before
     /// the next frame.
-    func change(_ body: (inout TranscriptLayout) -> Void) {
+    private func change(_ motion: Motion = .none, _ body: (inout TranscriptLayout) -> Void) {
         guard clipSize.width > 0 else { return body(&layout) }
         precondition(!working, "The transcript changed during a change")
         working = true
         defer { working = false }
+        let animate = motion != .none && following && !gesture && canAnimate
+        // Measure displacement from a visible line. Resolving a height above
+        // the window can change the whole document without moving that line.
+        let before = animate && motion == .growth ? place : nil
+        let jump = animate && motion == .jump ? max(0, gap) : 0
         // Moved and not copied, or every change would copy the whole chat.
         var next = TranscriptLayout()
         swap(&next, &layout)
@@ -365,7 +379,24 @@ struct TranscriptPart {
         next.resize(to: columnWidth, known: height(known:))
         body(&next)
         settle(&next)
-        put(&next, at: next.origin())
+        var distance = jump
+        if let before, let index = next.index(of: before.part) {
+            distance = next.origin() - next.top(index) - before.offset
+        }
+        var above: CGFloat = 0
+        if abs(distance) > 0.01 {
+            // Continue from the presentation position. On a jump through a
+            // long history, load and ease in only the destination.
+            let travel = max(0, distance + motionOffset)
+            above = min(next.origin(), travel > clipSize.height ? clipSize.height / 4 : travel)
+            if above > 0 {
+                settle(&next, margin: above)
+                above = min(above, next.origin())
+            }
+            if above == 0 { stopMotion() }
+        }
+        put(&next, at: next.origin(), above: above)
+        if above > 0 { ease(from: above) }
         if following { next.follow() }
         layout = next
         placed?()
@@ -373,8 +404,8 @@ struct TranscriptPart {
         hover()
     }
 
-    private func settle(_ next: inout TranscriptLayout, clamp: Bool = true) {
-        next.settle(margin: mountsAll ? 1e9 : 0, clamp: clamp, known: height(known:)) { index, _ in measure(index) }
+    private func settle(_ next: inout TranscriptLayout, clamp: Bool = true, margin: CGFloat = 0) {
+        next.settle(margin: mountsAll ? 1e9 : margin, clamp: clamp, known: height(known:)) { index, _ in measure(index) }
     }
 
     /// Only what comes near the window needs a view to be measured with.
@@ -393,12 +424,13 @@ struct TranscriptPart {
         return .height(height)
     }
 
-    private func put(_ next: inout TranscriptLayout, at y: CGFloat) {
+    private func put(_ next: inout TranscriptLayout, at y: CGFloat, above: CGFloat = 0) {
         let size = NSSize(width: clipSize.width, height: max(next.height(), clipSize.height))
         if document.frame.size != size { document.setFrameSize(size) }
         let window = mountsAll ? -1e9...1e9 : (y - clipSize.height * 2)...(y + clipSize.height * 3)
         let shown = next.range(from: y, to: y + clipSize.height)
-        for index in mountsAll ? 0..<parts.count : shown where !parts[index].entry.folded { _ = mount(parts[index]) }
+        let needed = above > 0 ? next.range(from: y - above, to: y + clipSize.height) : shown
+        for index in mountsAll ? 0..<parts.count : needed where !parts[index].entry.folded { _ = mount(parts[index]) }
         for (id, cell) in cells {
             guard let index = next.index(of: id) else { unmount(id, cell); continue }
             let (top, height) = next.frame(index)
@@ -613,30 +645,87 @@ struct TranscriptPart {
         }
         guard let index = layout.index(of: id) else { return }
         guard abs(layout.frame(index).height - height) > 0.01 || !layout.isExact(index) else { return }
-        change { $0.measured(index, height) }
+        change(parts[index].streaming ? .growth : .none) { $0.measured(index, height) }
     }
 
     // MARK: Scrolling
 
+    private var canAnimate: Bool {
+        let values = environment.values
+        return !inLiveResize && !mountsAll && !values.accessibilityReduceMotion
+            && !values.accessibilityVoiceOverEnabled && values.helixWindowVisible && window != nil
+    }
+
+    private static let motionKey = "helix.follow"
+
+    /// Layout, the scroller and the saved anchor reach the new end together.
+    /// Core Animation moves the document layer without laying out the rows again.
+    private func ease(from distance: CGFloat) {
+        if document.layer == nil { document.wantsLayer = true }
+        guard let layer = document.layer else { return }
+        let motion = CABasicAnimation(keyPath: "transform.translation.y")
+        motion.fromValue = distance
+        motion.toValue = 0
+        // Give a large block a little more time than a single new line.
+        motion.duration = min(0.22, 0.13 + distance * 0.0004)
+        motion.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer.add(motion, forKey: Self.motionKey)
+    }
+
+    private var motionOffset: CGFloat {
+        guard let layer = document.layer, let motion = layer.animation(forKey: Self.motionKey) as? CABasicAnimation else { return 0 }
+        // Two updates can land in one transaction. Core Animation sets the
+        // start time at commit, so the presentation layer can still be a frame behind.
+        if motion.beginTime == 0 { return motion.fromValue as? CGFloat ?? 0 }
+        return layer.presentation()?.transform.m42 ?? 0
+    }
+
+    private func stopMotion() { document.layer?.removeAnimation(forKey: Self.motionKey) }
+
+    /// Clicks and selections use AppKit coordinates. Put the clip view where
+    /// the user sees it before AppKit chooses a text view or a button.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        if !working, let event = NSApp.currentEvent,
+           [.leftMouseDown, .otherMouseDown, .rightMouseDown].contains(event.type),
+           contentView.bounds.contains(contentView.convert(point, from: superview)) {
+            let offset = motionOffset
+            if offset > 0 {
+                stopMotion()
+                contentView.scroll(to: NSPoint(x: 0, y: max(0, lastY - offset)))
+                reflectScrolledClipView(contentView)
+            }
+        }
+        return super.hitTest(point)
+    }
+
     @objc private func gestureBegan() { gesture = true }
     @objc private func gestureEnded() {
         gesture = false
-        let end = gap <= 60
-        if end != following { setFollowing(end) }
+        // Resume measuring distant rows. Lifting a finger never changes the anchor.
+        rest()
     }
 
     func setFollowing(_ end: Bool) {
+        stopMotion()
         following = end && canFollow
         if following { change { $0.follow() } } else { layout.hold(at: contentView.bounds.minY) }
         placed?()
     }
 
     @objc private func scrolled() {
-        let y = contentView.bounds.minY, down = y > lastY
+        var y = contentView.bounds.minY
+        let down = y > lastY
         // Another window size moves the page before `tile` hears of it.
         guard !working, !parts.isEmpty, y != lastY, contentView.bounds.size == clipSize else { return }
         working = true
         defer { working = false }
+        if !down, !atEnd, following {
+            // Keep the line that was on screen as the reader took over.
+            following = false
+            let offset = motionOffset
+            if offset > 0 { y = max(0, y - offset) }
+            stopMotion()
+        }
         var next = layout
         next.hold(at: y, seenAt: lastY)
         let held = next.origin(of: next.anchor)
@@ -646,8 +735,7 @@ struct TranscriptPart {
         let place = y + next.origin(of: next.anchor) - held
         put(&next, at: place)
         next.hold(at: place)
-        let end = gap <= (down && !gesture ? 60 : 1)
-        if down ? end && !following : !end && following { following = down && canFollow }
+        if down, atEnd { following = canFollow }
         if following { next.follow() }
         layout = next
         placed?()
@@ -721,7 +809,10 @@ struct TranscriptPart {
         prepareReveals(next)
         defer { arriving = []; reveals = [:] }
         let place = row.flatMap(position)
-        if place != nil { following = false }
+        if place != nil {
+            stopMotion()
+            following = false
+        }
         replace(next) { layout in
             if let row, let place, let index = layout.index(ofRow: row) { layout.hold(layout.entries[index].id, offset: -place) }
         }
@@ -735,13 +826,15 @@ struct TranscriptPart {
         defer { reveals = [:] }
         var first = last
         while first > 0, parts[first - 1].entry.row == row { first -= 1 }
+        let streaming = parts[last].streaming || next.last?.streaming == true
         parts.replaceSubrange(first...last, with: next)
-        change { $0.replace(first..<(last + 1), with: next.map(\.entry), known: height(known:)) }
+        change(streaming ? .growth : .none) { $0.replace(first..<(last + 1), with: next.map(\.entry), known: height(known:)) }
         return true
     }
 
     /// New contents, with the window at a place in them.
     func show(_ next: [TranscriptPart], at place: TranscriptPlace) {
+        stopMotion()
         following = false
         replace(next) { layout in
             guard let index = layout.index(of: place.part) ?? layout.index(ofRow: place.row) else { return }
@@ -754,15 +847,16 @@ struct TranscriptPart {
     }
 
     private func replace(_ next: [TranscriptPart], then body: (inout TranscriptLayout) -> Void) {
+        let streaming = parts.last?.streaming == true || next.last?.streaming == true
         parts = next
-        change {
+        change(streaming ? .growth : .none) {
             $0.replace(with: next.map(\.entry), known: height(known:))
             body(&$0)
         }
     }
 
     private func followAtEnd() {
-        guard canFollow, clipSize.height > 0, gap <= 1 else { return }
+        guard canFollow, clipSize.height > 0, atEnd else { return }
         following = true
         layout.follow()
         placed?()
@@ -770,7 +864,7 @@ struct TranscriptPart {
 
     func follow() {
         following = canFollow
-        change { $0.follow() }
+        change(.jump) { $0.follow() }
     }
 
     func use(_ values: EnvironmentValues, mountsAll: Bool) {
@@ -796,6 +890,7 @@ struct TranscriptPart {
             self.mountsAll = mountsAll
             change { _ in }
         }
+        if !canAnimate { stopMotion() }
     }
 
     /// The row under the pointer shows its actions.
@@ -822,6 +917,8 @@ struct TranscriptPart {
 
     /// Another chat.
     func clear() {
+        stopMotion()
+        gesture = false
         for (id, cell) in cells { unmount(id, cell) }
         if let hovering { hovered?(hovering, false) }
         hovering = nil

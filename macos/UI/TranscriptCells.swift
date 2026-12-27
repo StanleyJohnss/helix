@@ -11,7 +11,7 @@ struct TranscriptPlace {
 
 /// What the views around the list have to know about it.
 @MainActor @Observable final class HelixTranscriptState {
-    /// The latest message is well below the window.
+    /// The reader has left the end of the chat.
     fileprivate(set) var away = false
     @ObservationIgnored fileprivate weak var transcript: HelixTranscript?
     @ObservationIgnored fileprivate var pass = 0
@@ -345,11 +345,11 @@ private struct TranscriptHost: NSViewRepresentable {
             draft.visibleRow = place.row
             draft.place = place
         }
-        let away = view.gap > 60
+        let away = !view.following
         if let state, state.away != away {
             DispatchQueue.main.async { [weak self, weak state] in
                 guard let self, let state else { return }
-                state.away = self.view.gap > 60
+                state.away = !self.view.following
             }
         }
     }
