@@ -23,7 +23,7 @@ enum HelixHue: Int {
 /// What state the work is in. Shape carries the state, so it survives
 /// a color-blind reader, a grayscale screen and Reduce Motion.
 enum HelixState {
-    case run, wait, done, fail, stop, queue, ask
+    case think, run, wait, done, fail, stop, queue, ask
 
     init(_ status: String) {
         switch status {
@@ -38,6 +38,7 @@ enum HelixState {
 
     var label: String {
         switch self {
+        case .think: "Thinking"
         case .run: "Working"
         case .wait: "Waiting"
         case .done: "Done"
@@ -88,6 +89,10 @@ struct HelixStrand: View {
                     HelixTurning(hue: hue, tone: color, moving: animateRunning && visible && !reduceMotion)
                 }
                 .transition(.scale(scale: 0.78).combined(with: .opacity))
+            } else if state == .think {
+                HelixCoil().fill(color).frame(width: 16, height: 16)
+                    .shadow(color: HelixStyle.current.glow ? color : .clear, radius: 2.5)
+                    .transition(.opacity)
             } else if state == .ask {
                 Circle().fill(color).frame(width: 7, height: 7)
                     .transition(.scale(scale: 0.6).combined(with: .opacity))
@@ -145,7 +150,7 @@ private struct HelixStrandMark: Shape {
         case .stop: line((2, 6), (8.5, 6))
         case .queue:
             for x: CGFloat in [4, 9, 14] { line((x, 6), (x + 0.01, 6)) }
-        case .run, .ask, .wait: break
+        case .think, .run, .ask, .wait: break
         }
         return path.offsetBy(dx: rect.midX - 9, dy: rect.midY - 6)
     }
@@ -248,7 +253,7 @@ private struct HelixTurning: NSViewRepresentable {
             let turn = CABasicAnimation(keyPath: "transform.rotation.z")
             turn.fromValue = 0
             turn.toValue = -2 * Double.pi
-            turn.duration = max(0.85, style.turn * 0.5)
+            turn.duration = max(0.85, style.turn)
             turn.timingFunction = CAMediaTimingFunction(name: .linear)
             turn.repeatCount = .infinity
             arc.add(turn, forKey: "turn")

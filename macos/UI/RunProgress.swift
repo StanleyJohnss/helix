@@ -3,26 +3,33 @@ import SwiftUI
 /// Service stages decide whether work is in flight. A model-supplied title
 /// can describe an action without displaying its command or output here.
 struct HelixRunProgress {
+    let glyph: HelixState
     let label: String
-    var detail = ""
+    let detail: String
+
+    init(_ glyph: HelixState, label: String? = nil, detail: String = "") {
+        self.glyph = glyph
+        self.label = label ?? glyph.label
+        self.detail = detail
+    }
 
     static func live(_ run: HelixObject, history: @autoclosure () -> [HelixObject], background: String = "") -> Self {
         let stage = run.string("stage")
-        if stage == "queued" || run.string("status") == "ready" { return Self(label: "Queued") }
+        if stage == "queued" || run.string("status") == "ready" { return Self(.queue) }
         if ["command", "tool", "agent", "search"].contains(stage) {
-            return Self(label: "Working", detail: action(run, history: history()))
+            return Self(.run, detail: action(run, history: history()))
         }
         if stage == "streaming" {
             let message = history().last {
                 $0.string("run") == run.recordID && ["assistant", "commentary"].contains($0.string("kind"))
                     && $0.object("data").flag("streaming")
             }
-            return Self(label: message?.string("kind") == "commentary" ? "Writing an update" : "Writing a reply")
+            return Self(.run, label: message?.string("kind") == "commentary" ? "Writing an update" : "Writing a reply")
         }
         // The model is thinking between tools and before its first token. Work
         // in the background names itself only while the model is not.
-        if stage != "thinking" && !background.isEmpty { return Self(label: "Working", detail: background) }
-        return Self(label: "Thinking", detail: background)
+        if stage != "thinking" && !background.isEmpty { return Self(.run, detail: background) }
+        return Self(.think, detail: background)
     }
 
     // Code Mode can call more tools. A nested receipt returns the display
@@ -81,7 +88,7 @@ struct HelixLiveLabel: View {
     var body: some View {
         HStack(spacing: 6) {
             // While work runs, the action itself is the news.
-            let action = progress.label == "Working" && !progress.detail.isEmpty
+            let action = progress.glyph == .run && !progress.detail.isEmpty
             Text(verbatim: action ? progress.detail : progress.label).lineLimit(1).layoutPriority(1)
             if !action && !progress.detail.isEmpty {
                 Text(verbatim: "· " + progress.detail).lineLimit(1).help(progress.detail)

@@ -86,7 +86,6 @@ private struct HelixCountdown: View {
 @MainActor struct HelixRunStatus {
     let wait: HelixWait
     let progress: HelixRunProgress
-    let state: HelixState
     private(set) var awaited: HelixActivityItem?
     /// A wait costs nothing unless agents work through it.
     let quiet: Bool
@@ -97,19 +96,18 @@ private struct HelixCountdown: View {
         quiet = ["waiting", "paused"].contains(run.string("status")) && !agents
         switch run.string("status") {
         case _ where !session.connected:
-            (progress, state) = (.init(label: "Reconnecting"), .queue)
+            progress = .init(.queue, label: "Reconnecting")
         case "paused":
-            (progress, state) = (.init(label: "Paused"), .wait)
+            progress = .init(.wait, label: "Paused")
         case "waiting" where wait.forAnswer:
-            (progress, state) = (.init(label: "Waiting for your answer"), .ask)
+            progress = .init(.ask, label: "Waiting for your answer")
         case "waiting":
             awaited = Self.target(run, in: session)
-            (progress, state) = (.init(label: wait.title(naming: awaited?.label), detail: wait.note), .wait)
+            progress = .init(.wait, label: wait.title(naming: awaited?.label), detail: wait.note)
         case "running" where Self.offline(run, in: session):
-            (progress, state) = (.init(label: "Waiting for the connection"), .queue)
-        case let status:
+            progress = .init(.queue, label: "Waiting for the connection")
+        default:
             progress = .live(run, history: session.events, background: HelixWorkingStatus.background(in: session))
-            state = status == "running" ? .run : .queue
         }
     }
 
@@ -215,7 +213,7 @@ private struct HelixCountdown: View {
         HStack(spacing: 8) {
             Button { if open == nil { details.toggle() } else { toggle() } } label: {
                 HStack(spacing: 9) {
-                    HelixStrand(state: status.state)
+                    HelixStrand(state: status.progress.glyph)
                     if let identity = status.awaited?.identity { HelixAgentEmblem(agent: identity, size: 14) }
                     Text(verbatim: status.progress.label).lineLimit(1).foregroundStyle(Color.helixOutput)
                     Group {
@@ -345,9 +343,9 @@ private struct HelixWorkChip: View {
         Button { open(item) } label: {
             HStack(spacing: item.kind == .command ? 7 : 4) {
                 if let identity = item.identity { HelixAgentEmblem(agent: identity, size: 14) }
-                else { HelixStrand(state: .run, hue: item.hue) }
+                else { HelixStrand(state: item.glyph, hue: item.hue) }
                 if titled { Text(verbatim: item.name.count > 24 ? item.name.prefix(23) + "…" : item.name).fixedSize() }
-                if item.kind == .subagent { HelixStrand(state: .run, hue: item.hue) }
+                if item.kind == .subagent { HelixStrand(state: item.glyph, hue: item.hue) }
             }
             .font(type.regular(12.5))
             .foregroundStyle(hover ? Color.helixConversation : .helixOutput)

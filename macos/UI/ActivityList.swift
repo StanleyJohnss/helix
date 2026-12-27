@@ -118,7 +118,7 @@ struct HelixActivityItem: Identifiable {
         return Self(kind: kind, record: saved, thread: thread, in: session).updated(in: session)
     }
 
-    var glyph: HelixState { HelixState(status) }
+    var glyph: HelixState { progress?.glyph ?? HelixState(status) }
 
     /// Omit the timing label until a full second has elapsed.
     var duration: Int64? {
