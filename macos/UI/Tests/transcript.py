@@ -69,6 +69,8 @@ def returning(home):
     before, elsewhere, after, end = interface(home, show(thread), WIDE, away(1600), away(1700), VIEW, show(other), VIEW,
                                               show(thread), VIEW, away(0), VIEW)
     still(before, after)
+    # Formulas below the window must keep their measured heights too.
+    assert abs(before["gap"] - after["gap"]) < 1, (before["gap"], after["gap"])
     assert elsewhere["following"] and not before["following"] and not after["following"] and end["following"]
     assert abs(end["gap"]) < 1, end
 
@@ -98,6 +100,42 @@ def growing(home):
     still(first, second)
     still(second, done)
     assert end["following"] and done["gap"] > first["gap"], (first["gap"], done["gap"])
+
+
+def near_end(home):
+    """A single point up stops following. Only scrolling all the way down resumes it."""
+    thread = smoothness.chat(home, "Near the end", 3)
+    up, close, end = interface(home, show(thread), WIDE, away(1), VIEW, away(40), away(20), VIEW, away(0), VIEW)
+    for distance, view in [(1, up), (20, close)]:
+        assert not view["following"] and abs(view["gap"] - distance) < 1, (view["following"], view["gap"])
+    assert end["following"] and abs(end["gap"]) < 1, end["gap"]
+
+
+def below(home):
+    """A paragraph that finishes just below the window comes back at its full height."""
+    thread = smoothness.chat(home, "Below the window", 2)
+    answer = "This is a sentence that wraps while the reply is being written. " * 28 + "The end."
+    # Keep the growing part mounted but outside the visible area.
+    before, done, back = interface(
+        home, show(thread), WIDE, {"cmd": "compose", "text": smoothness.scripted([answer])},
+        {"cmd": "probe", "seconds": 1}, away(800), VIEW,
+        {"cmd": "wait", "status": "completed", "timeout": 30}, VIEW, away(0), VIEW)
+    still(before, done)
+    assert done["gap"] > before["gap"] and not done["following"]
+    assert back["following"] and not back["wrong"] and back["text"].strip().endswith("The end."), back["wrong"]
+
+
+def formula(home):
+    """A repeated formula keeps its measured height when the next paragraph arrives."""
+    thread = keyboard.chat(home, "Repeated formula")
+    # The fixture delivers one space per packet. Let the formula finish
+    # drawing before it stops being the last block.
+    answer = smoothness.scripted([r"$$\int_0^1 x^2 \, dx = \frac{1^3}{3}$$" + " " * 24 + "\n\nThe end."])
+    smoothness.send(home, thread, answer)
+    smoothness.settled(home, thread)
+    view, = interface(home, show(thread), WIDE, {"cmd": "compose", "text": answer},
+                      {"cmd": "wait", "status": "completed", "timeout": 60}, VIEW)
+    assert not view["wrong"], view["wrong"]
 
 
 def streaming(home):
@@ -471,7 +509,7 @@ def run(home, *commands):
 
 
 CHECKS = {item.__name__: item for item in (
-    returning, top, growing, streaming, restarting, resizing, sources, steps, disclosures, leaving, sending, scrollkeys, pinned, blocks, rows, bars, hover, commentary, agent_cards, slash, popovers,
+    returning, top, growing, near_end, below, formula, streaming, restarting, resizing, sources, steps, disclosures, leaving, sending, scrollkeys, pinned, blocks, rows, bars, hover, commentary, agent_cards, slash, popovers,
     views, answers, paging, voiceover, composer)}
 
 if __name__ == "__main__":
