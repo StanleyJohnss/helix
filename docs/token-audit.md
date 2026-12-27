@@ -93,9 +93,38 @@ The scan of large projects is the one cost worth reducing. It is independent of 
 
 A process that starts its own session with `setsid` outlives cancellation, as the [worker guide](../crates/worker/README.md) states. The check expects exactly that one process, fails on any other and then stops it.
 
-## Not verified
+## Not verified in the original audit
 
 - Real cache hits, token counts and the provider's prompt order. These need live requests.
-- Whether the plan route accepts `prompt_cache_key`. Helix does not send it.
+- Whether the plan route accepts `prompt_cache_key`. The original build omitted it. The live runs below used [per-chat cache keys](../crates/provider/README.md#service-contract).
 - Mac control capture on real windows. Only the simulated window checks ran, without Accessibility permission.
 - Remote MCP servers. Helix lists a server's tools before each call. That takes about a millisecond locally and one more round trip for a remote server.
+
+## Live tool selection, 27 December 2026
+
+GPT-6.3 Astra ran at medium effort on the isolated [evaluation sign-in](../scripts/eval/README.md#measure-astra). These measurements are separate from the fixture audit above. We used the service from `2869696` and temporary variants of its model-facing definitions. Each attempt started in a new project with the standard tools. We compared the same three requests twice per variant.
+
+- Drag a point from (108, 354) to (466, 246) in a specified Helix tab using one gesture. A simulated interface checked the tab and path endpoints.
+- Plot 11, 17 and 9 orders for Monday through Wednesday as a native interactive chart. We checked the saved labels and values.
+- Write a sample code in the chat’s working note and report its revision. We checked the index and edit calls.
+
+The prompts were in Russian and described the tasks without function names. The table sums six attempts per row. Input includes cached tokens. All six attempts in each row finished with complete usage.
+
+| Definitions | Model requests | Help calls | Failed calls | Input | Cached | Output |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original | 20 | 6 | 0 | 139,768 | 106,262 | 719 |
+| Longer names | 20 | 6 | 0 | 139,953 | 106,322 | 752 |
+| First argument hints | 22 | 4 | 4 | 148,807 | 114,422 | 861 |
+| Revised arguments and required chart fields | 14 | 0 | 0 | 89,663 | 66,987 | 539 |
+
+The longer names were `computer_use`, `interactive_reply`, `working_memory` and `document_editor`. We kept the original names. The first hints led Astra to omit the chart description twice and use `revision` instead of `base` twice. The revised schema marks the four existing artifact fields as required. The descriptions show the chart series, drag path and note replacement arguments.
+
+The final definitions cost **39 more input tokens** on the first request of each matched chat. The three targeted tasks saved one request per attempt, with uncached input down from 33,506 to 22,676 tokens. Three further requests in English on the final build covered a two-series chart, a note and a drag. All three completed without a help call or retry. A separate document lookup returned 490 bytes of help for `show` instead of 2,931. Omitting the topic still returns the full reference.
+
+### Other tasks and limits
+
+- The original and revised builds each passed one attempt of `dispatch-code`, `dispatch-holds`, `contract-terms`, `memory-handoff` and `parallel-report`. The five tasks together went from 41 to 40 model requests, 83,312 to 79,995 uncached input tokens and 3,629 to 3,539 output tokens. The parallel report took one more request. Task variation and cache state make these small samples unsuitable for predicting overall savings.
+- Astra used Bash to edit the Word contract even with `document_editor`. The text and formatting passed the checker. When asked for citations it used `document.read`. The MCP server ran locally. Two agents worked concurrently.
+- Separate live requests exercised limits, a skipped question, a background job and its result, an event wait, a timer, a patch, hosted search, separate research and a one-time schedule. We verified the saved schedule and removed it before it could run.
+- The installed Helix 0.3.3 ran the [form and canvas checks](../macos/Browser/README.md#live-astra-checks) at high effort. Both saved once with matching receipts. Those prompts explicitly named the browser tool. On the canvas, Astra first sent `from` and `to`, then retried with `path`. The new endpoint conversion was verified at the broker. The installed app was unchanged.
+- The status checks for Mac and shared Chrome used simulated replies. The evaluation profile had no Gmail connection. Astra chose `gmail` with `action:"search"` and stopped on the connection error. No real mailbox was read. ChatGPT refused native video on the sample clip. Astra used `memory.video` for metadata and frames and identified the four-second red-to-blue sequence correctly. This does not verify the native video calls or audio.

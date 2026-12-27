@@ -515,11 +515,14 @@ pub async fn status(app: &App) -> Result<Value> {
 /// The summary for a review. With `thread`, the chat that is about to receive
 /// it is remembered: it does not count, and finishing it ends this batch.
 pub async fn summary(app: &App, a: &Value) -> Result<Value> {
+    summary_at(app, a, now()).await
+}
+
+async fn summary_at(app: &App, a: &Value, now: i64) -> Result<Value> {
     let thread = match a["thread"].as_str() {
         Some(id) => Some(uuid::Uuid::parse_str(id)?.to_string()),
         None => None,
     };
-    let now = now();
     let mut window = {
         let _state = STATE.lock();
         let mut state = load(app);
@@ -553,7 +556,7 @@ pub async fn summary(app: &App, a: &Value) -> Result<Value> {
         let chats = finished(&db, window.since, &window.skip, &origins)?;
         let found = history(&db, window.since, &window.skip, Some(&mut shapes))?;
         let mut reply = counts(chats, &found, &window);
-        reply["summary"] = json!(describe(&db, &path, chats, &found, &window)?);
+        reply["summary"] = json!(describe(&db, &path, chats, &found, &window, now)?);
         Ok(reply)
     })
     .await?
@@ -646,6 +649,7 @@ fn describe(
     finished: usize,
     found: &History,
     window: &Window,
+    now: i64,
 ) -> Result<String> {
     let mut chats = HashMap::new();
     for id in found.chats.keys() {
@@ -676,7 +680,7 @@ fn describe(
             "the last 30 days,"
         },
         day(window.since),
-        day(now()),
+        day(now),
         found.total.calls,
         tokens(found.total.bytes),
         if found.partial {

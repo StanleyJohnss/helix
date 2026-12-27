@@ -6,6 +6,10 @@ Helix 0.3.4 is the current version of the [Rust service](../Cargo.toml) and the 
 
 The initial checkpoint was [`6085e890f`](https://github.com/StanleyJohnss/helix/commit/6085e890f6741cf113912069df3f8f967558e61b). The first integrated path was project creation, a test response, a real command, then a UI restart with the same service and saved result. The [Rust service](../src/main.rs) owns the inbox, SQLite, recovery, questions, calendar and execution. [Workspace crates](../crates/) implement providers, storage, tools, extensions and the updater. The [desktop launcher](../desktop/) links the [native macOS client](../macos/UI/README.md). The [GPUI trial](gpui.md) explains the accessibility finding and the additional Swift build step.
 
+## Tool selection, 27 December 2026
+
+[Live tool comparison](token-audit.md#live-tool-selection-27-december-2026) with GPT-6.3 Astra on a ChatGPT plan. The installed app completed both local browser tasks at high effort. The canvas task needed a second drag call. The service now accepts the first call’s two endpoints. A Rust regression test checks the request reaching the broker. A separate WebKit window check exercised real path gestures.
+
 ## Mid-turn steering, 26 December 2026
 
 The [provider tests](../crates/provider/src/tests/steering.rs) use a private Unix socket to simulate Responses WebSocket and HTTP SSE. They cover automatic continuation, client tool input, failed and withdrawn offers, reconnects, plan refusals and the Persistent HTTP path. Service tests use a real SQLite inbox and a fixture model. They check the order of messages and tool results, a send racing completion, recovery, and a Code Mode script that receives a message during a nested tool call.

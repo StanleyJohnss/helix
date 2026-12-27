@@ -1678,6 +1678,33 @@ async fn check_failed_observation(mut args: Value, mut expected: Value) -> Resul
 }
 
 #[tokio::test]
+async fn browser_drag_endpoints_reach_the_broker_as_one_path() -> Result<()> {
+    let (_tmp, app, r) = setup().await?;
+    app.broker.arrived(&app, &uuid())?;
+    let id = uuid();
+    let cancel = CancellationToken::new();
+    let from = json!({"x":108,"y":354});
+    let to = json!({"x":466,"y":246});
+    let input = tools::execute(
+        &app,
+        &r,
+        &id,
+        "screen",
+        json!({"surface":"browser","tab":"board","action":"drag","from":from,"to":to}),
+        &cancel,
+    );
+    let interface = async {
+        let gesture = app.broker.next(&app, Some(1000)).await;
+        assert_eq!(gesture["request"]["path"], json!([from, to]));
+        app.broker
+            .reply(json!({"id":gesture["id"],"result":{"ok":true,"posted":true}}))
+    };
+    let (result, _) = tokio::try_join!(input, interface)?;
+    assert_eq!(result["posted"], true);
+    Ok(())
+}
+
+#[tokio::test]
 async fn replacing_a_mac_value_never_types_at_the_cursor() -> Result<()> {
     let (_tmp, app, r) = setup().await?;
     let error = tools::execute(

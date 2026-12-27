@@ -15,10 +15,16 @@ fn tool(name: &str, description: &str, properties: Value) -> Value {
 
 pub fn definitions(r: &Run) -> Vec<Value> {
     let text = json!({"type":"string"});
+    let mut artifact = tool(
+        "artifact",
+        "Interactive reply. Types: html, chart, diagram, simulation, mockup. For chart use data:{labels,series:[{name,values}]}.",
+        json!({"type":text,"title":text,"description":text,"data":{"type":"object"}}),
+    );
+    artifact["parameters"]["required"] = json!(["type", "title", "description", "data"]);
     let mut list = vec![
         tool(
             "help",
-            "Tool name for details. Optional topic for a workspace op or screen surface.",
+            "Tool name for details. Optional topic: workspace/document op or screen surface.",
             json!({"name":text,"topic":text}),
         ),
         tool(
@@ -28,7 +34,7 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         ),
         tool(
             "memory",
-            "Project history and context. op: index, search (query), recall/read/bytes/image (id=source_id), stats, plan (growth and cache estimates), edit (hide/show IDs), undo, restore, compact, history.",
+            "Project history and context. op: index (note, revision), search (query), recall/read/bytes/image (id=source_id), stats, plan (growth/cache), edit (hide/show IDs or replace note with {op:'edit',base:revision,note}), undo, restore, compact, history.",
             json!({"op":text,"id":text,"query":text,"hide":{"type":"array","items":text},"show":{"type":"array","items":text},"steps":{"type":"integer"}}),
         ),
         tool(
@@ -36,11 +42,7 @@ pub fn definitions(r: &Run) -> Vec<Value> {
             "Read Helix limits with {}. Only on an explicit owner request, the interactive lead may set context_window (tokens) or max_subagents (per task) across all chats with op:'set'.",
             json!({"op":{"enum":["get","set"]},"context_window":{"type":"integer","minimum":1},"max_subagents":{"type":"integer","minimum":0}}),
         ),
-        tool(
-            "artifact",
-            "Interactive reply with title, description and data. Types: html, chart, diagram, simulation, mockup.",
-            json!({"type":text,"title":text,"description":text,"data":{"type":"object"}}),
-        ),
+        artifact,
         tool(
             "wait",
             "Pause this run after this turn without polling. Set for to job:ID, child:ID, job, child, answer or any (default). Sleep with {for:'timer',seconds:60} or {until:'21:00'} (next HH:MM in an IANA zone or Mac time, or RFC3339 with offset). Include a brief next step in note in the user's language.",
@@ -73,7 +75,7 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         tool("extensions", "Skills and MCP. Start with op:'catalog'.", json!({"op":text})),
         tool(
             "screen",
-            "Helix browser: {surface:'browser',action:'open',url} returns tab. Shared Chrome: {surface:'personal',action:'status'} returns tab. Mac: {surface:'mac',action:'status'} returns foreground bundle. Use focus for a running app. Pass surface and tab or bundle to read, then click/type with fresh IDs. Helix js takes script. Also key and snapshot. In Code Mode use screen(args) for dependent steps. It throws on failure. Verify changes before retrying.",
+            "Helix browser: {surface:'browser',action:'open',url} returns tab. Shared Chrome: {surface:'personal',action:'status'} returns tab. Mac: {surface:'mac',action:'status'} returns foreground bundle. Use focus for a running app. Pass surface and tab or bundle to read, then click/type with fresh IDs. Helix js takes script. Also key, snapshot, browser drag with path:[{x,y},{x,y}]. In Code Mode use screen(args) for dependent steps. It throws on failure. Verify changes before retrying.",
             json!({"surface":text,"action":text,"tab":text,"bundle":text}),
         ),
         tool("gmail", "Connected mailbox. Use help for actions and write requirements.", json!({"action":text})),
@@ -266,6 +268,18 @@ pub async fn execute_with_preview(
     if name == "screen" && a["surface"] == "browser" && a["action"] == "hover" {
         a["action"] = json!("move");
     }
+    // A two-point drag uses the same WebKit validation as a longer path.
+    if name == "screen"
+        && a["surface"] == "browser"
+        && a["action"] == "drag"
+        && a["path"].is_null()
+        && let Some(fields) = a.as_object_mut()
+        && fields.get("from").is_some_and(Value::is_object)
+        && fields.get("to").is_some_and(Value::is_object)
+    {
+        let path = json!([fields.remove("from"), fields.remove("to")]);
+        fields.insert("path".into(), path);
+    }
     // A Mac field replacement must never fall back to typing at the cursor.
     // Canonicalize before authorization and the persistent input journal.
     if name == "screen" && a["surface"] == "mac" && a["action"] == "set_value" {
@@ -380,7 +394,18 @@ pub async fn execute_with_preview(
                 help
             }
             "gmail" => helix_gmail::help(),
-            "document" => documents::tool::help(s(&a["topic"])),
+            "document" => {
+                let topic = &a["topic"];
+                let help = documents::tool::help(s(topic));
+                let shared: &[&str] = match s(topic) {
+                    "edit" | "create" | "image" => &["locations", "links", "models"],
+                    _ => &["locations", "links"],
+                };
+                match s(topic) {
+                    "check" | "simulate" | "export" => focused_help(help, &json!("models"), shared),
+                    _ => focused_help(help, topic, shared),
+                }
+            }
             "schedule" => {
                 json!({"fields":"{title,prompt,date:YYYY-MM-DD,time:HH:MM,zone:IANA,repeat:once|daily|weekdays|weekly,wake?:bool}. Uses the current account, model and effort. Each run starts in a new chat. Set wake only if the owner wants the Mac to wake up.",
                        "trigger":"Start on an event instead: {title,prompt,trigger:{type:'mail',query:Gmail search}} or {type:'folder',path:absolute folder}, daily_limit? in trigger (default 20 runs). Omit date, time and repeat. The run gets a list of the new messages or changed files. Only events after creation count. Save output outside the watched folder, or the task starts itself again.",
