@@ -303,7 +303,7 @@ struct HelixActivityItem: Identifiable {
             Text(wait.title)
             Spacer(minLength: 0)
             Button("Wake") { session.wake(run) }
-                .buttonStyle(HelixSoftButtonStyle(ink: .helixAccentText))
+                .buttonStyle(HelixSoftButtonStyle(ink: .helixSidebarAccentText))
                 .fixedSize()
                 .disabled(wakeDisabled)
                 .help("Continue now without stopping background work. Timer ends at \(deadline).")
@@ -406,7 +406,7 @@ struct HelixActivityItem: Identifiable {
                 Text(HelixFormat.elapsed(duration)).monospacedDigit().fixedSize()
             }
             if awaited {
-                Text("Helix waits").font(.system(size: 11)).foregroundStyle(Color.helixAccentText).fixedSize()
+                Text("Helix waits").font(.system(size: 11)).foregroundStyle(Color.helixSidebarAccentText).fixedSize()
             }
         }
         .font(.system(size: 12))

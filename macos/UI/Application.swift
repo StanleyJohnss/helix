@@ -59,7 +59,6 @@ enum HelixRestartError: LocalizedError {
     private var appearanceChanges: AnyCancellable?
     private var iconChanges: AnyCancellable?
     private var themeChanges: AnyCancellable?
-    private var savedThemes: AnyCancellable?
     private var systemAppearance: NSKeyValueObservation?
     private let themes = NSMenu(title: "Theme")
     /// A link that starts the app arrives before the window is set up.
@@ -89,6 +88,7 @@ enum HelixRestartError: LocalizedError {
 
         #if HELIX_UI_TESTING
         session.appearance.openThemes(in: Transport.root.appending(path: ".helix/themes"))
+        let defaults: UserDefaults? = nil
         #else
         session.appearance.openThemes(in: FileManager.default.homeDirectoryForCurrentUser.appending(path: ".helix/themes"))
         let defaults = UserDefaults.standard
@@ -97,7 +97,6 @@ enum HelixRestartError: LocalizedError {
         if HelixTypography.sizes.contains(points) { session.typography.size = CGFloat(points) }
         session.typography.system = defaults.bool(forKey: "SystemChatFont")
         session.appearance.load(from: defaults)
-        savedThemes = session.appearance.$selection.removeDuplicates().sink { $0.save(to: defaults) }
         #endif
         iconChanges = session.appearance.$icon.removeDuplicates().sink { icon in
             // Passing nil restores the signed bundle's original white icon.
@@ -114,6 +113,7 @@ enum HelixRestartError: LocalizedError {
                 (self.quickEntry.panel?.firstResponder as? NSTextView)?.hasMarkedText() == true
         }
         session.appearance.follow(NSApp.effectiveAppearance)
+        session.observeAppearance(defaults: defaults)
         themeChanges = session.appearance.$displayed
             .sink { [weak self] display in
                 guard let self else { return }

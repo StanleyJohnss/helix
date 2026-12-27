@@ -74,10 +74,10 @@ struct HelixPrimaryButtonStyle: ButtonStyle {
         let large = size == .large || size == .extraLarge
         configuration.label
             .font(.system(size: 13, weight: .medium))
-            .foregroundStyle(Color.helixSendInk)
+            .foregroundStyle(HelixStyle.current.primary.ink)
             .padding(.horizontal, large ? 16 : 12)
             .frame(height: large ? 32 : size == .small ? 24 : 28)
-            .background(Color.helixSend.opacity(configuration.isPressed ? 0.8 : 1),
+            .background(HelixStyle.current.primary.fill.opacity(configuration.isPressed ? 0.8 : 1),
                         in: HelixShape(large ? 10 : 8, .continuous))
             .opacity(enabled ? 1 : 0.45)
             .contentShape(Rectangle())

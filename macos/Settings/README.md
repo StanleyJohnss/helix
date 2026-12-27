@@ -10,6 +10,10 @@ Choose a [theme](../../docs/design/themes/README.md) in **Settings → Appearanc
 
 To use different themes during the day and at night, select **System** and turn on **Match System with Separate Themes**. Pick the light and dark themes independently. Helix switches when your Mac does. Choosing **Light** or **Dark** keeps that side of the pair until you return to **System**. Choosing a theme directly turns matching off and keeps the pair for next time.
 
+For an accent, keep **Theme Default**, follow **System**, choose a preset or select **Custom** and click **Apply** after picking a color or entering `#RRGGBB`. Turn on **Tint Send button with accent** to use the same accent for Send in chat and Quick Entry.
+
+Choose **New Custom Theme…** to edit a base theme with a live preview. **Save and Use** selects the result. Select a custom theme and choose **Edit…** to change it later. **Copy Theme JSON** shares a theme or draft. **Paste Theme JSON** checks the clipboard, saves a new theme and selects it. The **…** menu includes file actions and asks before deleting a theme. See [custom themes](../../docs/design/themes/README.md#custom-themes) for the JSON format and contrast checks.
+
 **Dock icon** selects a white or black background for Coil while Helix runs. Helix remembers the choice on this Mac independently of theme and mode. The original white icon appears in Finder and in the Dock after you quit Helix. The chat preview reflects the same font and size as the View menu. New profiles use Inter at 14 points.
 
 **Settings → Appearance** also controls two features for empty chats.

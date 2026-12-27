@@ -3,6 +3,9 @@ set -euo pipefail
 cd "$(dirname "$0")"
 stage=$(mktemp -d "${TMPDIR:-/tmp}/helix-settings.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
+../Tests/swiftc.sh --appearance -swift-version 5 -D HELIX_UI_TESTING \
+    ThemeEditorSheet.swift Tests/ThemeEditorTests.swift -o "$stage/ThemeEditorTests"
+"$stage/ThemeEditorTests"
 ../Tests/swiftc.sh --workspace -swift-version 5 \
     ./*.swift ../UI/Prompts.swift ../UI/Slash.swift ../System/Services.swift \
     Tests/ConnectionTests.swift -o "$stage/ConnectionTests"

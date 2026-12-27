@@ -55,8 +55,8 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         ),
         tool(
             "config",
-            "Read Helix limits with {}. Only on an explicit owner request, the interactive lead may set context_window (tokens) or max_subagents (per task) across all chats with op:'set'.",
-            json!({"op":{"enum":["get","set"]},"context_window":{"type":"integer","minimum":1},"max_subagents":{"type":"integer","minimum":0}}),
+            "Read global context_window, max_subagents, theme, mode, accent, accent_send, custom_theme with {}. Only the interactive lead may set on explicit owner request. See help.",
+            json!({"op":{"enum":["get","set"]}}),
         ),
         artifact,
         tool(

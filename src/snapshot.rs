@@ -354,6 +354,9 @@ fn build(
     reply["events"] = Value::Array(page.events);
     reply["kept"] = Value::Array(page.kept);
     reply["context_state"] = context;
+    if let Ok(config) = settings {
+        reply["appearance"] = config.appearance();
+    }
     reply["subagents"] = subagents;
     reply["background_commands"] = background_commands;
     reply["followups"] = followups;

@@ -6,6 +6,8 @@ The Rust desktop launcher links the AppKit and SwiftUI client as one object. The
 
 In the default [Instrument](../../docs/design/instrument/CONCEPT.md) theme, Astra uses sky blue. Agents take cobalt, iris, rose and moss in launch order and keep their color throughout the app. Commands stay neutral. The strand’s shape shows the state.
 
+Choose a [theme and accent](../../docs/design/themes/README.md) in **Settings → Appearance**, or ask Astra to “use Washi in dark mode and tint Send teal.” Only the lead in an interactive chat can change these preferences on your request. To create a theme, ask Astra to save it under a new ID and select it. Reusing an existing custom ID replaces that theme. A change that would interrupt an edit waits until you finish.
+
 | Shape | State |
 |---|---|
 | Rotating arc, with short neutral dashes for a command | Running |
@@ -67,7 +69,9 @@ Ask Astra to “set the context window to 300,000 tokens and allow two subagents
 }
 ```
 
-The context ring and memory reminders use the smaller of the local token budget and the known model window. Astra manages context with memory edits. Actual usage can exceed the budget between readings. The provider sets its own limits. If a request would not fit, Helix [leaves out the oldest work](../../docs/runtime.md#how-astra-manages-working-memory) and shows **Compacted context**. Add `"auto_compact": false` to let the task fail instead. An older version of Helix does not know this setting and then uses the defaults for all of them. Each lead counts unfinished agents, including paused and waiting ones. Lowering the limit keeps existing work running. Set it to zero to stop new delegations.
+The Mac app also syncs `theme`, `mode`, `accent` and `accent_send` to this file. The service tracks an appearance revision and whether the current theme belongs to a system pair. Custom themes stay in `~/.helix/themes/`. Older Helix versions that reject unknown fields use their default limits when they encounter a newer config.
+
+The context ring and memory reminders use the smaller of the local token budget and the known model window. Astra manages context with memory edits. Actual usage can exceed the budget between readings. The provider sets its own limits. If a request would not fit, Helix [leaves out the oldest work](../../docs/runtime.md#how-astra-manages-working-memory) and shows **Compacted context**. Add `"auto_compact": false` to let the task fail instead. Each lead counts unfinished agents, including paused and waiting ones. Lowering the limit keeps existing work running. Set it to zero to stop new delegations.
 
 ### Agent types
 
@@ -172,7 +176,7 @@ Run `macos/UI/Tests/check-effort.sh` for the picker geometry regression, `macos/
 
 `macos/UI/Tests/keyboard.py` sends keys, clicks and drags only to the fixture window. It checks Quick Open, saved prompts, a schedule sheet, questions, the narrow sidebar, inspector resizing and reset, and browser resizing. The fixture stays inactive, so for Quick Open it asks the key monitor itself. Name a check to run it alone.
 
-The fixture-only smoke driver reads a JSON array from `$HELIX_HOME/smoke.json` when `HELIX_UI_SMOKE` points to that exact file. Results go to `smoke-results.json` in the same directory. It can capture only its own window content, inspect in-process accessibility labels and exercise its own text editor. No desktop screenshots, global keystrokes or system permission changes are needed. `quit` ends the interface, whereas `stop` asks the service to exit. The [load experiment](../../docs/load.md) uses this path.
+The fixture-only smoke driver reads a JSON array from `$HELIX_HOME/smoke.json` when `HELIX_UI_SMOKE` points to that exact file. Results go to `smoke-results.json` in the same directory. It can capture only its own window content, inspect in-process accessibility labels and exercise its own text editor. Use `{"cmd":"capture","surface":"sheet","name":"editor"}` to inspect an open theme editor. No desktop screenshots, global keystrokes or system permission changes are needed. `quit` ends the interface, whereas `stop` asks the service to exit. The [load experiment](../../docs/load.md) uses this path.
 
 ### Smoothness
 

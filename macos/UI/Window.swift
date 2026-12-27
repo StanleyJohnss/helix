@@ -85,6 +85,7 @@ struct HelixWindow: View {
                             HelixSidePanel(session: session, inspector: panel, compact: true)
                                 .frame(height: max(0, min(proxy.size.height - 241, proxy.size.height * 0.40)))
                                 .background(Color.helixSidebar)
+                                .helixLocalAccent(HelixStyle.current.colors.sidebarAccent)
                         }
                     }
                     .frame(width: expanded ? proxy.size.width : browserWidth)
@@ -454,6 +455,7 @@ private struct HelixPane: ViewModifier {
     func body(content: Content) -> some View {
         content
             .background(HelixBackdrop(color: .helixSidebar))
+            .helixLocalAccent(HelixStyle.current.colors.sidebarAccent)
             .clipped()
             // Panes touch the chat, so a theme without frames still needs the line.
             .overlay(alignment: line) {

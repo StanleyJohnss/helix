@@ -832,6 +832,31 @@ def chat_shortcuts_and_paste(home):
     print("Passed Chat, Find, Close Tab, Stop, Queue After Current Task, Wake and TIFF paste")
 
 
+def custom_theme(home):
+    # A theme accepted by the service must survive the first Mac refresh.
+    thread = call(home, "thread.create", title="Custom theme")["id"]
+    theme = {"id": "tide", "name": "Tide", "light": {"mint": "#004466"}, "dark": {"mint": "#88CCEE"}}
+    args = {"op": "set", "theme": "tide", "custom_theme": theme, "accent": "#C93096", "accent_send": True}
+    call(home, "send", thread=thread, text="fixture:" + json.dumps([[{"name": "config", "args": args}], ["Done."]]))
+    wait_for(lambda: call(home, "snapshot", thread=thread)["runs"][-1]["status"] == "completed",
+             "Theme update did not finish")
+    assert call(home, "snapshot")["appearance"]["theme"] == "tide"
+    draft = "Keep this draft across a theme change."
+    rows = interface(home, [
+        {"cmd": "show", "thread": thread},
+        {"cmd": "compose", "draft": True, "text": draft},
+        {"cmd": "inspect"},
+        {"cmd": "snapshot"},
+        {"cmd": "style", "id": "instrument"},
+        {"cmd": "editor", "expect": draft},
+    ])
+    assert rows[3]["appearance"]["theme"] == "tide", "The Mac discarded a valid custom theme"
+    assert rows[2]["theme"] == "tide"
+    saved = call(home, "snapshot")["appearance"]
+    assert saved["theme"] == "instrument" and saved["accent"] == "#C93096" and saved["accent_send"]
+    print("Passed custom theme activation, draft retention and appearance sync")
+
+
 def main():
     bundle = plistlib.loads((BUNDLE / "Contents/Info.plist").read_bytes())
     if not bundle.get("HelixFixture") or bundle["CFBundleIdentifier"] != "org.helix.desktop.fixture":
@@ -846,6 +871,7 @@ def main():
             standalone(home)
             scenario(home)
             chat_shortcuts_and_paste(home)
+            custom_theme(home)
             call(home, "stop")
             assert service.wait(timeout=15) == 0
         finally:
