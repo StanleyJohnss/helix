@@ -10,9 +10,10 @@ with the kind of card. `index.html` holds the three directions that were compare
 | Tip | One line in the logo's colors | Say what done looks like |
 | Phrase | Ruled page, monospaced, **Copy phrase** | A question to paste into a chat |
 
-Built: bundled cards in random order. Every launch and every new chat opens another
-page, and none repeats until all have been on top. The arrow turns the page, × hides
-the pad and **View → Daily Card** brings it back. No network and no model requests.
+New installations start with the card hidden. When enabled, the deck shows a random
+page at launch and in each new chat. No page repeats until you’ve seen them all.
+The arrow turns the page, × hides the pad and **View → Daily Card** brings it back.
+Bundled cards use no network or model requests.
 Sources are in `macos/UI/DailyCards.swift` and open only on a click.
 
 The tip below is built. The news part is a proposal.
@@ -21,10 +22,10 @@ The tip below is built. The news part is a proposal.
 
 Built in `src/tips.rs`. It has only run against the test fixture so far.
 
-**Switch.** Settings → ChatGPT, “Daily tip from your chats”, off by default. The text
+**Switch.** Settings → Appearance, “Daily tip from your chats”, off by default. The text
 beside it lists what is sent. Turning it off deletes the stored tip.
 
-**When it runs.** On the first empty chat of a new day, if the switch is on and
+**When it runs.** On the first empty chat of a new day, if the card is visible, the switch is on and
 ChatGPT is connected. Never in the background, so a day without Helix costs nothing.
 The bundled card shows at once. The tip becomes the next page, marked by a dot on the
 arrow, and never replaces a page being read. A tip that is already there when an empty
