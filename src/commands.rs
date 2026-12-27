@@ -43,7 +43,12 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
     }
     if matches!(
         cmd,
-        "instructions.get" | "instructions.set" | "prompt.list" | "prompt.save" | "prompt.delete"
+        "instructions.get"
+            | "instructions.set"
+            | "prompt.list"
+            | "prompt.save"
+            | "prompt.delete"
+            | "appearance.set"
     ) {
         let app = app.clone();
         let cmd = cmd.to_owned();
@@ -51,6 +56,7 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
         return tokio::task::spawn_blocking(move || {
             let _activity = app.updates.activity()?;
             match cmd.as_str() {
+                "appearance.set" => config::sync_appearance(&app, args),
                 "instructions.get" => guidance::settings(&app.home),
                 "instructions.set" => app.instruction_writer.save(&app, &id, &args),
                 _ => prompts::command(&app, &cmd, &args),

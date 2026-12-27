@@ -265,6 +265,11 @@ pub(super) fn resolve(dir: &Path, id: &str) -> Result<Option<(PathBuf, Value)>> 
 
 pub(super) fn target(dir: &Path, id: &str) -> Result<PathBuf> {
     if let Some((path, _)) = find(dir, id)? {
+        // Rename the content at the original location, preserving links
+        // into an owner's shared themes folder.
+        if path.is_symlink() {
+            return Ok(path.canonicalize()?);
+        }
         return Ok(path);
     }
     // Keep dot-prefixed IDs visible, as when duplicating a theme in Appearance.
@@ -288,6 +293,21 @@ mod tests {
         fs::write(&file, r#"{"id":"ocean"}"#)?;
         assert_eq!(target(dir.path(), "ocean")?, file);
         assert!(target(dir.path(), "harbor").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_a_linked_theme_keeps_the_link() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let link = dir.path().join("tide.json");
+        let source = dir.path().join("tide.data");
+        fs::write(&source, r#"{"id":"tide"}"#)?;
+        std::os::unix::fs::symlink(&source, &link)?;
+        let path = target(dir.path(), "tide")?;
+        let edit = tempfile::NamedTempFile::new_in(dir.path())?;
+        fs::write(edit.path(), r#"{"id":"tide","name":"New Tide"}"#)?;
+        edit.persist(path)?;
+        assert!(link.is_symlink() && fs::read_to_string(source)?.contains("New Tide"));
         Ok(())
     }
 
