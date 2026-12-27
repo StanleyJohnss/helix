@@ -66,25 +66,6 @@ extension EnvironmentValues {
     }
 }
 
-/// The same pair of ellipses at rest and on the compositor.
-private enum HelixOrbits {
-    static let size = CGSize(width: 16, height: 16)
-    static let path: Path = {
-        let orbit = CGRect(x: -7.8, y: -3.5, width: 15.6, height: 7)
-        var path = Path()
-        for angle in [-42.0, 42.0] {
-            let transform = CGAffineTransform(translationX: 8, y: 8).rotated(by: angle * .pi / 180)
-            path.addEllipse(in: orbit, transform: transform)
-        }
-        return path
-    }()
-
-    static var stroke: StrokeStyle {
-        let style = HelixStyle.current
-        return StrokeStyle(lineWidth: min(1.8, max(1.2, style.strand * 0.9)), dash: style.strandDash)
-    }
-}
-
 /// Keep the status in one slot as a task changes stage.
 struct HelixStrand: View {
     let state: HelixState
@@ -107,8 +88,11 @@ struct HelixStrand: View {
         switch state {
         case .think: HelixCoil().fill().frame(width: 17, height: 17)
         case .run:
-            HelixOrbits.path.stroke(style: HelixOrbits.stroke)
-                .frame(width: HelixOrbits.size.width, height: HelixOrbits.size.height)
+            if let cube = HelixStatusFrames.cube.still {
+                Image(decorative: cube, scale: HelixStatusAnimation.scale).renderingMode(.template)
+            } else {
+                Image(systemName: "cube")
+            }
         case .wait: Image(systemName: "moon.zzz")
         case .pause: Image(systemName: "pause.fill")
         case .done: Image(systemName: "flag.checkered")
@@ -122,9 +106,9 @@ struct HelixStrand: View {
 
     var body: some View {
         Group {
-            if state == .run && animateRunning && !reduceMotion {
+            if animateRunning && !reduceMotion && (state == .think || state == .run) {
                 HelixVisibleMotion { visible in
-                    HelixTurning(tone: color, moving: visible)
+                    HelixTurning(frames: state == .think ? .coil : .cube, tone: color, moving: visible)
                 }
             } else {
                 mark
@@ -141,52 +125,48 @@ struct HelixStrand: View {
 }
 
 private struct HelixTurning: NSViewRepresentable {
+    let frames: HelixStatusFrames
     let tone: Color
     let moving: Bool
 
     func makeNSView(context: Context) -> StrandView { StrandView() }
-    func updateNSView(_ view: StrandView, context: Context) { view.configure(tone: tone, moving: moving) }
+    func updateNSView(_ view: StrandView, context: Context) { view.configure(frames: frames, tone: tone, moving: moving) }
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: StrandView, context: Context) -> CGSize? {
         nsView.intrinsicContentSize
     }
 
     final class StrandView: NSView {
-        private let orbits = CAShapeLayer()
+        private let ink = CALayer()
+        private let stencil = CALayer()
+        private var frames: HelixStatusFrames?
         private var tone: Color?
-        private let style = HelixStyle.current
         private var moving = false
+        private var loading: Task<Void, Never>?
 
         override init(frame: NSRect) {
             super.init(frame: frame)
             wantsLayer = true
             clipsToBounds = false
-            orbits.frame = CGRect(origin: .zero, size: intrinsicContentSize)
-            orbits.path = HelixOrbits.path.cgPath
-            orbits.fillColor = nil
-            let stroke = HelixOrbits.stroke
-            orbits.lineWidth = stroke.lineWidth
-            orbits.lineDashPattern = stroke.dash.isEmpty ? nil : stroke.dash.map { NSNumber(value: $0) }
-            layer?.addSublayer(orbits)
-            if style.glow {
-                orbits.shadowOpacity = 0.8
-                orbits.shadowRadius = 2
-                orbits.shadowOffset = .zero
+            ink.frame = CGRect(origin: .zero, size: intrinsicContentSize)
+            stencil.frame = ink.bounds
+            ink.mask = stencil
+            layer?.addSublayer(ink)
+            if HelixStyle.current.glow {
+                layer?.shadowOpacity = 0.8
+                layer?.shadowRadius = 2
+                layer?.shadowOffset = .zero
             }
         }
 
         required init?(coder: NSCoder) { nil }
 
-        override var intrinsicContentSize: NSSize { HelixOrbits.size }
+        override var intrinsicContentSize: NSSize {
+            NSSize(width: HelixStatusAnimation.side, height: HelixStatusAnimation.side)
+        }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             animate()
-            viewDidChangeBackingProperties()
-        }
-
-        override func viewDidChangeBackingProperties() {
-            super.viewDidChangeBackingProperties()
-            orbits.contentsScale = window?.backingScaleFactor ?? 2
         }
 
         override func viewDidChangeEffectiveAppearance() {
@@ -194,11 +174,14 @@ private struct HelixTurning: NSViewRepresentable {
             paint()
         }
 
-        func configure(tone: Color, moving: Bool) {
-            guard tone != self.tone || moving != self.moving else { return }
-            self.tone = tone
+        func configure(frames: HelixStatusFrames, tone: Color, moving: Bool) {
+            if self.tone != tone {
+                self.tone = tone
+                paint()
+            }
+            guard self.frames !== frames || self.moving != moving else { return }
+            self.frames = frames
             self.moving = moving
-            paint()
             animate()
         }
 
@@ -208,25 +191,31 @@ private struct HelixTurning: NSViewRepresentable {
             CATransaction.setDisableActions(true)
             effectiveAppearance.performAsCurrentDrawingAppearance {
                 let color = NSColor(tone).cgColor
-                orbits.strokeColor = color
-                orbits.shadowColor = color
+                ink.backgroundColor = color
+                layer?.shadowColor = color
             }
             CATransaction.commit()
         }
 
         private func animate() {
-            guard moving, window != nil else {
-                orbits.removeAnimation(forKey: "turn")
-                return
+            loading?.cancel()
+            stencil.removeAnimation(forKey: "turn")
+            guard let frames else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            stencil.contents = frames.still
+            CATransaction.commit()
+            guard moving, window != nil else { return }
+            loading = Task { [weak self] in
+                let images = await frames.loop.value
+                guard !Task.isCancelled, let self, !images.isEmpty else { return }
+                let turn = CAKeyframeAnimation(keyPath: "contents")
+                turn.values = images
+                turn.calculationMode = .discrete
+                turn.duration = max(0.85, HelixStyle.current.turn)
+                turn.repeatCount = .infinity
+                stencil.add(turn, forKey: "turn")
             }
-            guard orbits.animation(forKey: "turn") == nil else { return }
-            let turn = CABasicAnimation(keyPath: "transform.rotation.z")
-            turn.fromValue = 0
-            turn.toValue = -2 * Double.pi
-            turn.duration = max(0.85, style.turn)
-            turn.timingFunction = CAMediaTimingFunction(name: .linear)
-            turn.repeatCount = .infinity
-            orbits.add(turn, forKey: "turn")
         }
     }
 }
