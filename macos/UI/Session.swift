@@ -193,23 +193,18 @@ extension Transport: HelixDocumentService {}
     }
 }
 
-@MainActor final class HelixDecisions: ObservableObject {
+@MainActor final class HelixQuestionIndex: ObservableObject {
     @Published private(set) var questions: [HelixObject] = []
-    private(set) var approvals: [HelixObject] = []
     private(set) var questionsByThread: [String: [HelixObject]] = [:]
-    private(set) var approvalsByThread: [String: [HelixObject]] = [:]
     private(set) var pendingThreadIDs: Set<String> = []
 
     func receive(_ snapshot: HelixObject) {
         let open = snapshot.rows("questions").filter { $0.string("status") == "open" }
-        let pending = HelixApprovals.pending(snapshot)
-        guard !(open.isEmpty && questions.isEmpty && pending.isEmpty && approvals.isEmpty) else { return }
-        guard !(open as NSArray).isEqual(to: questions) || !(pending as NSArray).isEqual(to: approvals) else { return }
+        guard !(open.isEmpty && questions.isEmpty) else { return }
+        guard !(open as NSArray).isEqual(to: questions) else { return }
         questions = open
-        approvals = pending
         questionsByThread = Dictionary(grouping: questions) { $0.string("thread") }
-        approvalsByThread = Dictionary(grouping: approvals) { $0.string("thread") }
-        pendingThreadIDs = Set(questionsByThread.keys).union(approvalsByThread.keys)
+        pendingThreadIDs = Set(questionsByThread.keys)
     }
 }
 
@@ -269,7 +264,7 @@ extension Transport: HelixDocumentService {}
                 return
             }
             if !keepingLists { library.replace(snapshot) }
-            decisions.receive(snapshot)
+            questionIndex.receive(snapshot)
             if !keepingRuns { runIndex.receive(snapshot) }
             if page == .scheduled { scheduleState.receive(snapshot) }
             events = snapshot.rows("events")
@@ -278,13 +273,12 @@ extension Transport: HelixDocumentService {}
     }
     private var keepingLists = false, keepingRuns = false
     let library = HelixLibrary()
-    let decisions = HelixDecisions()
+    let questionIndex = HelixQuestionIndex()
     let runIndex = HelixRunIndex()
     var projects: [HelixObject] { library.projects }
     var threads: [HelixObject] { library.threads }
-    var questions: [HelixObject] { decisions.questions }
-    var approvals: [HelixObject] { decisions.approvals }
-    var pendingThreadIDs: Set<String> { decisions.pendingThreadIDs }
+    var questions: [HelixObject] { questionIndex.questions }
+    var pendingThreadIDs: Set<String> { questionIndex.pendingThreadIDs }
     private var currentRuns: [HelixObject] { runIndex.currentRuns }
     private var runPositions: [String: Int] { runIndex.runPositions }
     var rootPositions: [Int] { runIndex.rootPositions }
@@ -487,7 +481,6 @@ extension Transport: HelixDocumentService {}
     private let viewedFile = Transport.root.appendingPathComponent("viewed-results.json")
     @Published private var viewedResults: [String: String] = [:]
     var notify: (_ question: HelixObject) -> Void = { _ in }
-    var notifyApproval: (_ approval: HelixObject) -> Void = { _ in }
     var notifyEnded: (_ thread: HelixObject) -> Void = { _ in }
     /// When the current chat list arrived.
     private var listed = Date.distantPast
@@ -507,7 +500,6 @@ extension Transport: HelixDocumentService {}
     private var pollInFlight = false
     private var needsReload = false
     private var knownQuestions: Set<String> = []
-    private var knownApprovals: Set<String> = []
     private var cursor: Int64?
     /// The snapshot that `projects` and `threads` reflect. Unlike `cursor`, it
     /// stays valid when another chat is opened.
@@ -521,12 +513,10 @@ extension Transport: HelixDocumentService {}
         return gmail.flag("connected") && !address.isEmpty ? address : nil
     }
     var fixture: Bool { snapshot.flag("fixture") }
-    var pendingQuestions: [HelixObject] { threadID.flatMap { decisions.questionsByThread[$0] } ?? [] }
-    var pendingApprovals: [HelixObject] { threadID.flatMap { decisions.approvalsByThread[$0] } ?? [] }
-    func hasApproval(in id: String) -> Bool { decisions.approvalsByThread[id]?.isEmpty == false }
+    var pendingQuestions: [HelixObject] { threadID.flatMap { questionIndex.questionsByThread[$0] } ?? [] }
     var selectedQuestion: HelixObject? { threadID.flatMap(preferredQuestion) }
     func preferredQuestion(in id: String) -> HelixObject? {
-        guard let pending = decisions.questionsByThread[id] else { return nil }
+        guard let pending = questionIndex.questionsByThread[id] else { return nil }
         return pending.first { $0.recordID == drafts[id]?.questionID } ?? pending.first
     }
     var threadID: String? {
@@ -1223,11 +1213,6 @@ extension Transport: HelixDocumentService {}
             for question in questions where !knownQuestions.contains(question.recordID) { notify(question) }
         }
         knownQuestions = pending
-        let approving = Set(approvals.map(\.recordID))
-        if fetched {
-            for approval in approvals where !knownApprovals.contains(approval.recordID) { notifyApproval(approval) }
-        }
-        knownApprovals = approving
         ended.forEach(notifyEnded)
         if !fetched {
             fetched = true
@@ -1895,20 +1880,6 @@ extension Transport: HelixDocumentService {}
         guard !draft.sending else { return }
         draft.context.removeAll { $0.key == place.key }
         if let image = place.image { removeAttachment(image, from: draft) }
-    }
-
-    /// Throws the service's message (expired, already decided) so the card can show it inline.
-    func decide(_ approval: HelixObject, _ decision: String) async throws {
-        let id = approval.recordID
-        guard working.insert(id).inserted else { return }
-        defer { working.remove(id) }
-        do {
-            _ = try await transport.send("approval.decide", ["id": id, "decision": decision])
-        } catch {
-            reload()
-            throw error
-        }
-        reload()
     }
 
     func answer(_ question: HelixObject, _ values: [String: HelixReply]) {

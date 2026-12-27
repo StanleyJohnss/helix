@@ -30,7 +30,7 @@ Your own sections appear first by default, followed by **Needs You**, **Pinned**
 
 Use **Add Section** to group chats by topic across projects. Drag a chat into a section or choose **Move to Section**. The **+** beside a section starts a new chat there. Use the section’s shortcut menu to rename or remove it. Removing a section keeps its chats.
 
-Chats with unanswered questions or approval requests move temporarily to **Needs You**. If you hide that group, chats stay in their usual places. After the last answer, pinned chats return to **Pinned** and the rest return to their section, project or **Chats**.
+Chats with unanswered questions move temporarily to **Needs You**. If you hide that group, chats stay in their usual places. After the last answer, pinned chats return to **Pinned** and the rest return to their section, project or **Chats**.
 
 Hover over a chat to reveal **…**. Use the shortcut menu to pin, unpin or rename a chat. An archive button appears beside the menu when the chat is idle and has no pending requests. Click **Undo** immediately after archiving, or open the archive to the right of **Schedules** and choose **Unarchive Chat**. Helix restores the pin, section and project. A new run also brings the chat back automatically. Search includes archived chats.
 
@@ -42,7 +42,7 @@ Hover over a chat to reveal **…**. Use the shortcut menu to pin, unpin or rena
 | ⇧⌘K | Open **Quick Open** to search chats, commands and saved prompts. |
 | ⌘1 | Return to the last chat. |
 | ⌘2 | Open **Schedules**. |
-| ⌘3 | Visit the next chat waiting for an answer or approval, even when **Needs You** is hidden. |
+| ⌘3 | Visit the next chat waiting for an answer, even when **Needs You** is hidden. |
 | ⌘4 | Switch between the archive and the regular chat list. |
 | `/` at the start of a line | Open [commands and saved prompts](design/commands/README.md). |
 
@@ -50,7 +50,7 @@ Hover over a chat to reveal **…**. Use the shortcut menu to pin, unpin or rena
 
 Each group, section and project folder collapses independently. Search matches chat, section and project names and temporarily expands matches. A chat shown outside its project folder carries the project name.
 
-The indicator to the left of the chat title shows a strand and dots for active agents, or a wake time for a waiting chat. An amber dot marks a question or approval request. A dot in the accent color marks an unread result and disappears when you open the chat. Helix counts a chat in the foreground as read immediately.
+The indicator to the left of the chat title shows a strand and dots for active agents, or a wake time for a waiting chat. An amber dot marks an unanswered question. A dot in the accent color marks an unread result and disappears when you open the chat. Helix counts a chat in the foreground as read immediately.
 
 ### Inspect activity
 
@@ -97,7 +97,7 @@ In **Settings → Appearance**, choose Instrument (the default), Gouache, Cyberp
 
 While a task runs, type a follow-up or add an attachment to reveal the menu beside Send. Return chooses **Send at Best Moment**. Choose **Queue After Current Task** with ⇧⌘Return or **Interrupt and Send** from the menu. **Stop** stays available.
 
-Approval requests and the wake control appear above the composer. **Sleeping** shows hours and minutes remaining, then minutes and seconds below one hour, then seconds alone in the final minute. When a task waits for a command or agent, the indicator shows the reason and a countdown if there is a deadline. While the indicator is above the composer, it replaces the status line in the chat. Groups of steps and any note about the next action stay in the chat.
+Questions and the wake control appear above the composer. **Sleeping** shows hours and minutes remaining, then minutes and seconds below one hour, then seconds alone in the final minute. When a task waits for a command or agent, the indicator shows the reason and a countdown if there is a deadline. While the indicator is above the composer, it replaces the status line in the chat. Groups of steps and any note about the next action stay in the chat.
 
 Click the indicator for details and **Wake**. **Wake & Send** resumes the same task with a new message. Background commands keep running. The wake reason stays in the history.
 

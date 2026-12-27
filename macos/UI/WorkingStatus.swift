@@ -14,9 +14,9 @@ struct HelixWait {
         run.string("status") == "waiting" && HelixWait(run).canWake
     }
 
-    /// A decision takes the space above the editor. Keep Wake in the chat in that case.
+    /// A question takes the space above the editor. Keep Wake in the chat in that case.
     @MainActor static func showsCountdown(_ run: HelixObject, in session: HelixSession) -> Bool {
-        isResting(run) && session.connected && session.selectedQuestion == nil && session.pendingApprovals.isEmpty
+        isResting(run) && session.connected && session.selectedQuestion == nil
     }
 
     init(_ data: HelixObject) {

@@ -45,4 +45,3 @@ fi
 - `run_finished` and `needs_you` run in the service, so they also work with the window closed. They skip subagents and anything older than the last change to the file.
 - Each hook runs at most once per event. If Helix stops in the middle, the outcome is shown as unknown. Updates wait for `run_finished` and `needs_you` hooks. A hook never causes a tool call to repeat.
 - Helix keeps up to 16 KB of stdout and shows up to 1 KB of stderr.
-- Protected Mode turns hooks off, stops the ones that run, and skips what happens meanwhile.

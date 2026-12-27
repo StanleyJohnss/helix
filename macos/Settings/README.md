@@ -2,7 +2,7 @@
 
 A new, empty profile opens **Set up Helix** once. Connect ChatGPT there or choose **Skip for now**. After connecting a plan, you can [sign in separately to show remaining limits](#usage-limits). Expand **Mac control**, **Chrome tabs**, **Startup and wake** or **Gmail** to configure them. To check their status or change these options later, open **Settings → Overview**.
 
-Your selected model and its subagents have tools by default in chats and scheduled tasks, including existing ones. A project sets the working directory. Commands run with your macOS account’s file and network access. The model can use conversation context to form web searches. Restarting, updating Helix or switching projects keeps the same tool access.
+Your selected model and its subagents have tools by default in chats and scheduled tasks, including existing ones. A project sets the working directory. Commands run with your macOS account’s file and network access. If you previously restricted commands to offline work, [review the upgrade notes](../../docs/runtime.md#current-implementation) before resuming tasks. The model can use conversation context to form web searches. Restarting, updating Helix or switching projects keeps the same tool access.
 
 Settings open in the main window, in place of the chat. Press ⌘, or click your name at the bottom of the sidebar and choose **Settings**. **Back** or Esc returns to the chat. Unsaved instructions and a sign-in in progress stay until you quit the interface.
 
@@ -21,8 +21,6 @@ To use different themes during the day and at night, select **System** and turn 
 
 **Project instructions** are separate from the global editor. At the start of a task, Helix checks each folder from the Git root down to the selected folder. Outside Git it checks the selected folder alone. Linked folders have their own rules. Files deeper in a folder are named to Astra, which reads them before changing something there. In each folder Helix uses the first nonempty file in this order — `AGENTS.override.md`, `AGENTS.md`, then `CLAUDE.md`. **Fall back to CLAUDE.md** is on by default. Switching it off skips the last file for new tasks across all projects. The switch saves immediately and leaves your draft untouched. Your request takes priority over files, and rules closer to the working folder take priority over global rules.
 
-**Settings → Protected Mode** is optional and off on a new install. When it is on, commands see only the chat’s project and have no network, and web search, MCP, Gmail, Mac control and scheduling are off.
-
 **Settings → ChatGPT** manages accounts and sign-out. **Plan and usage** shows the limits ChatGPT last reported. The sidebar shows the profile name when ChatGPT supplies one. An older registration can recover its name on the next successful catalog refresh. When the name is missing, type a **Display name** and choose **Save**. Clear the field and choose **Reset** to remove it. This name stays on this Mac, is scoped to that registration and never decides which account to use.
 
 Open the model menu in a chat to choose a model available to your account. GPT-6.3 Astra is the default. Effort levels, Persistent and web search depend on the model. If Astra or one of its features is unavailable, **Check again** reloads the model catalog. When ChatGPT pauses requests, Helix shows its reported reset time if available. **Check again** can clear the pause after a successful catalog refresh. **Resume requests** lets you retry manually.
@@ -39,7 +37,7 @@ Open the model menu in a chat to choose a model available to your account. GPT-6
 
 ## Mobile Remote
 
-On your Mac, open **Settings → Background → Mobile Remote**. Remote access is off by default. A paired device can read your chats and working-copy diffs, answer questions, approve actions, send messages and start or cancel tasks. The service must be running and the Mac must be awake.
+On your Mac, open **Settings → Background → Mobile Remote**. Remote access is off by default. A paired device can read your chats and working-copy diffs, answer questions, send messages and start or cancel tasks. The service must be running and the Mac must be awake.
 
 1. Choose **Tailscale** to connect over your tailnet, **Local Network** for trusted private Wi-Fi, or **Localhost only** to use a browser on this Mac. If you have several addresses, choose the one your device can reach. The default port is 7742.
 2. Turn on **Allow remote access**. For Local Network, compare the certificate’s SHA-256 fingerprint with the one in Settings before trusting it. If your phone can’t show the fingerprint, use Tailscale. Keep the service on a private network.

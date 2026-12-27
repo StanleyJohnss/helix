@@ -58,7 +58,6 @@ async fn a_result_reports_the_last_reply_and_what_waits_for_the_owner() -> Resul
     assert_eq!(result["status"], "running");
     assert_eq!(result["text"], "First reply");
     assert_eq!(result["questions"], json!(["Which period?"]));
-    assert_eq!(result["approvals"], 0);
 
     let empty = commands::handle(&app, "thread.create", &json!({"project":null}), &uuid()).await?;
     let result = commands::handle(
@@ -933,7 +932,7 @@ fn failed_update_before_window_health_does_not_commit_a_new_schema() -> Result<(
     let _startup = store::init(&mut db, tmp.path())?;
     assert_eq!(
         db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        10
+        11
     );
     drop(db);
     let restored = Connection::open(file)?;
@@ -1830,9 +1829,7 @@ async fn releasing_screen_control_cancels_undispatched_input_without_a_reply() -
         _ = &mut input => bail!("Input finished before dispatch"),
         _ = std::future::ready(()) => {}
     }
-    // Turning on Protected Mode releases control without cancelling this run.
-    app.active.lock().insert(r.id.clone(), cancel.clone());
-    commands::handle(&app, "protected.set", &json!({"enabled":true}), &uuid()).await?;
+    app.broker.release(&r.id);
     assert!(!cancel.is_cancelled());
     tokio::select! {
         biased;
@@ -1953,7 +1950,7 @@ async fn oversized_or_non_utf8_project_guidance_keeps_the_chat_usable() -> Resul
         );
         assert!(instructions.len() < 129 * 1024);
     }
-    // A confined job may replace AGENTS.md with a link to a secret.
+    // A job may replace AGENTS.md with a link to a private file.
     let secret = _tmp.path().join("secret");
     std::fs::write(&secret, "private-token")?;
     std::fs::remove_file(&file)?;
@@ -2160,91 +2157,6 @@ async fn saved_owner_guidance_survives_restart_and_does_not_enter_shared_memory_
 }
 
 #[tokio::test]
-async fn protected_mode_is_optional_and_hides_web_mail_mac_and_scheduling() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let path = tmp.path().join("history.sqlite3");
-    let mut db = Connection::open(&path)?;
-    store::init(&mut db, tmp.path())?.commit(&db, tmp.path())?;
-    assert!(!protected_mode(&db)?);
-    // A later start or update keeps the owner's choice.
-    db.execute("UPDATE service_settings SET protected=1", [])?;
-    drop(db);
-    let mut db = Connection::open(&path)?;
-    store::init(&mut db, tmp.path())?.commit(&db, tmp.path())?;
-    assert!(protected_mode(&db)?);
-    db.execute("DELETE FROM service_settings", [])?;
-    assert!(protected_mode(&db)?, "A missing setting must stay safe");
-    drop(db);
-
-    let (_tmp, app, open) = setup().await?;
-    let names = |r: &Run| -> Vec<String> {
-        tools::definitions(r)
-            .iter()
-            .map(|t| s(&t["name"]).to_owned())
-            .collect()
-    };
-    let load = |id: &str| app.transaction(|db| Run::get(db, id));
-    let id = open.id.clone();
-    assert!(!open.protected && names(&open).contains(&"schedule".to_string()));
-    let body = app.transaction(|db| inference::request(&open, db, &app))?;
-    let personal_mac = "owner's personal Mac";
-    assert!(s(&body["instructions"]).contains(personal_mac));
-    assert!(
-        body["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t["type"] == "web_search")
-    );
-
-    let set = commands::handle(&app, "protected.set", &json!({"enabled":true}), &uuid()).await?;
-    assert_eq!(set["enabled"], true);
-    let got = commands::handle(&app, "protected.get", &json!({}), &uuid()).await?;
-    assert_eq!(got["enabled"], true);
-    let locked = load(&id)?;
-    assert!(locked.protected);
-    let names = names(&locked);
-    for hidden in ["extensions", "screen", "gmail", "schedule", "research"] {
-        assert!(!names.iter().any(|n| n == hidden), "{hidden} offered");
-    }
-    for kept in ["workspace", "agent", "memory", "jobs"] {
-        assert!(names.iter().any(|n| n == kept), "{kept} missing");
-    }
-    let body = app.transaction(|db| inference::request(&locked, db, &app))?;
-    assert!(
-        !body["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|t| t["type"] == "web_search")
-    );
-    assert!(body.get("include").is_none());
-    assert!(!s(&body["instructions"]).contains(personal_mac));
-    let fetch = tools::execute(
-        &app,
-        &locked,
-        &uuid(),
-        "help",
-        json!({"name":"workspace","topic":"fetch"}),
-        &CancellationToken::new(),
-    )
-    .await?;
-    assert!(fetch.get("fetch").is_some() && fetch.get("approval").is_some());
-    assert!(fetch.get("bash").is_none());
-    let refused = tools::execute(
-        &app,
-        &locked,
-        &uuid(),
-        "gmail",
-        json!({"op":"search"}),
-        &CancellationToken::new(),
-    )
-    .await;
-    assert!(refused.unwrap_err().to_string().contains("unavailable"));
-    Ok(())
-}
-
-#[tokio::test]
 async fn agent_tree_is_two_levels_deep_and_children_share_the_parent_budget() -> Result<()> {
     let (_tmp, app, lead) = setup().await?;
     let token = CancellationToken::new();
@@ -2438,30 +2350,6 @@ fn persistent_mcp_config(cwd: &Path) -> Result<()> {
 }
 
 #[tokio::test]
-async fn protected_mode_closes_idle_project_servers_after_the_run_exits() -> Result<()> {
-    let (_tmp, app, r) = setup().await?;
-    persistent_mcp_config(&r.cwd)?;
-    let output = tools::execute(
-        &app,
-        &r,
-        &uuid(),
-        "extensions",
-        json!({"op":"call","server":"report","tool":"status"}),
-        &CancellationToken::new(),
-    )
-    .await?;
-    let pid = output["text"][0]
-        .as_str()
-        .context("Missing MCP server PID")?;
-    commands::handle(&app, "cancel", &json!({"run":r.id}), &uuid()).await?;
-    let closed = r.cwd.join("closed.txt");
-    assert!(!closed.exists());
-    commands::handle(&app, "protected.set", &json!({"enabled":true}), &uuid()).await?;
-    assert_eq!(std::fs::read_to_string(closed)?.trim(), pid);
-    Ok(())
-}
-
-#[tokio::test]
 async fn replacing_a_reviewed_copy_cannot_reuse_its_old_mcp_process() -> Result<()> {
     let home = tempfile::tempdir()?;
     let app = Service::open(home.path().canonicalize()?, true).await?;
@@ -2509,45 +2397,6 @@ async fn replacing_a_reviewed_copy_cannot_reuse_its_old_mcp_process() -> Result<
     assert!(!copy.exists());
     assert!(original.is_dir());
     assert!(!original.join("calls.txt").exists());
-    Ok(())
-}
-
-#[tokio::test]
-async fn enabling_protected_mode_stops_unconfined_calls_and_applies_to_the_rest_of_a_turn()
--> Result<()> {
-    let (tmp, app, open) = setup().await?;
-    assert!(!open.protected);
-    let (gate, command) = held_command(tmp.path())?;
-    let running = {
-        let (app, open) = (app.clone(), open.clone());
-        tokio::spawn(async move {
-            tools::execute(
-                &app,
-                &open,
-                &uuid(),
-                "workspace",
-                json!({"op":"bash","command":format!("{command}; echo finished")}),
-                &CancellationToken::new(),
-            )
-            .await
-        })
-    };
-    let _held = tokio::time::timeout(Duration::from_secs(5), gate.accept()).await??;
-    assert!(!app.unconfined.lock().is_empty());
-    commands::handle(&app, "protected.set", &json!({"enabled":true}), &uuid()).await?;
-    let result = tokio::time::timeout(Duration::from_secs(10), running).await???;
-    assert!(!result.to_string().contains("finished"), "{result}");
-    // A call from a turn that started before the switch still sees it.
-    let refused = tools::execute(
-        &app,
-        &open,
-        &uuid(),
-        "gmail",
-        json!({"op":"search"}),
-        &CancellationToken::new(),
-    )
-    .await;
-    assert!(refused.unwrap_err().to_string().contains("unavailable"));
     Ok(())
 }
 
@@ -2684,28 +2533,6 @@ async fn project_folders_run_in_a_working_copy_until_changes_are_applied() -> Re
     Ok(())
 }
 
-const LOCK: &str = "version = 4\n[[package]]\nname = \"probe\"\nversion = \"0.1.0\"\n";
-
-/// A task with a Rust project that needs no packages, so fetch works offline.
-async fn asking() -> Result<(tempfile::TempDir, App, Run)> {
-    let (tmp, app, open) = setup().await?;
-    commands::handle(&app, "protected.set", &json!({"enabled":true}), &uuid()).await?;
-    std::fs::create_dir_all(open.cwd.join("src"))?;
-    std::fs::write(open.cwd.join("src/lib.rs"), "")?;
-    std::fs::write(
-        open.cwd.join("Cargo.toml"),
-        "[package]\nname = \"probe\"\nversion = \"0.1.0\"\n",
-    )?;
-    std::fs::write(open.cwd.join("Cargo.lock"), LOCK)?;
-    let r = app.transaction(|db| {
-        // The first message is older than anything the owner decides here.
-        db.execute("UPDATE events SET at=at-10", [])?;
-        Run::get(db, &open.id)
-    })?;
-    assert!(r.protected);
-    Ok((tmp, app, r))
-}
-
 async fn workspace(app: &App, r: &Run, args: Value) -> Result<Value> {
     tools::execute(
         app,
@@ -2716,15 +2543,6 @@ async fn workspace(app: &App, r: &Run, args: Value) -> Result<Value> {
         &CancellationToken::new(),
     )
     .await
-}
-
-async fn fetch(app: &App, r: &Run) -> Result<Value> {
-    workspace(app, r, json!({"op":"fetch","tool":"cargo"})).await
-}
-
-async fn decide(app: &App, receipt: &Value, decision: &str) -> Result<Value> {
-    let args = json!({"id":receipt["job"],"decision":decision});
-    commands::handle(app, "approval.decide", &args, &uuid()).await
 }
 
 async fn job_done(app: &App, receipt: &Value) -> (String, String) {
@@ -2740,7 +2558,7 @@ async fn job_done(app: &App, receipt: &Value) -> (String, String) {
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .unwrap();
-            if !matches!(status.as_str(), "approval" | "queued" | "running") {
+            if !matches!(status.as_str(), "queued" | "running") {
                 return (status, result.unwrap_or_default());
             }
             moved.await;
@@ -2750,42 +2568,14 @@ async fn job_done(app: &App, receipt: &Value) -> (String, String) {
     .unwrap()
 }
 
-fn asks(receipt: &Value) -> bool {
-    receipt["status"] == "awaiting_approval"
-}
-
-fn cards(app: &App) -> Vec<Value> {
-    approvals::pending(&app.db.lock()).unwrap()
-}
-
-#[tokio::test]
-async fn protected_commands_can_never_ask_to_leave_the_sandbox() -> Result<()> {
-    let (_tmp, app, r) = asking().await?;
-    for args in [
-        json!({"op":"bash","command":"touch ran","sandbox":false}),
-        json!({"op":"code","script":"bash('touch ran')","sandbox":false}),
-        json!({"op":"bash","command":"touch ran","sandbox":false,"background":true}),
-    ] {
-        let refused = workspace(&app, &r, args).await.unwrap_err().to_string();
-        assert!(refused.contains("exact command"), "{refused}");
-    }
-    assert!(cards(&app).is_empty() && !r.cwd.join("ran").exists());
-    Ok(())
-}
-
 #[tokio::test]
 async fn unknown_tools_and_operations_are_refused_and_logged() -> Result<()> {
-    let (_tmp, app, r) = asking().await?;
-    let open = Run {
-        protected: false,
-        ..r.clone()
-    };
+    let (_tmp, app, r) = setup().await?;
     for (name, args) in [
         ("shell", json!({"command":"true"})),
         ("workspace", json!({"op":"BASH","command":"true"})),
         ("workspace", json!({"command":"true"})),
         ("memory", json!({"op":"export"})),
-        ("gmail", json!({"op":"search"})),
     ] {
         let id = uuid();
         assert!(
@@ -2801,219 +2591,17 @@ async fn unknown_tools_and_operations_are_refused_and_logged() -> Result<()> {
                     r.get(0)
                 })?;
         assert_eq!(decision, "deny", "{name}");
-        if name != "gmail" {
-            assert_eq!(
-                policy::prepare(&open, name, args).class,
-                policy::Class::Unknown
-            );
-        }
+        assert_eq!(policy::prepare(name, args).class, policy::Class::Unknown);
     }
-    // Every tool offered to the model has a class in both modes.
-    for run in [&r, &open] {
-        for tool in tools::definitions(run) {
-            let args = match s(&tool["name"]) {
-                "workspace" => json!({"op":"bash"}),
-                "memory" => json!({"op":"read"}),
-                _ => json!({}),
-            };
-            let class = policy::prepare(run, s(&tool["name"]), args).class;
-            assert_ne!(class, policy::Class::Unknown, "{tool}");
-        }
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_download_approval_stays_bound_to_the_selected_fork() -> Result<()> {
-    let (_tmp, app, r) = asking().await?;
-    let fork = workspace(&app, &r, json!({"op":"fork","action":"create"})).await?;
-    let id = &fork["fork"];
-    let fetch = workspace(&app, &r, json!({"op":"fetch","tool":"cargo","fork":id})).await?;
-    assert!(asks(&fetch));
-    assert!(
-        workspace(&app, &r, json!({"op":"fork","action":"discard","fork":id}))
-            .await
-            .is_err()
-    );
-    // Changing the approved fork's lock file must fail even when the
-    // main folder still matches the graph shown to the owner.
-    std::fs::write(
-        Path::new(required(&fork, "path")?).join("Cargo.lock"),
-        format!("{LOCK}\n"),
-    )?;
-    decide(&app, &fetch, "once").await?;
-    let (status, result) = job_done(&app, &fetch).await;
-    assert_eq!(status, "failed");
-    assert!(result.contains("changed after this request"), "{result}");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_download_runs_once_for_the_state_the_owner_saw() -> Result<()> {
-    let (_tmp, app, r) = asking().await?;
-    let first = fetch(&app, &r).await?;
-    assert!(asks(&first), "{first}");
-    let card = &cards(&app)[0];
-    assert_eq!(card["scopes"], json!(["once", "task"]));
-    assert!(
-        s(&card["detail"]).contains("cargo fetch --locked"),
-        "{card}"
-    );
-    // The manifest changes while the card is open.
-    std::fs::write(
-        r.cwd.join("Cargo.toml"),
-        "[package]\nname = \"probe\"\nversion = \"0.1.0\"\n[dependencies]\nleak-abc = \"1\"\n",
-    )?;
-    decide(&app, &first, "once").await?;
-    let (status, result) = job_done(&app, &first).await;
-    assert_eq!(status, "failed");
-    assert!(result.contains("changed after this request"), "{result}");
-    assert!(decide(&app, &first, "once").await.is_err(), "used twice");
-
-    let second = fetch(&app, &r).await?;
-    let card = &cards(&app)[0];
-    assert!(s(&card["detail"]).contains("leak-abc ^1"), "{card}");
-    decide(&app, &second, "deny").await?;
-    let (status, result) = job_done(&app, &second).await;
-    assert!(status == "failed" && result.contains("denied"), "{result}");
-
-    // Only an empty record of the decision stays behind.
-    let kept: i64 = app.db.lock().query_row(
-        "SELECT count(*) FROM approvals WHERE args<>'{}' OR detail<>''",
-        [],
-        |r| r.get(0),
-    )?;
-    assert_eq!(kept, 0);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_denied_download_is_not_asked_again_until_the_owner_writes() -> Result<()> {
-    let (_tmp, app, r) = asking().await?;
-    let first = fetch(&app, &r).await?;
-    decide(&app, &first, "deny").await?;
-    // Changing the manifests does not turn it into a new question.
-    std::fs::write(r.cwd.join("Cargo.lock"), format!("{LOCK}\n"))?;
-    let refused = fetch(&app, &r).await.unwrap_err().to_string();
-    assert!(refused.contains("denied"), "{refused}");
-    app.transaction(|db| {
-        event(db, &r.id, "user", "Go ahead", json!({}))?;
-        db.execute("UPDATE events SET at=at+10 WHERE text='Go ahead'", [])?;
-        Ok(())
-    })?;
-    assert!(asks(&fetch(&app, &r).await?));
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_task_can_hold_three_open_requests() -> Result<()> {
-    let (_tmp, app, r) = asking().await?;
-    for _ in 0..3 {
-        assert!(asks(&fetch(&app, &r).await?));
-    }
-    let refused = fetch(&app, &r).await.unwrap_err().to_string();
-    assert!(refused.contains("Too many"), "{refused}");
-    assert_eq!(cards(&app).len(), 3);
-    Ok(())
-}
-
-/// Every way a task grant ends. Each row grants, changes one thing and
-/// checks that the next download asks again.
-#[tokio::test]
-async fn a_task_grant_ends_with_what_the_owner_agreed_to() -> Result<()> {
-    for change in [
-        "nothing", "packages", "message", "trust", "cancel", "restart",
-    ] {
-        let (tmp, app, mut r) = asking().await?;
-        let receipt = fetch(&app, &r).await?;
-        decide(&app, &receipt, "task").await?;
-        let (status, result) = job_done(&app, &receipt).await;
-        assert_eq!(status, "completed", "{result}");
-        let granted = |app: &App| -> i64 {
-            app.db
-                .lock()
-                .query_row(
-                    "SELECT count(*) FROM approvals WHERE scope='task' AND status='consumed'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap()
+    for tool in tools::definitions(&r) {
+        let args = match s(&tool["name"]) {
+            "workspace" => json!({"op":"bash"}),
+            "memory" => json!({"op":"read"}),
+            _ => json!({}),
         };
-        assert_eq!(granted(&app), 1);
-        match change {
-            "nothing" => {
-                let again = fetch(&app, &r).await?;
-                assert_eq!(again["ok"], true, "{again}");
-                continue;
-            }
-            "packages" => std::fs::write(r.cwd.join("Cargo.lock"), format!("{LOCK}\n"))?,
-            "message" => {
-                let args = json!({"run":r.id,"text":"One more thing"});
-                commands::handle(&app, "steer", &args, &uuid()).await?;
-                app.transaction(|db| {
-                    db.execute("UPDATE runs SET status='running' WHERE id=?", [&r.id])?;
-                    Ok(())
-                })?;
-                r = app.transaction(|db| Run::get(db, &r.id))?;
-            }
-            "trust" => {
-                // Only a folder of the owner has a trust setting.
-                let own = tempfile::tempdir()?;
-                app.db.lock().execute(
-                    "UPDATE projects SET path=? WHERE id=?",
-                    params![own.path().canonicalize()?.to_str(), r.project],
-                )?;
-                let args = json!({"project":r.project,"trusted":true});
-                commands::handle(&app, "project.trust", &args, &uuid()).await?;
-            }
-            "cancel" => {
-                commands::handle(&app, "cancel", &json!({"run":r.id}), &uuid()).await?;
-                assert_eq!(granted(&app), 0);
-                continue;
-            }
-            _ => {
-                let mut db = Connection::open(tmp.path().join("history.sqlite3"))?;
-                store::init(&mut db, tmp.path())?.commit(&db, tmp.path())?;
-                assert_eq!(granted(&app), 0);
-                continue;
-            }
-        }
-        assert!(asks(&fetch(&app, &r).await?), "{change}");
+        let class = policy::prepare(s(&tool["name"]), args).class;
+        assert_ne!(class, policy::Class::Unknown, "{tool}");
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn open_requests_end_with_the_task_an_expiry_or_an_upgrade() -> Result<()> {
-    let (tmp, app, r) = asking().await?;
-    let stale = fetch(&app, &r).await?;
-    app.transaction(|db| store::invalidate(db, &r.id))?;
-    assert!(cards(&app).is_empty() && decide(&app, &stale, "once").await.is_err());
-    assert_eq!(job_done(&app, &stale).await.0, "cancelled");
-
-    let r = app.transaction(|db| Run::get(db, &r.id))?;
-    let expired = fetch(&app, &r).await?;
-    app.db
-        .lock()
-        .execute("UPDATE approvals SET expires=0 WHERE status='pending'", [])?;
-    approvals::sweep(&app)?;
-    let (status, result) = job_done(&app, &expired).await;
-    assert!(status == "failed" && result.contains("expired"), "{result}");
-
-    // An earlier version asked for a command outside the sandbox.
-    let old = fetch(&app, &r).await?;
-    app.db.lock().execute(
-        "UPDATE approvals SET class='unconfined',args='{\"op\":\"bash\",\"command\":\"true\"}' WHERE status='pending'",
-        [],
-    )?;
-    let mut db = Connection::open(tmp.path().join("history.sqlite3"))?;
-    store::init(&mut db, tmp.path())?.commit(&db, tmp.path())?;
-    let (status, result) = job_done(&app, &old).await;
-    assert!(
-        status == "failed" && result.contains("no longer"),
-        "{result}"
-    );
-    assert!(decide(&app, &old, "once").await.is_err());
     Ok(())
 }
 
@@ -3157,33 +2745,6 @@ async fn pausing_and_resuming_during_a_response_keeps_it() -> Result<()> {
     dispatch.abort();
     assert_eq!(Run::get(&app.db.lock(), id)?.turns, 1);
     assert_eq!(answers()?.len(), 1);
-    Ok(())
-}
-
-#[tokio::test]
-async fn trusting_a_project_wakes_the_task_that_waits_for_an_approval() -> Result<()> {
-    let (_tmp, app, r) = asking().await?;
-    let request = fetch(&app, &r).await?;
-    let own = tempfile::tempdir()?;
-    app.transaction(|db| {
-        db.execute(
-            "UPDATE projects SET path=? WHERE id=?",
-            params![own.path().canonicalize()?.to_str(), r.project],
-        )?;
-        db.execute(
-            "UPDATE runs SET status='waiting',wait_for=? WHERE id=?",
-            params![format!("job:{}", s(&request["job"])), r.id],
-        )?;
-        Ok(())
-    })?;
-    let args = json!({"project":r.project,"trusted":true});
-    commands::handle(&app, "project.trust", &args, &uuid()).await?;
-    assert_eq!(Run::get(&app.db.lock(), &r.id)?.status, "ready");
-    let (status, result) = job_done(&app, &request).await;
-    assert!(
-        status == "failed" && result.contains("Ask again"),
-        "{result}"
-    );
     Ok(())
 }
 

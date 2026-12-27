@@ -85,7 +85,6 @@ enum HelixRestartError: LocalizedError {
             self.planNotice()
         }
         session.notify = { [weak self] question in self?.notify(question) }
-        session.notifyApproval = { [weak self] approval in self?.notifyApproval(approval) }
         session.notifyEnded = { [weak self] thread in self?.notifyEnded(thread) }
 
         #if HELIX_UI_TESTING
@@ -589,7 +588,7 @@ enum HelixRestartError: LocalizedError {
     private func updateStatus() {
         guard let item else { return }
         let active = session.threads.filter(\.isActive)
-        let signature = [String(session.stopped)] + active.map(\.recordID) + session.questions.map(\.recordID) + session.approvals.map(\.recordID)
+        let signature = [String(session.stopped)] + active.map(\.recordID) + session.questions.map(\.recordID)
             + session.threads.map { $0.string("title") }
         guard signature != statusSignature else { return }
         statusSignature = signature
@@ -599,7 +598,7 @@ enum HelixRestartError: LocalizedError {
         menu.addItem(withTitle: "Show Helix", action: #selector(showMain), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Quick Entry…", action: #selector(openQuickEntry), keyEquivalent: "").target = self
         menu.addItem(withTitle: "Schedules", action: #selector(scheduled), keyEquivalent: "").target = self
-        item.button?.toolTip = "Helix · \(active.count) active · \(session.questions.count) questions · \(session.approvals.count) approvals"
+        item.button?.toolTip = "Helix · \(active.count) active · \(session.questions.count) questions"
         if !session.stopped {
             for (title, rows) in [("Questions", session.questions), ("Active chats", active)] where !rows.isEmpty {
                 menu.addItem(.separator())
@@ -746,11 +745,6 @@ enum HelixRestartError: LocalizedError {
     private func notify(_ question: HelixObject) {
         let thread = question.string("thread")
         if away(from: thread) { HelixNotices.shared.question(question.recordID, in: thread) }
-    }
-
-    private func notifyApproval(_ approval: HelixObject) {
-        let thread = approval.string("thread")
-        if away(from: thread) { HelixNotices.shared.approval(approval.recordID, in: thread) }
     }
 
     /// With Helix in front, the chat list already shows what ended.

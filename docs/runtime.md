@@ -6,6 +6,8 @@ Helix runs its own Rust service. One process in the user’s session owns the st
 
 Helix runs as the Mac owner. Astra can use the available tools by default. The owner signs in to ChatGPT, connects Gmail, selects a Chrome tab and grants macOS permissions separately. Tools stay available across project switches, restarts, updates, follow-ups and interruptions with a new message. Explicit restrictions from the user still apply.
 
+**Upgrading to 0.3.5.** If your previous installation restricted commands to offline work, the update stops unfinished runs and pauses schedules. Review the instructions before starting work again or [resuming a schedule](schedules.md#managing-tasks). Commands now have access to the files and network available to your Mac account. The service closes outstanding dependency download requests without running them.
+
 The service gives each chat outside a project its own working folder. Runs of the same schedule outside a project share `schedules/<id>/workspace`, including follow-ups in those chats. When a chat changes projects, the service moves memory for both the chat and its subagents. The same transaction ends shared access to previous materials. Files stay in place. Active runs and scheduled chats keep their original project.
 
 The [service](../src/main.rs) uses Tokio, a local Unix socket that checks the owner and process, SQLite in WAL mode and files in `~/Library/Application Support/org.helix.desktop`. The [protocol](ipc.md) lets the client retrieve changes to a streaming reply since a cursor. The schema stores the selected model, its context window, reasoning effort and request phase. The model and window were added in version 6. The service stores the owner’s instructions separately from the archive and working notes. Migration to version 6 adds eligible chat history from the original working folder to project search.
@@ -62,7 +64,7 @@ The [service](../src/workspace.rs) tracks source history by the canonical path o
 - Before `fork apply` or a restore into the main project, the service records a `safety_snapshot`. The merge compares the current tree with the base and the selected result. A fork’s base is fixed at creation. For a rollback, the service uses the last explicit snapshot or the run’s baseline and tracks changes observed during synchronous commands. This is a mutable list of changes without a separate command history. A background command can run alongside an editor. Its changes outside snapshots stay on the current side of the merge. During a single synchronous command, the service cannot distinguish concurrent writers in a shared directory. Use forks for parallel work.
 - A conflicted file stays in place. Other files may already have changed. The response lists changes, conflicts, skipped paths and errors, and flags a change of `HEAD`. To undo the operation, restore its safety snapshot. After a crash, the service never retries the write automatically.
 
-A fork keeps the command’s protection mode. With Protected Mode off, absolute paths and links can lead back to the original project. `jobs` shows the fork for a command or subagent. You can remove a fork with `discard` once its agents and commands have finished. The service closes its MCP sessions before deleting the folder.
+Absolute paths and links in a fork can lead back to the original project. `jobs` shows the fork for a command or subagent. You can remove a fork with `discard` once its agents and commands have finished. The service closes its MCP sessions before deleting the folder.
 
 Once per UTC day, at the first opportunity, the service checks data from runs that ended more than 30 days ago. It skips projects with open work, including paused and waiting runs. Cleanup preserves pinned snapshots, forks with a pinned snapshot or base, and the bases of remaining forks. Reported fork sizes include shared APFS blocks, so their sum can exceed actual disk usage.
 
@@ -74,7 +76,7 @@ Daily maintenance enables incremental vacuum, reclaims up to 2,048 free pages an
 
 ### Snapshot reads
 
-A blocking worker pins a read-only WAL snapshot while it copies the service’s temporary cursors and live text tails. The writer is then free while the worker builds the response. Only an update waiting for its first healthy window reads uncommitted history on the writer. A single cached selection reuses unchanged question, approval, follow-up, agent, command and schedule lists. Schedule views also expire when the clock advances because daily counts can change without a write.
+A blocking worker pins a read-only WAL snapshot while it copies the service’s temporary cursors and live text tails. The writer is then free while the worker builds the response. Only an update waiting for its first healthy window reads uncommitted history on the writer. A single cached selection reuses unchanged question, follow-up, agent, command and schedule lists. Schedule views also expire when the clock advances because daily counts can change without a write.
 
 ## Downloads
 

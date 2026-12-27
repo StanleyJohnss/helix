@@ -64,11 +64,6 @@ final class HelixNotices: ObservableObject {
         post(id, "Helix has a question", "Open the chat to review it.", ["thread": thread, "question": id])
     }
 
-    func approval(_ id: String, in thread: String) {
-        guard mode != .off else { return }
-        post(id, "Helix needs your approval", "Open the chat to review it.", ["thread": thread])
-    }
-
     func ended(_ thread: [String: Any]) {
         guard mode == .all, let id = thread["id"] as? String, let run = thread["last_run"] as? String else { return }
         post(run, thread["status"] as? String == "failed" ? "Task failed" : "Task finished",

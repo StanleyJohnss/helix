@@ -179,10 +179,6 @@ import SwiftUI
             let args: HelixObject = ["project": project.recordID, "branches_only": draft != nil]
             let value = try await session.transport.send("git.worktree_list", args)
             guard !Task.isCancelled, let reply = value as? HelixObject else { return }
-            if reply.flag("protected") {
-                error = "Git is off in Protected Mode."
-                return
-            }
             items = reply.rows("worktrees").compactMap(HelixWorktree.Status.init)
             if reply["repo"] as? Bool == false, draft != nil || items.isEmpty {
                 error = "The primary folder isn’t a Git repository."

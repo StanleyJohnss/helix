@@ -197,7 +197,7 @@ struct HelixRow: Identifiable {
             }
             events[root(run), default: []].append(event)
         }
-        // Open decisions live with the composer, including when the original
+        // Open questions live with the composer, including when the original
         // event has scrolled out of the service's current window.
         let questions = Dictionary(grouping: session.snapshot.rows("questions").filter {
             $0.string("status") != "open"
@@ -757,7 +757,6 @@ extension View {
         if let question = session.preferredQuestion(in: thread.recordID) {
             return (.ask, question.rows("items").first?.string("title", "Needs an answer") ?? "Needs an answer", 0)
         }
-        if session.hasApproval(in: thread.recordID) { return (.ask, "Needs your approval", 0) }
         if session.hasUnreadResult(thread) {
             return (.done, "Finished " + HelixFormat.date(thread.number("updated")) + ", not read yet", 1)
         }
