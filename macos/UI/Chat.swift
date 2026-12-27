@@ -362,8 +362,21 @@ struct HelixRow: Identifiable {
                 if passage || waitingAtComposer { continue }
                 rows.insert(HelixRow(id: "run-" + id, kind: .tail(disclosure: disclosure && !inline), record: run, owner: id), at: start)
             } else if disclosure || !history.isEmpty || ["failed", "cancelled"].contains(run.string("status")) {
+                // Keep a collapsed run summary directly above the final reply,
+                // never floating above a follow-up message or answered question.
+                let anchor: Int
+                if visible {
+                    anchor = start
+                } else {
+                    anchor = rows[start...].lastIndex {
+                        switch $0.kind {
+                        case .user, .said, .question: true
+                        default: false
+                        }
+                    }.map { $0 + 1 } ?? start
+                }
                 rows.insert(HelixRow(id: "run-" + id, kind: .header(disclosure: disclosure), record: run,
-                                     owner: id, expansionPrefix: prefix), at: start)
+                                     owner: id, expansionPrefix: prefix), at: anchor)
             }
         }
         return rows

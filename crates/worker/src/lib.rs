@@ -406,7 +406,7 @@ pub fn help() -> Value {
             "example": {"op":"bash","command":"cat","stdin":"hello\n","background":true},
             "input":"Bash -e -o pipefail in the project. Optional stdin text. interactive:true queues a job with piped input. Use jobs with {job,stdin} and close with eof:true."
         },
-        "background":"Use background:true without shell &. Call wait with {for:'job:ID'} using the returned job ID. Optional timeout_secs (positive integer) covers the whole job.",
+        "background":"Use background:true without shell &. Call wait with {for:'job:ID'} when you need its result; omit wait to leave a long-lived process (such as caffeinate or a dev server) running after your reply. Optional timeout_secs (positive integer) covers the whole job.",
         "code": {
             "example": {"op":"code","script":"return {dir:bash('pwd').trim(), jobs:tool('jobs').jobs.length}"},
             "script":"QuickJS async body. Synchronous bash(command) returns combined text directly, e.g. return bash('cat \"$HELIX_SCRATCH/file\"'). Use .preview on the result of tool('workspace',{op:'bash',command}), never on bash(). patch(diff) returns an edit summary and tool(name,args={}) a JSON result. Use print(value) or return for selected output.",

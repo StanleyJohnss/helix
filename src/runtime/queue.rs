@@ -2,7 +2,7 @@
 use super::drive;
 use crate::{
     App, Service, clip, commands,
-    store::{Run, find, finish},
+    store::{Run, finish},
     workspace,
 };
 use anyhow::Result;
@@ -159,15 +159,33 @@ fn claim(app: &App) -> Result<()> {
                 })
                 .await;
             }
-            if find(&app.db.lock(), "SELECT status FROM runs WHERE id=?", [&id])
+            let terminal = {
+                let db = app.db.lock();
+                db.query_row(
+                    "SELECT status, parent, account FROM runs WHERE id=?",
+                    [&id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    },
+                )
                 .ok()
-                .flatten()
-                .is_some_and(|v| matches!(v.as_str(), "failed" | "completed" | "cancelled"))
+            };
+            if let Some((status, parent, account)) = terminal
+                && matches!(status.as_str(), "failed" | "completed" | "cancelled")
             {
-                app.cancel_tasks(&id);
+                // A completed lead run can leave long-lived background jobs
+                // (such as `caffeinate` or a dev server) running and stoppable.
+                if status == "completed" && parent.is_none() {
+                    app.release_run(&id);
+                } else {
+                    app.cancel_tasks(&id);
+                }
                 if let Some(provider) = &app.provider
-                    && let Ok(Some(account)) =
-                        find(&app.db.lock(), "SELECT account FROM runs WHERE id=?", [&id])
+                    && !account.is_empty()
                 {
                     provider.finish_run(&account, &id);
                 }
@@ -184,7 +202,11 @@ fn claim(app: &App) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{now, required, s, store::rows, tools, uuid};
+    use crate::{
+        now, required, s,
+        store::{find, rows},
+        tools, uuid,
+    };
     use rusqlite::params;
     use serde_json::json;
     use tokio_util::sync::CancellationToken;

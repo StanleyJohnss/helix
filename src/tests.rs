@@ -2861,6 +2861,107 @@ async fn a_missing_final_answer_gets_exactly_one_more_turn() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_final_answer_without_wait_finishes_even_with_a_background_job() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let app = Service::open(tmp.path().canonicalize()?, true).await?;
+    let (gate, command) = held_command(tmp.path())?;
+    let launch = json!({"name":"workspace","args":{"op":"bash","command":format!("{command}; echo done"),"background":true}});
+    let script = json!([[launch], ["Daemon started."]]);
+    let started = commands::handle(
+        &app,
+        "chat.start",
+        &json!({"thread":uuid(),"text":format!("fixture:{script}")}),
+        &uuid(),
+    )
+    .await?;
+    let id = required(&started, "run")?.to_owned();
+    let dispatch = tokio::spawn(runtime::dispatch(app.clone()));
+    let (stream, _) = match tokio::time::timeout(Duration::from_secs(10), gate.accept()).await {
+        Ok(res) => res?,
+        Err(_) => {
+            let db = app.db.lock();
+            let evs = rows(
+                &db,
+                "SELECT json_object('kind',kind,'text',text,'data',json(data)) FROM events WHERE run=?",
+                [&id],
+            )?;
+            let run = Run::get(&db, &id)?;
+            bail!(
+                "Background job did not start: run={} events={evs:?}",
+                run.status
+            );
+        }
+    };
+    let run = tokio::time::timeout(
+        Duration::from_secs(30),
+        wait_for_run(&app, &id, |status| status == "completed"),
+    )
+    .await
+    .context("Lead run slept instead of completing")??;
+    assert_eq!(run.status, "completed");
+    let job_id: String = {
+        let db = app.db.lock();
+        let kind: String = db.query_row(
+            "SELECT kind FROM events WHERE run=? AND text='Daemon started.'",
+            [&id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(kind, "assistant");
+        db.query_row(
+            "SELECT id FROM jobs WHERE run=? AND status='running'",
+            [&id],
+            |row| row.get(0),
+        )?
+    };
+    commands::handle(
+        &app,
+        "job.control",
+        &json!({"run":id,"job":job_id,"signal":"KILL"}),
+        &uuid(),
+    )
+    .await?;
+    drop(stream);
+    drop(gate);
+    // Commentary without a final answer still waits for the running job.
+    let tmp2 = tempfile::tempdir()?;
+    let (gate2, command2) = held_command(tmp2.path())?;
+    let launch2 =
+        json!({"name":"workspace","args":{"op":"bash","command":command2,"background":true}});
+    let note = json!({"type":"message","role":"assistant","phase":"commentary",
+        "content":[{"type":"output_text","text":"Started, waiting on it.","annotations":[]}]});
+    let script2 = json!([[launch2], [note], ["Finished."]]);
+    let started2 = commands::handle(
+        &app,
+        "chat.start",
+        &json!({"thread":uuid(),"text":format!("fixture:{script2}")}),
+        &uuid(),
+    )
+    .await?;
+    let id2 = required(&started2, "run")?.to_owned();
+    let (stream2, _) = tokio::time::timeout(Duration::from_secs(15), gate2.accept())
+        .await
+        .context("Second background job did not start")??;
+    let waiting = tokio::time::timeout(
+        Duration::from_secs(30),
+        wait_for_run(&app, &id2, |status| status == "waiting"),
+    )
+    .await
+    .context("Unanswered turn with running job did not wait")??;
+    assert_eq!(waiting.status, "waiting");
+    drop(stream2);
+    drop(gate2);
+    let done = tokio::time::timeout(
+        Duration::from_secs(30),
+        wait_for_run(&app, &id2, |status| status == "completed"),
+    )
+    .await
+    .context("Waiting turn did not resume after job exited")??;
+    assert_eq!(done.status, "completed");
+    dispatch.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn job_status_is_short_and_one_full_result_stays_available() -> Result<()> {
     let (_tmp, app, r) = setup().await?;
     app.transaction(|db| {

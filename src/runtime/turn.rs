@@ -265,7 +265,16 @@ pub(super) async fn execute_turn(
                 }
             };
         }
-        if waiting || waits::outstanding(db, r, "any")? {
+        // A running background job alone can outlive an answered lead turn
+        // (such as `caffeinate` or a dev server) unless the model asked to wait
+        // or has not given a final answer yet. Subagents and open questions
+        // still keep the run open.
+        let implicit_wait = if r.parent.is_none() && answered(output) {
+            waits::outstanding(db, r, "child")? || waits::outstanding(db, r, "answer")?
+        } else {
+            waits::outstanding(db, r, "any")?
+        };
+        if waiting || implicit_wait {
             // Providers can omit the message phase or mark a pre-wait update
             // as final. Keep the original output in replay, but present this
             // turn's messages as progress when the run actually goes to sleep.

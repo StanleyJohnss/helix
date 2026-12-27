@@ -326,12 +326,16 @@ impl Service {
         }
         Ok(result)
     }
-    fn cancel_tasks(&self, run: &str) {
+    fn release_run(&self, run: &str) {
         if let Some(token) = self.active.lock().get(run) {
             token.cancel();
         }
         self.broker.release(run);
         self.extensions.lock().release(run);
+    }
+
+    fn cancel_tasks(&self, run: &str) {
+        self.release_run(run);
         let jobs = self.jobs.lock();
         let prefix = format!("{run}:");
         for (key, job) in jobs.iter() {
