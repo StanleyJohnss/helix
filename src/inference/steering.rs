@@ -163,19 +163,19 @@ impl<'a> Delivery<'a> {
                 }
             }
             "helix.steered" | "helix.partial" => {
-                stream.flush(self.app, self.run, self.turn, false)?;
+                stream.flush(self.app, self.run, self.turn)?;
                 self.commit(event)?;
-                *stream = Stream::default();
+                stream.reset_items();
             }
             "helix.replay" => {
                 self.listening = false;
                 self.release()?;
-                stream.flush(self.app, self.run, self.turn, false)?;
-                *stream = Stream::default();
+                stream.flush(self.app, self.run, self.turn)?;
+                stream.reset_items();
                 self.app
                     .transaction(|db| self.detach_tail(db, self.committed, false))?;
             }
-            _ => stream.push(event),
+            _ => stream.receive(self.app, self.run, self.turn, event)?,
         }
         Ok(())
     }
@@ -337,7 +337,7 @@ mod tests {
                     &mut stream,
                     &json!({"type":"response.output_text.delta","output_index":1,"delta":"La"}),
                 )?;
-                stream.flush(&app, &r, "turn", false)?;
+                stream.flush(&app, &r, "turn")?;
                 let mut response = Ok(json!({"output":[first,last]}));
                 delivery.settle(&mut response)?;
                 let response = response?;

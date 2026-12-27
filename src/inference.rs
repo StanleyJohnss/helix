@@ -360,7 +360,8 @@ async fn provider(
 struct Stream {
     commentary: std::collections::HashSet<i64>,
     pending: std::collections::BTreeMap<i64, String>,
-    searches: std::collections::BTreeMap<i64, Value>,
+    stage: Option<&'static str>,
+    public: bool,
     summaries: std::collections::BTreeMap<i64, u64>,
     ready_summaries: std::collections::BTreeMap<i64, String>,
 }
@@ -462,52 +463,107 @@ impl Stream {
             }
             _ => {}
         }
-        if item["item"]["type"] == "web_search_call"
-            && matches!(
-                s(&item["type"]),
-                "response.output_item.added" | "response.output_item.done"
-            )
-        {
-            let mut search = item["item"].clone();
-            if item["type"] == "response.output_item.added" {
-                search["status"] = json!("in_progress");
-            }
-            self.searches.insert(index, search);
-            self.pending.entry(index).or_default();
-        }
     }
 
-    fn flush(&mut self, app: &Service, r: &Run, turn: &str, public: bool) -> Result<()> {
-        if self.pending.is_empty() {
-            return Ok(());
+    fn receive(&mut self, app: &Service, r: &Run, turn: &str, event: &Value) -> Result<()> {
+        let kind = s(&event["type"]);
+        let item = &event["item"];
+        let stage = match (kind, s(&item["type"])) {
+            ("response.output_item.added", "reasoning")
+            | ("response.reasoning_summary_text.delta", _)
+                if !self.public =>
+            {
+                Some("thinking")
+            }
+            ("response.output_item.added", "web_search_call") => Some("search"),
+            ("response.web_search_call.in_progress" | "response.web_search_call.searching", _) => {
+                Some("search")
+            }
+            // The search completion signal can precede the item carrying its
+            // links. Keep the window listening until that item arrives.
+            ("response.output_item.done", _) => None,
+            ("response.output_text.delta", _) if !self.public => Some("streaming"),
+            _ => self.stage,
+        };
+        let search = item["type"] == "web_search_call"
+            && matches!(
+                kind,
+                "response.output_item.added" | "response.output_item.done"
+            );
+        if !search {
+            self.push(event);
+            if self.stage == stage {
+                return Ok(());
+            }
         }
         app.transaction(|db| {
-            for (index, text) in std::mem::take(&mut self.pending) {
+            if self.stage != stage {
+                db.execute(
+                    "UPDATE requests SET stage=? WHERE id=? AND status='pending'",
+                    params![stage, turn],
+                )?;
+                self.stage = stage;
+            }
+            if search {
+                // Publish links with the stage change, after any preceding text. A
+                // waiting window must not wake up to another empty search row.
+                self.write_pending(db, r, turn)?;
+                let index = event["output_index"].as_i64().unwrap_or_default();
                 let source = format!("{turn}:{index}");
-                if let Some(search) = self.searches.remove(&index) {
-                    record_search(db, r, &source, &Value::Null, &search)?;
-                } else if let Some(full) = self.ready_summaries.remove(&index) {
-                    if !full.is_empty() {
-                        record_summary(db, r, &source, &full)?;
-                    } else {
-                        // Some streams deliver only the summary deltas.
-                        let mut full=find(db,"SELECT text FROM live_events WHERE run=? AND source=? AND kind='summary'",params![r.id, source])?.unwrap_or_default();
-                        full.push_str(&text);
-                        finish(db,r,&source,"summary",&full,json!({}))?;
-                    }
-                } else {
-                    let kind = if self.summaries.contains_key(&index) {
-                        "summary"
-                    } else if public || self.commentary.contains(&index) {
-                        "commentary"
-                    } else {
-                        "assistant"
-                    };
-                    append(db,r,&source,kind,&text)?;
+                let mut search = item.clone();
+                if kind == "response.output_item.added" {
+                    search["status"] = json!("in_progress");
                 }
+                record_search(db, r, &source, &Value::Null, &search)?;
             }
             Ok(())
         })
+    }
+
+    fn reset_items(&mut self) {
+        *self = Self {
+            stage: self.stage,
+            public: self.public,
+            ..Default::default()
+        };
+    }
+
+    fn flush(&mut self, app: &Service, r: &Run, turn: &str) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        app.transaction(|db| self.write_pending(db, r, turn))
+    }
+
+    fn write_pending(&mut self, db: &Connection, r: &Run, turn: &str) -> Result<()> {
+        for (index, text) in std::mem::take(&mut self.pending) {
+            let source = format!("{turn}:{index}");
+            if let Some(full) = self.ready_summaries.remove(&index) {
+                if !full.is_empty() {
+                    record_summary(db, r, &source, &full)?;
+                } else {
+                    // Some streams deliver only the summary deltas.
+                    let mut full = find(
+                        db,
+                        "SELECT text FROM live_events WHERE run=? AND source=? AND kind='summary'",
+                        params![r.id, source],
+                    )?
+                    .unwrap_or_default();
+                    full.push_str(&text);
+                    finish(db, r, &source, "summary", &full, json!({}))?;
+                }
+            } else {
+                let kind = if self.summaries.contains_key(&index) {
+                    "summary"
+                } else if self.public || self.commentary.contains(&index) {
+                    "commentary"
+                } else {
+                    "assistant"
+                };
+                append(db, r, &source, kind, &text)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -659,18 +715,20 @@ pub async fn respond(
         .map_err(|error| fit::refused(error, base, sent))
     };
     tokio::pin!(response);
-    let mut stream = Stream::default();
+    let mut stream = Stream {
+        public,
+        ..Default::default()
+    };
     let mut interval = tokio::time::interval(Duration::from_millis(50));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut closed = false;
     let mut first_event = true;
-    let mut stage = None;
     let mut result = loop {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break Err(anyhow::anyhow!("Cancelled")),
             _ = interval.tick(), if !stream.pending.is_empty() => {
-                stream.flush(app, r, turn, public)?;
+                stream.flush(app, r, turn)?;
             }
             prepared = &mut candidate, if delivery.listening => {
                 delivery.listening = false;
@@ -689,22 +747,6 @@ pub async fn respond(
                         availability::refresh_after_request(app);
                     }
                     first_event = false;
-                    let next = match (kind, s(&item["item"]["type"])) {
-                        ("response.output_item.added", "reasoning") | ("response.reasoning_summary_text.delta", _) if !public => Some("thinking"),
-                        ("response.output_item.added", "web_search_call") => Some("search"),
-                        ("response.web_search_call.in_progress" | "response.web_search_call.searching", _) => Some("search"),
-                        ("response.web_search_call.completed", _) => None,
-                        ("response.output_text.delta", _) if !public => Some("streaming"),
-                        ("response.output_item.done", _) => None,
-                        _ => stage,
-                    };
-                    if stage != next {
-                        stage = next;
-                        app.transaction(|db| {
-                            db.execute("UPDATE requests SET stage=? WHERE id=? AND status='pending'", params![stage, turn])?;
-                            Ok(())
-                        })?;
-                    }
                     delivery.event(&mut stream,&item)?;
                 } else {
                     closed = true;
@@ -722,7 +764,7 @@ pub async fn respond(
     }
     delivery.settle(&mut result)?;
     if result.is_err() || !stream.summaries.is_empty() {
-        stream.flush(app, r, turn, public)?;
+        stream.flush(app, r, turn)?;
     }
     // A failed or incomplete turn may still have usage. The meter belongs to
     // this one call, so concurrent agents never charge the same counter twice.
@@ -983,6 +1025,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn search_sources_replace_the_waiting_row_before_the_next_text_batch() -> Result<()> {
+        let (_tmp, app, r) = crate::tests::setup().await?;
+        let mut delivery = steering::Delivery::new(&app, &r, "turn");
+        let mut stream = Stream::default();
+        let added = json!({"type":"response.output_item.added","output_index":1,
+            "item":{"type":"web_search_call"}});
+        delivery.event(&mut stream, &added)?;
+        let before = snapshot::read(&app, json!({"thread":r.thread})).await?;
+        let waiting = before["events"].as_array().unwrap().last().unwrap();
+        assert_eq!(waiting["data"]["status"], "running");
+        delivery.event(
+            &mut stream,
+            &json!({"type":"response.web_search_call.completed","output_index":1}),
+        )?;
+        assert_eq!(stream.stage, Some("search"));
+        let url = "https://example.org/report";
+        let done = json!({"type":"response.output_item.done","output_index":1,
+            "item":{"type":"web_search_call","status":"completed",
+                    "action":{"type":"search","sources":[{"type":"url","url":url}]}}});
+        delivery.event(&mut stream, &done)?;
+        let next = snapshot::read(
+            &app,
+            json!({"thread":r.thread,"cursor":before["cursor"],
+            "after_event":waiting["id"],"windowed":true,"run_deltas":true}),
+        )
+        .await?;
+        let edited = &next["events"][0];
+        assert_eq!(edited["id"], waiting["id"]);
+        assert_eq!(edited["data"]["sources"][0]["url"], url);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_public_summary_finishes_before_search_and_never_exposes_other_reasoning()
     -> Result<()> {
         let (_tmp, app, r) = crate::tests::setup().await?;
@@ -998,7 +1073,7 @@ mod tests {
         // Repeated flushes must edit the same event even after it already has an edit cursor.
         for delta in ["Checking", " the source", "…"] {
             stream.push(&json!({"type":"response.reasoning_summary_text.delta","output_index":0,"summary_index":0,"delta":delta}));
-            stream.flush(&app, &r, &turn, false)?;
+            stream.flush(&app, &r, &turn)?;
         }
         let source = format!("{turn}:0");
         let visible = || {
@@ -1013,8 +1088,7 @@ mod tests {
             json!(["Checking the source…",{"streaming":true}])
         );
         stream.push(&json!({"type":"response.output_item.done","output_index":0,"item":reasoning}));
-        stream.push(&json!({"type":"response.output_item.added","output_index":1,"item":{"type":"web_search_call"}}));
-        stream.flush(&app, &r, &turn, false)?;
+        stream.receive(&app, &r, &turn, &json!({"type":"response.output_item.added","output_index":1,"item":{"type":"web_search_call"}}))?;
         let expected = json!(["Checking the source\n\nLooking up its date", {}]);
         assert_eq!(visible()?, expected);
         interrupt(&app.db.lock(), Some(&r.id), Some(&turn))?;
