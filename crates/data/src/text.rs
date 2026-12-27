@@ -68,6 +68,7 @@ impl Text {
                 positions.push(pos)?;
                 Ok(enough(positions.len()))
             };
+            let mut replay_end = None;
             let mut stop = lines(&file, start, end, cancel, |pos, line| {
                 if !record.quoted {
                     beginning = pos;
@@ -77,10 +78,18 @@ impl Text {
                     // A "closing" quote in the middle of another row was not a
                     // closing quote. Replay the suspect region one line at a time.
                     dirty += 1;
-                    lines(&file, beginning, pos, cancel, |offset, raw| {
+                    let mut full = false;
+                    let until = lines(&file, beginning, pos, cancel, |offset, raw| {
                         let columns = memchr::memchr_iter(delimiter, raw).count() + 1;
-                        add(offset, columns)
+                        full = add(offset, columns)?;
+                        Ok(full)
                     })?;
+                    if full {
+                        // The preview filled during replay. Using the outer
+                        // offset would append skipped lines to its last row.
+                        replay_end = Some(until);
+                        return Ok(true);
+                    }
                     beginning = pos;
                     record = delimited::Record::default();
                     record.scan(line, delimiter);
@@ -99,7 +108,9 @@ impl Text {
                 record = delimited::Record::default();
                 Ok(done)
             })?;
-            if record.quoted {
+            if let Some(until) = replay_end {
+                stop = until;
+            } else if record.quoted {
                 dirty += 1;
                 // An unmatched opening quote must not swallow the rest of a
                 // large file or make the reader buffer it as a single cell.
@@ -428,9 +439,6 @@ fn source(
     let mut file = File::open(path)?;
     let mut sample = vec![0; file.metadata()?.len().min(64 << 10) as usize];
     file.read_exact_at(&mut sample, 0)?;
-    if sample.starts_with(b"\xef\xbb\xbf") {
-        return Ok((file, UTF_8, 3, false));
-    }
     let zeroes = |offset| {
         sample
             .iter()
@@ -439,11 +447,14 @@ fn source(
             .filter(|&&b| b == 0)
             .count()
     };
-    let encoding = if sample.starts_with(b"\xff\xfe")
-        || zeroes(1) > sample.len() / 8 && zeroes(0) == 0
-    {
+    let encoding = if let Some((encoding, length)) = Encoding::for_bom(&sample) {
+        if encoding == UTF_8 {
+            return Ok((file, UTF_8, length as u64, false));
+        }
+        encoding
+    } else if zeroes(1) > sample.len() / 8 && zeroes(0) == 0 {
         UTF_16LE
-    } else if sample.starts_with(b"\xfe\xff") || zeroes(0) > sample.len() / 8 && zeroes(1) == 0 {
+    } else if zeroes(0) > sample.len() / 8 && zeroes(1) == 0 {
         UTF_16BE
     } else if !std::str::from_utf8(&sample).is_err_and(|e| e.error_len().is_some()) {
         return Ok((file, UTF_8, 0, false));

@@ -3,11 +3,13 @@ import SwiftUI
 /// Helix icons on one 16 pt grid with a 1.4 pt line. The outlines come from
 /// docs/design/instrument/kit.js as absolute lines and curves.
 enum HelixIcon: String, CaseIterable {
+    case workspace
     case sidebar, panel, compose, search, contrast, plus, x, chevr, chevl, chevd, chevu, updown, check, copy, send, stop, reset, folder, chat, clock, globe, inbox, file, term, edit, split, merge, strand, goal, memory, fold, evidence, wait, resume, moon, ask, archive, power, bolt, gear, gauge, pin, eye, lid, grip, tune, ring
 
     /// Stroked outline, filled shape and quieter outline.
     private var data: (line: String, fill: String, faint: String) {
         switch self {
+        case .workspace: ("M4,2.75 L12,2.75 C13.1,2.75,14,3.65,14,4.75 L14,11.25 C14,12.35,13.1,13.25,12,13.25 L4,13.25 C2.9,13.25,2,12.35,2,11.25 L2,4.75 C2,3.65,2.9,2.75,4,2.75 Z M7.25,2.75 L7.25,13.25 M7.25,8 L14,8", "", "")
         case .sidebar: ("M4.5,3 L11.5,3 C12.88,3,14,4.12,14,5.5 L14,10.5 C14,11.88,12.88,13,11.5,13 L4.5,13 C3.12,13,2,11.88,2,10.5 L2,5.5 C2,4.12,3.12,3,4.5,3 Z M6.25,3 L6.25,13", "", "")
         case .panel: ("M4.5,3 L11.5,3 C12.88,3,14,4.12,14,5.5 L14,10.5 C14,11.88,12.88,13,11.5,13 L4.5,13 C3.12,13,2,11.88,2,10.5 L2,5.5 C2,4.12,3.12,3,4.5,3 Z M9.75,3 L9.75,13", "", "")
         case .compose: ("M8.25,3 L5,3 C3.9,3,3,3.9,3,5 L3,11 C3,12.1,3.9,13,5,13 L11,13 C12.1,13,13,12.1,13,11 L13,7.75 M7,9 L7.35,7.25 L12.05,2.55 C12.45,2.25,13.01,2.29,13.36,2.64 C13.71,2.99,13.75,3.55,13.45,3.95 L8.75,8.65 Z", "", "")
@@ -86,6 +88,7 @@ enum HelixIcon: String, CaseIterable {
     /// naming symbols, so an icon without a drawing falls back to the system.
     init?(symbol: String) {
         switch symbol {
+        case "rectangle.3.group": self = .workspace
         case "sidebar.left": self = .sidebar
         case "sidebar.right": self = .panel
         case "square.and.pencil": self = .compose
@@ -146,22 +149,26 @@ struct HelixGlyph: View {
 
     var body: some View {
         if let icon {
-            Canvas { context, canvas in
-                let scale = canvas.width / 16, shapes = icon.shapes
-                context.scaleBy(x: scale, y: scale)
-                // Small sizes keep the same visual weight.
-                let style = StrokeStyle(lineWidth: size < 13 ? 1.7 : size < 15 ? 1.5 : 1.4, lineCap: .round, lineJoin: .round)
-                context.stroke(shapes.line, with: .foreground, style: style)
-                context.fill(shapes.fill, with: .foreground)
-                context.opacity = 0.55
-                context.stroke(shapes.faint, with: .foreground, style: style)
-            }
-            .frame(width: size, height: size)
-            .accessibilityHidden(true)
+            Self.drawing(icon.shapes, size: size)
         } else {
             Image(systemName: symbol).font(.system(size: size * 0.8, weight: .medium))
                 .frame(minWidth: size, minHeight: size)
                 .accessibilityHidden(true)
         }
+    }
+
+    static func drawing(_ shapes: (line: Path, fill: Path, faint: Path), size: CGFloat) -> some View {
+        Canvas { context, canvas in
+            let scale = canvas.width / 16
+            context.scaleBy(x: scale, y: scale)
+            // Small sizes keep the same visual weight.
+            let style = StrokeStyle(lineWidth: size < 13 ? 1.7 : size < 15 ? 1.5 : 1.4, lineCap: .round, lineJoin: .round)
+            context.stroke(shapes.line, with: .foreground, style: style)
+            context.fill(shapes.fill, with: .foreground)
+            context.opacity = 0.55
+            context.stroke(shapes.faint, with: .foreground, style: style)
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
     }
 }

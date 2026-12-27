@@ -43,6 +43,20 @@ import SwiftUI
             .onReceive(HelixQuickOpenState.shared.$presented) { if $0 { meter = nil } }
             .onChange(of: session.dialog?.id) { if session.dialog != nil { meter = nil } }
             .sheet(item: $session.rewindTarget) { HelixRewindSheet(session: session, target: $0) }
+            .sheet(isPresented: Binding(get: { session.turnUndoProblem != nil },
+                                        set: { if !$0 { session.turnUndoProblem = nil } })) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Some edits couldn’t be undone").font(type.heading(17))
+                    ScrollView {
+                        Text(verbatim: session.turnUndoProblem ?? "").textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .scrollBounceBehavior(.basedOnSize).frame(maxHeight: 320)
+                    Button("Done") { session.turnUndoProblem = nil }.buttonStyle(.helixPrimary)
+                        .keyboardShortcut(.defaultAction).frame(maxWidth: .infinity, alignment: .trailing)
+                }
+                .padding(20).frame(width: 460)
+            }
         }
     }
 

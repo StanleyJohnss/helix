@@ -59,7 +59,6 @@ enum HelixRestartError: LocalizedError {
     private var appearanceChanges: AnyCancellable?
     private var iconChanges: AnyCancellable?
     private var themeChanges: AnyCancellable?
-    private var savedThemes: AnyCancellable?
     private var systemAppearance: NSKeyValueObservation?
     private let themes = NSMenu(title: "Theme")
     /// A link that starts the app arrives before the window is set up.
@@ -89,6 +88,7 @@ enum HelixRestartError: LocalizedError {
 
         #if HELIX_UI_TESTING
         session.appearance.openThemes(in: Transport.root.appending(path: ".helix/themes"))
+        let defaults: UserDefaults? = nil
         #else
         session.appearance.openThemes(in: FileManager.default.homeDirectoryForCurrentUser.appending(path: ".helix/themes"))
         let defaults = UserDefaults.standard
@@ -97,7 +97,6 @@ enum HelixRestartError: LocalizedError {
         if HelixTypography.sizes.contains(points) { session.typography.size = CGFloat(points) }
         session.typography.system = defaults.bool(forKey: "SystemChatFont")
         session.appearance.load(from: defaults)
-        savedThemes = session.appearance.$selection.removeDuplicates().sink { $0.save(to: defaults) }
         #endif
         iconChanges = session.appearance.$icon.removeDuplicates().sink { icon in
             // Passing nil restores the signed bundle's original white icon.
@@ -114,6 +113,7 @@ enum HelixRestartError: LocalizedError {
                 (self.quickEntry.panel?.firstResponder as? NSTextView)?.hasMarkedText() == true
         }
         session.appearance.follow(NSApp.effectiveAppearance)
+        session.observeAppearance(defaults: defaults)
         themeChanges = session.appearance.$displayed
             .sink { [weak self] display in
                 guard let self else { return }
@@ -205,7 +205,11 @@ enum HelixRestartError: LocalizedError {
         setUpStatusItem()
         if Bundle.main.bundleIdentifier != nil {
             UNUserNotificationCenter.current().delegate = self
-            noticeStatus = HelixNotices.shared.$status.sink { [weak self] in self?.updateNotificationState($0) }
+            noticeStatus = HelixNotices.shared.$status.sink { [weak self] status in
+                self?.updateNotificationState(status)
+                // Let the first check use the Mac's current notification permission.
+                if status != nil { ResetMonitor.shared.start() }
+            }
             HelixNotices.shared.refresh()
         }
         HelixQuickKeys.shared.action = { [weak self] in self?.quickEntry.toggle() }
@@ -495,7 +499,7 @@ enum HelixRestartError: LocalizedError {
         view.addItem(withTitle: "Schedules", action: #selector(scheduled), keyEquivalent: "2").target = self
         view.addItem(withTitle: "Next Chat Needing Attention", action: #selector(nextPendingChat), keyEquivalent: "3").target = self
         view.addItem(withTitle: "Archived Chats", action: #selector(archivedChats), keyEquivalent: "4").target = self
-        view.addItem(withTitle: "Toggle Browser", action: #selector(browser), keyEquivalent: "b")
+        view.addItem(withTitle: "Toggle Workspace", action: #selector(browser), keyEquivalent: "b")
             .keyEquivalentModifierMask = [.command, .shift]
         view.addItem(withTitle: "Watch Browser", action: #selector(watchBrowser), keyEquivalent: "").target = self
         view.addItem(withTitle: "Pause Media in Astra’s Browser", action: #selector(toggleBrowserMedia),
@@ -770,13 +774,14 @@ enum HelixRestartError: LocalizedError {
         if !NSApp.isActive { HelixNotices.shared.ended(thread) }
     }
 
-    /// macOS stays silent for the app in front. Settings cover the chats, so a
-    /// question that arrives behind them still needs a banner.
+    /// A reset is usually hidden in the Usage popover. Questions need a
+    /// foreground banner only while Settings covers the chat.
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter, willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        Task { @MainActor in completionHandler(self.session.settingsOpen ? [.banner, .list] : []) }
+        let reset = notification.request.content.userInfo["reset"] != nil
+        Task { @MainActor in completionHandler(reset || self.session.settingsOpen ? [.banner, .list] : []) }
     }
 
     nonisolated func userNotificationCenter(
@@ -784,7 +789,12 @@ enum HelixRestartError: LocalizedError {
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         let info = response.notification.request.content.userInfo
-        if let thread = info["thread"] as? String, let question = info["question"] as? String {
+        if info["reset"] != nil {
+            #if !HELIX_UI_TESTING
+            let link = (info["announcement"] as? String).flatMap(HelixFormat.webURL)
+            Task { @MainActor in NSWorkspace.shared.open(link ?? HelixFormat.usageURL) }
+            #endif
+        } else if let thread = info["thread"] as? String, let question = info["question"] as? String {
             Task { @MainActor in self.session.showQuestion(question, in: thread) }
         } else if let thread = info["thread"] as? String {
             Task { @MainActor in self.session.show(.chat(thread)) }

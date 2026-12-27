@@ -44,6 +44,11 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     private(set) var lastUse = ContinuousClock.now
     var loaded: () -> Void = {}
     var resident: Bool { live != nil }
+    /// Personal tabs start with the native project picker. A script-created
+    /// popup may have no URL yet but must keep its actual WebKit view.
+    var isStartPage: Bool {
+        owner == nil && !staysLive && shown.isEmpty && !loading && failure == nil && transfer.isEmpty
+    }
 
     var web: WKWebView {
         if let live { return live }
@@ -63,6 +68,8 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     }
     #endif
     private var navigation = UUID()
+    private var loadingPage: WKNavigation?
+    private var pageReady: ((Bool) -> Void)?
     private var bindings = UUID()
     private var pendingScript: String?
     private struct Viewport: Equatable {
@@ -78,6 +85,9 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     private var inFlightScripts = 0
     private var picker: NSSavePanel?
     private var activeDownload: (task: WKDownload, file: BrowserDownloadFile)?
+    @Published var devToolsVisible = false
+    @Published private(set) var preview = HelixWebViewport.responsive
+    let diagnosticsChanged = PassthroughSubject<Void, Never>()
     @Published private(set) var transfer = ""
     /// The download that just finished, when Helix can show it.
     @Published private(set) var saved: URL?
@@ -119,7 +129,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         self.store = store
         staysLive = popup != nil
         super.init()
-        _ = makePage(popup)
+        if owner != nil || popup != nil { _ = makePage(popup) }
     }
 
     private func makePage(_ popup: WKWebViewConfiguration? = nil) -> WKWebView {
@@ -149,6 +159,9 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
                     forMainFrameOnly: true, in: world))
             }
             HelixWebMarks.install(on: config.userContentController)
+            HelixWebDiagnostics.install(on: config.userContentController)
+            config.userContentController.addUserScript(WKUserScript(source: HelixWebInspection.script,
+                injectionTime: .atDocumentStart, forMainFrameOnly: true, in: world))
             // The delegate cannot distinguish a page-generated click from a
             // real click. Bind each navigation to its event in an isolated world.
             let gestures = """
@@ -165,6 +178,9 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         }
         let web = WKWebView(frame: CGRect(x: 0, y: 0, width: 900, height: 620), configuration: config)
         live = web
+        web.isInspectable = true
+        // A new background tab may have been hidden before its first navigation.
+        if !showing { web.setAllMediaPlaybackSuspended(true, completionHandler: nil) }
         web.configuration.preferences.inactiveSchedulingPolicy = owner == nil ? .suspend : .none
         marks.attach(web)
         web.navigationDelegate = self
@@ -195,6 +211,7 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         showing = visible
         if visible {
             lastUse = ContinuousClock.now
+            if isStartPage && live == nil { return }
             web.configuration.preferences.inactiveSchedulingPolicy = owner == nil ? .suspend : .none
             web.setAllMediaPlaybackSuspended(false, completionHandler: nil)
         } else if let live {
@@ -219,6 +236,8 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         } else if !address.isEmpty {
             return false
         }
+        loadingPage = nil
+        resumeReveal(false)
         observers.removeAll()
         live.navigationDelegate = nil
         live.uiDelegate = nil
@@ -227,7 +246,33 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         return true
     }
 
+    /// Keep only the most recent place requested while this page loads.
+    func whenPageReady(_ continuation: @escaping (Bool) -> Void) {
+        resumeReveal(false)
+        guard loading else { continuation(failure == nil); return }
+        // A slow subresource can hold didFinish after the document is usable.
+        // Keep the existing ten-second fallback without waking in between.
+        let deadline = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(10)) } catch { return }
+            if !Task.isCancelled { self?.resumeReveal(true) }
+        }
+        pageReady = { ready in
+            deadline.cancel()
+            continuation(ready)
+        }
+    }
+
+    private func resumeReveal(_ ready: Bool) {
+        let continuation = pageReady
+        pageReady = nil
+        continuation?(ready)
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if loadingPage === navigation {
+            loadingPage = nil
+            resumeReveal(true)
+        }
         if !showing { loaded() }
     }
 
@@ -238,16 +283,20 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         if failure != nil { failure = nil }
         if failed != nil { failed = nil }
         if downloaded { downloaded = false }
-        web.load(URLRequest(url: url, timeoutInterval: 30))
+        resumeReveal(false)
+        loadingPage = web.load(URLRequest(url: url, timeoutInterval: 30))
     }
 
     func reload() {
-        if let failed { load(failed) } else { web.reload() }
+        if let failed { load(failed); return }
+        resumeReveal(false)
+        loadingPage = web.reload()
     }
 
     func dismissPicker() { picker?.cancel(nil) }
 
     func stop() {
+        resumeReveal(false)
         pointer?.dismiss()
         comparison = nil
         dismissPicker()
@@ -422,6 +471,8 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        if let loadingPage, loadingPage !== navigation { resumeReveal(false) }
+        loadingPage = navigation
         self.navigation = UUID()
         pointer?.dismiss()
         marks.reset()
@@ -435,14 +486,18 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        webViewDidFail(error)
+        webViewDidFail(navigation, error)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        webViewDidFail(error)
+        webViewDidFail(navigation, error)
     }
 
-    private func webViewDidFail(_ error: Error) {
+    private func webViewDidFail(_ navigation: WKNavigation?, _ error: Error) {
+        if loadingPage === navigation {
+            loadingPage = nil
+            resumeReveal(false)
+        }
         let error = error as NSError
         guard error.code != NSURLErrorCancelled else {
             if !web.isLoading { stayed() }
@@ -456,6 +511,8 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        loadingPage = nil
+        resumeReveal(false)
         navigation = UUID()
         pointer?.dismiss()
         failure = "The page stopped responding. Reload to continue."
@@ -605,6 +662,22 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         }
     }
 
+    func pickElement() async throws -> [String: Any]? {
+        try await HelixWebInspection.pick(in: web, world: world)
+    }
+
+    func stopPicking() {
+        if let live { HelixWebInspection.cancel(in: live, world: world) }
+    }
+
+    func setPreview(_ value: HelixWebViewport) {
+        guard value != preview else { return }
+        bindings = UUID()
+        comparison = nil
+        pointer?.dismiss()
+        preview = value
+    }
+
     func interact(_ request: [String: Any], lease: String, active: () -> Bool) async throws -> [String: Any] {
         guard let site = origin, active(), !loading, failure == nil else {
             throw HelixBrowserError("Wait for the intended page to finish loading.")
@@ -617,6 +690,26 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         var elementLease: String { lease + page.uuidString + bindings.uuidString }
         let action = request["action"] as? String
         if action == "js" { return try await javaScript(request, site: site, current: current) }
+        if action == "console" || action == "network" {
+            let result = try await HelixWebDiagnostics.read(web, request: request)
+            guard current() else { throw HelixBrowserError("The page changed.") }
+            return result
+        }
+        if action == "viewport" {
+            let target = try HelixWebViewport(request)
+            setPreview(target)
+            // In a hidden task window SwiftUI can defer layout until the next
+            // display. Commit the new bounds before any dependent snapshot.
+            await Task.yield()
+            web.window?.contentView?.layoutSubtreeIfNeeded()
+            let size = web.bounds.size
+            guard current(), preview == target, target.size == nil || target.size == size,
+                  try await HelixWebViewport.rendered(size, in: web),
+                  current(), web.bounds.size == size, preview == target else {
+                return ["ok": false, "outcome_unknown": true, "error": "Check the selected page and its viewport size."]
+            }
+            return ["ok": true, "width": size.width, "height": size.height, "preset": target.name]
+        }
         if action == "read" || action == "snapshot" || action == "sample" {
             let delay = try HelixWebFrames.duration(request, field: "settle_ms")
             if delay > .zero {
@@ -696,6 +789,10 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         }
         var arguments: [String: Any] = ["kind": "webkit", "lease": elementLease, "origin": site]
         for key in ["action", "element", "text", "value", "label"] { arguments[key] = request[key] }
+        if action == "inspect" {
+            arguments["selector"] = request["selector"]
+            arguments["limit"] = request["limit"]
+        }
         if action == "scroll" {
             for key in ["x", "y", "dx", "dy"] { arguments[key] = request[key] }
         }
@@ -707,6 +804,9 @@ final class HelixWebTab: NSObject, ObservableObject, WKNavigationDelegate, WKUID
         guard var result = try await web.callAsyncJavaScript(frame + "return helixPage(request);", arguments: ["request": arguments],
             in: nil, contentWorld: world) as? [String: Any], result["ok"] is Bool
         else { throw HelixBrowserError("The page did not confirm this action.") }
+        if action == "inspect", !current() || viewport() != source {
+            throw HelixBrowserError("The page changed. Inspect it again.")
+        }
         // A successful click can start a navigation. Reads must describe the same document.
         if action == "read" {
             guard current() else { throw HelixBrowserError("The page changed.") }

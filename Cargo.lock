@@ -1530,7 +1530,6 @@ dependencies = [
  "getrandom 0.4.4",
  "helix-process",
  "libc",
- "parking_lot",
  "plist",
  "reqwest",
  "serde",

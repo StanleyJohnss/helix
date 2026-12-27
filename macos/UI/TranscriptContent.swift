@@ -20,6 +20,7 @@ struct TranscriptPart {
     var kept = false
     /// When it was written, in seconds since 1970. A turn's own line has none.
     var at: Int64 = 0
+    var streaming = false
     let content: Content
 }
 
@@ -62,13 +63,13 @@ struct TranscriptPart {
 
     required init?(coder: NSCoder) { nil }
 
-    func show(_ segment: MarkdownSegment, content: Int, open: OpenURLAction?) {
+    func show(_ segment: MarkdownSegment, content: Int, open: OpenURLAction?, reveal: MarkdownTextView.Reveal) {
         text.open = open
         self.content = content
         gap = segment.gap
         if quotes != segment.continuedQuotes || quotes > 0 { needsDisplay = true }
         quotes = segment.continuedQuotes
-        if let string = segment.text { text.show(string) }
+        if let string = segment.text { text.show(string, reveal: reveal) }
         needsLayout = true
     }
 
@@ -110,9 +111,9 @@ struct TranscriptPart {
         }
     }
 
-    func show(_ code: MarkdownCode, gap: CGFloat, lead: CGFloat, content: Int) {
+    func show(_ code: MarkdownCode, gap: CGFloat, lead: CGFloat, content: Int, reveal: MarkdownTextView.Reveal = .none) {
         self.content = content
-        block.show(code, gap: gap, lead: lead)
+        block.show(code, gap: gap, lead: lead, reveal: reveal)
     }
 
     func fit(width: CGFloat) {}
@@ -128,9 +129,9 @@ struct TranscriptPart {
     var resized: ((CGFloat) -> Void)?
     var view: NSView { table }
 
-    func show(_ grid: MarkdownGrid, gap: CGFloat, lead: CGFloat, content: Int, open: OpenURLAction?) {
+    func show(_ grid: MarkdownGrid, gap: CGFloat, lead: CGFloat, content: Int, open: OpenURLAction?, reveal: MarkdownTextView.Reveal = .none) {
         self.content = content
-        table.show(grid, gap: gap, lead: lead, open: open)
+        table.show(grid, gap: gap, lead: lead, open: open, reveal: reveal)
     }
 
     func fit(width: CGFloat) {}

@@ -4,7 +4,7 @@ The service reads table windows on demand. Opening a table records its path in R
 
 ## File readers
 
-- CSV and TSV use a streaming index of record boundaries. The reader detects the delimiter and header, handles quoted newlines, and keeps malformed lines visible with a warning. Override the header choice when the first row could be either labels or data. Empty unquoted cells are null. Quoted empty strings stay empty. UTF-16 files are transcoded into an unnamed temporary file.
+- CSV and TSV use a streaming index of record boundaries. The reader detects the delimiter and header, handles quoted newlines, and keeps malformed lines visible with a warning. Override the header choice when the first row could be either labels or data. Empty unquoted cells are null. Quoted empty strings stay empty. The reader honors a UTF-16 byte order mark before guessing the encoding and transcodes UTF-16 into an unnamed temporary file.
 - JSONL and NDJSON use the union of keys across records. A period separates nested keys. A literal period in a key is escaped as `\.`. Arrays stay together. Invalid JSON stays in the **Unparsed line** column.
 - Logs accept line-delimited JSON, timestamped messages and `key=value` fields. Plain log lines keep their original text.
 - Parquet uses the Apache Rust reader with Snappy, gzip and Zstandard enabled. Scans fetch just the columns needed by each query. The reader skips whole pages where offset indexes are available.
@@ -42,6 +42,7 @@ Run from the repository root. Generate the files separately so the generator's a
 
 ```sh
 cargo test --release --locked -p helix-data
+HELIX_FUZZ_SEEDS=10000 scripts/fuzz.sh data
 cargo test --release --locked -p helix --all-features --bin helix-service documents::data::
 cargo build --release --locked -p helix --example data_windows
 files=$(mktemp -d)

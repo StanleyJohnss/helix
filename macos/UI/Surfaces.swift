@@ -1,11 +1,25 @@
 import AppKit
 import SwiftUI
 
+extension EnvironmentValues {
+    @Entry var helixLocalAccent: Color?
+}
+
+extension View {
+    /// Native links and strands need the same local ink as SwiftUI links.
+    @ViewBuilder func helixLocalAccent(_ color: Color?) -> some View {
+        if let color { tint(color).environment(\.helixLocalAccent, color) }
+        else { self }
+    }
+}
+
 /// Custom themes color system secondary text too. The default leaves it to AppKit.
 struct HelixInks: ViewModifier {
     func body(content: Content) -> some View {
         if HelixStyle.current.inks {
             content.foregroundStyle(Color.helixConversation, Color.helixOutput, Color.helixMuted).tint(.helixMint)
+        } else if HelixStyle.current.overridesAccent {
+            content.tint(.helixMint)
         } else {
             content
         }
@@ -299,7 +313,7 @@ struct HelixFrameMark: View {
                     path.addLines([CGPoint(x: x, y: 3), CGPoint(x: x + 3, y: 0), CGPoint(x: x + 10, y: 0),
                                    CGPoint(x: x + 7, y: 3)])
                     path.closeSubpath()
-                    context.fill(path, with: .color(style.colors.send))
+                    context.fill(path, with: .color(style.primary.fill))
                     x += 14
                 }
             }
@@ -333,14 +347,14 @@ struct HelixFrameMark: View {
                         path.addLine(to: CGPoint(x: x, y: y + dy * reach))
                     }
                 }
-                context.stroke(path, with: .color(style.colors.send), lineWidth: width)
+                context.stroke(path, with: .color(style.primary.fill), lineWidth: width)
             }
         case .doubleRule:
             let border = HelixShape(16 * scale, .continuous, theme: style)
             border.inset(by: 3 * scale).strokeBorder(style.colors.frame, lineWidth: 0.75 * scale)
             border.inset(by: 5 * scale).strokeBorder(style.colors.frame, lineWidth: 0.5 * scale)
         case .bar:
-            Rectangle().fill(style.colors.send)
+            Rectangle().fill(style.primary.fill)
                 .frame(width: 4 * scale)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -365,7 +379,7 @@ struct HelixTitle: ViewModifier {
                     x: (echo.dropFirst().first?.x ?? 0) * scale, y: (echo.dropFirst().first?.y ?? 0) * scale)
             .overlay(alignment: .bottom) {
                 if style.underline {
-                    HelixShape(3 * scale, theme: style).fill(style.colors.send)
+                    HelixShape(3 * scale, theme: style).fill(style.primary.fill)
                         .frame(height: 3 * scale).offset(y: 4 * scale).allowsHitTesting(false)
                 }
             }

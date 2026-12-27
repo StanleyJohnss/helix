@@ -91,7 +91,7 @@ import SwiftUI
         if presentation.question || thread.isActive {
             HelixStrand(state: presentation.question ? .ask : HelixState(presentation.status))
         } else if presentation.unread {
-            Circle().fill(presentation.selected && HelixStyle.current.inks ? Color.helixRowSelectionMark : .helixMint)
+            Circle().fill(presentation.selected && HelixStyle.current.inks ? Color.helixRowSelectionMark : .helixSidebarMint)
                 .frame(width: 7, height: 7)
         }
     }

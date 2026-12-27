@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 /// Only the presence of an unsaved inline edit crosses the view boundary.
@@ -48,6 +49,8 @@ final class HelixAppearance: ObservableObject {
     static let themeKey = "HelixTheme"
     static let iconKey = "HelixDockIcon"
     static let styleKey = "HelixStyle"
+    static let accentKey = "HelixAccent"
+    static let accentSendKey = "HelixAccentSend"
     static let pairKey = "HelixMatchSystemThemes"
     static let lightKey = "HelixLightStyle"
     static let darkKey = "HelixDarkStyle"
@@ -56,6 +59,8 @@ final class HelixAppearance: ObservableObject {
     /// pair intact for the next time the user turns matching on.
     struct Selection: Equatable {
         var mode = HelixTheme.system
+        var accent = HelixAccent.theme
+        var accentSend = false
         var single = HelixStyle.instrument.id
         var paired = false
         var light = HelixStyle.instrument.id
@@ -80,6 +85,8 @@ final class HelixAppearance: ObservableObject {
 
         @MainActor func save(to defaults: UserDefaults) {
             defaults.set(mode.rawValue, forKey: HelixAppearance.themeKey)
+            defaults.set(accent.rawValue, forKey: HelixAppearance.accentKey)
+            defaults.set(accentSend, forKey: HelixAppearance.accentSendKey)
             defaults.set(single, forKey: HelixAppearance.styleKey)
             defaults.set(paired, forKey: HelixAppearance.pairKey)
             defaults.set(light, forKey: HelixAppearance.lightKey)
@@ -89,6 +96,7 @@ final class HelixAppearance: ObservableObject {
 
     /// Freeze the style itself. The catalog can change while an editor is open.
     struct Display: Equatable {
+        var source = HelixStyle.instrument
         var style = HelixStyle.instrument
         var mode = HelixTheme.system
         var paired = false
@@ -98,7 +106,8 @@ final class HelixAppearance: ObservableObject {
     }
 
     private var themeFolder: URL?
-    private var files: [URL: ThemeFile] = [:]
+    private var files: [URL: ThemeSource] = [:]
+    private var fileIDs = Set<String>()
     private var watches: [ThemeWatch] = []
     private var pendingReload: Task<Void, Never>?
     @Published private(set) var themeNotes: [ThemeNote] = []
@@ -114,13 +123,27 @@ final class HelixAppearance: ObservableObject {
         didSet { if !unsavedForm { resumeIfNeeded() } }
     }
     private var pending = false
+    private var systemColors: AnyCancellable?
+
+    init() {
+        systemColors = NotificationCenter.default.publisher(for: NSColor.systemColorsDidChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, self.selection.accent == .system else { return }
+                self.applySelection()
+            }
+    }
 
     func resumeIfNeeded() {
-        if pending { applySelection() }
+        // Window updates continue while a sheet is open. Wait for it to
+        // close before recalculating all four contrast variants.
+        if pending && !unsavedForm && !editing() { applySelection() }
     }
 
     private func applySelection() {
-        let next = Display(style: selection.style, mode: selection.mode, paired: selection.paired)
+        let source = selection.style
+        let next = Display(source: source, style: source.accented(selection.accent, tintSend: selection.accentSend),
+                           mode: selection.mode, paired: selection.paired)
         // A new style rebuilds the AppKit views. Keep the old one mounted
         // while a sheet or input method owns text, and apply only the last choice.
         pending = next.style != displayed.style && (unsavedForm || editing())
@@ -134,7 +157,7 @@ final class HelixAppearance: ObservableObject {
         set { selection.mode = newValue }
     }
     var style: HelixStyle {
-        get { displayed.style }
+        get { displayed.source }
         set { selection.choose(newValue) }
     }
     var availableModes: HelixStyle.Modes { selection.paired ? .both : style.modes }
@@ -151,6 +174,8 @@ final class HelixAppearance: ObservableObject {
         let dark = HelixStyle.named(defaults.string(forKey: Self.darkKey) ?? single.id)
         selection = Selection(
             mode: HelixTheme(rawValue: defaults.string(forKey: Self.themeKey) ?? "") ?? .system,
+            accent: HelixAccent(rawValue: defaults.string(forKey: Self.accentKey) ?? "") ?? .theme,
+            accentSend: defaults.bool(forKey: Self.accentSendKey),
             single: single.id, paired: defaults.bool(forKey: Self.pairKey),
             light: light.modes == .dark ? HelixStyle.instrument.id : light.id,
             dark: dark.modes == .light ? HelixStyle.instrument.id : dark.id,
@@ -188,10 +213,20 @@ extension HelixAppearance {
         var id: URL { url }
     }
 
-    private struct ThemeFile {
+    /// A sheet keeps its own source and target even if the agent changes the
+    /// selection, or a watched file is replaced, while the sheet is open.
+    struct ThemeSource {
+        let url: URL
         let data: Data
+        let file: HelixThemeFile
         let style: HelixStyle
         let warnings: [String]
+
+        func verify() throws {
+            guard try Data(contentsOf: url) == data else {
+                throw HelixThemeFile.Problem("The theme changed on disk. Reopen it to use the latest version.")
+            }
+        }
     }
 
     /// The application supplies a separate folder for smoke tests. Standalone
@@ -247,10 +282,10 @@ extension HelixAppearance {
             }) { observed.append(watch) }
         }
 
-        var loaded: [URL: ThemeFile] = [:]
+        var loaded: [URL: ThemeSource] = [:]
         for url in urls {
             let previous = files[url]
-            let item: ThemeFile
+            let item: ThemeSource
             do {
                 guard try url.resolvingSymlinksInPath().resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true
                 else { continue }
@@ -260,7 +295,7 @@ extension HelixAppearance {
                     item = previous
                 } else {
                     let read = try HelixThemeFile.read(data, filename: url.deletingPathExtension().lastPathComponent)
-                    item = ThemeFile(data: data, style: read.style, warnings: read.warnings)
+                    item = ThemeSource(url: url, data: data, file: read.file, style: read.style, warnings: read.warnings)
                 }
             } catch {
                 // A partial write keeps the last good theme and its selection.
@@ -277,6 +312,7 @@ extension HelixAppearance {
         // An ambiguous ID must resolve the same way after a restart.
         let reserved = Set(HelixStyle.builtIn.map { $0.id.lowercased() })
         let groups = Dictionary(grouping: loaded.values) { $0.style.id.lowercased() }
+        fileIDs = reserved.union(groups.keys)
         for url in urls {
             guard let id = loaded[url]?.style.id else { continue }
             let key = id.lowercased()
@@ -306,35 +342,106 @@ extension HelixAppearance {
         return folder
     }
 
-    private func copyOfCurrent() throws -> (file: URL, data: Data) {
-        let folder = try themesDirectory()
+    private func available(_ id: String) -> Bool {
+        guard !fileIDs.contains(id.lowercased()) else { return false }
+        guard let folder = themeFolder else { return true }
+        let file = folder.appendingPathComponent(Self.visibleName(id + ".json"))
+        return !FileManager.default.fileExists(atPath: file.path)
+    }
+
+    private func copyIdentity(_ style: HelixStyle) -> (id: String, name: String) {
         var n = 1
         while true {
             let id = style.id + "-copy" + (n == 1 ? "" : "-\(n)")
-            let file = folder.appendingPathComponent(Self.visibleName(id + ".json"))
-            if !FileManager.default.fileExists(atPath: file.path), !HelixStyle.all.contains(where: { $0.id.lowercased() == id.lowercased() }) {
-                let title = style.name + " Copy" + (n == 1 ? "" : " \(n)")
-                return (file, try HelixThemeFile(style, id: id, name: title).data())
+            if available(id) {
+                return (id, style.name + " Copy" + (n == 1 ? "" : " \(n)"))
             }
             n += 1
         }
     }
 
     func duplicateTheme() throws -> URL {
-        let copy = try copyOfCurrent()
-        try copy.data.write(to: copy.file, options: .withoutOverwriting)
+        let style = selection.style
+        let copy = copyIdentity(style)
+        let file = try themesDirectory().appendingPathComponent(Self.visibleName(copy.id + ".json"))
+        try HelixThemeFile(style, id: copy.id, name: copy.name).data().write(to: file, options: .withoutOverwriting)
         reloadThemes()
-        return copy.file
+        return file
     }
 
     func exportedTheme() throws -> Data {
         // Built-in IDs are reserved on any other Mac as well.
-        if style.revision == nil { return try copyOfCurrent().data }
-        return try HelixThemeFile(style, id: style.id, name: style.name).data()
+        let style = selection.style
+        let target = style.revision == nil ? copyIdentity(style) : (id: style.id, name: style.name)
+        return try HelixThemeFile(style, id: target.id, name: target.name).data()
     }
 
     private static func visibleName(_ name: String) -> String {
         name.hasPrefix(".") ? "theme" + name : name
+    }
+
+    func currentThemeSource() throws -> ThemeSource {
+        let id = selection.style.id
+        guard let source = files.values.first(where: { $0.style.id == id }) else {
+            throw HelixThemeFile.Problem("Select a custom theme first.")
+        }
+        return source
+    }
+
+    func newThemeID(for name: String) -> String {
+        let words = name.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted)
+        let slug = words.filter { !$0.isEmpty }.joined(separator: "-")
+        let stem = slug.isEmpty ? "custom" : slug
+        var id = stem, n = 1
+        while !available(id) {
+            n += 1
+            id = "\(stem)-\(n)"
+        }
+        return id
+    }
+
+    func pasteTheme(_ data: Data) throws {
+        let read = try HelixThemeFile.read(data, filename: "pasted-theme", requireThemeFields: true)
+        var file = read.file
+        if file.id == nil {
+            file.id = newThemeID(for: read.style.name)
+        } else if !available(read.style.id) {
+            let copy = copyIdentity(read.style)
+            file.id = copy.id
+            file.name = copy.name
+        }
+        try installTheme(file.data(updating: data, from: read.file))
+    }
+
+    func saveTheme(_ file: HelixThemeFile, editing source: ThemeSource?) throws {
+        guard let source else { return try installTheme(file.data()) }
+        let data = try file.data(updating: source.data, from: source.file)
+        let read = try HelixThemeFile.read(data, filename: source.style.id)
+        guard read.style.id == source.style.id else { throw HelixThemeFile.Problem("Keep the original theme ID when editing.") }
+        try source.verify()
+        try data.write(to: source.url.resolvingSymlinksInPath(), options: .atomic)
+        reloadThemes()
+    }
+
+    private func installTheme(_ data: Data) throws {
+        let read = try HelixThemeFile.read(data, filename: "")
+        let id = read.style.id
+        guard !fileIDs.contains(id.lowercased()) else {
+            throw HelixThemeFile.Problem("The ID “\(id)” is already in use. Choose a different ID.")
+        }
+        let url = try themesDirectory().appendingPathComponent(Self.visibleName(id + ".json"))
+        try data.write(to: url, options: .withoutOverwriting)
+        reloadThemes()
+        guard let installed = files.values.first(where: { $0.style.id == id }) else {
+            throw HelixThemeFile.Problem("Saved \(url.lastPathComponent). Check the file before using it.")
+        }
+        style = installed.style
+    }
+
+    func deleteTheme(_ source: ThemeSource) throws {
+        try source.verify()
+        try FileManager.default.trashItem(at: source.url, resultingItemURL: nil)
+        reloadThemes()
     }
 
     func importTheme(from source: URL) throws {

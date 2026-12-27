@@ -125,6 +125,7 @@ struct HelixPDFContainer: NSViewRepresentable {
         private var flash: [(PDFPage, PDFAnnotation)] = []
         private var matches: [PDFSelection] = []
         private var query = ""
+        private var searchID = UUID()
         private var match = 0
         private var located: [String: PDFSelection?] = [:]
 
@@ -194,10 +195,12 @@ struct HelixPDFContainer: NSViewRepresentable {
                 }
                 view.setCurrentSelection(selection, animate: false)
             }
-            guard !saved.query.isEmpty else { return }
+            guard !saved.query.isEmpty, query.isEmpty else { return }
+            let id = searchID
             Task {
+                guard id == searchID, view.document === document, tab.finding else { return }
                 let found = await Self.search(document, saved.query)
-                guard view.document === document, query.isEmpty, tab.finding else { return }
+                guard id == searchID, view.document === document, tab.finding else { return }
                 (query, matches, match) = (saved.query, found, min(saved.match, max(0, found.count - 1)))
                 view.highlightedSelections = found.isEmpty ? nil : found
             }
@@ -447,15 +450,18 @@ struct HelixPDFContainer: NSViewRepresentable {
 
         func find(_ text: String, step: Int) async -> (count: Int, index: Int) {
             if text != query {
+                let id = UUID()
+                searchID = id
                 query = text
                 matches = []
                 view.document?.cancelFindString()
                 if !text.isEmpty, let document = view.document {
                     // Wait for a pause in typing, then search without stopping the window.
                     try? await Task.sleep(for: .milliseconds(200))
-                    guard query == text, view.document === document else { return (0, 0) }
+                    guard id == searchID, view.document === document else { return (0, 0) }
                     let found = await Self.search(document, text)
-                    guard query == text, view.document === document else { return (0, 0) }
+                    guard id == searchID, view.document === document else { return (0, 0) }
+                    guard !Task.isCancelled else { query = ""; return (0, 0) }
                     matches = found
                 }
                 match = step < 0 ? max(0, matches.count - 1) : 0
@@ -473,18 +479,36 @@ struct HelixPDFContainer: NSViewRepresentable {
         }
 
         /// PDFKit reports matches on the main thread.
-        @MainActor private final class Matches { var found: [PDFSelection] = [] }
+        @MainActor private final class Matches {
+            var found: [PDFSelection] = []
+            var ended = false
+        }
 
         private static func search(_ document: PDFDocument, _ text: String) async -> [PDFSelection] {
+            guard !Task.isCancelled else { return [] }
             let matches = Matches()
             let center = NotificationCenter.default
             let matched = center.addObserver(forName: .PDFDocumentDidFindMatch, object: document, queue: .main) { note in
                 let selection = note.userInfo?["PDFDocumentFoundSelection"] as? PDFSelection
-                MainActor.assumeIsolated { if let selection { matches.found.append(selection) } }
+                MainActor.assumeIsolated { if let selection, !matches.ended { matches.found.append(selection) } }
             }
-            defer { center.removeObserver(matched) }
+            let (completion, signal) = AsyncStream<Void>.makeStream()
+            let ended = center.addObserver(forName: .PDFDocumentDidEndFind, object: document, queue: .main) { _ in
+                MainActor.assumeIsolated { matches.ended = true }
+                signal.finish()
+            }
+            defer {
+                center.removeObserver(matched)
+                center.removeObserver(ended)
+            }
             document.beginFindString(text, withOptions: [.caseInsensitive])
-            while document.isFinding { try? await Task.sleep(for: .milliseconds(20)) }
+            if document.isFinding {
+                var iterator = completion.makeAsyncIterator()
+                _ = await iterator.next()
+                // Cancelling the task also ends the stream. Only stop our own
+                // search, since a new query may already be using the document.
+                if !matches.ended { document.cancelFindString() }
+            }
             return matches.found
         }
 

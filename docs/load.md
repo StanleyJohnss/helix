@@ -25,9 +25,9 @@ Each pass prints JSON. Run without concurrent builds. The fixture workload launc
 
 ## Rust benchmarks
 
-Run [`scripts/bench.sh`](../scripts/bench.sh) on a quiet Mac. The [harness](../benches/hot_paths/harness.rs) uses stable Rust and the optimized Cargo bench profile. It selects ignored test modules to reach private functions and runs them serially. No bundle, desktop session or account is needed.
+Run [`scripts/bench.sh`](../scripts/bench.sh) on a quiet Mac. The [harness](../benches/hot_paths/harness.rs) uses stable Rust and the optimized Cargo bench profile. It selects ignored test modules to reach private functions and runs them serially. Archive search uses ripgrep from `PATH`. No bundle, desktop session or account is needed.
 
-Each JSON line gives the operation, operations per batch (`batch`), sample count and median and nearest-rank p95 in nanoseconds per operation. These are percentiles of batch averages. The harness discards three warm-up batches and measures 31. Fixture setup is outside the timer. Dropping each result is included. Compare the same command on the same machine, filesystem and toolchain. File and Git caches can stay warm even on the first capture of a fresh repository.
+Each JSON line gives the operation, operations per batch (`batch`), sample count and median and nearest-rank p95 in nanoseconds per operation. These are percentiles of batch averages. The harness discards three warm-up batches and measures 31. Fixture setup is outside the timer. Dropping each result is included. The script fails if any expected operation is missing. Compare the same command on the same machine, filesystem and toolchain. File and Git caches can stay warm even on the first capture of a fresh repository.
 
 | Operation | One iteration |
 | --- | --- |
@@ -36,7 +36,11 @@ Each JSON line gives the operation, operations per batch (`batch`), sample count
 | [History](../src/history.rs) | Read the latest 500 events or eight new events and one edit from 100,000 events over 1,000 runs in SQLite. |
 | [Archive](../crates/memory/src/archive.rs) | [Copy, hash, sync and register](../crates/memory/src/archive/write.rs) a 1 MiB log in a fresh store, or [verify and recall](../crates/memory/src/archive/read.rs) a match near its end. |
 | [Replay](../crates/memory/src/replay.rs) | Rebuild input for 128 exchanges with 4 KiB previews, then repeat with 16 outputs hidden. |
-| [Sheets](../benches/hot_paths/sheets.rs) | Parse a weighted average formula, or evaluate the parsed expression over 1,024 rows. |
+| [Sheets](../benches/hot_paths/sheets.rs) | Parse a weighted average formula or evaluate it over 1,024 rows. Change one price and recalculate 10,000 invoice lines and their total in memory, then measure the full XLSX edit separately. |
+| [Data Studio](../benches/hot_paths/data.rs) | Profile the amount column and sum amounts by city over the same 100,000 orders in CSV and Snappy Parquet. The source index stays warm. Each SQL query runs again with `refresh`. |
+| [CAD](../benches/hot_paths/cad.rs) | Set the gear width to 9 mm in the gearbox example and build it with a fresh cache. Separately measure STL export, GLB export and STEP import including tessellation. |
+| [Office](../benches/hot_paths/documents.rs) | Build viewer models from a DOCX with 1,024 linked paragraphs and a PPTX with 64 slides and speaker notes. |
+| [Memory](../benches/hot_paths/memory.rs) | Search 480 archived exchanges for a single literal match, including verification and ripgrep startup. Estimate the effect of hiding 16 tool results spaced across the same history. |
 
 The [service cases](../benches/hot_paths/service.rs) use in-memory SQLite and disposable files. They exclude service startup, IPC and UI work.
 

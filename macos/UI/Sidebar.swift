@@ -515,7 +515,7 @@ private struct HelixSidebarDrop: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .background(targeted ? Color.helixMint.opacity(0.14) : .clear)
+            .background(targeted ? Color.helixSidebarMint.opacity(0.14) : .clear)
             .onDrop(of: heading ? [.helixChat, .helixHeading] : [.helixChat], isTargeted: $targeted) { _ in accept() }
     }
 }

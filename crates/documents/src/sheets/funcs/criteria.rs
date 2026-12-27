@@ -9,6 +9,7 @@ use crate::sheets::{
 struct Criterion {
     op: &'static str,
     value: Val,
+    date1904: bool,
 }
 
 impl Criterion {
@@ -19,7 +20,11 @@ impl Criterion {
             } else {
                 v.clone()
             };
-            return Self { op: "=", value };
+            return Self {
+                op: "=",
+                value,
+                date1904,
+            };
         };
         let (op, rest) = ["<=", ">=", "<>", "<", ">", "="]
             .iter()
@@ -36,7 +41,11 @@ impl Criterion {
         } else {
             string(rest)
         };
-        Self { op, value }
+        Self {
+            op,
+            value,
+            date1904,
+        }
     }
 
     fn matches(&self, v: &Val) -> bool {
@@ -44,7 +53,9 @@ impl Criterion {
             (Val::Empty, v) => matches!(v, Val::Empty) || matches!(v, Val::Str(s) if s.is_empty()),
             (Val::Str(p), Val::Str(s)) => wildcard(p, s),
             (Val::Num(n), Val::Num(v)) => compare(&Val::Num(*n), &Val::Num(*v)).is_eq(),
-            (Val::Num(n), Val::Str(s)) => self.op != "<>" && parse_number(s, false) == Some(*n),
+            (Val::Num(n), Val::Str(s)) => {
+                self.op != "<>" && parse_number(s, self.date1904) == Some(*n)
+            }
             (a, b) => a == b,
         };
         match self.op {

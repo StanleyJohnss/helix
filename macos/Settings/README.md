@@ -10,6 +10,10 @@ Choose a [theme](../../docs/design/themes/README.md) in **Settings → Appearanc
 
 To use different themes during the day and at night, select **System** and turn on **Match System with Separate Themes**. Pick the light and dark themes independently. Helix switches when your Mac does. Choosing **Light** or **Dark** keeps that side of the pair until you return to **System**. Choosing a theme directly turns matching off and keeps the pair for next time.
 
+For an accent, keep **Theme Default**, follow **System**, choose a preset or select **Custom** and click **Apply** after picking a color or entering `#RRGGBB`. Turn on **Tint Send button with accent** to use the same accent for Send in chat and Quick Entry.
+
+Choose **New Custom Theme…** to edit a base theme with a live preview. **Save and Use** selects the result. Select a custom theme and choose **Edit…** to change it later. **Copy Theme JSON** shares a theme or draft. **Paste Theme JSON** checks the clipboard, saves a new theme and selects it. The **…** menu includes file actions and asks before deleting a theme. See [custom themes](../../docs/design/themes/README.md#custom-themes) for the JSON format and contrast checks.
+
 **Dock icon** selects a white or black background for Coil while Helix runs. Helix remembers the choice on this Mac independently of theme and mode. The original white icon appears in Finder and in the Dock after you quit Helix. The chat preview reflects the same font and size as the View menu. New profiles use Inter at 14 points.
 
 **Settings → Appearance** also controls two features for empty chats.
@@ -72,4 +76,14 @@ Open **Usage** to the left of **Context**. You can check the selected account ev
 - **Details…** opens the chat’s usage breakdown. **Manage usage** opens [ChatGPT Usage](https://chatgpt.com/settings/usage) in your default browser. Verify the account there. Your browser can be signed in to a different account.
 - Earlier versions could store a separate Usage web session. When that account’s old store exists, **Settings → ChatGPT → Remove old Usage data…** lets you remove it after confirmation. Removing it leaves your ChatGPT connection, chats and browser data intact.
 
-Run `macos/Settings/test.sh` to check account switching, cancellation, stopped-service behavior, background switches and usage timing. Run `python3 macos/Browser/Tests/check.py --access` for the permission checks. Both use synthetic data and leave real account and system permissions unchanged.
+### Unscheduled limit resets
+
+Turn on **Settings → Background → Notifications → Unscheduled limit resets** to follow public announcements. This is off by default and independent of chat notifications. Choose **Allow…** or **Open System Settings…** if macOS needs permission. Only resets, banked credits and scheduled resets announced after the first successful check can trigger alerts.
+
+Once enabled, Helix checks [Codex Resets](https://codex-resets.com) about every 15 minutes until you quit the interface. Opening **Usage** also checks if at least five minutes have passed. Helix sends no account or chat data.
+
+**Usage** shows one announcement or forecast at a time. These never change your percentages or resume requests. Recent resets disappear after 24 hours or when dismissed. Click a banked credit to open ChatGPT Usage, verify the account and redeem it there.
+
+## Checks
+
+Run `macos/Settings/test.sh` to check account switching, cancellation, stopped-service behavior, background switches, usage timing and reset alerts. Run `python3 macos/Browser/Tests/check.py --access` for the permission checks. Both use synthetic data and leave real account and system permissions unchanged.

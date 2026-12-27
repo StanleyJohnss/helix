@@ -60,12 +60,25 @@ extension HelixDocumentTab {
     /// The tab's viewer of this kind, made when there is none.
     func retained<Viewer: HelixRetainedViewer>(_ make: () -> Viewer) -> Viewer {
         if let viewer = page as? Viewer { return viewer }
-        // Another kind of viewer takes over, as when source replaces a page.
         if let page {
-            page.close()
+            // Following a line link should not discard a form in the live page.
+            if let live = page as? HelixLiveHTML.Viewer {
+                livePreview = live
+                self.viewer = nil
+            } else {
+                page.close()
+            }
             kept = nil
         }
-        let viewer = make()
+        let viewer: Viewer
+        if let live = livePreview as? Viewer {
+            livePreview = nil
+            viewer = live
+            self.viewer = live
+            refreshFind(in: live)
+        } else {
+            viewer = make()
+        }
         page = viewer
         // Not while SwiftUI is updating its views.
         DispatchQueue.main.async { [weak self] in self?.opened() }
@@ -77,6 +90,7 @@ extension HelixDocumentTab {
     func park(while idle: () -> Bool) async -> Bool {
         guard let viewer = page as? HelixRetainedViewer, held == nil else { return false }
         let visit = visits
+        if let livePreview, await livePreview.save() == nil { return false }
         guard let state = await viewer.save() else { return false }
         // Whatever the page said before it answers this has been heard.
         await viewer.commit()
@@ -85,6 +99,8 @@ extension HelixDocumentTab {
         // A visit meanwhile has made the saved state old.
         guard idle(), visits == visit, page === viewer, held == nil, unsaved == nil else { return false }
         kept = state
+        livePreview?.close()
+        livePreview = nil
         viewer.recycle()
         viewer.close()
         page = nil

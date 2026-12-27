@@ -7,10 +7,10 @@ import SwiftUI
 /// is the default look: change its values to change the default.
 struct HelixStyle: Identifiable, Equatable {
     enum Modes: String { case both, light, dark }
-    enum Corner: String { case round, painted, cut }
-    enum Texture: String { case none, grain, scanlines, grid, halftone, dots, fiber, fineGrain }
+    enum Corner: String, CaseIterable { case round, painted, cut }
+    enum Texture: String, CaseIterable { case none, grain, scanlines, grid, halftone, dots, fiber, fineGrain }
     /// What marks the composer and code blocks.
-    enum Mark: String { case none, stripe, ticks, brackets, doubleRule, bar }
+    enum Mark: String, CaseIterable { case none, stripe, ticks, brackets, doubleRule, bar }
     /// Paint or light laid over the canvas, away from text.
     enum Decor: String { case none, swatches, glow, vignette }
 
@@ -19,9 +19,15 @@ struct HelixStyle: Identifiable, Equatable {
     /// Preferences use the stable ID. A file edit also invalidates native views
     /// and text layout caches, even if its ID hasn't changed.
     private(set) var revision: String?
-    var renderID: String { revision ?? id }
+    private var accentID = ""
+    var renderID: String { (revision ?? id) + accentID }
+    private(set) var overridesAccent = false
+    /// Primary actions and decorative marks keep the theme's original pair
+    /// even when the owner tints Send in the composer and Quick Entry.
+    private var originalSend: (fill: Color, ink: Color)?
+    var primary: (fill: Color, ink: Color) { originalSend ?? (colors.send, colors.sendInk) }
     var modes = Modes.both
-    let palette: HelixColors
+    private(set) var palette: HelixColors
     var colors: HelixColors.Display { .init(palette: palette) }
     /// Display names for section colors whose saved keys predate this palette.
     var sectionColorNames: [String: String] = [:]
@@ -64,7 +70,45 @@ struct HelixStyle: Identifiable, Equatable {
         twist = [colors.mint.color, colors.azure.color, colors.iris.color]
     }
 
-    static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id && lhs.revision == rhs.revision }
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id && lhs.revision == rhs.revision && lhs.accentID == rhs.accentID
+    }
+
+    /// Install a display-only override. The catalog and on-disk palettes
+    /// remain the source for the editor, exports and Theme Default.
+    func accented(_ accent: HelixAccent, tintSend: Bool) -> Self {
+        guard accent != .theme || tintSend else { return self }
+        let day = palette.accent(accent, in: .aqua)
+        let night = palette.accent(accent, in: .darkAqua)
+        let highDay = palette.accent(accent, in: .accessibilityHighContrastAqua)
+        let highNight = palette.accent(accent, in: .accessibilityHighContrastDarkAqua)
+        let modes = [day, night, highDay, highNight]
+        func tone(_ key: KeyPath<HelixColors.Accent, Int>) -> HelixTone {
+            HelixTone(day[keyPath: key], night[keyPath: key],
+                      contrast: highNight[keyPath: key], lightContrast: highDay[keyPath: key])
+        }
+        var result = self
+        result.accentID = ":\(accent.rawValue):\(tintSend)"
+        if accent == .system {
+            result.accentID += modes.map { ":\($0.canvas):\($0.sidebar):\($0.surface)" }.joined()
+        }
+        if accent != .theme {
+            let primaryAccent = tone(\.canvas)
+            result.overridesAccent = true
+            result.palette.mint = primaryAccent
+            result.palette.accentText = primaryAccent
+            result.palette.toggle = primaryAccent
+            result.twist[0] = primaryAccent.color
+            if modes.contains(where: { $0.sidebar != $0.canvas }) { result.palette.sidebarAccent = tone(\.sidebar) }
+            if modes.contains(where: { $0.surface != $0.canvas }) { result.palette.surfaceAccent = tone(\.surface) }
+        }
+        if tintSend {
+            result.originalSend = (colors.send, colors.sendInk)
+            result.palette.send = result.palette.surfaceAccent ?? result.palette.mint
+            result.palette.sendInk = tone(\.ink)
+        }
+        return result
+    }
 
     /// The appearance a one-mode theme forces, whatever the stored choice is.
     var forced: NSAppearance.Name? {
@@ -118,31 +162,58 @@ struct HelixColors {
         subscript(dynamicMember role: KeyPath<HelixColors, HelixTone>) -> Color {
             palette[keyPath: role].color
         }
+
+        subscript(dynamicMember role: KeyPath<HelixColors, HelixTone?>) -> Color? {
+            palette[keyPath: role]?.color
+        }
+    }
+
+    /// These exist only when a custom palette mixes backgrounds that
+    /// cannot share the canvas accent. They never enter a theme file.
+    var sidebarAccent, surfaceAccent: HelixTone?
+
+    fileprivate struct Accent {
+        let canvas, sidebar, surface, ink: Int
+
+        init(_ base: HelixRGB, sidebar: HelixRGB? = nil, surface: HelixRGB? = nil) {
+            canvas = base.hex
+            self.sidebar = (sidebar ?? base).hex
+            self.surface = (surface ?? base).hex
+            ink = (surface ?? base).contrastingInk
+        }
+    }
+
+    fileprivate func accent(_ accent: HelixAccent, in mode: NSAppearance.Name) -> Accent {
+        let base = canvas.sample(mode)
+        let composer = surface.sample(mode).over(base)
+        guard let source = accent.sample(mode) else { return Accent(mint.sample(mode).over(composer)) }
+        let high = mode == .accessibilityHighContrastAqua || mode == .accessibilityHighContrastDarkAqua
+        let side = sidebar.sample(mode).over(base)
+        let surfaces = [base, side, composer]
+        // A custom theme can have a dark code well on an otherwise light page.
+        for backgrounds in [surfaces + [well.sample(mode).over(base)], surfaces] {
+            let shared = source.legible(on: backgrounds, increased: high)
+            if backgrounds.allSatisfy({ shared.contrast(on: $0) >= 4.5 }) { return Accent(shared) }
+        }
+        return Accent(source.legible(on: [base], increased: high),
+                      sidebar: source.legible(on: [side], increased: high),
+                      surface: source.legible(on: [composer], increased: high))
     }
 }
 
-/// AppKit uses high-contrast appearance names for matching. Constructing an
-/// NSAppearance from one can return ordinary Aqua or nil. Keep the sRGB
-/// samples for exports, the WebKit viewer and checks on any display.
+/// A named Increase Contrast appearance can resolve to ordinary Aqua or be
+/// unavailable. Keep all four sRGB samples for calibration, previews and JSON.
 final class HelixTone: Sendable {
-    struct Sample: Equatable, Sendable {
-        let hex: Int
-        let alpha: CGFloat
-
-        var color: NSColor { HelixTone.srgb(hex, alpha: alpha) }
-        var text: String { String(format: "#%06X", hex) }
-    }
-
     private struct Variants: Sendable {
-        let light, dark: Sample
+        let light, dark: HelixRGB
         let highLight, highDark: Int?
 
-        func sample(_ night: Bool, contrast: Bool) -> Sample {
-            if contrast, let high = night ? highDark : highLight { return Sample(hex: high, alpha: 1) }
+        func sample(_ night: Bool, contrast: Bool) -> HelixRGB {
+            if contrast, let high = night ? highDark : highLight { return HelixRGB(hex: high, alpha: 1) }
             return night ? dark : light
         }
 
-        func sample(_ name: NSAppearance.Name) -> Sample {
+        func sample(_ name: NSAppearance.Name) -> HelixRGB {
             let night = name == .darkAqua || name == .accessibilityHighContrastDarkAqua
             let high = name == .accessibilityHighContrastAqua || name == .accessibilityHighContrastDarkAqua
             return sample(night, contrast: high)
@@ -154,7 +225,7 @@ final class HelixTone: Sendable {
 
     init(_ light: Int, _ dark: Int, _ lightAlpha: CGFloat = 1, _ darkAlpha: CGFloat = 1,
          contrast: Int? = nil, lightContrast: Int? = nil) {
-        let values = Variants(light: Sample(hex: light, alpha: lightAlpha), dark: Sample(hex: dark, alpha: darkAlpha),
+        let values = Variants(light: HelixRGB(hex: light, alpha: lightAlpha), dark: HelixRGB(hex: dark, alpha: darkAlpha),
                               highLight: lightContrast, highDark: contrast)
         variants = values
         color = Color(nsColor: NSColor(name: nil) { appearance in
@@ -164,11 +235,11 @@ final class HelixTone: Sendable {
         })
     }
 
-    func sample(_ dark: Bool, contrast: Bool = false) -> Sample {
+    func sample(_ dark: Bool, contrast: Bool = false) -> HelixRGB {
         variants.sample(dark, contrast: contrast)
     }
 
-    func sample(_ name: NSAppearance.Name) -> Sample { variants.sample(name) }
+    func sample(_ name: NSAppearance.Name) -> HelixRGB { variants.sample(name) }
 
     /// Standard headroom keeps SwiftUI and AppKit layers consistent on XDR displays.
     static func srgb(_ hex: Int, alpha: CGFloat = 1) -> NSColor {

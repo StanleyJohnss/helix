@@ -138,7 +138,7 @@ pub fn authorized(socket: &UnixStream, fixture: bool) -> bool {
         .any(|name| peer == service.with_file_name(name).as_os_str())
 }
 
-async fn closed(socket: &UnixStream) {
+pub(super) async fn closed(socket: &UnixStream) {
     let mut byte = [0u8; 1];
     while socket.readable().await.is_ok() {
         match socket.try_read(&mut byte) {
@@ -171,10 +171,16 @@ pub async fn serve(app: App, mut socket: UnixStream) -> Result<()> {
         app.updates.healthy(&app, pid as u32).map(|_| json!({}))
     } else if cmd != "snapshot" && !app.updates.wait_for_window(&app.shutdown).await {
         bail!("Helix stopped during startup");
-    } else if matches!(cmd, "broker.next" | "snapshot.wait" | "document.data") {
+    } else if cmd == "snapshot.subscribe" {
+        return push::subscribe(&app, &mut socket, &args).await;
+    } else if matches!(
+        cmd,
+        "broker.next" | "snapshot.wait" | "thread.wait" | "remote.wait" | "document.data"
+    ) {
         // Stop waiting or scanning data when the viewer disconnects.
         tokio::select! {
             biased;
+            _ = app.shutdown.cancelled(), if cmd == "thread.wait" => return Ok(()),
             result = commands::dispatch(&app, cmd, args, id) => result,
             _ = closed(&socket) => {
                 if cmd == "broker.next" {
@@ -218,3 +224,6 @@ pub async fn serve(app: App, mut socket: UnixStream) -> Result<()> {
     written??;
     Ok(())
 }
+
+#[cfg(test)]
+pub(super) mod tests;

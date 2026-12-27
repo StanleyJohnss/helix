@@ -256,6 +256,7 @@ import SwiftUI
 @MainActor struct HelixGitPanel: View {
     @ObservedObject var session: HelixSession
     @ObservedObject var model: HelixGitModel
+    let copy: Bool
     @Environment(\.helixType) private var type
     @State private var page = HelixGitPage.files
     @State private var detail: HelixGitTarget?
@@ -266,11 +267,6 @@ import SwiftUI
         content
             .onChange(of: page) { detail = nil }
             .onChange(of: model.branch) { detail = nil }
-            // Tasks and other apps change the folder meanwhile.
-            .onChange(of: session.active == nil) { Task { await model.refresh() } }
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                Task { await model.refresh() }
-            }
     }
 
     @ViewBuilder private var content: some View {
@@ -303,7 +299,7 @@ import SwiftUI
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 14) {
                                 if page == .files {
-                                    if model.worktree == nil, session.projects.first(where: { $0.recordID == model.project })?.flag("copy") == true {
+                                    if copy {
                                         note("This is the original folder. Apply changes from the working copy in Review first.")
                                     }
                                     files("Staged", model.staged, count: state.number("staged_count"), staged: true)
@@ -357,6 +353,14 @@ import SwiftUI
             if model.busy != nil || model.readingHub {
                 ProgressView().helixStatus("git.progress", "Updating Git status").controlSize(.small)
             }
+            if !copy {
+                HelixIconButton("doc.text.magnifyingglass", "Review changes with Astra", id: "git.startReview",
+                                hint: "Asks a new agent to review this folder’s changes.", size: 25) {
+                    let main = session.projects.first { $0.recordID == model.project }?.string("path") == model.folder
+                    session.startReview(project: model.project, folder: main ? nil : model.folder)
+                }
+                .disabled(!session.connected)
+            }
             HelixIconButton("arrow.clockwise", "Refresh", id: "git.refresh",
                             hint: "Reads the latest status from Git.", size: 25) {
                 Task {
@@ -408,6 +412,9 @@ import SwiftUI
                 Text(verbatim: path).font(type.code(12)).lineLimit(1).truncationMode(.middle)
                     .help(from.isEmpty ? path : "\(from) → \(path)")
                 Spacer(minLength: 0)
+                if file.flag("binary") || file["added"] is NSNumber && file["removed"] is NSNumber {
+                    HelixDiffStats(change: file)
+                }
                 Text(status.capitalized).font(.caption2.weight(.medium)).fixedSize()
                     .foregroundStyle(status == "conflict" ? Color.helixAmber : Color.helixChipText)
                     .padding(.horizontal, 6).padding(.vertical, 1).background(Color.helixChip, in: Capsule())

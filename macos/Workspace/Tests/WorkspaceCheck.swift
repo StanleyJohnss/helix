@@ -108,6 +108,11 @@ private struct Failure: LocalizedError {
                     print("Reliability checks passed")
                     exit(0)
                 }
+                try await pdfSearch(folder)
+                if ProcessInfo.processInfo.environment["HELIX_CHECK"] == "pdf-search" {
+                    print("PDF search checks passed")
+                    exit(0)
+                }
                 try clipboardPreservation()
                 try addresses()
                 try rules()
@@ -115,6 +120,7 @@ private struct Failure: LocalizedError {
                 try await dataStudio(folder)
                 try await documents(folder)
                 try await panel(folder)
+                try await projectSearch(folder)
                 try media(folder)
                 try await viewer(folder)
                 try await web()
@@ -145,10 +151,11 @@ private struct Failure: LocalizedError {
         for unsafe in ["https://x.example/a.pdf", "mailto:a@b.invalid", "file://server/share/a", "relative/a.txt", "//host/a"] {
             try require(HelixDocumentAddress(url: URL(string: unsafe)!) == nil, "accepted " + unsafe)
         }
-        try require(HelixDocumentAddress.inCode("/Users/x/report.pdf") != nil
-                    && HelixDocumentAddress.inCode("~/notes/a.md:3") != nil, "code path")
-        for code in ["/usr/bin/env", "a/b.txt", "/model", "// comment.swift", "/tmp/a.txt and more"] {
-            try require(HelixDocumentAddress.inCode(code) == nil, "linked code " + code)
+        for code in ["/Users/x/report.pdf", "~/notes/a.md:3", "a/b.txt", "main.swift:9", "src/Модуль.rs:3-6"] {
+            try require(HelixDocumentAddress.reference(code, code: true) != nil, "missed code path " + code)
+        }
+        for code in ["/usr/bin/env", "/model", "// comment.swift", "/tmp/a.txt and more", "https://x.example/a.swift:4"] {
+            try require(HelixDocumentAddress.reference(code, code: true) == nil, "linked code " + code)
         }
 
         let cells = HelixLocation("cells=R&D!B2&text=a&b=c&page=9")
@@ -257,6 +264,15 @@ private struct Failure: LocalizedError {
 
         try require(restored.close(restored.documents[1], web: []) == restored.documents.first?.id
                     && restored.selected?.path == a.path, "close selects neighbour")
+        let roots = [root.path, folder.path]
+        guard let url = HelixDocumentAddress.reference("a.txt:4-7", code: false),
+              let address = HelixDocumentAddress(url: url, roots: roots),
+              let existing = restored.selected else { throw Failure(errorDescription: "Missing file link") }
+        try require(HelixDocumentAddress(typed: "a.txt:4-7", roots: roots) == address &&
+                    restored.open(address) === existing && existing.reveal?.at == "line=4-7"
+                    && restored.documents.count == 1, "A line link to a linked folder did not reuse the tab.")
+        try require(HelixDocumentAddress(typed: "missing.txt", roots: roots) == nil &&
+                    HelixDocumentAddress(typed: "state", roots: roots) == nil, "A missing file or folder replaced a search.")
     }
 
     /// Data files must never be copied into document history by opening or refreshing the grid.
@@ -501,6 +517,36 @@ private struct Failure: LocalizedError {
         local.stop()
     }
 
+    static func projectSearch(_ folder: URL) async throws {
+        let project = folder.appendingPathComponent("Checkout")
+        for file in ["Sources/Entry.swift", "Sources/Entity.swift", "Tests/EntryTests.swift", "Résumé.md",
+                     ".git/index", "pkg/target/Entry.swift", "web/node_modules/package/index.js"] {
+            let url = project.appendingPathComponent(file)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: url)
+        }
+        let index = try await HelixProjectFiles.read([project.path])
+        let swift = try await index.matches("eSW")
+        try require(swift.map(\.relative) == ["Sources/Entry.swift", "Sources/Entity.swift", "Tests/EntryTests.swift"],
+                    "workspace search should use matching files in the checkout: \(swift)")
+        let exact = try await index.matches("entry.swift")
+        try require(exact.first?.relative == "Sources/Entry.swift", "exact filename should win")
+        let accent = try await index.matches("RE\u{301}S")
+        try require(accent.first?.name == "Résumé.md", "decomposed filename search")
+        let modules = try await index.matches("index")
+        try require(modules.isEmpty, "generated files appeared in search")
+
+        let broker = HelixBrowserBroker(store: .nonPersistent(), script: nil)
+        broker.showBrowser()
+        let start = broker.current
+        try require(start?.isStartPage == true && start?.resident == false, "empty tab created a web view")
+        broker.useStartPage {}
+        try require(broker.current === start, "cancelled a file picker and lost the blank tab")
+        broker.useStartPage { broker.workspace.showChanges(AnyView(Text("Changes"))) }
+        try require(broker.strip.count == 1 && broker.workspace.selected?.name == "Changes" && broker.tabs.isEmpty,
+                    "Changes should replace the blank tab")
+    }
+
     static func panel(_ folder: URL) async throws {
         let file = folder.appendingPathComponent("a.txt")
         let other = folder.appendingPathComponent("b.pdf")
@@ -602,7 +648,7 @@ private struct Failure: LocalizedError {
         }
     }
 
-    fileprivate static func page(_ folder: URL, _ name: String, _ model: [String: Any]) async throws
+    fileprivate static func page(_ folder: URL, _ name: String, _ model: [String: Any], at: String = "") async throws
         -> (HelixDocumentTab, Service, NSWindow, WKWebView) {
         let file = folder.appendingPathComponent(name)
         try Data("x".utf8).write(to: file)
@@ -614,7 +660,7 @@ private struct Failure: LocalizedError {
         }
         let workspace = HelixWorkspace()
         workspace.service = service
-        let tab = workspace.open(HelixDocumentAddress(path: file.path))
+        let tab = workspace.open(HelixDocumentAddress(path: file.path, location: at))
         await tab.settled()
         // The fixtures below exercise the full CSV and text editors.
         if tab.dataStudio { await tab.showDataStudio(false) }
@@ -624,7 +670,41 @@ private struct Failure: LocalizedError {
         return (tab, service, window, web)
     }
 
+    private static func htmlSourceLink(_ folder: URL) async throws {
+        let file = folder.appendingPathComponent("linked-form.html")
+        let html = "<main>\n<input id='draft'>\n</main>"
+        try Data(html.utf8).write(to: file)
+        let workspace = HelixWorkspace(), service = Service()
+        service.reply = { _, _ in
+            ["document": ["id": "d", "version": "1", "editable": true],
+             "model": ["kind": "text", "language": "html", "html": true, "text": html]]
+        }
+        workspace.service = service
+        let tab = workspace.open(HelixDocumentAddress(path: file.path))
+        await tab.settled()
+        let window = host(HelixDocumentView(tab: tab, workspace: workspace, openLink: { _ in }))
+        defer { window.close(); tab.stop() }
+        try await wait("HTML form") {
+            guard let web = find(WKWebView.self, in: window.contentView!) else { return false }
+            return (try? await run(web, "return !!document.getElementById('draft')")) as? Bool == true
+        }
+        guard let live = find(WKWebView.self, in: window.contentView!) else { throw Failure(errorDescription: "Missing form") }
+        try await run(live, """
+            const field = document.getElementById('draft')
+            field.value = 'Keep this text'
+            field.dispatchEvent(new Event('input', { bubbles: true }))
+            """)
+        try require(workspace.open(HelixDocumentAddress(path: file.path, location: "line=2")) === tab, "duplicate HTML tab")
+        try await wait("HTML source") { tab.source && tab.canEditSource }
+        try require(await !tab.park(while: { true }), "evicted unsaved form input behind the source")
+        await tab.toggleHTMLSource()
+        try await wait("the source link discarded the form") { find(WKWebView.self, in: window.contentView!) === live }
+        try require(try await run(live, "return document.getElementById('draft').value") as? String == "Keep this text",
+                    "the HTML input was lost")
+    }
+
     static func viewer(_ folder: URL) async throws {
+        try await htmlSourceLink(folder)
         try await outsideTheBody(folder)
         // Code: edit one line, select it, find, and keep the network closed.
         let code = (1...300).map { "let value\($0) = \($0) // line" }.joined(separator: "\n")
@@ -675,8 +755,25 @@ private struct Failure: LocalizedError {
         try await wait("find scrolls") {
             (try? await run(web, "return document.getElementById('stage').scrollTop > 3000")) as? Bool == true
         }
-        tab.go(to: "line=290")
+        tab.go(to: "line=290-292", fromLink: true)
         try await wait("show") { (try? await run(web, "return document.getElementById('stage').scrollTop > 4600")) as? Bool == true }
+        try require(try await run(web, """
+            const rows = document.querySelectorAll('.code-sheet .row.here')
+            return rows.length === 3 && rows[0] === V.view.row(290) && rows[2] === V.view.row(292) &&
+                rows[0].querySelector('.k-keyword')?.textContent === 'let' &&
+                rows[0].dataset.line === '290' && rows[2].dataset.line === '292' &&
+                getComputedStyle(rows[0], '::before').content !== 'none' &&
+                !workspace.show('line=9007199254740992')
+            """) as? Bool == true, "source line numbers, highlighting or range")
+        try require(tab.canEditSource, "source editor unavailable")
+        (tab.viewer as? HelixPageViewer)?.focusSource()
+        try await wait("Edit source did not focus the linked line") {
+            (try? await run(web, """
+                const field = V.view.field
+                return document.activeElement === field && field.selectionStart === field.selectionEnd &&
+                    field.selectionStart === field.value.indexOf('let value290')
+                """)) as? Bool == true
+        }
         let network = try await run(web, """
             return await new Promise(done => {
                 const image = new Image();
@@ -720,6 +817,16 @@ private struct Failure: LocalizedError {
         window = host(HelixDocumentView(tab: tab, workspace: workspace, openLink: { _ in }))
         try await wait("web view reuse") { find(WKWebView.self, in: window.contentView!) === held }
         try require(try await run(held, "return document.getElementById('stage').scrollTop > 4600") as? Bool == true, "kept scroll")
+        try require(try await run(held, """
+            const field = V.view.field, original = field.value
+            const numbered = n => V.view.row(n).dataset.line === String(n) && V.view.row(n).textContent.includes('value290')
+            field.value = original.replace('\\n', '\\n\\n')
+            V.view.typed()
+            const moved = numbered(291)
+            field.value = original
+            V.view.typed()
+            return moved && numbered(290)
+            """) as? Bool == true, "line numbers after insertion and removal")
         window.close()
         tab.stop()
 
@@ -736,6 +843,27 @@ private struct Failure: LocalizedError {
             return y(block) > previous &&
                 ['.pin', '.change'].every(selector => Math.abs(y(document.querySelector(selector)) - y(block)) < 1);
             """) as? Bool == true, "the comment and change stayed behind when Markdown reflowed")
+        tab.go(to: "line=2-3", fromLink: true)
+        try await wait("a Markdown link did not switch the existing preview to the requested source lines") {
+            (try? await run(web, "return V.view.source && document.querySelectorAll('.code-sheet .row.here').length === 2"))
+                as? Bool == true
+        }
+        window.close()
+        tab.stop()
+
+        // HTML keeps its live preview by default. A line link opens the same
+        // editor as other source files. Leaving it must first save any edits.
+        (tab, service, window, web) = try await page(folder, "linked.html",
+            ["kind": "text", "language": "html", "html": true, "text": "<main>\nHello\n</main>"], at: "line=2")
+        try require(tab.source && tab.canEditSource, "HTML link opened the live page instead of the editor")
+        try await run(web, """
+            const field = V.view.field
+            field.value = field.value.replace('Hello', 'Welcome')
+            field.dispatchEvent(new Event('input'))
+            """)
+        await tab.toggleHTMLSource()
+        try require(!tab.source && service.changes.first?["at"] as? String == "line=2" &&
+                    service.changes.first?["text"] as? String == "Welcome", "switching to preview lost the HTML edit")
         window.close()
         tab.stop()
 
@@ -963,9 +1091,13 @@ private struct Failure: LocalizedError {
         try typed("\"/tmp/missing file\"", "/tmp/missing file")
         try typed("~/notes.md", NSHomeDirectory() + "/notes.md")
         try typed("file:///tmp/a%20b.txt", "/tmp/a b.txt")
+        try typed("file:///tmp/a%23b.swift:7-8", "/tmp/a#b.swift", "line=7-8")
         try typed("file:///tmp/a b.pdf#page=2", "/tmp/a b.pdf", "page=2")
         try typed("file://localhost/tmp/a", "/tmp/a")
         try typed(named.path, named.path)
+        let code = HelixDocumentAddress.reference(named.path + ":3", code: true)
+        try require(code.flatMap { HelixDocumentAddress(url: $0) } == HelixDocumentAddress(path: named.path, location: "line=3"),
+                    "an inline path treated a literal number sign as a fragment")
         try typed(named.path + "#page=3", named.path, "page=3")
         try typed(named.path.replacingOccurrences(of: " ", with: "\\ "), named.path)
         for other in ["example.com/a", "what is /etc", "//host/x", "file://server/share", "/", "C++"] {
@@ -1023,7 +1155,7 @@ private struct Failure: LocalizedError {
         tab.openFind(in: window)
         tab.find(tab.query, step: 1)
         try await wait("page matched a hidden comment") { tab.found == "No matches" }
-        tab.source = true
+        await tab.toggleHTMLSource()
         try await wait("source did not take over the toolbar") { tab.viewer is HelixSourceView.Viewer }
         try await wait("source did not refresh search results") { tab.found == "1 of 2" }
         tab.find("今日", step: -1)
@@ -1036,7 +1168,7 @@ private struct Failure: LocalizedError {
         try require((source.font?.pointSize ?? 0) > size, "source zoom")
         tab.viewer?.zoom(0)
         try require(source.font?.pointSize == size, "source zoom reset")
-        tab.source = false
+        await tab.toggleHTMLSource()
         try await wait("page kept source search results") { tab.found == "No matches" }
         window.close()
         tab.stop()
@@ -1100,6 +1232,18 @@ private struct Failure: LocalizedError {
         again.restore(from: store)
         try require(built == 1 && workspace.documents.count == 1 && workspace.selected?.name == "Plan"
                     && again.documents.isEmpty && workspace.recents.isEmpty, "artifact tab")
+
+        workspace.showChanges(AnyView(Text("First turn")))
+        let changes = workspace.selected
+        workspace.select(workspace.documents[0])
+        workspace.showChanges(AnyView(Text("Second turn")))
+        try require(workspace.selected === changes && changes?.name == "Changes" && workspace.documents.count == 2,
+                    "opening another turn should reuse the Changes tab")
+        workspace.flush()
+        let restored = HelixWorkspace()
+        restored.restore(from: store)
+        try require(restored.documents.isEmpty && restored.recents.isEmpty, "Changes was saved as a file")
+        if let changes { workspace.close(changes, web: []) }
 
         // Under pressure the oldest page with unsaved edits refuses eviction.
         // The next oldest is released and can be recreated when selected.
@@ -2178,8 +2322,11 @@ private struct Failure: LocalizedError {
             try await wait("words moved from page \(page) in a PDF") { printed.position == "Page 5 of 5" }
         }
 
-        let sheet = try await run(web, "return ['cells=R&D!B2', 'cells=R%26D!B2'].map(at => V.parse(at).sheet + V.parse(at).area?.r1).join()") as? String
-        try require(sheet == "R&D2,R&D2", "sheet name \(sheet ?? "")")
+        let sheets = try await run(web, """
+            return ['cells=R&D!B2', 'cells=R%26D!B2', "cells=O''Neil!B2", "cells='O''Neil'!B2"]
+                .map(at => V.parse(at).sheet + V.parse(at).area?.r1)
+            """) as? [String]
+        try require(sheets == ["R&D2", "R&D2", "O''Neil2", "O'Neil2"], "sheet names \(sheets ?? [])")
     }
 
     /// Rows read for the sheet as it was do not enter the sheet as it is.
@@ -2374,6 +2521,25 @@ private struct Failure: LocalizedError {
         tab.compose(selection)
         await tab.saveComment("Long thought", on: selection)
         try require(tab.draft?.text == "Long thought" && tab.notice != nil, "the words were lost")
+    }
+
+    static func pdfSearch(_ folder: URL) async throws {
+        let file = folder.appendingPathComponent("search.pdf")
+        pdf(file)
+        let viewer = HelixPDFContainer.Viewer(HelixDocumentTab(path: file.path))
+        defer { viewer.close() }
+        let document = PDFDocument(url: file)!
+        viewer.view.document = document
+        let pending = Task { await viewer.find("Revenue", step: 1) }
+        let center = NotificationCenter.default
+        let began = center.addObserver(forName: .PDFDocumentDidBeginFind, object: document, queue: .main) { _ in
+            pending.cancel()
+        }
+        let cancelled = await pending.value
+        center.removeObserver(began)
+        try require(pending.isCancelled && cancelled.count == 0 && !document.isFinding, "PDF search survived cancellation")
+        let again = await viewer.find("Revenue", step: 1)
+        try require(again.count == 42 && again.index == 1, "A cancelled search lost or duplicated PDF matches")
     }
 
     static func paged(_ folder: URL) async throws {

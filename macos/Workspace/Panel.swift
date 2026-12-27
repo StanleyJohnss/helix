@@ -112,13 +112,13 @@ struct HelixPanelFocus: NSViewRepresentable {
             if window.firstResponder is WKWebView, event.modifierFlags.intersection([.command, .control]).isEmpty {
                 workspace.keyed = Date()
             }
-            // An artifact's page keeps its own keys.
-            guard let tab = workspace.selected, tab.kind != .artifact else { return false }
+            // Embedded tools keep their own keys.
+            guard let tab = workspace.selected, tab.kind != .embedded else { return false }
             let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
             let key = event.charactersIgnoringModifiers?.lowercased()
             // Text fields and the page's editors keep their own undo.
             if key == "z", flags == .command || flags == [.command, .shift], !tab.keepsUndo(window.firstResponder) {
-                if tab.kind == .html { return false }
+                if tab.kind == .html && !tab.source { return false }
                 Task { if flags.contains(.shift) { await tab.redo() } else { await tab.undo() } }
                 return true
             }
@@ -140,84 +140,6 @@ struct HelixPanelFocus: NSViewRepresentable {
         view.workspace = workspace
         workspace.anchor = view
     }
-}
-
-/// The start of an empty panel.
-struct HelixStartPage: View {
-    @ObservedObject var workspace: HelixWorkspace
-    let browse: () -> Void
-    let openFile: () -> Void
-    let open: (String) -> Void
-
-    var body: some View {
-        ScrollView {
-            VStack(spacing: 10) {
-                HelixGlyph(.globe, size: 30).foregroundStyle(Color.helixMuted)
-                Text("Open a page or a file").font(.system(size: 15, weight: .semibold))
-                    .accessibilityIdentifier("helix.workspace.start")
-                Text("Search, enter a web address, open a file or drop one here.")
-                    .multilineTextAlignment(.center).foregroundStyle(Color.helixMuted).frame(maxWidth: 260)
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 6) { buttons }
-                    VStack(spacing: 6) { buttons }
-                }
-                .padding(.top, 4)
-                if !workspace.recents.isEmpty {
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text("Recent").font(.system(size: 11, weight: .medium)).foregroundStyle(Color.helixMuted)
-                            .padding(.horizontal, 9).padding(.bottom, 4).accessibilityAddTraits(.isHeader)
-                        ForEach(workspace.recents.prefix(8)) { item in
-                            HelixNavRow(item.name, HelixDocumentKind.icon(item.path), id: "workspace.recent.\(item.id)") { open(item.path) }
-                                .help(item.path)
-                        }
-                    }
-                    .frame(maxWidth: 300)
-                    .padding(.top, 14)
-                }
-            }
-            .font(.system(size: 13))
-            .foregroundStyle(Color.helixConversation)
-            .padding(.horizontal, 16).padding(.vertical, 40)
-            .frame(maxWidth: .infinity)
-        }
-        .background(HelixFileDrop(open: open))
-        .background(Color.helixSidebar)
-        .task { await workspace.refreshRecents() }
-    }
-
-    @ViewBuilder private var buttons: some View {
-        Button("Search or Browse", action: browse).buttonStyle(.helixSoft)
-            .accessibilityIdentifier("helix.workspace.browse")
-            .accessibilityHint("Opens the address field for a search or website.")
-        Button("Open File…", action: openFile).buttonStyle(.helixSoft)
-            .accessibilityIdentifier("helix.workspace.openFile")
-            .accessibilityHint("Chooses a local file for a new tab.")
-    }
-}
-
-/// Sits above a blank web view, which would otherwise take the dropped file.
-private struct HelixFileDrop: NSViewRepresentable {
-    final class Target: NSView {
-        var open: (String) -> Void = { _ in }
-        override init(frame: NSRect) {
-            super.init(frame: frame)
-            registerForDraggedTypes([.fileURL])
-        }
-        required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
-        private func files(_ info: NSDraggingInfo) -> [URL] {
-            info.draggingPasteboard.readObjects(forClasses: [NSURL.self],
-                                                options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-        }
-        override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { files(sender).isEmpty ? [] : .copy }
-        override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-            let urls = files(sender)
-            urls.forEach { open($0.path) }
-            return !urls.isEmpty
-        }
-    }
-    let open: (String) -> Void
-    func makeNSView(context: Context) -> Target { Target(frame: .zero) }
-    func updateNSView(_ view: Target, context: Context) { view.open = open }
 }
 
 /// The selection bar and comments over a web page.

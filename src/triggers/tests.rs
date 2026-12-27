@@ -48,6 +48,22 @@ async fn check(app: &App, at: i64) {
 }
 
 #[tokio::test]
+async fn creating_a_first_mail_trigger_wakes_the_idle_mailbox() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let app = Service::open(tmp.path().canonicalize()?, true).await?;
+    deliver(&app, &["old"])?;
+    let monitor = mail(&app);
+    tokio::pin!(monitor);
+    assert!(futures_util::poll!(&mut monitor).is_pending());
+    create(&app, mail_task()).await?;
+    // The fixture's first read is synchronous and only establishes a cursor.
+    assert!(futures_util::poll!(&mut monitor).is_pending());
+    assert_eq!(watched(&app, true)?[0].cursor, Some(json!({"at":1})));
+    assert!(scheduled(&app)?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn new_mail_starts_the_saved_prompt_with_a_labelled_list() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let app = Service::open(tmp.path().canonicalize()?, true).await?;
@@ -136,7 +152,7 @@ async fn a_switched_or_signed_out_mailbox_is_never_read_and_keeps_its_place() ->
     let at = now();
     check(&app, at).await;
     deliver(&app, &["a"])?;
-    let before = watched(&app, true).remove(0);
+    let before = watched(&app, true)?.remove(0);
     for mailbox in [
         json!({"connected":true,"account":"other@example.invalid"}),
         json!({"connected":false,"account":MAILBOX}),
@@ -183,7 +199,7 @@ fn checks_keep_a_steady_pace_and_back_off_after_failures() {
 }
 
 async fn inspect(app: &App, at: i64) -> Result<bool> {
-    let seen = watched(app, false).remove(0);
+    let seen = watched(app, false)?.remove(0);
     check_folder(app, &seen, SCAN_LIMIT, || at, folder::scan).await
 }
 
@@ -337,7 +353,7 @@ async fn a_folder_that_never_answers_is_read_once_and_holds_nothing_up() -> Resu
             "trigger":{"type":"folder","path":inbox}}),
     )
     .await?;
-    let seen = || watched(&app, false).remove(0);
+    let seen = || watched(&app, false).unwrap().remove(0);
     let (release, blocked) = std::sync::mpsc::channel::<()>();
     let hang = move |root: &Path, private: &Path| {
         let _ = blocked.recv();
@@ -408,7 +424,7 @@ async fn an_unmounted_volume_is_missing_and_a_remounted_one_continues() -> Resul
     let on = async |device: u64| {
         // The calendar starts one run a second.
         clock.set(clock.get() + 1);
-        let seen = watched(&app, false).remove(0);
+        let seen = watched(&app, false)?.remove(0);
         let read = move |root: &Path, private: &Path| {
             let mut scan = folder::scan(root, private)?;
             scan.root.0 = device;
@@ -516,7 +532,7 @@ async fn astra_can_create_a_trigger_with_the_existing_tool() -> Result<()> {
         "trigger":{"type":"mail","query":"from:billing"}}))
     .await?;
     assert_eq!(made["trigger"]["daily_limit"], 20);
-    let seen = watched(&app, true);
+    let seen = watched(&app, true)?;
     assert_eq!(seen[0].gmail.as_deref(), Some(MAILBOX));
     let missing = json!({"title":"x","prompt":"x","trigger":{"type":"folder","path":"/no/such"}});
     assert!(call(missing).await.is_err());

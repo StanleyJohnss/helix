@@ -4,6 +4,13 @@ use crate::{
     event, json, now, params, required, workspace,
 };
 
+fn callsign(text: &str) -> Option<String> {
+    let words = text.split_whitespace().take(2).collect::<Vec<_>>();
+    let name: String = words.join(" ").chars().take(32).collect();
+    let name = name.trim_end();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
 pub(super) async fn spawn_child(
     app: &App,
     parent: &Run,
@@ -66,6 +73,7 @@ pub(super) async fn spawn_child(
         let (app, parent, id, cancel) =
             (app.clone(), parent.clone(), id.to_owned(), cancel.clone());
         let (task, files) = (task.to_owned(), files.to_vec());
+        let name = args["name"].as_str().and_then(callsign);
         let title = args["title"]
             .as_str()
             .map(str::trim)
@@ -110,13 +118,12 @@ pub(super) async fn spawn_child(
             child
                 .history(db, &app.root)
                 .assignment(&parent.id, &task, &files)?;
-            event(
-                db,
-                id,
-                "activity",
-                &task,
-                json!({"tool":"agent","parent":parent.id,"title":title,"fork":child.fork,"type":receipt["type"]}),
-            )?;
+            let mut data = json!({"tool":"agent","parent":parent.id,"title":title,
+                "fork":child.fork,"type":receipt["type"]});
+            if let Some(name) = name {
+                data["name"] = Value::String(name);
+            }
+            event(db, id, "activity", &task, data)?;
             receipt["child"] = json!(id);
             receipt["budget"] = json!(budget);
             Ok(receipt)

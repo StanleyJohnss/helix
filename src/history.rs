@@ -26,11 +26,20 @@ pub fn init(db: &Connection) -> Result<()> {
          CREATE TEMP TRIGGER forget_run AFTER DELETE ON main.runs BEGIN
              DELETE FROM run_edits WHERE run=old.id;
          END;
+         CREATE TEMP TRIGGER expire_changes AFTER DELETE ON main.workspace_changes
+             WHEN EXISTS(SELECT 1 FROM runs WHERE id=old.run) BEGIN
+             INSERT INTO run_edits VALUES(old.run,-1)
+             ON CONFLICT(run) DO UPDATE SET cursor=-1;
+         END;
          CREATE TEMP TABLE list_edits(kind TEXT, id TEXT, cursor INTEGER NOT NULL, PRIMARY KEY(kind,id)) WITHOUT ROWID;
          CREATE INDEX temp.edited_lists ON list_edits(kind,cursor);",
     )?;
     track_lists(db)?;
-    for (table, key) in [("runs", "id"), ("requests", "run")] {
+    for (table, key) in [
+        ("runs", "id"),
+        ("requests", "run"),
+        ("workspace_changes", "run"),
+    ] {
         for op in ["INSERT", "UPDATE"] {
             db.execute_batch(&format!(
                 "CREATE TEMP TRIGGER track_{table}_{op} AFTER {op} ON main.{table} BEGIN

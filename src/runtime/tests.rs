@@ -7,6 +7,41 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
+async fn pausing_a_run_interrupts_its_network_backoff() -> Result<()> {
+    let (_tmp, app, r) = crate::tests::setup().await?;
+    let cancel = CancellationToken::new();
+    let retry = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    let wait = super::wait_for_retry(&app, &r, retry, &cancel);
+    tokio::pin!(wait);
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    app.transaction(|db| crate::store::event(db, &r.id, "commentary", "Progress", json!({})))?;
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    app.transaction(|db| commands::pause_tree(db, &r.id))?;
+    assert!(matches!(
+        futures_util::poll!(&mut wait),
+        std::task::Poll::Ready(Ok(()))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_clock_change_rechecks_the_persistent_deadline_during_backoff() -> Result<()> {
+    let (_tmp, app, mut r) = crate::tests::setup().await?;
+    r.deadline = Some(crate::now() + 3600);
+    let cancel = CancellationToken::new();
+    let retry = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    let wait = super::wait_for_retry(&app, &r, retry, &cancel);
+    tokio::pin!(wait);
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    app.power.signal();
+    assert!(matches!(
+        futures_util::poll!(&mut wait),
+        std::task::Poll::Ready(Ok(()))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
 async fn pending_steer_survives_restart_and_follows_required_tool_results() -> Result<()> {
     let (tmp, app, r) = crate::tests::setup().await?;
     let args =

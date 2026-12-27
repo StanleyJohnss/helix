@@ -532,3 +532,249 @@ fn a_history_failure_rolls_back_only_the_affected_enqueue() -> Result<()> {
     assert_eq!(recovered, ["one"]);
     Ok(())
 }
+
+// Corrupt one field of the only task, leaving the generated SQLite columns intact.
+fn overwrite(db: &Connection, path: &str, value: impl Into<Value>) -> Result<()> {
+    let json = value.into().to_string();
+    let changed = db.execute(
+        "UPDATE calendar_tasks SET task=json_set(task,?1,json(?2))",
+        [path, &json],
+    )?;
+    assert_eq!(changed, 1);
+    Ok(())
+}
+
+#[test]
+fn a_stored_revision_cannot_wrap_and_reenable_a_stale_edit() -> Result<()> {
+    let db = database()?;
+    let due = at("2026-12-21T09:00:00Z");
+    let mut task = command(&db, "create", daily(), due)?;
+    overwrite(&db, "$.revision", i64::MAX)?;
+    task["revision"] = json!(i64::MAX);
+    assert!(command(&db, "pause", task.clone(), due).is_err());
+    let unchanged = command(&db, "get", task, due)?;
+    assert_eq!(unchanged["status"], "active");
+    assert_eq!(unchanged["revision"], i64::MAX);
+    Ok(())
+}
+
+#[test]
+fn overflowing_missed_runs_never_reach_the_queue() -> Result<()> {
+    let db = database()?;
+    let due = at("2026-12-21T09:00:00Z");
+    let task = command(&db, "create", daily(), due)?;
+    let period = json!({"first_due":due-DAY, "latest_due":due-DAY, "count":i64::MAX});
+    overwrite(&db, "$.pending", period.clone())?;
+    assert!(reconcile(&db, due, |_, _| unreachable!(), |_, _| unreachable!()).is_err());
+    let unchanged = command(&db, "get", task, due)?;
+    assert_eq!(unchanged["pending"], period);
+    assert_eq!(unchanged["next_due"], due);
+    Ok(())
+}
+
+#[test]
+fn an_impossible_clock_does_not_advance_an_impossible_deadline() -> Result<()> {
+    let db = database()?;
+    command(&db, "create", daily(), at("2026-12-21T09:00:00Z"))?;
+    overwrite(&db, "$.next_due", i64::MAX)?;
+    assert!(reconcile(&db, i64::MAX, |_, _| unreachable!(), |_, _| unreachable!()).is_err());
+    assert_eq!(next_due(&db)?, Some(i64::MAX));
+    Ok(())
+}
+
+#[test]
+fn an_unrepresentable_wake_time_does_not_wrap_into_the_future() -> Result<()> {
+    let db = database()?;
+    command(&db, "create", daily(), at("2026-12-21T09:00:00Z"))?;
+    overwrite(&db, "$.next_due", i64::MIN + 1)?;
+    assert!(wake_plan(&db, i64::MIN).is_err());
+    Ok(())
+}
+
+#[test]
+fn an_invalid_consumed_deadline_cannot_reopen_old_work() -> Result<()> {
+    let db = database()?;
+    let due = at("2026-12-21T09:00:00Z");
+    let task = command(&db, "create", daily(), due)?;
+    let paused = command(&db, "pause", task, due)?;
+    overwrite(&db, "$.consumed_through", i64::MAX)?;
+    assert!(command(&db, "resume", paused.clone(), due).is_err());
+    assert_eq!(command(&db, "get", paused, due)?["status"], "paused");
+    Ok(())
+}
+
+#[test]
+fn an_impossible_history_interval_returns_an_error() -> Result<()> {
+    let db = database()?;
+    let due = at("2026-12-21T09:00:00Z");
+    let task = command(&db, "create", daily(), due)?;
+    reconcile(&db, due, |_, _| unreachable!(), |db, _| insert(db, "once"))?;
+    db.execute("UPDATE calendar_history SET latest_due=?1", [i64::MIN])?;
+    assert!(command(&db, "history", task, due).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_corrupt_one_time_deadline_cannot_overflow_the_reported_delay() -> Result<()> {
+    let db = database()?;
+    let due = at("2026-12-21T09:00:00Z");
+    let mut once = daily();
+    once["repeat"] = json!("once");
+    let task = command(&db, "create", once, due)?;
+    overwrite(&db, "$.next_due", i64::MIN)?;
+    assert!(run_now(&db, &task, due, |_, _| unreachable!()).is_err());
+    assert_eq!(next_due(&db)?, Some(i64::MIN));
+    Ok(())
+}
+
+#[test]
+fn a_large_clock_jump_keeps_the_exact_weekday_count() -> Result<()> {
+    let db = database()?;
+    let mut request = daily();
+    request["repeat"] = json!("weekdays");
+    request["date"] = json!("0001-01-01");
+    let first = at("0001-01-01T09:00:00Z"); // Monday
+    let last = at("9999-01-01T09:00:00Z"); // Friday
+    command(&db, "create", request, first)?;
+    let runs = reconcile(
+        &db,
+        last,
+        |_, _| unreachable!(),
+        |db, job| {
+            assert_eq!(job["first_due"], first);
+            assert_eq!(job["latest_due"], last);
+            assert_eq!(job["count"], 521_671 * 5);
+            insert(db, "combined")
+        },
+    )?;
+    assert_eq!(runs, ["combined"]);
+    assert_eq!(next_due(&db)?, Some(last + 3 * DAY));
+    Ok(())
+}
+
+#[test]
+fn a_mismatched_stored_id_cannot_redirect_an_edit_or_a_launch() -> Result<()> {
+    let db = database()?;
+    let due = at("2026-12-21T09:00:00Z");
+    let first = command(&db, "create", daily(), due)?;
+    let second = command(&db, "create", daily(), due + 1)?;
+    db.execute(
+        "UPDATE calendar_tasks SET task=json_set(task,'$.id',?1) WHERE id=?2",
+        [
+            second["id"].as_str().unwrap(),
+            first["id"].as_str().unwrap(),
+        ],
+    )?;
+    assert!(command(&db, "pause", first, due).is_err());
+    assert!(reconcile(&db, due, |_, _| unreachable!(), |_, _| unreachable!()).is_err());
+    assert_eq!(command(&db, "get", second.clone(), due)?, second);
+    Ok(())
+}
+
+#[test]
+fn chat_and_daily_schedules_resolve_gaps_and_folds_once() -> Result<()> {
+    // A one-hour gap, a repeated hour, half-hour transitions and a skipped date.
+    for (zone, date, time, due, next) in [
+        (
+            "Europe/Berlin",
+            "2024-03-31",
+            "02:42",
+            "2024-03-31T01:00:00Z",
+            "2024-04-01T00:42:00Z",
+        ),
+        (
+            "Europe/Dublin",
+            "2024-10-27",
+            "01:37",
+            "2024-10-27T00:37:00Z",
+            "2024-10-28T01:37:00Z",
+        ),
+        (
+            "Australia/Lord_Howe",
+            "2024-10-06",
+            "02:14",
+            "2024-10-05T15:30:00Z",
+            "2024-10-06T15:14:00Z",
+        ),
+        (
+            "Australia/Lord_Howe",
+            "2024-04-07",
+            "01:45",
+            "2024-04-06T14:45:00Z",
+            "2024-04-07T15:15:00Z",
+        ),
+        (
+            "Pacific/Apia",
+            "2011-12-30",
+            "00:00",
+            "2011-12-30T10:00:00Z",
+            "2011-12-31T10:00:00Z",
+        ),
+    ] {
+        let db = database()?;
+        let mut request = daily();
+        request["zone"] = json!(zone);
+        request["date"] = json!(date);
+        request["time"] = json!(time);
+        let (due, next) = (at(due), at(next));
+        assert_eq!(
+            helix_calendar::next_local(time, due - 1, Some(zone))?,
+            due,
+            "{zone}"
+        );
+        assert_eq!(
+            helix_calendar::next_local(time, due, Some(zone))?,
+            next,
+            "{zone}"
+        );
+        command(&db, "create", request, due - 1)?;
+        assert_eq!(next_due(&db)?, Some(due), "{zone}");
+        reconcile(
+            &db,
+            next - 1,
+            |_, _| unreachable!(),
+            |db, job| {
+                assert_eq!(job["count"], 1, "{zone}");
+                insert(db, "only")
+            },
+        )?;
+        assert_eq!(next_due(&db)?, Some(next), "{zone}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_leap_day_is_counted_only_in_a_gregorian_leap_year() -> Result<()> {
+    let db = database()?;
+    let mut request = daily();
+    request["date"] = json!("2100-02-29");
+    let first = at("2000-02-29T09:00:00Z");
+    assert!(command(&db, "create", request.clone(), first).is_err());
+    request["date"] = json!("2000-02-29");
+    command(&db, "create", request, first - DAY)?;
+    let last = at("2100-03-01T09:00:00Z");
+    reconcile(
+        &db,
+        last,
+        |_, _| unreachable!(),
+        |db, job| {
+            assert_eq!(job["first_due"], first);
+            assert_eq!(job["latest_due"], last);
+            assert_eq!(job["count"], (last - first) / DAY + 1);
+            insert(db, "combined")
+        },
+    )?;
+    assert_eq!(next_due(&db)?, Some(last + DAY));
+    Ok(())
+}
+
+#[test]
+fn a_manual_run_on_a_paused_task_cannot_store_an_invalid_clock() -> Result<()> {
+    let db = database()?;
+    let now = at("2026-12-21T08:00:00Z");
+    let task = command(&db, "create", daily(), now)?;
+    let paused = command(&db, "pause", task, now)?;
+    assert!(run_now(&db, &paused, i64::MAX, |_, _| unreachable!()).is_err());
+    assert_eq!(command(&db, "get", paused.clone(), now)?, paused);
+    Ok(())
+}

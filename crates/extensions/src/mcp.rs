@@ -35,8 +35,6 @@ use crate::{
 struct ServerProcess(Child);
 
 impl ServerProcess {
-    // Like the worker, observe exit without reaping. The leader's PID must
-    // stay reserved until we have stopped helpers in its process group.
     fn running(&self) -> bool {
         let Some(pid) = self.0.id() else { return false };
         matches!(helix_process::child_exited(pid), Ok(false))
@@ -52,13 +50,8 @@ impl ServerProcess {
     }
 
     async fn finish(mut self, graceful: bool) -> Result<()> {
-        if graceful {
-            let _ = timeout(Duration::from_millis(500), async {
-                while self.running() {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
-                }
-            })
-            .await;
+        if graceful && let Some(pid) = self.0.id() {
+            let _ = timeout(Duration::from_millis(500), helix_worker::wait_for_exit(pid)).await;
         }
         self.stop();
         self.0.wait().await.context("Could not stop MCP server")?;

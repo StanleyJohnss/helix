@@ -2,13 +2,13 @@
 
 [Instrument](design/instrument/CONCEPT.md) sets the visual direction. The interface is in English and conversations follow the user’s language. Keep interactions familiar, use space efficiently and make the hierarchy easy to scan. Helix has its own code, name and logo. The logo, Coil, is a four-color spiral.
 
-Color identifies who is working. In the default theme, Astra uses sky blue. Agents get cobalt, iris, rose and moss in launch order and keep their color throughout the app. Commands use neutral colors. The strand’s shape shows the state.
+Each subagent has a name and a 16-point emblem. In the default theme, Astra uses sky blue. Agents get cobalt, iris, rose and moss in launch order and keep their color throughout the app. Commands use neutral colors. The strand’s shape shows the state separately from the emblem, so you can follow an agent in grayscale or with Reduce Motion on.
 
 | Shape | State |
 |---|---|
 | Rotating arc, with short neutral dashes for a command | Running |
 | Sleep icon | Waiting or paused |
-| Checkmark | Done in the activity panel |
+| Checkmark | Done |
 | Broken strand | Failed or interrupted. Only commands turn red. |
 | Square at the end | Stopped |
 | Three dots | Queued |
@@ -39,7 +39,7 @@ Hover over a chat to reveal **…**. Use the shortcut menu to pin, unpin or rena
 | Shortcut | Action |
 |---|---|
 | ⌘K or ⌘F | Find chats even when the sidebar is hidden. |
-| ⇧⌘K | Open **Quick Open** to search chats, commands and saved prompts. |
+| ⇧⌘K | Open **Quick Open** to search chats, agents, commands and saved prompts. |
 | ⌘1 | Return to the last chat. |
 | ⌘2 | Open **Schedules**. |
 | ⌘3 | Visit the next chat waiting for an answer, even when **Needs You** is hidden. |
@@ -56,13 +56,25 @@ The indicator to the left of the chat title shows a strand and dots for active a
 
 Click the activity button at the top right to open **Activity**, **Changes** (in a project) and **Memory**. Hide or reorder tabs as needed. Each chat remembers its last tab. Drag the divider to resize the panel, even when it overlays the conversation. The minimum is 320 points. A split keeps at least 424 points for chat. In a narrow window the panel can cover all but 48 points of the available space. Helix remembers the width you chose when you widen the window again. Double-click the divider to restore 376 points.
 
-**Changes** opens **Git** for repositories edited in place, including trusted projects. **Review** remains the default for working copies and shows changes since the starting commit in a chat worktree.
+When a task edits files, **Edited N files** shows the total lines added and removed and previews up to three paths. Click a file to read its diff or choose **View changes** for the whole task. [Undo](../macos/UI/README.md#working-copies-and-changes) saves a safety snapshot and reverses the task’s changes without rewinding the conversation. Review any files Helix leaves in conflict.
 
-**Activity** lists the current chat’s active tasks, including downloads, followed by up to 20 recent subagent results and 20 recent command results. During a timed wait, **Wake** ends the wait. Stop an agent or a managed command from its row or detail view. Other work continues. In the chat, each subagent card shows a short title, its role when assigned, and elapsed time. The second line shows the current action, then a preview of the result. Click the card to read the full assignment, messages, actions and reply. Jump to the latest message from the footer. Click **‹ Activity** or press Esc to return to your place in the list. The header and content move together, or switch immediately with Reduce Motion. Click the browser button or press ⇧⌘B to open the browser on the right, with activity below it.
+**Changes** opens **Git** for repositories edited in place and for chat worktrees. **Task** shows the recorded edits even in a folder without Git. A separate working copy opens in **Review**, where you can apply selected files. In a worktree, **Review** compares the checkout with its starting commit.
+
+**Activity** lists the current chat’s active tasks, including downloads, followed by up to 20 recent subagent results and 20 recent command results. During a timed wait, **Wake** ends the wait. Stop an agent or a managed command from its row or detail view. Other work continues.
+
+The lead model picks a short English name such as **Scout**. The task title stays in the chat’s language. Each time an agent starts, Helix uses its run ID to pick one of the unused emblems in the chat. After all 20 have appeared, the full set is available again. Reopening a chat or loading older messages preserves each assignment. If the model omitted the name or the run predates names, Helix uses the English name of the emblem. Mobile Remote shows the same name.
+
+The chat card shows the emblem, name, task title and optional role. The strand sits beside the elapsed time. The second line shows the current action, then a preview of the result. Click the card or the result row to read the full assignment, messages, actions and reply. Jump to the latest message from the footer. Click **‹ Activity** or press Esc to return to your place in the list. The header and content move together, or switch immediately with Reduce Motion. Activity can stay open below the current Workspace tab.
 
 In the [native SwiftUI and AppKit window](../macos/UI/README.md), progress updates line up with the final reply. Messages you add during the turn carry a **Joined run** timestamp. Actions sit slightly to the right. Each action has an icon that pulses while it runs. A single step keeps its label, search query or command preview. A group shows the latest action Astra named and a count, such as `Checking the build · 4 steps`. Without a label, Helix uses a public reasoning heading or lists the kinds of work. A count such as `1 failed` appears in plain text on the right. Expand the group to inspect each step. The same grouping keeps long subagent transcripts readable. A failed command shows its exit code until you open it. Click a command to see **Shell**, the original command, its output and exit status in the conversation. Large logs link to the saved source. Click an agent’s name to see its conversation and result.
 
 Expand a search or its linked summary in the turn history. Searches and commands can share a group. Each query expands to show the links it returned. When you expand a search, Helix shows cached icons immediately. Otherwise it requests `/favicon.ico` from each visible site and also tries `/favicon.png` if the first request fails or takes longer than 400 ms. The first usable icon wins. The site sees your IP address. Helix omits cookies, the page path and the search query. Icons stay in memory. A letter or globe appears if the icon fails to load. Citations stay beside the claims they support even when the provider omits the connection to a specific query.
+
+### Workspace
+
+Press ⇧⌘B to open [Workspace](../macos/Workspace/README.md) on the right. A new tab starts with **Search files or enter a URL** and four shortcuts for **Changes**, **Terminal**, **Files** and **Web**. Only web pages show the address bar. Press ⌥⌘J on a web page to open [DevTools](../macos/Browser/README.md#inspect-a-web-page).
+
+The search field looks in the chat’s working folder and linked folders. A file link in chat reuses an open tab and highlights the requested lines. A terminal starts in the chat’s working folder and stays there when you switch chats. Closing a terminal ends its attached commands. Hide the panel to keep them running.
 
 ### Questions, context and usage
 

@@ -487,6 +487,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_prepared_tree_is_checked_again_even_after_a_valid_download() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let private = root.join("signing");
+        let live = Info::sample(manifest::public_key(&private)?, 1);
+        let update = Info::sample(live.public_key.clone(), 2);
+        let candidate = root.join("Candidate");
+        fs::create_dir_all(candidate.join("Contents"))?;
+        plist::to_file_xml(candidate.join("Contents/Info.plist"), &update)?;
+        fs::write(candidate.join("Contents/example"), b"before")?;
+
+        let mut packed = tempfile::tempfile()?;
+        zip_app(&candidate, &mut packed)?;
+        packed.rewind()?;
+        let mut bytes = Vec::new();
+        packed.read_to_end(&mut bytes)?;
+        let mut release = Release::sample(&update, update.build, &bytes)?;
+        release.bundle_sha256 = digest(&candidate)?;
+        let signed = Manifest::sign(&private, &update, release)?;
+        let verified = Manifest::verify(&serde_json::to_vec(&signed)?, &live)?;
+        let next = unpack(packed, &root.join("stage"), &verified.release)?;
+        assert_eq!(digest(&next)?, verified.release.bundle_sha256);
+
+        fs::write(next.join("Contents/example"), b"edited")?;
+        let err = verify(&root.join("Helix.app"), &live, &next, &verified.release).unwrap_err();
+        assert_eq!(err.to_string(), "Update contents changed after signing.");
+        Ok(())
+    }
+
+    #[test]
     fn personal_updates_keep_their_signing_type_and_team() {
         let mut info = Info::sample(String::new(), 1);
         info.fixture = false;

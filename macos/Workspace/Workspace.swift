@@ -158,17 +158,32 @@ final class HelixCommentDraft {
 
     func document(at path: String) -> HelixDocumentTab? {
         let key = Self.key(path)
-        return documents.first { $0.path == path || Self.key($0.path) == key }
+        return documents.first { $0.kind != .embedded && ($0.path == path || Self.key($0.path) == key) }
     }
 
     /// Adds or reuses the tab showing an artifact. It is not kept across restarts.
     func show(artifact key: String, title: String, panel: () -> HelixEmbeddedPanel) {
-        let tab = documents.first { $0.path == "helix-artifact:" + key } ?? {
-            let tab = HelixDocumentTab(artifact: key, title: title, panel: panel())
-            documents.append(tab)
-            order.append(tab.id)
-            return tab
-        }()
+        for tab in documents {
+            if case .artifact(let id, _, _) = tab.embedded, id == key { return select(tab) }
+        }
+        show(.artifact(key: key, title: title, panel: panel()))
+    }
+
+    /// A file click in the transcript can retarget an already visible Changes tab.
+    func showChanges(_ view: AnyView) {
+        for tab in documents {
+            if case .changes = tab.embedded {
+                tab.embedded = .changes(view)
+                return select(tab)
+            }
+        }
+        show(.changes(view))
+    }
+
+    func show(_ item: HelixEmbeddedTab) {
+        let tab = HelixDocumentTab(embedded: item)
+        documents.append(tab)
+        order.append(tab.id)
         select(tab)
     }
 
@@ -204,7 +219,7 @@ final class HelixCommentDraft {
         }()
         if select {
             waiting[tab.id] = nil
-            tab.go(to: address.location)
+            tab.go(to: address.location, fromLink: true)
             self.select(tab)
         } else {
             if !address.location.isEmpty { waiting[tab.id] = address.location }
@@ -218,13 +233,13 @@ final class HelixCommentDraft {
         if selected !== tab {
             if let old = selected { Task { await old.commit() } }
             selected = tab
-            if let tab, tab.load == .ready, tab.kind != .artifact { Task { await tab.refreshComments() } }
+            if let tab, tab.load == .ready, tab.kind != .embedded { Task { await tab.refreshComments() } }
         }
         if let tab {
             touch(tab)
             fresh.remove(tab.id)
             tab.start()
-            if let at = waiting.removeValue(forKey: tab.id) { tab.go(to: at) }
+            if let at = waiting.removeValue(forKey: tab.id) { tab.go(to: at, fromLink: true) }
         }
         save()
     }
@@ -311,7 +326,7 @@ final class HelixCommentDraft {
             order.insert(tab.id, at: min(index, order.count))
             keep(tab)
         }
-        if tab.kind != .artifact { note(tab.path) }
+        if tab.kind != .embedded { note(tab.path) }
         documents.removeAll { $0 === tab }
         used.removeAll { $0 === tab }
         order = ids.filter { $0 != tab.id }
@@ -355,7 +370,7 @@ final class HelixCommentDraft {
     // MARK: Persistence
 
     func refreshComments() {
-        for tab in documents where tab.load == .ready && tab.kind != .artifact { Task { await tab.refreshComments() } }
+        for tab in documents where tab.load == .ready && tab.kind != .embedded { Task { await tab.refreshComments() } }
     }
 
     var hasPages: Bool { !leaving.isEmpty || documents.contains { $0.page is HelixPageViewer } }
@@ -403,11 +418,11 @@ final class HelixCommentDraft {
         guard let file else { return }
         // A closed tab comes back only with words that were not saved.
         let kept = documents + leaving.filter { tab in tab.unsaved != nil && document(at: tab.path) == nil }
-        let tabs = kept.filter { $0.kind != .artifact }.map { tab in
+        let tabs = kept.filter { $0.kind != .embedded }.map { tab in
             HelixWorkspaceState.Tab(path: tab.path, index: order.firstIndex(of: tab.id) ?? order.count, location: tab.location,
                                     unsaved: tab.unsaved)
         }
-        let state = HelixWorkspaceState(tabs: tabs, selected: selected?.kind == .artifact ? nil : selected?.path, recents: recents)
+        let state = HelixWorkspaceState(tabs: tabs, selected: selected?.kind == .embedded ? nil : selected?.path, recents: recents)
         HelixPreferenceWrites.write(state, to: file, privateFile: true) { [weak self] saved in
             if !saved { self?.notice = "Helix couldn’t save the open tabs. Keep a copy of any unsaved text before quitting." }
         }

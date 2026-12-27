@@ -121,14 +121,30 @@ final class MobileRemote: ObservableObject {
     func refresh() async {
         guard !busy else { return }
         revision += 1
+        await readStatus()
+    }
+
+    func watchInvitation() async {
+        guard let id = invitation?.id else { return }
+        await readStatus(waitingFor: id)
+    }
+
+    private func readStatus(waitingFor id: String? = nil) async {
         let current = revision
+        let reply: Result<Any, Error>
+        do { reply = .success(try await transport.remoteStatus(waitingFor: id)) }
+        catch { reply = .failure(error) }
+
+        guard !Task.isCancelled else { return }
+        if let id {
+            guard invitation?.id == id else { return }
+            // A refresh started before this scan or expiry may still be in flight.
+            revision += 1
+        } else if current != revision { return }
         do {
-            let reply = try await transport.remoteStatus()
-            guard current == revision, !Task.isCancelled else { return }
-            try accept(reply)
+            try accept(reply.get())
             warning = nil
         } catch {
-            guard current == revision, !Task.isCancelled else { return }
             invitation = nil
             warning = error.localizedDescription
         }
@@ -167,19 +183,6 @@ final class MobileRemote: ObservableObject {
                 // A lost reply does not mean a configuration change failed.
                 if let latest = try? await transport.remoteStatus() { try? accept(latest) }
             }
-        }
-    }
-
-    /// Only a displayed, unexpired invitation needs to notice a scan.
-    func watchInvitation() async {
-        guard let id = invitation?.id else { return }
-        while let code = invitation, code.id == id, !Task.isCancelled {
-            let remaining = code.expires.timeIntervalSinceNow
-            if remaining <= 0 { invitation = nil; return }
-            do { try await Task.sleep(for: .seconds(min(remaining, 2))) }
-            catch { return }
-            guard invitation?.id == id else { return }
-            await refresh()
         }
     }
 }

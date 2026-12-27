@@ -1,5 +1,6 @@
 //! Run a job in a process group supervised by the Helix service.
 mod code;
+mod events;
 mod local;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -9,7 +10,6 @@ use std::{
     os::unix::process::ExitStatusExt,
     process::{Command, ExitCode},
     thread,
-    time::Duration,
 };
 
 fn main() -> ExitCode {
@@ -33,19 +33,24 @@ fn run() -> Result<u8> {
         parent > 1 && unsafe { libc::getpgrp() == libc::getpid() && libc::getppid() == parent },
         "Run the worker under the Helix service"
     );
-    // macOS has no Linux-style parent-death signal. Reap this group on an
-    // abrupt service exit, without looking up any persisted PID.
+    let supervisor = events::Events::new()?;
+    supervisor
+        .watch_exit(parent)
+        .context("Watching the Helix service")?;
+    // Close the registration race, including reuse of a departed parent's PID.
+    ensure!(
+        // SAFETY: getppid reads only the caller's parent ID.
+        unsafe { libc::getppid() } == parent,
+        "Supervisor exited"
+    );
     thread::spawn(move || {
-        loop {
-            thread::sleep(Duration::from_millis(250));
-            // SAFETY: getppid observes this child's parent. The process is its
-            // own group leader. Signal only processes still in this group.
-            if unsafe { libc::getppid() } != parent {
-                // SAFETY: zero targets this worker's own group, established above.
-                unsafe { libc::kill(0, libc::SIGKILL) };
-                std::process::exit(1);
-            }
-        }
+        // The queue watches only this supervisor's exit. Do not leave an
+        // unmanaged job behind if the monitor itself fails.
+        let _ = supervisor.wait(None);
+        // SAFETY: the worker is the group leader. Signal only the current
+        // group, never a PID loaded from disk.
+        unsafe { libc::kill(0, libc::SIGKILL) };
+        std::process::exit(1);
     });
 
     // Route textual output through one pipe, preserving write order. Image

@@ -5,6 +5,7 @@ use std::{
     ffi::{c_char, c_void},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
+    time::Duration,
 };
 
 type Raw = *mut c_void;
@@ -89,7 +90,7 @@ unsafe extern "C" fn changed<F: Fn()>(
 /// # Safety
 /// info must come from Arc::into_raw for F and still have a strong owner.
 unsafe extern "C" fn retain<F>(info: *const c_void) -> *const c_void {
-    // SAFETY: new keeps the original Arc<F> count through stream creation.
+    // SAFETY: with_latency keeps the original Arc<F> count through stream creation.
     unsafe { Arc::increment_strong_count(info.cast::<F>()) };
     info
 }
@@ -104,6 +105,14 @@ unsafe extern "C" fn release<F>(info: *const c_void) {
 impl Stream {
     /// None if macOS refuses. The periodic folder check still works then.
     pub fn new<F: Fn() + Send + Sync + 'static>(path: &str, notice: F) -> Option<Self> {
+        Self::with_latency(path, Duration::from_secs(1), notice)
+    }
+
+    pub fn with_latency<F: Fn() + Send + Sync + 'static>(
+        path: &str,
+        latency: Duration,
+        notice: F,
+    ) -> Option<Self> {
         let paths = CFArray::from_CFTypes(&[CFString::new(path)]);
         let info = Arc::into_raw(Arc::new(notice));
         let mut context = Context {
@@ -124,7 +133,7 @@ impl Stream {
                 &mut context,
                 paths.as_CFTypeRef(),
                 SINCE_NOW,
-                1.0,
+                latency.as_secs_f64(),
                 WATCH_ROOT,
             );
             drop(Arc::from_raw(info));
@@ -151,7 +160,7 @@ impl Stream {
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        // SAFETY: new scheduled this stream on the queue. Stop is valid
+        // SAFETY: with_latency scheduled this stream on the queue. Stop is valid
         // only after a successful start. In both cases invalidate before
         // releasing our sole ownership of the stream and queue.
         unsafe {

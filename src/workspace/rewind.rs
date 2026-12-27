@@ -50,13 +50,14 @@ impl Workspace<'_> {
             .collect())
     }
 
-    /// Write `to` over `paths`, merging three ways from `from`. Without `from`
-    /// the current folder is the base, so `to` replaces it.
-    fn revert(
+    /// Merge from the saved result tree to the target snapshot. Only
+    /// explicit chat rewind uses the live folder itself as the merge base.
+    pub(super) fn revert(
         &self,
-        from: Option<&str>,
+        from_tree: Option<&str>,
         to: &str,
         paths: &[String],
+        label: &str,
         before_write: impl FnOnce(&str, &str) -> Result<()>,
     ) -> Result<Value> {
         let goal = self.snapshot(to)?;
@@ -68,15 +69,15 @@ impl Workspace<'_> {
                 kind: "safety",
                 fork: None,
                 parent: parent.as_deref(),
-                label: Some("Before rewind"),
+                label: Some(label),
                 metadata: &Value::Null,
             },
         )?;
         let safety_id = required(&safety, "id")?.to_owned();
         let current = self.git.entries(&live.tree)?;
         let target = self.git.entries(&goal.tree)?;
-        let base = match from {
-            Some(id) => self.git.entries(&self.snapshot(id)?.tree)?,
+        let base = match from_tree {
+            Some(tree) => self.git.entries(tree)?,
             None => current.clone(),
         };
         // The paths can have another spelling than the versions.
@@ -89,8 +90,8 @@ impl Workspace<'_> {
                 .collect::<BTreeMap<_, _>>()
         };
         let (base, wanted) = (chosen(&base), chosen(&target));
-        // The caller must pin both snapshots and publish its undo record
-        // before this worker changes the folder.
+        // Record the safety ID before changing the folder. Chat rewinds
+        // also pin both snapshots beyond normal task retention.
         before_write(to, &safety_id)?;
         let changes = self
             .transfer_detached(self.main(), &base, &current, &wanted, &goal)
@@ -99,7 +100,7 @@ impl Workspace<'_> {
     }
 }
 
-async fn detached<T: Send + 'static>(
+pub(super) async fn detached<T: Send + 'static>(
     app: &App,
     run: &Run,
     operation: impl FnOnce(&Workspace<'_>) -> Result<T> + Send + 'static,
@@ -131,7 +132,14 @@ pub async fn revert(
     before_write: impl FnOnce(&str, &str) -> Result<()> + Send + 'static,
 ) -> Result<Value> {
     detached(app, run, move |ws| {
-        ws.revert(from.as_deref(), &to, &paths, before_write)
+        let base = from.map(|id| ws.snapshot(&id)).transpose()?;
+        ws.revert(
+            base.as_ref().map(|s| s.tree.as_str()),
+            &to,
+            &paths,
+            "Before rewind",
+            before_write,
+        )
     })
     .await
 }

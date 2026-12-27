@@ -7,6 +7,13 @@ use super::*;
 use shadow::{Gaps, Names, covers, folded, ignore_case, readable};
 use std::{collections::HashSet, ffi::OsStr, os::unix::fs::MetadataExt};
 
+type Delta = BTreeMap<PathBuf, Option<Entry>>;
+
+// The merge base column in workspace_edits normally holds the empty string
+// (current checkpoint) or a safety UUID (interrupted transfer). Reserve this
+// non-UUID key for the task's baseline, which survives manual checkpoints.
+pub(super) const TURN: &str = "turn";
+
 #[derive(PartialEq)]
 struct Stamp {
     inode: u64,
@@ -74,8 +81,35 @@ impl Observation {
         Ok(gap)
     }
 
+    /// Synchronous document and extension calls can edit the project
+    /// without going through a shell or patch worker.
+    pub async fn track(
+        app: &App,
+        r: &Run,
+        cancel: &CancellationToken,
+        edit: bool,
+        operation: impl Future<Output = Result<Value>>,
+    ) -> Result<Value> {
+        if !edit {
+            return operation.await;
+        }
+        baseline(app, r, cancel).await?;
+        let before = Self::start(app, r, cancel).await?;
+        let mut result = operation.await;
+        if let Some(before) = before {
+            let note = before
+                .finish(app, r)
+                .await
+                .unwrap_or_else(|e| Some(format!("Could not record command edits. {e}")));
+            if let (Ok(Value::Object(fields)), Some(note)) = (&mut result, note) {
+                fields.insert("workspace_error".into(), json!(note));
+            }
+        }
+        result
+    }
+
     pub async fn start(app: &App, r: &Run, cancel: &CancellationToken) -> Result<Option<Self>> {
-        if r.fork.is_some() {
+        if r.fork.is_some() || r.job.is_some() {
             return Ok(None);
         }
         serialized(app, r, cancel, |ws| {
@@ -176,39 +210,24 @@ impl Observation {
                         .map(|(p, e)| (p, Some(e))),
                 );
             }
-            // The versions can spell a path in another way than the folder.
-            let recent: HashMap<_, _> = self
-                .recent
-                .iter()
-                .map(|(path, entry)| (folded(path, fold), entry))
-                .collect();
-            if delta.keys().any(|p| recent.contains_key(&folded(p, fold))) {
-                let id = ws.latest(None)?.context("Missing project baseline")?;
-                let known: HashMap<_, _> = ws
-                    .expected(&ws.snapshot(&id)?.tree, "")?
-                    .into_iter()
-                    .map(|(path, entry)| (folded(&path, fold), entry))
-                    .collect();
-                let present: HashSet<_> = delta
-                    .iter()
-                    .filter(|(_, result)| result.is_some())
-                    .map(|(path, _)| folded(path, fold))
-                    .collect();
-                for (path, result) in &mut delta {
-                    let path = folded(path, fold);
-                    // The new spelling of a renamed file has the edit.
-                    if result.is_none() && present.contains(&path) {
-                        continue;
-                    }
-                    if let Some(prior) = recent.get(&path)
-                        && Some(*prior) != known.get(&path)
-                    {
-                        *result = ws.project_edit(prior, known.get(&path), result.as_ref())?;
-                    }
-                }
-            }
             if !delta.is_empty() {
-                ws.app.transaction(|db| ws.record_edits(db, "", &delta))?;
+                let head = ws.latest(None)?.context("Missing project baseline")?;
+                let baseline = baseline_id(&ws.app.db.lock(), &ws.run.root_run)?
+                    .context("Missing task baseline")?;
+                // Usually the two bases match. A manual checkpoint can also
+                // contain owner edits, so project the command separately then.
+                let turn = if head == baseline {
+                    None
+                } else {
+                    let mut turn = delta.clone();
+                    ws.attribute(&self.recent, &mut turn, &baseline, TURN)?;
+                    Some(turn)
+                };
+                ws.attribute(&self.recent, &mut delta, &head, "")?;
+                ws.app.transaction(|db| {
+                    ws.record_edits(db, "", &delta)?;
+                    ws.record_edits(db, TURN, turn.as_ref().unwrap_or(&delta))
+                })?;
             }
             gaps.extend(self.gaps);
             let names: Vec<_> = gaps
@@ -232,6 +251,50 @@ impl Observation {
 }
 
 impl Workspace<'_> {
+    /// Project edits onto a known version so earlier changes by the owner
+    /// do not appear in the task diff or get undone with the command.
+    pub(super) fn attribute(
+        &self,
+        before: &BTreeMap<PathBuf, Entry>,
+        delta: &mut Delta,
+        baseline: &str,
+        key: &str,
+    ) -> Result<()> {
+        let fold = ignore_case(self.main())?;
+        // The versions can spell a path in another way than the folder.
+        let recent: HashMap<_, _> = before
+            .iter()
+            .map(|(path, entry)| (folded(path, fold), entry))
+            .collect();
+        if !delta.keys().any(|p| recent.contains_key(&folded(p, fold))) {
+            return Ok(());
+        }
+        let entries = self.git.entries(&self.snapshot(baseline)?.tree)?;
+        let known: HashMap<_, _> = self
+            .overlay_edits(entries, key, key)?
+            .into_iter()
+            .map(|(path, entry)| (folded(&path, fold), entry))
+            .collect();
+        let present: HashSet<_> = delta
+            .iter()
+            .filter(|(_, result)| result.is_some())
+            .map(|(path, _)| folded(path, fold))
+            .collect();
+        for (path, result) in delta {
+            let path = folded(path, fold);
+            // The new spelling of a renamed file has the edit.
+            if result.is_none() && present.contains(&path) {
+                continue;
+            }
+            if let Some(prior) = recent.get(&path)
+                && Some(*prior) != known.get(&path)
+            {
+                *result = self.project_edit(prior, known.get(&path), result.as_ref())?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn record_edits(
         &self,
         db: &Connection,
@@ -280,7 +343,15 @@ impl Workspace<'_> {
     }
 
     pub(super) fn expected(&self, tree: &str, undo: &str) -> Result<BTreeMap<PathBuf, Entry>> {
-        let mut entries = self.git.entries(tree)?;
+        self.overlay_edits(self.git.entries(tree)?, "", undo)
+    }
+
+    pub(super) fn overlay_edits(
+        &self,
+        mut entries: BTreeMap<PathBuf, Entry>,
+        key: &str,
+        undo: &str,
+    ) -> Result<BTreeMap<PathBuf, Entry>> {
         let fold = ignore_case(self.main())?;
         let mut names: HashMap<_, _> = if fold {
             let names = entries.keys();
@@ -293,10 +364,10 @@ impl Workspace<'_> {
         let db = self.app.db.lock();
         // A rename that changes only the spelling removes and adds one file.
         let mut statement = db.prepare(
-            "SELECT path,mode,oid FROM workspace_edits WHERE owner=? AND safety IN ('',?)
+            "SELECT path,mode,oid FROM workspace_edits WHERE owner=? AND safety IN (?,?)
              ORDER BY safety,oid IS NOT NULL",
         )?;
-        let mut rows = statement.query(params![self.run.root_run, undo])?;
+        let mut rows = statement.query(params![self.run.root_run, key, undo])?;
         while let Some(row) = rows.next()? {
             let path = PathBuf::from(OsStr::from_bytes(row.get_ref(0)?.as_blob()?));
             if fold && let Some(name) = names.remove(&folded(&path, fold)) {

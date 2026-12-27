@@ -6,8 +6,10 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import socket
 import sqlite3
 import tempfile
+import uuid
 
 from load import BUNDLE, call, launch, wait_for
 
@@ -44,6 +46,38 @@ def scripted(home, project, *turns):
     prompt = "fixture:" + json.dumps(turns)
     run = call(home, "send", thread=thread, text=prompt)
     return thread, run["run"]
+
+
+@contextmanager
+def subscription(home, thread):
+    request = dict(cmd="snapshot.subscribe", id=str(uuid.uuid4()), args=dict(thread=thread))
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(15)
+        client.connect(str(home / "control.sock"))
+        client.sendall(json.dumps(request).encode() + b"\n")
+        with client.makefile("rb") as feed:
+            ready = json.loads(feed.readline())
+            assert ready.get("type") == "ready", ready
+            yield ready, feed
+
+
+def live_reply(home, project):
+    thread = call(home, "thread.create", project=project)["id"]
+    answer = "The café 🌍 is open.\n" * 5
+    with subscription(home, thread) as (ready, feed):
+        sent = call(home, "send", thread=thread, text="fixture:" + json.dumps([[answer]]))
+        cursor, text = ready["cursor"], bytearray()
+        expected = answer.encode()
+        while len(text) < len(expected):
+            frame = json.loads(feed.readline())
+            if frame["type"] == "delta":
+                assert frame["run"] == sent["run"] and frame["offset"] == len(text)
+                text.extend(frame["text"].encode())
+            elif "cursor" in frame:
+                assert frame["cursor"] == cursor + 1
+                cursor += 1
+        assert text.decode() == call(home, "thread.wait", thread=thread)["text"] == answer
+    print("Live UTF-8 fragments matched the finished reply byte for byte")
 
 
 def until(home, thread, status, condition=lambda snapshot: True, timeout=12):
@@ -224,11 +258,21 @@ def scenario(home):
         stopped, _ = scripted(home, project["id"], [
             tool("workspace", op="bash", command="sleep 60", background=True),
             tool("wait", **{"for": "job"})], ["Interruption observed"])
-        until(home, stopped, "waiting")
+        waiting = until(home, stopped, "waiting")
+        with subscription(home, stopped) as (before, _):
+            assert before["instance"] == waiting["instance"]
     with service(home):
-        resumed = until(home, stopped, "completed", timeout=4)
+        with subscription(home, stopped) as (after, _):
+            assert after["instance"] != before["instance"]
+            until(home, stopped, "completed", timeout=4)
+            resumed = call(home, "snapshot", thread=stopped, windowed=True, run_deltas=True,
+                           cursor=waiting["cursor"], lists_after=waiting["cursor"],
+                           after_event=waiting["events"][-1]["id"])
+            assert resumed["instance"] == after["instance"]
+            assert all(resumed[k] is None for k in ("events_after", "runs_after", "lists_after"))
         assert sum(e["kind"] == "assistant" for e in resumed["events"]) == 1
         print("Service restart delivered the interrupted job once")
+        live_reply(home, project["id"])
         a, run = scripted(home, project["id"], [
             tool("ask", questions=[{"id": "focus", "title": "What is the focus?"}]),
             tool("workspace", op="wait_file", path="ready.txt"),

@@ -20,6 +20,7 @@ final class HelixPersonalTab: ObservableObject {
     private var link: Link?
     private var listener: DispatchSourceRead?
     private var channel: DispatchSourceRead?
+    private var writable: DispatchSourceWrite?
     private var buffer = Data()
     private var pending: (id: String, reply: CheckedContinuation<[String: Any], Never>)?
 
@@ -199,15 +200,28 @@ final class HelixPersonalTab: ObservableObject {
             if sent > 0 { rest = rest.dropFirst(sent); continue }
             if sent < 0 && errno == EINTR { continue }
             guard sent < 0 && (errno == EAGAIN || errno == ENOBUFS) else { disconnect(); return }
-            let remaining = Data(rest)
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(5)) { [weak self] in
-                self?.send(remaining, to: socket, for: id)
+            // The read source owns the socket and may close it on disconnect.
+            // Give this one-shot write notification its own descriptor.
+            let fd = fcntl(socket, F_DUPFD_CLOEXEC, 0)
+            guard fd >= 0 else { disconnect(); return }
+            let remaining = rest
+            let source = DispatchSource.makeWriteSource(fileDescriptor: fd, queue: .main)
+            source.setCancelHandler { Darwin.close(fd) }
+            source.setEventHandler { [weak self] in
+                guard let self, self.writable?.handle == UInt(fd) else { return }
+                self.writable?.cancel()
+                self.writable = nil
+                self.send(remaining, to: socket, for: id)
             }
+            writable = source
+            source.resume()
             return
         }
     }
 
     func disconnect() {
+        writable?.cancel()
+        writable = nil
         if let channel { shutdown(Int32(channel.handle), SHUT_RDWR); channel.cancel() }
         channel = nil
         link = nil

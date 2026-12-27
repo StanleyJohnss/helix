@@ -136,6 +136,44 @@ impl Outage {
     }
 }
 
+// A pause or pending update must release this driver even during a long
+// outage. A new message wakes it without shortening the provider backoff.
+async fn wait_for_retry(
+    app: &Service,
+    run: &Run,
+    retry: std::time::Instant,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    // Recheck after subscribing in case Pause or Install raced the first read.
+    let events = app.job_events.subscribe(&run.id);
+    let changed = events.notified();
+    if app.updates.draining()
+        || !app
+            .db
+            .lock()
+            .prepare_cached("SELECT 1 FROM runs WHERE id=? AND status='running'")?
+            .exists([&run.id])?
+    {
+        return Ok(());
+    }
+    // Retry time excludes sleep. The Persistent deadline follows wall time.
+    let mut clock = app.power.subscribe();
+    let mut left = retry.saturating_duration_since(std::time::Instant::now());
+    if let Some(deadline) = run.deadline {
+        let ms = deadline
+            .saturating_mul(1000)
+            .saturating_sub(chrono::Utc::now().timestamp_millis());
+        left = left.min(Duration::from_millis(ms.max(0) as u64));
+    }
+    tokio::select! {
+        _ = cancel.cancelled() => {},
+        _ = changed => {},
+        _ = clock.changed(), if run.deadline.is_some() => {},
+        _ = tokio::time::sleep(left) => {}
+    }
+    Ok(())
+}
+
 async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
     uploads::prepare_legacy(app, id, cancel).await?;
     let mut repeats = Repeats::default();
@@ -172,15 +210,8 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
                 "The native Persistent deadline has expired. Start a new run with your preferred mode."
             );
         }
-        // Short steps keep Stop, Pause, messages and updates responsive.
-        if let Some(left) = outage
-            .next
-            .and_then(|at| at.checked_duration_since(std::time::Instant::now()))
-        {
-            tokio::select! {
-                _ = cancel.cancelled() => return Ok(()),
-                _ = tokio::time::sleep(left.min(Duration::from_secs(2))) => {}
-            }
+        if let Some(retry) = outage.next.filter(|at| *at > std::time::Instant::now()) {
+            wait_for_retry(app, &r, retry, cancel).await?;
             continue;
         }
         ensure!(

@@ -162,6 +162,9 @@ import WebKit
                             try await Task.sleep(for: .milliseconds(180))
                         }
                         try rasterize(panel, file: output)
+                    } else if surface == "sheet" {
+                        guard let sheet = window.attachedSheet else { throw Failure("No open sheet to capture.") }
+                        try await capture(front(sheet), file: output)
                     } else {
                         try await capture(window, file: output)
                     }
@@ -412,8 +415,9 @@ import WebKit
                     let key = step.string("key")
                     let codes: [String: UInt16] = ["f": 3, "k": 40, ",": 43, "1": 18, "3": 20, "w": 13, ".": 47]
                     if key == "w" {
-                        guard let web = HelixBrowserBroker.shared.current?.web, web.window === window,
-                              window.makeFirstResponder(web) else { throw Failure("Missing browser focus.") }
+                        guard let view = window.contentView, let field = views(view).compactMap({ $0 as? NSTextField })
+                            .first(where: { $0.placeholderString == "Search files or enter a URL" }),
+                              window.makeFirstResponder(field) else { throw Failure("Missing Workspace search field.") }
                     }
                     guard let code = codes[key],
                           let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command,
@@ -1064,6 +1068,7 @@ import WebKit
             "private_folder": session.thread.flatMap(HelixLocalFolder.chat) != nil,
             "thread": session.threadID ?? "", "title": session.thread?.string("title") ?? "",
             "sidebar": session.sidebar,
+            "theme": HelixStyle.current.id,
             "build": Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "",
             "healthy": session.updateHealthy, "update": session.update,
             "mac_controls": CommandLine.arguments.contains("--reopen-mac-controls"),
@@ -1126,11 +1131,13 @@ import WebKit
         }
         if case let .activity(item) = session.activityPanel { report["activity_id"] = item.id }
         report["browser"] = broker.isPresented
-        report["browser_attached"] = broker.current?.web.window === window
+        report["workspace_attached"] = broker.workspace.anchor?.window === window
+        report["workspace_path"] = broker.workspace.selected?.path
+        report["web_resident"] = broker.current?.resident == true
         if !broker.isPresented, let handle = views(view).compactMap({ $0 as? HelixPaneHandle.Handle }).first {
             report["panel_width"] = handle.divider?.width
         }
-        report["browser_width"] = broker.current?.web.bounds.width
+        report["workspace_width"] = broker.workspace.anchor?.bounds.width
         report["tabs"] = broker.tabs.count
         if let list = transcript(window) { report["list"] = list.report }
         report["scrolls"] = views(view).compactMap { $0 as? NSScrollView }
@@ -1265,6 +1272,16 @@ import WebKit
             throw Failure("Unable to render window.")
         }
         content.cacheDisplay(in: content.bounds, to: bitmap)
+        // AppKit draws the sheet material behind the captured content view.
+        if window.sheetParent != nil, let context = NSGraphicsContext(bitmapImageRep: bitmap) {
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = context
+            window.effectiveAppearance.performAsCurrentDrawingAppearance {
+                NSColor.windowBackgroundColor.setFill()
+                NSRect(origin: .zero, size: bitmap.size).fill(using: .destinationOver)
+            }
+            NSGraphicsContext.restoreGraphicsState()
+        }
         guard let data = bitmap.representation(using: .png, properties: [:]) else { throw Failure("PNG failed.") }
         try data.write(to: file, options: .atomic)
     }

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Keys and clicks sent only to the fixture window. See ../README.md#checks."""
 import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "scripts"))
@@ -464,12 +466,12 @@ def browser_address(home):
     expect(rows[6], composer=True, draft="Draft")
     expect(rows[10], composer=True, draft="Draftz")
     expect(rows[7], text="xy", selection="{0, 2}")
-    expect(control(rows[8], "browser.address"), value="xy", role="AXTextField", label="Search Google or enter URL")
+    expect(control(rows[8], "browser.address"), value="xy", role="AXTextField", label="Search files or enter a URL")
     expect(control(rows[-1], "browser.address"), value="")
     expect(control(rows[5], "browser.add"), title="Add Tab")
     tab, = [item for item in rows[5]["ax"] if item["id"].startswith("helix.tab.select.")]
-    expect(tab, selected="1", label="New Tab")
-    expect(control(rows[5], "tab.close." + tab["id"].rsplit(".", 1)[1]), label="Close New Tab")
+    expect(tab, selected="1", label="New tab")
+    expect(control(rows[5], "tab.close." + tab["id"].rsplit(".", 1)[1]), label="Close New tab")
 
 
 def document_find(home):
@@ -513,14 +515,63 @@ def question_reply(home):
 
 
 def browser_resize(home):
-    """Drag the browser edge, fill the window and return to the same split."""
+    """Drag the native Workspace edge, fill the window and return to the same split."""
     view = {"cmd": "inspect"}
     expand = click(1280 - 57, 26)
     rows = interface(home, {"cmd": "newChat"}, dict(WIDE, sidebar=False), {"cmd": "toggleBrowser"}, view,
                      dict(click(743, 400), dragX=-110), view, expand, view, expand, view)
-    before, wider, full, restored = [row["browser_width"] for row in rows if "browser_width" in row]
+    before, wider, full, restored = [row["workspace_width"] for row in rows if "workspace_width" in row]
     assert wider == before + 110, (before, wider)
     assert full == 1280 and restored == wider, (full, restored)
+
+
+def workspace_search(home):
+    """Select a project file through the native search field without starting WebKit."""
+    with tempfile.TemporaryDirectory(prefix="helix-search-", dir="/tmp") as directory:
+        project = Path(directory).resolve()
+        for name in ["ocean-a.swift", "ocean-b.swift", "target/ocean.swift"]:
+            (project / name).parent.mkdir(exist_ok=True)
+            (project / name).write_text("let height = 2\n")
+        pid = call(home, "project.create", name="Lagoon", path=str(project))["id"]
+        call(home, "project.trust", project=pid, trusted=True)
+        thread = call(home, "thread.create", project=pid, title="Search files")["id"]
+        view = {"cmd": "inspect"}
+        rows = interface(home, {"cmd": "show", "thread": thread}, dict(WIDE, sidebar=False),
+                         {"cmd": "toggleBrowser"}, keys("cmd+l", "o", "c", "n"),
+                         keys("down", "up", "down", "return"), view)
+        assert rows[3]["text"] == "ocn", rows[3]
+        opened = rows[-1].get("workspace_path")
+        assert opened and (project / "ocean-b.swift").samefile(opened), opened
+        assert not rows[-1]["web_resident"]
+
+
+def web_devtools(home):
+    """Exercise the shortcut with the real app menus, including Toggle Activity."""
+    class Page(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"<title>Local preview</title><script>console.info('Test ready')</script>")
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Page) as server:
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            address = f"127.0.0.1:{server.server_port}"
+            view = {"cmd": "inspect"}
+            rows = interface(home, {"cmd": "newChat"}, dict(WIDE, sidebar=False), {"cmd": "toggleBrowser"},
+                             keys("cmd+l", *address, "return"), {"cmd": "probe", "seconds": 1},
+                             keys("cmd+alt+j"), view, keys("cmd+alt+j"), view, accessibility=True)
+        finally:
+            server.shutdown()
+            worker.join()
+    opened, closed = rows[-3], rows[-1]
+    assert opened["web_resident"] and "Close DevTools" in opened["labels"], opened["labels"]
+    assert "Close DevTools" not in closed["labels"] and not closed["tab"], closed["tab"]
 
 
 CHECKS = {item.__name__: item for item in (
@@ -528,7 +579,7 @@ CHECKS = {item.__name__: item for item in (
     question_focus, composer_traversal, model_popover, sheet_traversal, composition, project_sheet,
     meter_focus, usage_sheet, prompt_fields, prompt_text, prompt_sent, prompt_edit, schedule_sheet,
     schedule_navigation, schedule_zone, settings_controls, theme_sheet, theme_editor, send_options, question_escape, question_search, question_write,
-    question_reply, narrow_sidebar, inspector_resize, browser_address, document_find, browser_resize,
+    question_reply, narrow_sidebar, inspector_resize, browser_address, document_find, browser_resize, workspace_search, web_devtools,
 )}
 
 

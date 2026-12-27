@@ -113,7 +113,7 @@ import Combine
     }
 
     // The title bar or a pending question can create the draft before this
-    // chat's first snapshot. Later polls must preserve deliberate edits.
+    // chat's first snapshot. Later snapshots must preserve deliberate edits.
     func loadSelection(from runs: [HelixObject]) {
         guard !selectionLoaded else { return }
         selectionLoaded = true

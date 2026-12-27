@@ -136,12 +136,12 @@ import SwiftUI
         scroll.contentView.scroll(to: .zero)
     }
 
-    func show(_ code: MarkdownCode, gap: CGFloat, lead: CGFloat) {
+    func show(_ code: MarkdownCode, gap: CGFloat, lead: CGFloat, reveal: MarkdownTextView.Reveal = .none) {
         let next = code.text
         if self.code === code, shown == code.version - 1, code.kept > 0 {
-            text.grow(next, from: code.kept)
+            text.grow(next, from: code.kept, reveal: reveal)
         } else if self.code !== code || shown != code.version {
-            text.show(next, wraps: wraps)
+            text.show(next, wraps: wraps, reveal: reveal)
             // A different language creates a new code block whose version can
             // equal the old one, even after several lines have arrived.
             measured = nil

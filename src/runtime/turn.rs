@@ -231,6 +231,19 @@ pub(super) async fn execute_turn(
         Ok((file, output, turn_data, meter))
     })
     .await??;
+    let changes = if r.parent.is_none() && turn_data.results.is_empty() {
+        match crate::workspace::changes::prepare(app, r, cancel).await {
+            Ok(changes) => changes,
+            Err(error) => {
+                // A review failure must not turn an already delivered answer
+                // into a failed task or force a replay of its side effects.
+                app.diagnostics.error("workspace.changes", &error);
+                None
+            }
+        }
+    } else {
+        None
+    };
     app.transaction(|db| {
         r.check(db)?;
         let TurnResults { results, observed, wait_note }=turn_data;
@@ -291,6 +304,9 @@ pub(super) async fn execute_turn(
             if followups::release(db, &r.id)? {
                 *repeats = Repeats::default();
                 return Ok(true);
+            }
+            if let Some(changes) = changes {
+                changes.commit(db, &r.id)?;
             }
             finish(db, &r.id, "completed", None)?;
         }

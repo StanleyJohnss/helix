@@ -1,9 +1,9 @@
 //! Synchronous ripgrep capture for a blocking worker. No database handles.
 use std::{
     fs::File,
-    io::{Read, Seek, Write},
+    io::{self, Read, Seek, Write},
     os::unix::process::CommandExt,
-    process::{Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -11,21 +11,51 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use tempfile::tempfile;
 
+pub(super) struct Control<'a> {
+    pub cancelled: &'a dyn Fn() -> bool,
+    pub wait: &'a dyn Fn(u32, Duration) -> io::Result<()>,
+}
+
+impl Control<'_> {
+    fn exit_status(&self, child: &mut Child, timeout: Duration) -> Result<ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            ensure!(!(self.cancelled)(), "Cancelled");
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ensure!(
+                !remaining.is_zero(),
+                "Archive search timed out. Try a narrower search."
+            );
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            (self.wait)(child.id(), remaining)?;
+        }
+    }
+}
+
+// Standalone callers that supply only a cancellation predicate have no
+// wake source. Preserve their cancellation latency without requiring Tokio.
+pub(super) fn check_again(_: u32, remaining: Duration) -> io::Result<()> {
+    thread::sleep(remaining.min(Duration::from_millis(5)));
+    Ok(())
+}
+
 pub(super) fn capture(
     command: &mut Command,
     query: &str,
-    cancelled: &dyn Fn() -> bool,
+    control: &Control<'_>,
 ) -> Result<Vec<u8>> {
-    run(command, query, cancelled, Duration::from_secs(30))
+    run(command, query, control, Duration::from_secs(30))
 }
 
 fn run(
     command: &mut Command,
     query: &str,
-    cancelled: &dyn Fn() -> bool,
+    control: &Control<'_>,
     timeout: Duration,
 ) -> Result<Vec<u8>> {
-    ensure!(!cancelled(), "Cancelled");
+    ensure!(!(control.cancelled)(), "Cancelled");
     // Anonymous files let both output streams drain even when rg writes more
     // than a pipe buffer. A wrapper holding a descriptor cannot delay EOF.
     let mut pattern = tempfile()?;
@@ -40,28 +70,16 @@ fn run(
         .stderr(Stdio::from(stderr.try_clone()?))
         .spawn()
         .context("Could not launch ripgrep.")?;
-    let start = Instant::now();
-    let status = loop {
-        let reason = if cancelled() {
-            anyhow::anyhow!("Cancelled")
-        } else if start.elapsed() >= timeout {
-            anyhow::anyhow!("Archive search timed out. Try a narrower search.")
-        } else {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) => {
-                    thread::sleep(Duration::from_millis(5));
-                    continue;
-                }
-                Err(error) => error.into(),
-            }
-        };
-        // SAFETY: the unreaped child owns the group created above. Terminate
-        // any helpers as well, then reap the direct child before returning.
-        unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
-        let _ = child.kill();
-        child.wait()?;
-        return Err(reason);
+    let status = match control.exit_status(&mut child, timeout) {
+        Ok(status) => status,
+        Err(reason) => {
+            // SAFETY: the unreaped child owns the group created above. Terminate
+            // any helpers as well, then reap the direct child before returning.
+            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+            let _ = child.kill();
+            child.wait()?;
+            return Err(reason);
+        }
     };
     if !matches!(status.code(), Some(0 | 1)) {
         let error = read(&mut stderr, 4096)?;
@@ -89,16 +107,23 @@ mod tests {
     fn cancelled_or_stalled_child_is_reaped() {
         // Cancellation becomes visible only after spawn. The real search
         // timeout is replaced by an already-expired deadline in the second run.
-        let started = Cell::new(false);
         for (timeout, message) in [
             (Duration::from_secs(30), "Cancelled"),
             (Duration::ZERO, "timed out"),
         ] {
-            let cancelled = || !timeout.is_zero() && started.replace(true);
+            let cancelled = Cell::new(false);
+            let control = Control {
+                cancelled: &|| cancelled.get(),
+                wait: &|_, _| {
+                    assert!(!timeout.is_zero());
+                    cancelled.set(true);
+                    Ok(())
+                },
+            };
             let error = run(
                 Command::new("/bin/sleep").arg("30"),
                 "fixture",
-                &cancelled,
+                &control,
                 timeout,
             )
             .unwrap_err();

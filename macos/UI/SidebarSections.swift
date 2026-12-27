@@ -144,7 +144,7 @@ struct HelixHiddenRow: View {
     var body: some View {
         HelixAddRow(id: "hidden", title: "\(count) hidden \(count == 1 ? "group" : "groups")", icon: .lid, help: "Show or hide groups", action: action)
             .overlay(alignment: .trailing) {
-                if news { Circle().fill(Color.helixMint).frame(width: 7, height: 7).padding(.trailing, 13).allowsHitTesting(false) }
+                if news { Circle().fill(Color.helixSidebarMint).frame(width: 7, height: 7).padding(.trailing, 13).allowsHitTesting(false) }
             }
             .accessibilityValue(news ? "Something new" : "")
     }
@@ -194,7 +194,7 @@ struct HelixMoreRow: View {
             HStack(spacing: 6) {
                 Text(title).font(.system(size: 12))
                 Spacer(minLength: 0)
-                if news { Circle().fill(Color.helixMint).frame(width: 7, height: 7) }
+                if news { Circle().fill(Color.helixSidebarMint).frame(width: 7, height: 7) }
             }
             .foregroundStyle(hover ? Color.helixConversation : .helixMuted)
             // Lines up with the titles above.
@@ -237,7 +237,7 @@ struct HelixMoreRow: View {
                 .accessibilityIdentifier("helix.sidebar.undoArchive")
                 .accessibilityLabel("Undo archive")
                 .accessibilityHint("Returns the archived chats to their previous groups.")
-                .buttonStyle(.plain).fontWeight(.semibold).foregroundStyle(Color.helixMint)
+                .buttonStyle(.plain).fontWeight(.semibold).foregroundStyle(Color.helixSurfaceMint)
                 .padding(.vertical, 6).contentShape(Rectangle())
         }
         .font(.system(size: 12)).foregroundStyle(Color.helixConversation)

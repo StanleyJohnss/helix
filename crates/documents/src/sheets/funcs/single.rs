@@ -133,8 +133,7 @@ pub(super) fn single(e: &Engine, name: &str, v: &[Val]) -> Eval<Val> {
     let n = |i: usize, default: f64| -> Check<f64> {
         match v.get(i) {
             None => Ok(default),
-            Some(Val::Str(s)) => parse_number(s, date1904).ok_or_else(|| "#VALUE!".into()),
-            Some(v) => to_number(v),
+            Some(v) => to_number(v, date1904),
         }
     };
     let value_error = || error("#VALUE!");
@@ -318,8 +317,7 @@ pub(super) fn single(e: &Engine, name: &str, v: &[Val]) -> Eval<Val> {
             args(1, 1)?;
             match &v[0] {
                 Val::Bool(_) => value_error(),
-                Val::Str(s) => parse_number(s, date1904).map_or_else(value_error, number),
-                other => number(get!(to_number(other))),
+                other => number(get!(to_number(other, date1904))),
             }
         }
         "TEXT" => {
@@ -331,7 +329,7 @@ pub(super) fn single(e: &Engine, name: &str, v: &[Val]) -> Eval<Val> {
                     Some(x) => get!(shown(x, &code, date1904)),
                     None => format::text(s, &code),
                 },
-                other => get!(shown(get!(to_number(other)), &code, date1904)),
+                other => get!(shown(get!(to_number(other, date1904)), &code, date1904)),
             })
         }
         "DATE" => {
@@ -340,7 +338,7 @@ pub(super) fn single(e: &Engine, name: &str, v: &[Val]) -> Eval<Val> {
             if (0.0..1900.0).contains(&y) {
                 y += 1900.0;
             }
-            if y.abs() > 10_000.0 || m.abs() > 1e6 || d.abs() > 1e7 {
+            if !(0.0..10_000.0).contains(&y) || m.abs() > 1e6 || d.abs() > 1e7 {
                 return Ok(error("#NUM!"));
             }
             let serial = format::serial(y as i64, m.floor() as i64, d.floor() as i64, date1904);

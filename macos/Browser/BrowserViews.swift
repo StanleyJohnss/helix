@@ -7,9 +7,12 @@ struct HelixBrowserPanel: View {
     @ObservedObject var broker: HelixBrowserBroker
     var expanded: Binding<Bool>?
     var controlsInset: CGFloat = 0
+    var roots: [String] = []
+    var changes: (() -> Void)?
 
     var body: some View {
-        HelixPanelContent(broker: broker, workspace: broker.workspace, expanded: expanded, controlsInset: controlsInset)
+        HelixPanelContent(broker: broker, workspace: broker.workspace, expanded: expanded,
+                          controlsInset: controlsInset, roots: roots, changes: changes)
     }
 }
 
@@ -19,18 +22,19 @@ private struct HelixPanelContent: View {
     @ObservedObject var workspace: HelixWorkspace
     let expanded: Binding<Bool>?
     let controlsInset: CGFloat
-    @State private var address = ""
-    @State private var invalid = false
+    let roots: [String]
+    let changes: (() -> Void)?
     @State private var dropping = false
-    @FocusState private var addressFocused: Bool
+    @State private var focusTab: String?
 
     private func newTab() {
-        broker.add(nil, owner: nil)
-        addressFocused = true
+        focusTab = broker.add(nil, owner: nil).id
     }
 
     private func open(_ urls: [URL]) {
-        for url in urls where url.isFileURL { broker.openDocument(HelixDocumentAddress(path: url.path)) }
+        broker.useStartPage {
+            for url in urls where url.isFileURL { broker.openDocument(HelixDocumentAddress(path: url.path)) }
+        }
     }
 
     var body: some View {
@@ -64,11 +68,10 @@ private struct HelixPanelContent: View {
                 Divider()
                 HelixDocumentView(tab: document, workspace: workspace, openLink: broker.openLink).id(document.id)
             } else if let tab = broker.current {
-                web(tab)
+                HelixWorkspacePage(tab: tab, broker: broker, roots: roots, changes: changes, focusTab: $focusTab)
+                    .id(tab.id)
             } else {
-                Divider()
-                HelixStartPage(workspace: workspace, browse: newTab, openFile: broker.chooseFile,
-                               open: { broker.openDocument(HelixDocumentAddress(path: $0)) })
+                Button("New Tab", action: newTab).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .frame(minWidth: 280, maxWidth: .infinity, minHeight: 240, maxHeight: .infinity)
@@ -86,18 +89,20 @@ private struct HelixPanelContent: View {
             return true
         } isTargeted: { dropping = $0 }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Panel")
+        .accessibilityLabel("Workspace")
         .accessibilityIdentifier("helix.browser.panel")
     }
 
     private var addMenu: some View {
         Menu {
-            Button("New Web Tab", action: newTab)
-            Button("Open File…", action: broker.chooseFile)
+            Button("New Tab", action: newTab)
+            if let changes { Button("Changes") { broker.useStartPage(changes) } }
+            Button(roots.isEmpty ? "New Terminal…" : "New Terminal") { broker.openTerminal(in: roots.first) }
+            Button("Open File…") { broker.useStartPage(broker.chooseFile) }
             if !workspace.recents.isEmpty {
                 Section("Recent") {
                     ForEach(workspace.recents.prefix(8)) { item in
-                        Button(item.name) { broker.openDocument(HelixDocumentAddress(path: item.path)) }
+                        Button(item.name) { broker.useStartPage { broker.openDocument(HelixDocumentAddress(path: item.path)) } }
                     }
                 }
             }
@@ -112,13 +117,6 @@ private struct HelixPanelContent: View {
         .accessibilityIdentifier("helix.browser.add")
         .accessibilityHint("Opens a new web tab, a file or a recent document.")
         .task { await workspace.refreshRecents() }
-    }
-
-    @ViewBuilder private func web(_ tab: HelixWebTab) -> some View {
-        BrowserAddressBar(tab: tab, address: $address, focused: $addressFocused, invalid: $invalid, broker: broker)
-            .id(tab.id)
-        Divider()
-        BrowserPage(tab: tab, broker: broker, focus: { addressFocused = true })
     }
 
     /// A VoiceOver move uses the same order and save path as a drop.
@@ -170,7 +168,8 @@ private struct HelixPanelContent: View {
     private static let drag = "helix-tab:"
 
     private func documentTab(_ document: HelixDocumentTab, in order: [String]) -> some View {
-        HelixTabLabel(id: document.id, title: document.name, icon: HelixDocumentKind.icon(document.path), help: document.path,
+        HelixTabLabel(id: document.id, title: document.name, icon: document.embedded?.icon ?? HelixDocumentKind.icon(document.path),
+                      help: document.embedded?.help ?? document.path,
                       selected: workspace.selected === document, fresh: workspace.fresh.contains(document.id),
                       moveLeft: move(document.id, by: -1, in: order),
                       moveRight: move(document.id, by: 1, in: order)) {
@@ -180,8 +179,42 @@ private struct HelixPanelContent: View {
         }
         .contextMenu {
             Button("Close Tab") { broker.close(document) }
-            Button("Copy Path") { HelixFormat.copy(document.path) }
-            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([document.url]) }
+            if document.kind != .embedded {
+                Button("Copy Path") { HelixFormat.copy(document.path) }
+                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([document.url]) }
+            }
+        }
+    }
+}
+
+/// Observe the selected tab itself: starting a navigation replaces the native
+/// picker with the browser without changing the tab's identity or position.
+@MainActor private struct HelixWorkspacePage: View {
+    @ObservedObject var tab: HelixWebTab
+    let broker: HelixBrowserBroker
+    let roots: [String]
+    let changes: (() -> Void)?
+    @Binding var focusTab: String?
+    @State private var address = ""
+    @State private var invalid = false
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        if tab.isStartPage {
+            Divider()
+            HelixStartPage(workspace: broker.workspace, broker: broker, tab: tab,
+                           roots: roots, changes: changes, focused: $focused)
+                .id(roots)
+                .onAppear {
+                    if focusTab == tab.id {
+                        focusTab = nil
+                        focused = true
+                    }
+                }
+        } else {
+            BrowserAddressBar(tab: tab, address: $address, focused: $focused, invalid: $invalid, broker: broker)
+            Divider()
+            BrowserPage(tab: tab, broker: broker)
         }
     }
 }
@@ -277,7 +310,7 @@ private struct AgentBrowserPanel: View {
             .frame(height: 46)
             BrowserAddressBar(tab: tab, address: $address, focused: $addressFocused, invalid: $invalid, broker: broker)
             Divider()
-            BrowserPage(tab: tab, broker: broker, focus: { addressFocused = true })
+            BrowserPage(tab: tab, broker: broker)
         }
         .font(.system(size: 13))
         .background(Color.helixSidebar)
@@ -291,16 +324,16 @@ private struct AgentBrowserPanel: View {
 private struct BrowserPage: View {
     let tab: HelixWebTab
     let broker: HelixBrowserBroker
-    let focus: () -> Void
 
     var body: some View {
-        ZStack {
-            BrowserWebContainer(tab: tab, broker: broker).id(tab.id)
-            BrowserPageState(tab: tab, workspace: broker.workspace, focus: focus, openFile: broker.chooseFile,
-                             open: { broker.openDocument(HelixDocumentAddress(path: $0)) })
-            BrowserMarks(tab: tab, marks: tab.marks, broker: broker, workspace: broker.workspace)
-            if tab.owner != nil {
-                BrowserPointer(tab: tab).allowsHitTesting(false).accessibilityHidden(true)
+        BrowserDevToolsPage(tab: tab, broker: broker) {
+            ZStack {
+                BrowserWebContainer(tab: tab, broker: broker).id(tab.id)
+                BrowserPageState(tab: tab)
+                BrowserMarks(tab: tab, marks: tab.marks, broker: broker, workspace: broker.workspace)
+                if tab.owner != nil {
+                    BrowserPointer(tab: tab).allowsHitTesting(false).accessibilityHidden(true)
+                }
             }
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
@@ -417,11 +450,11 @@ private struct BrowserAddressBar: View {
                     .accessibilityLabel("Focus address").keyboardShortcut("l", modifiers: .command)
                     .accessibilityIdentifier("helix.browser.focusAddress")
                     .accessibilityHint("Selects the address for editing. Command-L.")
-                    TextField("Search Google or enter URL", text: $address)
+                    TextField("Search the web or enter a URL", text: $address)
                         .textFieldStyle(.plain).focused($focused).focusEffectDisabled().onSubmit(navigate)
                         .onExitCommand(perform: cancelAddress)
                         .accessibilityIdentifier("helix.browser.address")
-                        .accessibilityLabel("Search Google or enter URL")
+                        .accessibilityLabel("Search the web or enter a URL")
                         .accessibilityHint(invalid ? Self.invalidHelp : "Return opens the address. Escape cancels editing.")
                         .background(AddressArea(tab: tab).allowsHitTesting(false))
                         .lineLimit(1)
@@ -451,6 +484,7 @@ private struct BrowserAddressBar: View {
                 .background(Color.helixTint, in: HelixShape(9))
                 .overlay(HelixShape(9).strokeBorder(focused ? Color.helixMint : Color.helixComposerLine, lineWidth: focused ? 2 : 1))
                 .padding(.leading, 5)
+                BrowserDevToolsButton(tab: tab, broker: broker)
             }
             if !tab.transfer.isEmpty || tab.pdf {
                 HStack(spacing: 8) {
@@ -482,7 +516,7 @@ private struct BrowserAddressBar: View {
 
 /// AppKit can dispatch Close Tab before SwiftUI has updated FocusState.
 /// Keep an anchor for the address editor in this tab's own coordinate system.
-private struct AddressArea: NSViewRepresentable {
+struct AddressArea: NSViewRepresentable {
     let tab: HelixWebTab
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
@@ -502,7 +536,8 @@ private struct BrowserTabLabel: View {
     let choose: () -> Void
     let close: () -> Void
     var body: some View {
-        HelixTabLabel(id: tab.id, title: tab.title, icon: "globe", help: tab.address, selected: selected, fresh: fresh,
+        HelixTabLabel(id: tab.id, title: tab.isStartPage ? "New tab" : tab.title, icon: tab.isStartPage ? "plus" : "globe",
+                      help: tab.isStartPage ? "Workspace" : tab.address, selected: selected, fresh: fresh,
                       moveLeft: moveLeft, moveRight: moveRight, choose: choose, close: close)
     }
 }
@@ -557,17 +592,11 @@ private struct BrowserWebContainer: NSViewRepresentable {
 @MainActor
 private struct BrowserPageState: View {
     @ObservedObject var tab: HelixWebTab
-    let workspace: HelixWorkspace
-    let focus: () -> Void
-    let openFile: () -> Void
-    let open: (String) -> Void
     var body: some View {
         if let message = tab.failure {
             ContentUnavailableView("Page unavailable", systemImage: "network.slash", description: Text(message))
                 .accessibilityIdentifier("helix.browser.unavailable")
                 .background(Color.helixSidebar)
-        } else if tab.address.isEmpty && !tab.loading {
-            HelixStartPage(workspace: workspace, browse: focus, openFile: openFile, open: open)
         }
     }
 }

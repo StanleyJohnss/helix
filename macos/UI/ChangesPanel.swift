@@ -19,7 +19,6 @@ import SwiftUI
     @Published var loading = false
     @Published var loaded = false
     @Published var copy = false
-    @Published var trusted = false
     @Published var original = ""
     /// The file under review may exist only in Helix's working copy.
     @Published private(set) var workspace: String?
@@ -44,20 +43,7 @@ import SwiftUI
         self.scope = HelixDiffScope(session, project: project, folder: folder)
     }
 
-    /// Helix created this project's folder, so tasks edit it directly and the
-    /// service refuses to compare it.
-    var stored: Bool {
-        Self.stored(scope)
-    }
-
-    static func stored(_ scope: HelixDiffScope) -> Bool {
-        if scope.worktree != nil { return false }
-        let root = Transport.root.resolvingSymlinksInPath().path + "/"
-        return URL(fileURLWithPath: scope.folder).resolvingSymlinksInPath().path.hasPrefix(root)
-    }
-
     func refresh() async {
-        guard !stored else { error = nil; return }
         loading = true
         defer { loading = false }
         do {
@@ -67,7 +53,6 @@ import SwiftUI
                 throw CocoaError(.coderReadCorrupt)
             }
             copy = result.flag("copy")
-            trusted = result.flag("trusted")
             original = result.string("original")
             workspace = result["workspace"] as? String
             truncated = result.flag("truncated")
@@ -158,30 +143,57 @@ import SwiftUI
 @MainActor struct HelixChangesPanel: View {
     @ObservedObject var session: HelixSession
     let project: String
+    var run: String?
+    var path: String?
     @State private var selection = ""
 
     var body: some View {
-        if let record = session.projects.first(where: { $0.recordID == project }) {
+        if project.isEmpty, session.standalone {
+            let folder = session.workspaceRoots.first ?? ""
+            let scope = HelixDiffScope(session, project: project, folder: folder)
+            VStack(spacing: 0) {
+                HelixTaskChanges(session: session, turns: edits(in: folder), run: run, path: path)
+                HelixDiffNoteBar(session: session)
+            }
+            .environmentObject(session.reviewNotes(scope))
+            .id(scope)
+        } else if let record = session.projects.first(where: { $0.recordID == project }) {
             let paths = record.folderPaths
             let folder = paths.contains(selection) ? selection : record.string("path")
             let scope = HelixDiffScope(session, project: project, folder: folder)
+            let primary = folder == record.string("path")
+            // Links are always external and have the project's trust setting.
+            let copy = scope.worktree == nil && (primary ? record.flag("copy") : !record.flag("trusted"))
+            // A task is rooted in the active project folder, which can be a
+            // subdirectory of the checkout used by Git and branch review.
+            let turns = primary && scope.thread != nil ? edits(in: session.workspaceRoots.first ?? folder) : []
             VStack(spacing: 0) {
                 if paths.count > 1 {
                     Picker("Folder", selection: Binding(get: { folder }, set: { selection = $0 })) {
                         ForEach(paths, id: \.self) { path in
                             Text(verbatim: path == record.string("path") && session.project?.recordID == project
-                                 ? session.worktree?.path ?? path : path).tag(path)
+                                 ? session.worktree?.cwd ?? path : path).tag(path)
                         }
                     }
                     .lineLimit(1).truncationMode(.middle)
                     .padding(.horizontal, 12).padding(.top, 8)
                 }
-                let inPlace = scope.worktree == nil && (record.flag("trusted") || HelixChangesModel.stored(scope))
-                HelixChangesTabs(session: session, scope: scope, inPlace: inPlace).id(inPlace)
+                HelixChangesTabs(session: session, scope: scope, copy: copy,
+                                 git: HelixGitModel.of(session, project: project, folder: folder),
+                                 turns: turns, run: primary ? run : nil, path: path).id(copy)
                 HelixDiffNoteBar(session: session)
             }
             .environmentObject(session.reviewNotes(scope))
             .id(scope)
+        }
+    }
+
+    /// A chat can change projects. Only an explicit card can open an older
+    /// checkout. The card, its diff and its undo stay bound to that run.
+    private func edits(in root: String) -> [HelixTurnEdits] {
+        session.runs.reversed().compactMap { row in
+            guard row.string("cwd") == root || row.recordID == run else { return nil }
+            return HelixTurnEdits(row)
         }
     }
 }
@@ -189,26 +201,66 @@ import SwiftUI
 @MainActor private struct HelixChangesTabs: View {
     @ObservedObject var session: HelixSession
     let scope: HelixDiffScope
-    let inPlace: Bool
+    let copy: Bool
+    @ObservedObject var git: HelixGitModel
+    let turns: [HelixTurnEdits]
+    let run: String?
+    let path: String?
     @AppStorage("HelixChangesView") private var preferred = "review"
-    @State private var localChoice: String?
+    @State private var choice: String?
 
     var body: some View {
-        // Opening a trusted repository must not change the working-copy preference.
-        let selection = inPlace ? Binding(get: { localChoice ?? "git" }, set: { localChoice = $0 }) : $preferred
-        HelixSegments(id: "changes.tab", label: "Changes tabs", items: [("review", "Review", nil), ("git", "Git", nil)], selection: selection, fill: true)
-            .padding(.horizontal, 12).padding(.vertical, 8)
-        if selection.wrappedValue == "git" {
-            let git = HelixGitModel.of(session, project: scope.project, folder: scope.folder)
-            HelixGitPanel(session: session, model: git)
-                .task {
-                    await git.refresh()
-                    if !Task.isCancelled, inPlace, localChoice == nil, git.state?.flag("repo") == false {
-                        localChoice = "review"
-                    }
+        let review = copy || scope.worktree != nil
+        let repo = git.state?.flag("repo") != false
+        let task = run != nil || !turns.isEmpty || !review && !repo
+        let items: [(String, String, HelixIcon?)] = [
+            review ? ("review", "Review", nil) : nil,
+            task ? ("task", "Task", nil) : nil,
+            repo ? ("git", "Git", nil) : nil
+        ].compactMap { $0 }
+        // Card navigation and in-place projects never change the copy preference.
+        let wanted = choice ?? (run != nil ? "task" : copy ? preferred : "git")
+        let selected = items.contains { $0.0 == wanted } ? wanted : items[0].0
+        VStack(spacing: 0) {
+            if items.count > 1 {
+                HelixSegments(id: "changes.tab", label: "Changes tabs", items: items, selection: Binding(get: { selected }, set: {
+                    choice = $0
+                    if copy, $0 != "task" { preferred = $0 }
+                }), fill: true)
+                .padding(.horizontal, 12).padding(.vertical, 8)
+            }
+            switch selected {
+            case "git":
+                HelixGitPanel(session: session, model: git, copy: copy)
+            case "review":
+                HelixFolderChanges(session: session, project: scope.project, folder: scope.folder)
+            default:
+                if scope.thread == nil {
+                    HelixEmptyPage("Open a project chat", icon: "bubble.left",
+                                   detail: "Choose a chat in this project to see the files its tasks edited.")
+                } else if scope.folder != session.project?.string("path") {
+                    HelixEmptyPage("No Git repository", icon: "folder",
+                                   detail: "Task snapshots cover the primary project folder. Choose it in the folder menu to review those edits.")
+                } else {
+                    HelixTaskChanges(session: session, turns: turns, run: run, path: path)
                 }
-        } else {
-            HelixFolderChanges(session: session, project: scope.project, folder: scope.folder)
+            }
+        }
+        .task {
+            if selected != "review" { await git.refresh() }
+        }
+        .onChange(of: selected) {
+            if selected == "git" { Task { await git.refresh() } }
+        }
+        // A task or another app can also turn a plain folder into a repository.
+        .onChange(of: session.active == nil) {
+            if selected != "review" { Task { await git.refresh() } }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if selected != "review" { Task { await git.refresh() } }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .helixTurnFilesChanged)) { _ in
+            if selected == "git" { Task { await git.refresh() } }
         }
     }
 }
@@ -245,7 +297,12 @@ import SwiftUI
         .onChange(of: snapshotCopy) { Task { await model.refresh() } }
         .onChange(of: snapshotTrusted) { Task { await model.refresh() } }
         .onChange(of: session.active == nil) { _, idle in
-            if idle, model.worktree != nil { Task { await model.refresh() } }
+            if idle { Task { await model.refresh() } }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .helixTurnFilesChanged)) { note in
+            if note.object as? String == (model.worktree?.cwd ?? model.reviewRoot) {
+                Task { await model.refresh() }
+            }
         }
         .confirmationDialog("Discard all changes?", isPresented: $confirmDiscard, titleVisibility: .visible) {
             Button("Discard All", role: .destructive) { Task { await model.discard() } }
@@ -288,31 +345,22 @@ import SwiftUI
             .buttonStyle(.helixSoft).disabled(!session.connected)
             .help("Have a new agent look for defects in the changes")
             .accessibilityIdentifier("helix.changes.review")
-            if !model.stored {
-                HelixIconButton("arrow.clockwise", "Refresh", id: "changes.refresh",
-                                hint: "Checks the working copy for new changes.",
-                                size: 25) { Task { await model.refresh() } }
-                    .disabled(model.loading || !session.connected)
-            }
+            HelixIconButton("arrow.clockwise", "Refresh", id: "changes.refresh",
+                            hint: "Checks the working copy for new changes.",
+                            size: 25) { Task { await model.refresh() } }
+                .disabled(model.loading || !session.connected)
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
     }
 
     @ViewBuilder private var content: some View {
-        if model.stored {
-            inPlace("Tasks edit this folder directly in Helix.")
-        } else if !model.loaded {
+        if !model.loaded {
             if model.error == nil {
                 ProgressView().helixStatus("changes.loading", "Loading changes").frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             else { Spacer() }
         } else if !model.copy && model.worktree == nil {
-            if model.trusted {
-                inPlace("Tasks edit the original folder directly, so there is nothing to review here.")
-            } else {
-                HelixEmptyPage("No working copy", icon: "folder",
-                               detail: "Changes appear here once a task has edited this project.")
-            }
+            HelixEmptyPage("No working copy", icon: "folder")
         } else if model.files.isEmpty {
             VStack(spacing: 10) {
                 HelixEmptyPage("No changes", icon: "checkmark.circle")
@@ -333,10 +381,6 @@ import SwiftUI
                 }
             }
         }
-    }
-
-    private func inPlace(_ note: String) -> some View {
-        HelixEmptyPage("This folder works in place", icon: "folder", detail: note)
     }
 
     private var list: some View {
@@ -446,7 +490,7 @@ import SwiftUI
             .padding(.horizontal, 12).padding(.vertical, 4)
             if let text = file.diff, !text.isEmpty {
                 let source = HelixDiffSource(root: model.reviewRoot, label: model.worktree?.branch ?? "Working copy", revision: file.digest)
-                HelixWorkingDiff(session: session, source: source, path: file.path, patch: text)
+                HelixWorkingDiff(session: session, source: source, path: file.path) { text }
                     .id([file.path, file.digest])
             } else {
                 Text(file.note ?? "No text diff for this file.").font(.callout).foregroundStyle(.secondary)
@@ -492,29 +536,52 @@ import SwiftUI
     }
 }
 
-@MainActor private struct HelixWorkingDiff: View {
+/// Recorded task patches and reviewed working copies share the same reader.
+/// Git represents some type changes as separate delete and create patches.
+@MainActor struct HelixWorkingDiff: View {
     let session: HelixSession
     let source: HelixDiffSource
     let path: String
-    let patch: String
-    @State private var file: HelixPatch.File?
+    var from = ""
+    let read: () async throws -> String
+    @State private var patch: HelixPatch?
+    @State private var part = 0
     @State private var error: String?
+    @State private var retry = 0
 
     var body: some View {
-        Group {
-            if let file {
-                HelixDiffView(session: session, source: source, file: file)
+        VStack(spacing: 0) {
+            if let patch {
+                if patch.files.count > 1 {
+                    Picker("Patch", selection: $part) {
+                        ForEach(patch.files.indices, id: \.self) { i in
+                            Text("Part \(i + 1)").tag(i)
+                        }
+                    }
+                    .padding(8)
+                }
+                if patch.files.indices.contains(part) {
+                    HelixDiffView(session: session, source: source, file: patch.files[part]).id(part)
+                } else {
+                    HelixEmptyPage("No text diff for this file", icon: "doc")
+                }
             } else if let error {
-                Text(verbatim: error).foregroundStyle(Color.helixBad).padding(12)
+                Text(verbatim: error).foregroundStyle(Color.helixBad).textSelection(.enabled).padding(12)
+                Button("Retry") { retry += 1 }.buttonStyle(.helixSoft)
             } else {
                 ProgressView().helixStatus("changes.diff", "Loading the diff").controlSize(.small)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task {
+        .task(id: retry) {
+            error = nil
             do {
-                let diff = try await HelixPatch.read(patch, paths: [.init(name: path)])
-                if !Task.isCancelled { file = diff.files.first }
+                let text = try await read()
+                try Task.checkCancellation()
+                let count = text.components(separatedBy: "\ndiff --git ").count
+                let files = Array(repeating: HelixPatch.Path(name: path, from: from), count: count)
+                let result = try await HelixPatch.read(text, paths: files)
+                if !Task.isCancelled { patch = result }
             } catch {
                 if !Task.isCancelled { self.error = error.localizedDescription }
             }

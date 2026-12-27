@@ -11,7 +11,7 @@ workspace = true
 helix-process = { path = "../process" }
 anyhow.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["fs", "net", "process", "time"] }
+tokio = { workspace = true, features = ["fs", "net", "process", "signal", "time"] }
 tokio-util.workspace = true
 libc = "0.2"
 rquickjs = "0.15"

@@ -15,7 +15,21 @@ swiftc = browser.parent / "Tests/swiftc.sh"
 
 
 class Fixture(BaseHTTPRequestHandler):
+    def do_POST(self):
+        if self.path != "/devtools":
+            self.send_error(404)
+            return
+        data = self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(201)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("X-Reply", self.headers["X-Fixture"])
+        self.end_headers()
+        self.wfile.write(b"received " + data)
+
     def do_GET(self):
+        if self.path == "/missing":
+            self.send_error(404)
+            return
         if self.path == "/redirect":
             self.send_response(302)
             self.send_header("Location", self.server.other + "/arrived")
@@ -89,7 +103,7 @@ with tempfile.TemporaryDirectory(prefix="helix-browser-") as scratch:
         sys.exit(0)
     load = ["-O", "-D", "HELIX_BROWSER_LOAD"] if "--window" in sys.argv and "--load" in sys.argv else []
     subprocess.run([swiftc, "--workspace", "-swift-version", "5", *load,
-                    browser / "Tests/Fixture.swift", "-o", runner], check=True)
+                    browser / "Tests/Fixture.swift", browser / "Tests/DevTools.swift", "-o", runner], check=True)
     subprocess.run(["codesign", "--force", "--sign", "-", "--identifier", "org.helix.fixture.web", runner], check=True)
     if "--mac" in sys.argv:
         with form_app(scratch) as (form, bundle):

@@ -421,11 +421,17 @@ import simd
         run += 1
         let run = run
         moving = Task { [weak self] in
-            let suspended = await self?.simulate(play) == true
-            // A run that was stopped must not end the one after it.
-            guard let self, self.run == run else { return }
+            guard let self else { return }
+            let suspended = await simulate(play, run: run)
             self.moving = nil
-            if suspended { self.resumeIfVisible() } else { self.playing = false }
+            guard !closed else { return }
+            if self.run != run {
+                if mode == .physics, dragging == nil { startMotion(play: resume) }
+            } else if suspended {
+                resumeIfVisible()
+            } else {
+                playing = false
+            }
         }
     }
 
@@ -435,12 +441,13 @@ import simd
     }
 
     /// True when the view needs to resume the current simulation later.
-    private func simulate(_ play: Bool) async -> Bool {
+    private func simulate(_ play: Bool, run: Int) async -> Bool {
+        var current: Bool { self.run == run && mode == .physics && !closed && !Task.isCancelled }
+        guard current else { return false }
         do {
-            let asked = generation
             if poses == nil {
                 let reply = try await send("document.motion", args(["op": "start"]))
-                guard asked == generation, mode == .physics, !Task.isCancelled else { return false }
+                guard current else { return false }
                 motion = Self.steadiness(reply)
                 _ = apply(reply)
             }
@@ -449,17 +456,20 @@ import simd
             resume = false
             var last = CACurrentMediaTime()
             var still = 0
-            while playing, mode == .physics, asked == generation, !closed, !Task.isCancelled {
+            while playing, current {
                 guard view?.canAnimate == true else { return true }
                 let acts = pending
                 pending = []
-                for act in acts { _ = try await send("document.motion", args(act)) }
+                for act in acts {
+                    _ = try await send("document.motion", args(act))
+                    guard current else { return false }
+                }
                 let now = CACurrentMediaTime()
                 var step: [String: Any] = ["op": "step", "seconds": min(now - last, 0.05)]
                 last = now
                 if held, let pull { step["to"] = Self.numbers(pull) }
                 let reply = try await send("document.motion", args(step))
-                guard asked == generation, mode == .physics, !Task.isCancelled else { return false }
+                guard current else { return false }
                 still = apply(reply) || held || !pending.isEmpty ? 0 : still + 1
                 if still > 20 { break }
                 let left = 1.0 / Double(view?.preferredFramesPerSecond ?? 60) - (CACurrentMediaTime() - now)
@@ -467,7 +477,7 @@ import simd
             }
         } catch {
             // A stopped run ends with whatever its last request made of that.
-            if !closed, !Task.isCancelled { note = error.localizedDescription }
+            if current { note = error.localizedDescription }
         }
         return false
     }
@@ -488,9 +498,9 @@ import simd
     }
 
     private func stopMotion() {
-        moving?.cancel()
+        // The service holds one world per file. Cancelling the socket does
+        // not stop a request already sent. Drain it before the next start.
         run += 1
-        moving = nil
         playing = false
         (held, pull, pending, resume) = (false, nil, [], false)
         if poses != nil {

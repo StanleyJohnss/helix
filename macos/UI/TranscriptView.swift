@@ -63,6 +63,11 @@ import SwiftUI
     private var mountsAll = false
     /// Rows that have just come and rise into place.
     private var arriving = Set<String>()
+    /// From choosing a different chat until its first layout is in place.
+    private var switching = false
+    /// Only changes received in this pass. Scrolling or returning to a chat
+    /// must not play an earlier burst again.
+    private var reveals: [String: MarkdownTextView.Reveal] = [:]
     /// When the reader last opened something. Its rows rise into place too.
     var unfolded = -1.0
     /// The pointer came to a row, or left it.
@@ -113,10 +118,17 @@ import SwiftUI
     /// How far the end is below the window.
     var gap: CGFloat { document.frame.height - contentView.bounds.maxY }
 
+    /// Allow only rounding to the nearest backing pixel. A one-pixel
+    /// movement away from the end belongs to the reader.
+    private var atEnd: Bool {
+        document.frame.height <= clipSize.height || gap <= 0.5 / (window?.backingScaleFactor ?? 1)
+    }
+
     override func tile() {
         super.tile()
         let size = contentView.bounds.size
         guard size != clipSize, size.width > 100, size.height > 0 else { return }
+        stopMotion()
         clipSize = size
         guard !working else { return DispatchQueue.main.async { [weak self] in self?.change { _ in } } }
         change { _ in }
@@ -124,13 +136,20 @@ import SwiftUI
 
     // MARK: Changes
 
+    private enum Motion { case none, growth, jump }
+
     /// Applies a change, lays out what the window shows and scrolls, all before
     /// the next frame.
-    func change(_ body: (inout TranscriptLayout) -> Void) {
+    private func change(_ motion: Motion = .none, _ body: (inout TranscriptLayout) -> Void) {
         guard clipSize.width > 0 else { return body(&layout) }
         precondition(!working, "The transcript changed during a change")
         working = true
         defer { working = false }
+        let animate = motion != .none && following && !gesture && canAnimate
+        // Measure displacement from a visible line. Resolving a height above
+        // the window can change the whole document without moving that line.
+        let before = animate && motion == .growth ? place : nil
+        let jump = animate && motion == .jump ? max(0, gap) : 0
         // Moved and not copied, or every change would copy the whole chat.
         var next = TranscriptLayout()
         swap(&next, &layout)
@@ -138,7 +157,24 @@ import SwiftUI
         next.resize(to: columnWidth, known: height(known:))
         body(&next)
         settle(&next)
-        put(&next, at: next.origin())
+        var distance = jump
+        if let before, let index = next.index(of: before.part) {
+            distance = next.origin() - next.top(index) - before.offset
+        }
+        var above: CGFloat = 0
+        if abs(distance) > 0.01 {
+            // Continue from the presentation position. On a jump through a
+            // long history, load and ease in only the destination.
+            let travel = max(0, distance + motionOffset)
+            above = min(next.origin(), travel > clipSize.height ? clipSize.height / 4 : travel)
+            if above > 0 {
+                settle(&next, margin: above)
+                above = min(above, next.origin())
+            }
+            if above == 0 { stopMotion() }
+        }
+        put(&next, at: next.origin(), above: above)
+        if above > 0 { ease(from: above) }
         if following { next.follow() }
         layout = next
         placed?()
@@ -146,8 +182,8 @@ import SwiftUI
         hover()
     }
 
-    private func settle(_ next: inout TranscriptLayout, clamp: Bool = true) {
-        next.settle(margin: mountsAll ? 1e9 : 0, clamp: clamp, known: height(known:)) { index, _ in measure(index) }
+    private func settle(_ next: inout TranscriptLayout, clamp: Bool = true, margin: CGFloat = 0) {
+        next.settle(margin: mountsAll ? 1e9 : margin, clamp: clamp, known: height(known:)) { index, _ in measure(index) }
     }
 
     /// Only what comes near the window needs a view to be measured with.
@@ -159,19 +195,23 @@ import SwiftUI
             return .parts(read.map(\.entry))
         }
         let part = parts[index]
-        let cell = near ? mount(part) : cells[part.entry.id] ?? make(part)
+        // A mounted part just outside the window may still show an earlier
+        // packet. Update it before measuring the new content.
+        let mounted = near || cells[part.entry.id] != nil
+        let cell = mounted ? mount(part) : make(part)
         let height = HelixPerf.time("measure") { cell.height(width: columnWidth - part.inset) }
         if !cell.holds, !cell.changed { remember(part.entry, height) }
-        if !near, cells[part.entry.id] !== cell { keep(cell) }
+        if !mounted { keep(cell) }
         return .height(height)
     }
 
-    private func put(_ next: inout TranscriptLayout, at y: CGFloat) {
+    private func put(_ next: inout TranscriptLayout, at y: CGFloat, above: CGFloat = 0) {
         let size = NSSize(width: clipSize.width, height: max(next.height(), clipSize.height))
         if document.frame.size != size { document.setFrameSize(size) }
         let window = mountsAll ? -1e9...1e9 : (y - clipSize.height * 2)...(y + clipSize.height * 3)
         let shown = next.range(from: y, to: y + clipSize.height)
-        for index in mountsAll ? 0..<parts.count : shown where !parts[index].entry.folded { _ = mount(parts[index]) }
+        let needed = above > 0 ? next.range(from: y - above, to: y + clipSize.height) : shown
+        for index in mountsAll ? 0..<parts.count : needed where !parts[index].entry.folded { _ = mount(parts[index]) }
         for (id, cell) in cells {
             guard let index = next.index(of: id) else { unmount(id, cell); continue }
             let (top, height) = next.frame(index)
@@ -200,8 +240,11 @@ import SwiftUI
     private static var heights: [Known: CGFloat] = [:]
 
     private func height(known entry: TranscriptEntry) -> CGFloat? {
-        // What was opened in a view, or has arrived in it, is not in a height from before.
-        if let cell = cells[entry.id], cell.content == entry.content, cell.holds || cell.changed { return nil }
+        // A hosted view can keep its state across updates. A formula may
+        // already be drawn where another instance measured a placeholder.
+        if let cell = cells[entry.id], cell.holds || cell.changed || (cell is TranscriptHostCell && cell.content != entry.content) {
+            return nil
+        }
         return Self.heights[Known(content: entry.content, width: columnWidth)]
     }
 
@@ -215,19 +258,43 @@ import SwiftUI
     fileprivate func cell(_ id: String) -> TranscriptCell? { cells[id] }
     fileprivate var mounted: Int { cells.count }
 
+    private func prepareReveals(_ next: [TranscriptPart]) {
+        guard !parts.isEmpty, environment.values.allowsMarkdownMotion else { return }
+        for part in next where part.streaming {
+            let id = part.entry.id
+            if let old = cells[id] {
+                if old.content != part.entry.content { reveals[id] = .append }
+            } else if layout.index(of: id) == nil {
+                reveals[id] = .first
+            }
+        }
+    }
+
+    /// Completion can leave the rendered string identical down to its attributes.
+    func finishReveals(in row: String? = nil) {
+        for (id, cell) in cells {
+            if let row {
+                guard let index = layout.index(of: id), layout.entries[index].row == row else { continue }
+            }
+            (cell as? TranscriptTextCell)?.text.finishReveal()
+            (cell as? TranscriptCodeCell)?.block.text.finishReveal()
+            (cell as? TranscriptTableCell)?.table.finishReveal()
+        }
+    }
+
     private func mount(_ part: TranscriptPart) -> TranscriptCell {
         let id = part.entry.id
         if let cell = cells[id] {
             if cell.content == part.entry.content { return cell }
             switch (part.content, cell) {
             case (.text(let segment), let cell as TranscriptTextCell):
-                cell.show(segment, content: part.entry.content, open: environment.values.openURL)
+                cell.show(segment, content: part.entry.content, open: environment.values.openURL, reveal: reveals[id] ?? .none)
                 return cell
             case (.code(let code, let gap, let lead), let cell as TranscriptCodeCell):
-                cell.show(code, gap: gap, lead: lead, content: part.entry.content)
+                cell.show(code, gap: gap, lead: lead, content: part.entry.content, reveal: reveals[id] ?? .none)
                 return cell
             case (.table(let grid, let gap, let lead), let cell as TranscriptTableCell):
-                cell.show(grid, gap: gap, lead: lead, content: part.entry.content, open: environment.values.openURL)
+                cell.show(grid, gap: gap, lead: lead, content: part.entry.content, open: environment.values.openURL, reveal: reveals[id] ?? .none)
                 return cell
             case (.hosted(let view), let cell as TranscriptHostCell):
                 cell.show(view(), content: part.entry.content)
@@ -245,13 +312,13 @@ import SwiftUI
             host.view.frame = NSRect(x: columnX + part.inset, y: -10_000, width: columnWidth - part.inset, height: part.entry.estimate)
             document.addSubview(host.view)
         }
-        if arriving.contains(part.entry.row) { rise(cell.view) }
+        if !part.streaming && arriving.contains(part.entry.row) { rise(cell.view) }
         return cell
     }
 
     /// Lets a new row arrive without moving anything around it.
     private func rise(_ view: NSView) {
-        guard !environment.values.accessibilityReduceMotion else { return }
+        guard environment.values.allowsMarkdownMotion else { return }
         view.wantsLayer = true
         let fade = CABasicAnimation(keyPath: "opacity"), move = CABasicAnimation(keyPath: "transform.translation.y")
         fade.fromValue = 0
@@ -268,15 +335,15 @@ import SwiftUI
             switch part.content {
             case .text(let segment):
                 let cell = spare.popLast() ?? TranscriptTextCell(frame: .zero)
-                cell.show(segment, content: part.entry.content, open: environment.values.openURL)
+                cell.show(segment, content: part.entry.content, open: environment.values.openURL, reveal: reveals[part.entry.id] ?? .none)
                 return cell
             case .code(let code, let gap, let lead):
                 let cell = spareCode.popLast() ?? TranscriptCodeCell()
-                cell.show(code, gap: gap, lead: lead, content: part.entry.content)
+                cell.show(code, gap: gap, lead: lead, content: part.entry.content, reveal: reveals[part.entry.id] ?? .none)
                 return cell
             case .table(let grid, let gap, let lead):
                 let cell = spareTables.popLast() ?? TranscriptTableCell()
-                cell.show(grid, gap: gap, lead: lead, content: part.entry.content, open: environment.values.openURL)
+                cell.show(grid, gap: gap, lead: lead, content: part.entry.content, open: environment.values.openURL, reveal: reveals[part.entry.id] ?? .none)
                 return cell
             case .hosted(let view):
                 return TranscriptHostCell(view(), content: part.entry.content, width: columnWidth - part.inset, environment: environment)
@@ -287,6 +354,9 @@ import SwiftUI
 
     private func unmount(_ id: String, _ cell: TranscriptCell) {
         cells[id] = nil
+        // A quick switch can reuse this cell before its entrance finishes.
+        cell.view.layer?.removeAnimation(forKey: "opacity")
+        cell.view.layer?.removeAnimation(forKey: "transform.translation.y")
         cell.view.removeFromSuperview()
         // A change can come out of the layout of this very view.
         DispatchQueue.main.async { withExtendedLifetime(cell) {} }
@@ -363,30 +433,93 @@ import SwiftUI
         }
         guard let index = layout.index(of: id) else { return }
         guard abs(layout.frame(index).height - height) > 0.01 || !layout.isExact(index) else { return }
-        change { $0.measured(index, height) }
+        // A formula can replace its placeholder after measurement. Keep its
+        // final height for a return above it, never a reader's local changes.
+        let part = parts[index]
+        if cell is TranscriptHostCell, cell.content == part.entry.content, !part.streaming, !keeps(part, cell) {
+            remember(part.entry, height)
+        }
+        // A first visit can still finish measuring during the transition.
+        let growing = part.streaming || contentView.layer?.animation(forKey: kCATransition) != nil
+        change(growing ? .growth : .none) { $0.measured(index, height) }
     }
 
     // MARK: Scrolling
 
+    private var canAnimate: Bool {
+        !inLiveResize && !mountsAll && environment.values.allowsMarkdownMotion && window != nil
+    }
+
+    private static let motionKey = "helix.follow"
+
+    /// Layout, the scroller and the saved anchor reach the new end together.
+    /// Core Animation moves the document layer without laying out the rows again.
+    private func ease(from distance: CGFloat) {
+        if document.layer == nil { document.wantsLayer = true }
+        guard let layer = document.layer else { return }
+        let motion = CABasicAnimation(keyPath: "transform.translation.y")
+        motion.fromValue = distance
+        motion.toValue = 0
+        // Give a large block a little more time than a single new line.
+        motion.duration = min(0.22, 0.13 + distance * 0.0004)
+        motion.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer.add(motion, forKey: Self.motionKey)
+    }
+
+    private var motionOffset: CGFloat {
+        guard let layer = document.layer, let motion = layer.animation(forKey: Self.motionKey) as? CABasicAnimation else { return 0 }
+        // Two updates can land in one transaction. Core Animation sets the
+        // start time at commit, so the presentation layer can still be a frame behind.
+        if motion.beginTime == 0 { return motion.fromValue as? CGFloat ?? 0 }
+        return layer.presentation()?.transform.m42 ?? 0
+    }
+
+    private func stopMotion() { document.layer?.removeAnimation(forKey: Self.motionKey) }
+
+    /// Clicks and selections use AppKit coordinates. Put the clip view where
+    /// the user sees it before AppKit chooses a text view or a button.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        if !working, let event = NSApp.currentEvent,
+           [.leftMouseDown, .otherMouseDown, .rightMouseDown].contains(event.type),
+           contentView.bounds.contains(contentView.convert(point, from: superview)) {
+            let offset = motionOffset
+            if offset > 0 {
+                stopMotion()
+                contentView.scroll(to: NSPoint(x: 0, y: max(0, lastY - offset)))
+                reflectScrolledClipView(contentView)
+            }
+        }
+        return super.hitTest(point)
+    }
+
     @objc private func gestureBegan() { gesture = true }
     @objc private func gestureEnded() {
         gesture = false
-        let end = gap <= 60
-        if end != following { setFollowing(end) }
+        // Resume measuring distant rows. Lifting a finger never changes the anchor.
+        rest()
     }
 
     func setFollowing(_ end: Bool) {
+        stopMotion()
         following = end && canFollow
         if following { change { $0.follow() } } else { layout.hold(at: contentView.bounds.minY) }
         placed?()
     }
 
     @objc private func scrolled() {
-        let y = contentView.bounds.minY, down = y > lastY
+        var y = contentView.bounds.minY
+        let down = y > lastY
         // Another window size moves the page before `tile` hears of it.
         guard !working, !parts.isEmpty, y != lastY, contentView.bounds.size == clipSize else { return }
         working = true
         defer { working = false }
+        if !down, !atEnd, following {
+            // Keep the line that was on screen as the reader took over.
+            following = false
+            let offset = motionOffset
+            if offset > 0 { y = max(0, y - offset) }
+            stopMotion()
+        }
         var next = layout
         next.hold(at: y, seenAt: lastY)
         let held = next.origin(of: next.anchor)
@@ -396,8 +529,7 @@ import SwiftUI
         let place = y + next.origin(of: next.anchor) - held
         put(&next, at: place)
         next.hold(at: place)
-        let end = gap <= (down && !gesture ? 60 : 1)
-        if down ? end && !following : !end && following { following = down && canFollow }
+        if down, atEnd { following = canFollow }
         if following { next.follow() }
         layout = next
         placed?()
@@ -463,14 +595,20 @@ import SwiftUI
     /// New contents. The clicked row, if any, stays where it is in the window. The
     /// chat follows its end again only if that is where the new height leaves it.
     func show(_ next: [TranscriptPart], holding row: String? = nil) {
-        let old = Set(layout.entries.map(\.row)), now = Date().timeIntervalSince1970
-        let opening = CACurrentMediaTime() - unfolded < 0.4
-        for part in next where part.at > 0 && (opening || abs(now - Double(part.at)) < 2.5) && !old.contains(part.entry.row) {
-            arriving.insert(part.entry.row)
+        if !switching {
+            let old = Set(layout.entries.map(\.row)), now = Date().timeIntervalSince1970
+            let opening = CACurrentMediaTime() - unfolded < 0.4
+            for part in next where part.at > 0 && (opening || abs(now - Double(part.at)) < 2.5) && !old.contains(part.entry.row) {
+                arriving.insert(part.entry.row)
+            }
         }
-        defer { arriving = [] }
+        prepareReveals(next)
+        defer { arriving = []; reveals = [:] }
         let place = row.flatMap(position)
-        if place != nil { following = false }
+        if place != nil {
+            stopMotion()
+            following = false
+        }
         replace(next) { layout in
             if let row, let place, let index = layout.index(ofRow: row) { layout.hold(layout.entries[index].id, offset: -place) }
         }
@@ -480,15 +618,19 @@ import SwiftUI
     /// New contents of one row. False if the list does not have that row.
     func show(_ next: [TranscriptPart], for row: String) -> Bool {
         guard let last = parts.lastIndex(where: { $0.entry.row == row }) else { return false }
+        prepareReveals(next)
+        defer { reveals = [:] }
         var first = last
         while first > 0, parts[first - 1].entry.row == row { first -= 1 }
+        let streaming = parts[last].streaming || next.last?.streaming == true
         parts.replaceSubrange(first...last, with: next)
-        change { $0.replace(first..<(last + 1), with: next.map(\.entry), known: height(known:)) }
+        change(streaming ? .growth : .none) { $0.replace(first..<(last + 1), with: next.map(\.entry), known: height(known:)) }
         return true
     }
 
     /// New contents, with the window at a place in them.
     func show(_ next: [TranscriptPart], at place: TranscriptPlace) {
+        stopMotion()
         following = false
         replace(next) { layout in
             guard let index = layout.index(of: place.part) ?? layout.index(ofRow: place.row) else { return }
@@ -501,15 +643,17 @@ import SwiftUI
     }
 
     private func replace(_ next: [TranscriptPart], then body: (inout TranscriptLayout) -> Void) {
+        let streaming = parts.last?.streaming == true || next.last?.streaming == true
         parts = next
-        change {
+        change(streaming ? .growth : .none) {
             $0.replace(with: next.map(\.entry), known: height(known:))
             body(&$0)
         }
+        switching = false
     }
 
     private func followAtEnd() {
-        guard canFollow, clipSize.height > 0, gap <= 1 else { return }
+        guard canFollow, clipSize.height > 0, atEnd else { return }
         following = true
         layout.follow()
         placed?()
@@ -517,7 +661,7 @@ import SwiftUI
 
     func follow() {
         following = canFollow
-        change { $0.follow() }
+        change(.jump) { $0.follow() }
     }
 
     func use(_ values: EnvironmentValues, mountsAll: Bool) {
@@ -537,10 +681,15 @@ import SwiftUI
         if next != signature {
             signature = next
             environment.values = values
+            if !values.allowsMarkdownMotion { finishReveals() }
         }
         if mountsAll != self.mountsAll {
             self.mountsAll = mountsAll
             change { _ in }
+        }
+        if !canAnimate {
+            stopMotion()
+            contentView.layer?.removeAnimation(forKey: kCATransition)
         }
     }
 
@@ -566,8 +715,23 @@ import SwiftUI
         hover(window.mouseLocationOutsideOfEventStream)
     }
 
-    /// Another chat.
-    func clear() {
+    /// Another chat or another appearance.
+    func clear(switching: Bool) {
+        self.switching = switching
+        contentView.layer?.removeAnimation(forKey: kCATransition)
+        if switching, canAnimate, !parts.isEmpty {
+            // The service can answer a few frames after the old rows leave.
+            // Dissolve just the viewport while their controls detach immediately.
+            let fade = CATransition()
+            fade.type = .fade
+            fade.duration = 0.16
+            fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            contentView.layer?.add(fade, forKey: kCATransition)
+        }
+        stopMotion()
+        finishReveals()
+        gesture = false
+        unfolded = -1
         for (id, cell) in cells { unmount(id, cell) }
         if let hovering { hovered?(hovering, false) }
         hovering = nil

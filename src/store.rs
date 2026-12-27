@@ -99,6 +99,7 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     find::init(&tx)?;
     folders::init(&tx)?;
     git::worktree::init(&tx)?;
+    workspace::changes::init(&tx)?;
     fit::init(&tx)?;
     context_samples::init(&tx)?;
     uploads::init(&tx)?;

@@ -216,6 +216,20 @@ fn project_conversations_are_searchable_without_replaying_or_editing_other_chats
 }
 
 #[test]
+fn literal_search_finds_a_match_split_across_verification_chunks() -> Result<()> {
+    let (dir, db) = setup()?;
+    let chat = Memory::new(&db, dir.path(), "project", "thread", "run");
+    let log = format!("{}\nneedle", "x".repeat(65_533));
+    let id = chat.archive_bytes("log", log.as_bytes(), "build", false)?;
+    chat.user("other", "NEEDLE")?;
+    let result = chat.command(json!({"op":"search","query":"needle"}))?;
+    assert_eq!(result["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(result["matches"][0]["id"], id);
+    assert_eq!(result["matches"][0]["line"], 2);
+    Ok(())
+}
+
+#[test]
 fn regex_is_opt_in_and_invalid_patterns_report_an_error() -> Result<()> {
     let (dir, db) = setup()?;
     let chat = Memory::new(&db, dir.path(), "chat:a", "a", "task");

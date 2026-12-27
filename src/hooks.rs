@@ -411,29 +411,40 @@ pub async fn monitor(app: App) {
     if !app.updates.wait_for_window(&app.shutdown).await {
         return;
     }
-    let mut seen = -1;
-    loop {
-        // Register before checking the cursor. Coalesce bursts and retry
-        // failures as before, without a recurring timer on an idle service.
+    let mut seen = None;
+    while !app.shutdown.is_cancelled() {
+        // Subscribe before scanning so a commit during dispatch wakes us too.
         let moved = app.moved.notified();
-        tokio::pin!(moved);
-        moved.as_mut().enable();
-        if app.cursor.load(Ordering::Acquire) == seen {
-            tokio::select! {
+        match scan(&app, &mut seen).await {
+            Ok(()) => tokio::select! {
                 _ = app.shutdown.cancelled() => return,
-                _ = &mut moved => {}
+                _ = moved => {}
+            },
+            Err(error) => {
+                // Retry a failed scan even if there is no further activity.
+                eprintln!("Unable to run hooks: {error:#}");
+                tokio::select! {
+                    _ = app.shutdown.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
             }
         }
-        tokio::select! {
-            _ = app.shutdown.cancelled() => return,
-            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-        }
-        let cursor = app.cursor.load(Ordering::Acquire);
-        match lifecycle(&app).await {
-            Ok(()) => seen = cursor,
-            Err(error) => eprintln!("Unable to run hooks: {error:#}"),
-        }
     }
+}
+
+async fn scan(app: &App, seen: &mut Option<i64>) -> Result<()> {
+    // The snapshot's questions version tracks both runs and questions.
+    // Stream writes and hook receipts need no file or history scan.
+    let version = app
+        .db
+        .lock()
+        .prepare_cached("SELECT version FROM dirty WHERE name='questions'")?
+        .query_row([], |row| row.get(0))?;
+    if *seen != Some(version) {
+        lifecycle(app).await?;
+        *seen = Some(version);
+    }
+    Ok(())
 }
 
 async fn lifecycle(app: &App) -> Result<()> {
@@ -535,11 +546,12 @@ mod tests {
         let started = commands::handle(app, "chat.start", &args, &uuid()).await?;
         let run = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
+                let moved = app.moved.notified();
                 let run = Run::get(&app.db.lock(), s(&started["run"]))?;
                 if !matches!(run.status.as_str(), "ready" | "running" | "waiting") {
                     return Ok::<_, anyhow::Error>(run);
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                moved.await;
             }
         })
         .await??;
@@ -742,22 +754,31 @@ mod tests {
             &app,
             json!({"run_finished":[{"command":append}],"needs_you":[{"command":append}]}),
         )?;
+        let mut monitor = Box::pin(monitor(app.clone()));
+        assert!(futures_util::poll!(&mut monitor).is_pending());
         let items = json!([{"id":"a","title":"Which one?"}]);
         app.transaction(|db| {
             store::ask(db, &r, &items)?;
             Ok(())
         })?;
+        // The first poll after the commit must dispatch the hook without a timer.
+        assert!(futures_util::poll!(&mut monitor).is_pending());
+        assert_eq!(statuses(&app)?, [json!(["needs_you", "running"])]);
+        let watcher = tokio::spawn(monitor);
         let lines = async |count: usize| {
-            for _ in 0..200 {
-                lifecycle(&app).await?;
-                let text = fs::read_to_string(&log).unwrap_or_default();
-                if text.lines().count() >= count {
-                    break;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let moved = app.moved.notified();
+                    let hooks = statuses(&app)?;
+                    if hooks.len() >= count && hooks.iter().all(|hook| hook[1] == "done") {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    moved.await;
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+            })
+            .await??;
             // A repeated look must not add a line.
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            lifecycle(&app).await?;
             let text = fs::read_to_string(&log)?;
             Ok::<_, anyhow::Error>(
                 text.lines()
@@ -773,6 +794,8 @@ mod tests {
         );
         app.transaction(|db| finish(db, &r.id, "failed", Some("No luck")))?;
         let seen = lines(2).await?;
+        app.shutdown.cancel();
+        watcher.await?;
         assert_eq!(seen.len(), 2);
         assert_eq!(
             (s(&seen[1]["event"]), s(&seen[1]["error"])),

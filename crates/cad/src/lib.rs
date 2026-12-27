@@ -4,6 +4,9 @@
 use std::sync::{Mutex, MutexGuard};
 
 pub mod analyze;
+#[cfg(test)]
+#[path = "../../../benches/hot_paths/cad.rs"]
+mod benchmarks;
 pub mod blend;
 pub mod eval;
 pub mod export;

@@ -85,19 +85,23 @@ struct HelixWindow: View {
                 if browser.isPresented {
                     if !expanded && !splitBrowser { dim { browser.hideBrowser() } }
                     VStack(spacing: 0) {
-                        HelixBrowserPanel(broker: browser, expanded: $session.browserExpanded, controlsInset: session.controlsInset)
+                        HelixBrowserPanel(broker: browser, expanded: $session.browserExpanded, controlsInset: session.controlsInset,
+                                          roots: session.workspaceRoots, changes: session.threadID == nil ? nil : {
+                                              browser.openChanges(session: session)
+                                          })
                         if !expanded, let panel, panel.isActivity {
                             Divider()
                             HelixSidePanel(session: session, inspector: panel, compact: true)
                                 .frame(height: max(0, min(proxy.size.height - 241, proxy.size.height * 0.40)))
                                 .background(Color.helixSidebar)
+                                .helixLocalAccent(HelixStyle.current.colors.sidebarAccent)
                         }
                     }
                     .frame(width: expanded ? proxy.size.width : browserWidth)
                     .accessibilityHidden(sidebarOverlay)
                     .overlay(alignment: .leading) {
                         if !expanded {
-                            HelixPaneDivider(id: "browser", label: "Browser width", width: browserWidth,
+                            HelixPaneDivider(id: "browser", label: "Workspace width", width: browserWidth,
                                              minimum: Self.minimumBrowserWidth, limit: maxBrowser,
                                              resize: { preferredBrowserWidth = $0 }, reset: { preferredBrowserWidth = nil })
                         }
@@ -244,7 +248,7 @@ struct HelixWindow: View {
         }
         .sheet(item: $session.dialog) { HelixProjectDialog(session: session, dialog: $0) }
         .environment(\.openURL, OpenURLAction { url in
-            if let address = HelixDocumentAddress(url: url) {
+            if let address = HelixDocumentAddress(url: url, roots: session.workspaceRoots) {
                 browser.openDocument(address)
                 return .handled
             }
@@ -340,8 +344,8 @@ struct HelixWindow: View {
                     .disabled(!session.connected)
             }
             if !browser.isPresented && !session.settingsOpen {
-                HelixIconButton("globe", workspace.fresh.isEmpty ? "Show Browser (⇧⌘B)" : "Show Browser, new item (⇧⌘B)", id: "browser.show",
-                                hint: "Opens the browser and document panel.",
+                HelixIconButton("rectangle.3.group", workspace.fresh.isEmpty ? "Show Workspace (⇧⌘B)" : "Show Workspace, new item (⇧⌘B)", id: "browser.show",
+                                hint: "Opens Workspace beside the chat.",
                                 value: workspace.fresh.isEmpty ? "" : "New item") {
                     browser.showBrowser()
                 }
@@ -481,6 +485,7 @@ private struct HelixPane: ViewModifier {
     func body(content: Content) -> some View {
         content
             .background(HelixBackdrop(color: .helixSidebar))
+            .helixLocalAccent(HelixStyle.current.colors.sidebarAccent)
             .clipped()
             // Panes touch the chat, so a theme without frames still needs the line.
             .overlay(alignment: line) {

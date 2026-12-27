@@ -8,7 +8,6 @@ use std::{
     io::Read,
     os::unix::process::CommandExt,
     process::{Child, Command, ExitStatus, Stdio},
-    time::Instant,
 };
 
 const BATCH: usize = 20;
@@ -49,10 +48,16 @@ struct Group {
 }
 
 impl Group {
-    /// Whether the helper has exited. It stays unreaped, so its id can't be
-    /// given to another process before the group is signalled.
-    fn exited(&self) -> std::io::Result<bool> {
-        helix_process::child_exited(self.child.id())
+    /// Leave the leader unreaped until we have signalled the process group.
+    fn wait(&self, cancel: &CancellationToken) -> Result<()> {
+        tokio::runtime::Handle::current().block_on(async {
+            tokio::select! {
+                biased;
+                result = helix_worker::wait_for_exit(self.child.id()) => Ok(result?),
+                _ = cancel.cancelled() => bail!("Cancelled"),
+                _ = tokio::time::sleep(TIMEOUT) => bail!("Reading this file took too long."),
+            }
+        })
     }
 
     /// Kill the helper and whatever it started, then reap it.
@@ -111,16 +116,7 @@ pub fn run(
         Box::new(child.stderr.take().context("Missing output")?),
         2048,
     );
-    let start = Instant::now();
-    while !group.exited()? {
-        // Leaving here ends the helper and whatever it started.
-        ensure!(!cancel.is_cancelled(), "Cancelled");
-        ensure!(
-            start.elapsed() <= TIMEOUT,
-            "Reading this file took too long."
-        );
-        std::thread::sleep(Duration::from_millis(15));
-    }
+    group.wait(cancel)?;
     // Anything it left behind would hold its pipes open.
     let status = group.end()?;
     let output = stdout.join().unwrap_or_default();

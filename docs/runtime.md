@@ -61,6 +61,7 @@ The [service](../src/workspace.rs) tracks source history by the canonical path o
 - The service records the initial state (`baseline`) before the first command, edit, MCP server call, delegation or history request. A chat that does none of these skips the folder scan. The snapshot includes uncommitted and untracked source files, current file contents, symbolic link targets and executable bits. A baseline leaves out files and folders that Helix may not read, and folders whose `.gitignore` it may not read. A restore then keeps them in place, and the command’s result names them in `workspace_error`. Explicit snapshots, restores and applies fail until everything is readable. Direct `workspace` calls and Code Mode use the same [exclusion rules and call examples](../crates/worker/README.md#snapshots-and-forks).
 - The model chooses checkpoints for experiments with `snapshot create`. A snapshot has a parent, an optional label and arbitrary JSON metadata. Set `metadata: true` to include the metadata in history results. Use `snapshot restore` with `mode: "fork"` to open a separate copy. **By default, a restore changes the project’s current working folder.** For a project under review, that folder is the working copy. The owner still applies changes to the original through **Review Changes**.
 - With `workspace: "fork"`, a subagent gets a separate working folder at `forks.noindex/<UUID>/workspace`. Use `{"mode":"fork","from":"ID"}` to start from a snapshot or another fork. The system’s `clonefile` copies dependencies and local settings along with the project. Both folders must be on the same APFS volume. When the agent finishes, the service saves the result and sends the parent `fork`, `base_snapshot`, `result_snapshot`, the changed paths and counts of added and deleted lines. The links and any undelivered result survive a restart.
+- When a root task completes, the service compares its baseline with the recorded result of foreground commands, document edits, MCP calls and changes applied from forks. The [task summary](ipc.md#snapshots) covers the primary working folder, including shared subagent edits. It stays available with the baseline. Manual checkpoints do not reset the summary. **Undo** saves a safety snapshot and merges the reverse changes into the current files. It leaves conflicting files in place, skips already restored paths on retry and keeps the conversation and Git index intact.
 - Before `fork apply` or a restore into the main project, the service records a `safety_snapshot`. The merge compares the current tree with the base and the selected result. A fork’s base is fixed at creation. For a rollback, the service uses the last explicit snapshot or the run’s baseline and tracks changes observed during synchronous commands. This is a mutable list of changes without a separate command history. A background command can run alongside an editor. Its changes outside snapshots stay on the current side of the merge. During a single synchronous command, the service cannot distinguish concurrent writers in a shared directory. Use forks for parallel work.
 - A conflicted file stays in place. Other files may already have changed. The response lists changes, conflicts, skipped paths and errors, and flags a change of `HEAD`. To undo the operation, restore its safety snapshot. After a crash, the service never retries the write automatically.
 
@@ -78,6 +79,10 @@ Daily maintenance enables incremental vacuum, reclaims up to 2,048 free pages an
 
 A blocking worker pins a read-only WAL snapshot while it copies the service’s temporary cursors and live text tails. The writer is then free while the worker builds the response. Only an update waiting for its first healthy window reads uncommitted history on the writer. A single cached selection reuses unchanged question, follow-up, agent, command and schedule lists. Schedule views also expire when the clock advances because daily counts can change without a write.
 
+The native window follows the [live subscription](ipc.md#live-window) on a separate verified socket. The service sends visible text fragments from memory, including public summary parts, and publishes state cursors only after commit. The window applies text to the matching event and run once per display frame. A text-only checkpoint confirms the committed length. A state change asks for a snapshot delta, and search links arrive with the stage change. Slow clients resynchronize from SQLite. Closing a window leaves the run and its journal intact.
+
+An open agent transcript can show previews of rows shared with the main chat. The agent's own checkpoints refresh its timeline so it can also follow rows outside the chat page. Text from other agents leaves the parent's cards alone until a stage, status or result changes.
+
 ## Downloads
 
 Run a regular Bash command such as `curl -fL -o report.csv 'https://example.org/report.csv?year=2026'`. For a long transfer, set `background: true`, then wait for `job:ID`. As with any command, **Activity** shows progress, output and exit status and lets you stop the command. The command determines the URL, query parameters, redirects, destination and handling of name collisions. There is no additional confirmation per file.
@@ -89,7 +94,7 @@ Bash, Code Mode and local MCP servers use the user’s network and environment, 
 
 ```text
 Helix.app · native UI · menu bar · isolated visualizations
-        │ commands / snapshots / events since cursor
+        │ commands / snapshots / live text and cursors
         ▼
 User service · durable inbox · run coordinator · policies
         ├── model session · Responses API · hosted web search
@@ -100,7 +105,7 @@ User service · durable inbox · run coordinator · policies
         └── SQLite · immutable input records · file-backed outputs
 ```
 
-The diagram assigns responsibilities. The implementation determines how many Rust crates provide them. The window sends commands, receives a snapshot and reads events after a cursor. The local channel verifies the sender and session owner. Reconnecting resumes the existing run. The service keeps its credentials and open database and control channel descriptors out of worker processes.
+The diagram assigns responsibilities. The implementation determines how many Rust crates provide them. The window sends commands, receives a snapshot and subscribes to changes. The local channel verifies the sender and session owner. Reconnecting resumes the existing run. The service keeps its credentials and open database and control channel descriptors out of worker processes.
 
 ## Run lifecycle
 
@@ -112,11 +117,19 @@ The diagram assigns responsibilities. The implementation determines how many Rus
 - Call the model when a decision is needed. When a source supports only polling, use a local adapter with a rate limit. Waiting without new events takes zero model requests. Account separately for any provider request already in flight.
 - On stop, mark the run cancelled, remove waits, cancel the stream and terminate its processes and child tasks. Keep late results for diagnostics without resuming work. Never kill a process based solely on a stored PID.
 
+### Waiting for changes
+
+- The dispatcher wakes when work becomes ready or a slot opens. A failed claim retains a 30-second retry. During shutdown, run, job and Git completion signals wake the service within its existing stop deadline.
+- Title generation observes committed changes during provider calls and retries. Lifecycle hooks scan on startup and when runs or questions change. A failed scan retains its retry delay. A network outage still uses provider backoff, interrupted by cancellation, relevant inbox or run changes, an update drain or the Persistent deadline.
+- The worker watches the nearest existing directory for a missing path and listens for vnode changes with kqueue. Once the file appears it must remain stable for 250 ms and pass a second identity and version check. The worker also observes supervisor exit. The service waits for child exit with `SIGCHLD` and checks the specific PID without reaping it before process group cleanup. Folder searches join their workers on completion or after deadline cancellation.
+- The updater publishes its latest progress through a watch channel. Local feed changes arrive through FSEvents, with an hourly reconciliation and a seven-second fallback if registration fails. A deferred installation still needs the window’s snapshot acknowledgment. The last active operation wakes the window to retry. If the final subscription closes and no window reconnects or reads a snapshot for 16 seconds, dispatch resumes.
+- Shortcuts and the CLI wait on a single result connection. The Remote panel waits on its invitation ID. Browser navigation and PDF search use native completion callbacks. The Usage page observes DOM changes in its isolated WebKit world and retains a 30-second overall deadline.
+
 ## Data and recovery guarantees
 
 Schema 10 adds a contentless FTS5 trigram index of completed messages. Search checks candidates against the original text with Unicode simple case folding. Short queries scan the message index. Changing or deleting a message updates the index in the same transaction. The migration checks database integrity and foreign keys before commit. Older services refuse the upgraded schema.
 
-Streaming keeps a temporary tail for readers and journals the fragments in SQLite. Checkpoints grow with the answer. Completion replaces the placeholder with the provider’s final text. Recovery folds in committed fragments and marks unfinished text as interrupted. Edit cursors expire when the service restarts.
+The first text fragment establishes a stable event ID. Later fragments accumulate in memory with a 50 ms journal deadline while text is pending. Stage transitions and completion flush pending output. SQLite keeps a temporary tail for readers and a durable fragment journal. Folding the tail into the base at geometrically growing sizes avoids rewriting the full answer for every batch. After a crash, text shown ahead of the last commit can disappear. Completion replaces the placeholder with the provider’s final text. Recovery folds in committed fragments and marks unfinished text as interrupted. Edit cursors expire when the service restarts.
 
 The writer uses WAL with `synchronous=NORMAL`, in-memory temporary tables and a 32,000 KiB page cache target after recovery. Startup scans use the smaller SQLite default and release unused pages before serving requests. A service crash preserves committed transactions. After power loss or an OS crash, recent transactions, including action receipts, may be lost before the next WAL sync. Check external results before retrying after such a failure.
 

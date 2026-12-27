@@ -74,6 +74,7 @@ private struct MarkdownAnswer: View, Equatable {
         .contentShape(Rectangle())
         .onHover { hover.inside = $0 }
         .textSelection(.enabled)
+        .environment(\.helixStreamingMarkdown, streaming)
     }
 
     private struct SectionGroup: Identifiable {
@@ -89,7 +90,7 @@ private struct MarkdownAnswer: View, Equatable {
     // Only extend the last run so streaming preserves IDs and selections.
     private func groups(_ blocks: [MarkdownBlock], parsed: MarkdownParsed?) -> [SectionGroup] {
         // VoiceOver keeps the SwiftUI text, one element for each block.
-        if nativeText && !voiceOver {
+        if nativeText && !voiceOver && !HelixPerf.voiceOver {
             let segments = parsed?.segments(type: type, memo: memo)
                 ?? memo.segments(blocks, type: type)
             return segments.map { segment in
@@ -101,7 +102,7 @@ private struct MarkdownAnswer: View, Equatable {
                 return SectionGroup(id: index, hosted: false, sections: [section])
             }
         }
-        let animate = visible && !reduceMotion && !voiceOver
+        let animate = MarkdownPace.enabled(visible: visible, reduceMotion: reduceMotion, voiceOver: voiceOver || HelixPerf.voiceOver)
         let reveals = flow.update(blocks, streaming: streaming)
         var groups: [SectionGroup] = []
         for (index, block) in blocks.enumerated() {
@@ -157,12 +158,15 @@ private struct MarkdownAnswer: View, Equatable {
         { streaming ? stream.blocks(text, sources: sources, streaming: true) : HelixMarkdown.parse(text, sources: sources) }
     }
 
-    func read(_ text: String, citations: [HelixObject], streaming: Bool, then done: @escaping @MainActor ([MarkdownBlock]) -> Void) {
+    func read(_ text: String, citations: [HelixObject], streaming: Bool,
+              then done: @escaping @MainActor ([MarkdownBlock]) -> Void) -> DispatchWorkItem {
         let read = Self.reader(stream, text, citations.enumerated().compactMap(MarkdownSource.init), streaming: streaming)
-        Self.queue.async {
+        let item = DispatchWorkItem {
             let blocks = read()
             DispatchQueue.main.async { MainActor.assumeIsolated { done(blocks) } }
         }
+        Self.queue.async(execute: item)
+        return item
     }
 
     func make(_ text: String, citations: [HelixObject], commentary: Bool, streaming: Bool, answeredAt: Int64,
@@ -221,10 +225,12 @@ private struct MarkdownAnswer: View, Equatable {
                                  shown: .code(code, gap: section.gap, lead: lead))
                 }
             }
+            // The last hosted block can contain live code or a formula.
+            hasher.combine(drawn)
             return Piece(id: "\(index)", content: hasher.finalize(), height: segment.height,
                          shown: .hosted {
                              HelixPerf.hosting(String(String(describing: section.block.kind).prefix { $0 != "(" }))
-                             return AnyView(section.equatable().textSelection(.enabled))
+                             return AnyView(section.equatable().textSelection(.enabled).environment(\.helixStreamingMarkdown, !drawn))
                          })
         }
         if !commentary && !streaming && !blocks.isEmpty {
@@ -434,7 +440,7 @@ struct HelixCodeBlock: View {
     var body: some View {
         // Highlight once for both ways of fitting.
         let code = CodeText(language: language, source: source, reveals: reveals, type: type,
-                            highlighted: contrast != .increased, native: nativeText && !voiceOver)
+                            highlighted: contrast != .increased, native: nativeText && !voiceOver && !HelixPerf.voiceOver)
         ViewThatFits(in: .horizontal) {
             panel(overflow: false) { code.view(wraps: false).fixedSize() }
             panel(overflow: true) {

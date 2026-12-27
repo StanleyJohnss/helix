@@ -270,6 +270,7 @@ struct HelixComposer: View {
                 .frame(maxWidth: .infinity).padding(.bottom, 8)
         } else if empty {
             HelixProjectBar(session: session, draft: draft, threadID: threadID).id(threadID)
+                .helixLocalAccent(HelixStyle.current.colors.sidebarAccent)
                 .padding(.bottom, 20)
                 .background {
                     let shape = HelixShape(18, .continuous, top: true)
@@ -319,6 +320,7 @@ struct HelixComposer: View {
                 controls(answering: false)
             }
         }
+        .helixLocalAccent(HelixStyle.current.colors.surfaceAccent)
         .disabled(draft.sending)
         .padding(.horizontal, 8).padding(.top, session.selectedQuestion != nil || tight ? 10 : 16).padding(.bottom, 8)
         .background {
@@ -327,7 +329,7 @@ struct HelixComposer: View {
                         x: lift?.x ?? 0, y: lift?.y ?? 2)
         }
         .overlay {
-            border.strokeBorder(highlight ? Color.helixMint : .helixComposerLine,
+            border.strokeBorder(highlight ? Color.helixSurfaceMint : .helixComposerLine,
                                 lineWidth: max(highlight ? 2 : 1, HelixStyle.current.frame))
                 .helixMotion(HelixMotion.quick, value: focused)
                 .allowsHitTesting(false)

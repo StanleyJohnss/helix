@@ -129,7 +129,7 @@ pub(super) fn lookup(e: &mut Engine, name: &str, args: &[Node], cx: Context) -> 
     let arg = |e: &mut Engine, i: usize, default: f64| -> Eval<Check<f64>> {
         match args.get(i) {
             None | Some(Node::Missing) => Ok(Ok(default)),
-            Some(node) => Ok(to_number(&scalar(e, node, cx)?)),
+            Some(node) => Ok(to_number(&scalar(e, node, cx)?, e.book.date1904)),
         }
     };
     let need = if name == "INDEX" || name == "MATCH" {

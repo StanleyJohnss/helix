@@ -2,7 +2,7 @@
 //! lives outside its body. Headers and footers count from 1 in the order the
 //! sections name them. A note has the number the body shows for it.
 use super::para::{Dialect, Para};
-use super::{Doc, cell_blocks, related, rows};
+use super::{Doc, cell_blocks, rows};
 use crate::address::{Part, Place};
 use crate::package::{Node, Xml};
 use anyhow::{Context, Result};
@@ -64,7 +64,7 @@ impl Side {
 
 /// Headers, then footers, then notes, each in number order.
 pub fn all(doc: &Doc) -> Result<Vec<Side>> {
-    let rels = doc.pkg.rels(&doc.part)?;
+    let rels = &doc.rels;
     let mut sections = Vec::new();
     doc.body()?.collect("w:sectPr", &mut sections);
     let mut out = Vec::new();
@@ -94,11 +94,11 @@ pub fn all(doc: &Doc) -> Result<Vec<Side>> {
         ("w:footnote", "w:footnoteReference", "footnotes"),
         ("w:endnote", "w:endnoteReference", "endnotes"),
     ] {
-        let Some(name) = related(&doc.pkg, &doc.part, kind)? else {
+        let Some(name) = doc.related(kind) else {
             continue;
         };
         // A damaged part leaves the rest of the document usable.
-        let Ok(xml) = doc.pkg.xml(&name) else {
+        let Ok(xml) = doc.pkg.xml(name) else {
             continue;
         };
         for (index, note) in xml.root.kids.iter().enumerate() {
@@ -115,7 +115,7 @@ pub fn all(doc: &Doc) -> Result<Vec<Side>> {
                     Side {
                         part: Part::Note,
                         number,
-                        name: name.clone(),
+                        name: name.to_owned(),
                         note: Some(index),
                     },
                 );
@@ -136,7 +136,7 @@ pub fn find(sides: &[Side], part: Part, number: usize) -> Result<&Side> {
 }
 
 /// Each package part named, read once. Damaged ones are left out.
-pub fn load(doc: &Doc, sides: &[Side]) -> BTreeMap<String, Xml> {
+pub fn load<'a>(doc: &Doc, sides: impl IntoIterator<Item = &'a Side>) -> BTreeMap<String, Xml> {
     let mut out = BTreeMap::new();
     for side in sides {
         if !out.contains_key(&side.name)

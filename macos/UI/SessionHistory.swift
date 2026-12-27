@@ -34,7 +34,7 @@ extension HelixSession {
         }
     }
 
-    /// A normal poll may have advanced the tail while this page was loading.
+    /// A snapshot may have advanced the tail while this page was loading.
     /// Always join against the current head, never a saved snapshot.
     @discardableResult
     func loadEarlier() async -> Bool {

@@ -214,10 +214,44 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
 
     // MARK: Documents
 
+    /// Consume only the blank tab from which the user picked a destination.
+    /// Cancelling a file dialog leaves its query and position intact.
+    func useStartPage(_ open: () -> Void) {
+        let start = workspace.selected == nil && current?.isStartPage == true ? current : nil
+        let order = strip
+        open()
+        guard let start, let selected = workspace.selected, tabs.contains(start) else { return }
+        if !order.contains(selected.id) {
+            workspace.move(selected.id, onto: start.id, web: tabs.map(\.id))
+        }
+        close(start)
+    }
+
+    func openTerminal(in directory: String?) {
+        guard !clearing else { return }
+        let folder: String
+        if let directory {
+            folder = directory
+        } else {
+            // A new standalone chat has no private folder until its first run.
+            let picker = NSOpenPanel()
+            picker.canChooseFiles = false
+            picker.canChooseDirectories = true
+            picker.prompt = "Open Terminal"
+            guard picker.runModal() == .OK, let url = picker.url else { return }
+            folder = url.path
+        }
+        useStartPage {
+            workspace.show(.terminal(HelixTerminalSession(directory: folder)))
+            showBrowser()
+        }
+    }
+
     /// The user opening a file, from anywhere in the app.
     func openDocument(_ address: HelixDocumentAddress) {
         guard !clearing else { return }
         workspace.open(address)
+        workspace.clickedInside = true
         showBrowser()
     }
 
@@ -250,9 +284,8 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
     }
 
     private func reveal(_ quote: String, in tab: HelixWebTab) {
-        Task {
-            for _ in 0..<40 where tab.loading { try? await Task.sleep(for: .milliseconds(250)) }
-            tab.marks.reveal(quote)
+        tab.whenPageReady { [weak tab] ready in
+            if ready { tab?.marks.reveal(quote) }
         }
     }
 
@@ -408,9 +441,9 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
     func hasBrowserFocus(in window: NSWindow) -> Bool {
         let panel = isPresented && workspace.selected == nil ? current : nil
         guard let tab = window === agentWindow ? agentTab : panel, window.attachedSheet == nil,
-              tab.web.window === window,
               let responder = window.firstResponder as? NSView else { return false }
-        if responder === tab.web || responder.isDescendant(of: tab.web) { return true }
+        if tab.resident, tab.web.window === window,
+           responder === tab.web || responder.isDescendant(of: tab.web) { return true }
         // A toolbar button can own the keyboard before the user has clicked in the panel.
         // The last mouse event alone is not evidence that Command-W belongs to this tab.
         if window !== agentWindow, responder is NSControl, workspace.contains(responder, in: window) { return true }
@@ -426,7 +459,8 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             close(document)
             return true
         }
-        guard window !== agentWindow, hasBrowserFocus(in: window), let tab = current else { return false }
+        guard window !== agentWindow, isPresented, let tab = current,
+              hasBrowserFocus(in: window) || workspace.hasFocus(in: window) else { return false }
         close(tab)
         return true
     }
@@ -572,7 +606,8 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             return result["ok"] as? Bool == false ? macFailure(result) : result
         } catch {
             let unknown = !(error is HelixBrowserError) &&
-                ["click", "move", "drag", "type", "select", "key", "scroll", "upload", "activate", "focus", "js"].contains(action)
+                (["click", "move", "drag", "type", "select", "key", "scroll", "upload", "activate", "focus", "js", "viewport"]
+                    .contains(action) || request["clear"] as? Bool == true)
             let message = (error as? HelixBrowserError)?.message ?? "The app or page did not confirm this action."
             return macFailure(["ok": false, "error": message, "outcome_unknown": unknown])
         }
@@ -657,7 +692,8 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
             guard !tab.shown.isEmpty else { throw HelixBrowserError("Navigate to a page first.") }
             return await load(nil, in: tab, active: active)
         }
-        guard ["read", "type", "select", "key", "js", "click", "move", "drag", "snapshot", "sample", "scroll", "upload"].contains(action)
+        let diagnostics = ["console", "network", "inspect", "viewport"].contains(action)
+        guard diagnostics || ["read", "type", "select", "key", "js", "click", "move", "drag", "snapshot", "sample", "scroll", "upload"].contains(action)
             else { throw HelixBrowserError("Unsupported browser action. See screen help for browser actions.") }
         if action == "upload" && (!visible(tab) || tab.web.window?.isOnActiveSpace != true) {
             return ["ok": false, "requires_user": true, "error": "Use Watch Browser in Helix to choose a file."]
@@ -665,7 +701,7 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         var result = try await tab.interact(request, lease: generation.uuidString) {
             active() && mounted(tab)
         }
-        if result["ok"] as? Bool == true, ["read", "snapshot", "sample", "js"].contains(action) {
+        if result["ok"] as? Bool == true, diagnostics || ["read", "snapshot", "sample", "js"].contains(action) {
             guard mounted(tab) else { throw HelixBrowserError("The page changed.") }
             result["origin"] = tab.origin ?? ""
             result["tab"] = tab.id

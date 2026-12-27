@@ -7,6 +7,7 @@ struct HelixRow: Identifiable {
         /// it has ended. Both share one row ID, so the line stays where it is.
         case header(disclosure: Bool), tail(disclosure: Bool)
         case question(answerEvent: Int64?)
+        case edits(HelixTurnEdits)
         case agent(HelixActivityItem)
         case returned(HelixActivityItem)
         case group(HelixOperationGroup)
@@ -105,10 +106,9 @@ struct HelixRow: Identifiable {
             let assignment = assignments[id] ?? [:]
             child["event"] = assignment
             let task = assignment.string("text")
-            child["title"] = assignment.object("data").actionTitle ?? (task.isEmpty ? "Subagent" : String(task.prefix(192)))
+            child["title"] = assignment.object("data").actionTitle ?? String(task.prefix(192))
             if let summary = summaries[id] { child["summary"] = String(summary.prefix(1025)) }
-            items[child.recordID] = HelixActivityItem(kind: .subagent, record: child, thread: thread,
-                                                      hue: session.agentHues[child.recordID] ?? .azure)
+            items[id] = HelixActivityItem(kind: .subagent, record: child, thread: thread, in: session)
         }
         return items
     }
@@ -305,6 +305,13 @@ struct HelixRow: Identifiable {
             for item in objects { add(.artifact, "artifact-" + item.string("artifact_id"), item) }
             if !run.string("error").isEmpty && id != unfinished && !history.contains(where: { $0.string("kind") == "error" && $0.string("run") == id }) {
                 add(.error, "failure-" + id, ["text": run.string("error")])
+            }
+            // A passage may stop before the end of this turn. Keep its card
+            // with the final reply instead of repeating it on every page.
+            if let edits = HelixTurnEdits(run), id != unfinished || history.contains(where: {
+                $0.string("kind") == "assistant" && $0.string("run") == id
+            }) {
+                add(.edits(edits), "edits-" + id, run)
             }
             if run.isActive {
                 if passage || waitingAtComposer { continue }

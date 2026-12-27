@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// A snapshot of authorized metadata. No database connection, open file or
 /// lock travels with it to the blocking worker.
@@ -100,6 +101,16 @@ impl ReadPlan {
     /// Use a blocking worker. The caller checks the run revision before
     /// preparation and again immediately before handing off the result.
     pub fn execute(self, cancelled: impl Fn() -> bool) -> Result<ReadResult> {
+        self.execute_with_search_wait(cancelled, crate::search::check_again)
+    }
+
+    /// The service can wait for a search process, cancellation or the remaining
+    /// deadline. The caller must leave the child unreaped for group cleanup.
+    pub fn execute_with_search_wait(
+        self,
+        cancelled: impl Fn() -> bool,
+        wait: impl Fn(u32, Duration) -> io::Result<()>,
+    ) -> Result<ReadResult> {
         ensure!(!cancelled(), "Cancelled");
         let root = &self.owner.root;
         let mut digests = serde_json::Map::new();
@@ -120,8 +131,12 @@ impl ReadPlan {
                 regex,
                 next,
             } => {
+                let control = crate::search::Control {
+                    cancelled: &cancelled,
+                    wait: &wait,
+                };
                 let (value, count) =
-                    search(root, &staging, &blocks, &query, regex, next, &cancelled)?;
+                    search(root, &staging, &blocks, &query, regex, next, &control)?;
                 for block in blocks.into_iter().take(count) {
                     digests.insert(block.id, Value::String(block.digest));
                 }

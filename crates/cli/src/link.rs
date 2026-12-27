@@ -102,7 +102,9 @@ impl Link {
 
     fn exchange(&self, mut socket: UnixStream, cmd: &str, args: Value) -> Result<Value> {
         self.verify(&socket)?;
-        socket.set_read_timeout(Some(Duration::from_secs(45)))?;
+        if cmd != "thread.wait" {
+            socket.set_read_timeout(Some(Duration::from_secs(45)))?;
+        }
         socket.set_write_timeout(Some(Duration::from_secs(45)))?;
         let id = uuid::Uuid::new_v4().to_string();
         let mut request = serde_json::to_vec(&json!({"cmd":cmd,"args":args,"id":id}))?;

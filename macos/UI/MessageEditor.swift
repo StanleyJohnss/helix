@@ -53,7 +53,7 @@ struct HelixMessageEditor: NSViewRepresentable {
         text.textContainer?.lineFragmentPadding = 0
         text.font = type.editor
         text.textColor = NSColor(Color.helixConversation)
-        text.insertionPointColor = NSColor(Color.helixMint)
+        text.insertionPointColor = NSColor(Color.helixSurfaceMint)
         text.string = draft.text
         if let selection = draft.themeSelection {
             draft.themeSelection = nil
@@ -75,7 +75,7 @@ struct HelixMessageEditor: NSViewRepresentable {
         coordinator.parent = self
         text.isEditable = !draft.sending
         text.textColor = NSColor(Color.helixConversation)
-        text.insertionPointColor = NSColor(Color.helixMint)
+        text.insertionPointColor = NSColor(Color.helixSurfaceMint)
         if !text.hasMarkedText(), text.font != type.editor {
             text.font = type.editor
             coordinator.invalidateMeasurement()
@@ -152,7 +152,7 @@ struct HelixMessageEditor: NSViewRepresentable {
             layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: all)
             layout.removeTemporaryAttribute(.foregroundColor, forCharacterRange: all)
             for tag in HelixScreenTags.matches(in: text.string, count: count) {
-                layout.addTemporaryAttributes([.backgroundColor: NSColor(Color.helixMint.opacity(0.18)),
+                layout.addTemporaryAttributes([.backgroundColor: NSColor(Color.helixSurfaceMint.opacity(0.18)),
                                                .foregroundColor: NSColor(Color.helixConversation)],
                                               forCharacterRange: tag.range)
             }

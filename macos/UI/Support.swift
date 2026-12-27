@@ -28,9 +28,9 @@ enum HelixFormat {
         return url
     }
 
-    @MainActor static func manageUsage() {
-        NSWorkspace.shared.open(URL(string: "https://chatgpt.com/settings/usage")!)
-    }
+    static let usageURL = URL(string: "https://chatgpt.com/settings/usage")!
+
+    @MainActor static func manageUsage() { NSWorkspace.shared.open(usageURL) }
 
     @MainActor static func copy(_ string: String) {
         NSPasteboard.general.clearContents()
@@ -57,10 +57,10 @@ struct HelixPrimaryButtonStyle: ButtonStyle {
         let large = size == .large || size == .extraLarge
         configuration.label
             .font(.system(size: 13, weight: .medium))
-            .foregroundStyle(Color.helixSendInk)
+            .foregroundStyle(HelixStyle.current.primary.ink)
             .padding(.horizontal, large ? 16 : 12)
             .frame(height: large ? 32 : size == .small ? 24 : 28)
-            .background(Color.helixSend.opacity(configuration.isPressed ? 0.9 : 1),
+            .background(HelixStyle.current.primary.fill.opacity(configuration.isPressed ? 0.9 : 1),
                         in: HelixShape(large ? 10 : 8, .continuous))
             .opacity(enabled ? 1 : 0.45)
             .contentShape(Rectangle())

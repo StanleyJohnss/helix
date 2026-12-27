@@ -132,19 +132,57 @@ struct HelixReview: Equatable {
 /// its WebKit process. Native artifact controls have no page to release.
 typealias HelixEmbeddedPanel = (view: () -> AnyView, live: () -> Bool, wake: () -> Void, park: () -> Bool)
 
+/// These tabs share selection and ordering with documents, but have no path to
+/// watch, save in the recent files list or restore on a later launch.
+@MainActor enum HelixEmbeddedTab: View {
+    case artifact(key: String, title: String, panel: HelixEmbeddedPanel)
+    case changes(AnyView)
+    case terminal(HelixTerminalSession)
+
+    var title: String {
+        switch self {
+        case .artifact(_, let title, _): title
+        case .changes: "Changes"
+        case .terminal: "Terminal"
+        }
+    }
+
+    var help: String {
+        if case .terminal(let session) = self { return session.directory }
+        return title
+    }
+
+    var icon: String {
+        switch self {
+        case .artifact: "square.on.square"
+        case .changes: "plus.forwardslash.minus"
+        case .terminal: "terminal"
+        }
+    }
+
+    var body: some View {
+        switch self {
+        case .artifact(_, _, let panel): panel.view()
+        case .changes(let view): view
+        case .terminal(let session): HelixTerminalView(session: session)
+        }
+    }
+}
+
 @MainActor final class HelixDocumentTab: ObservableObject, Identifiable {
     enum Load: Equatable { case loading, ready, missing, unreadable(String) }
-    struct Reveal: Equatable { let at: String; let token: Int }
+    struct Reveal: Equatable { let at: String; let token: Int; let source: Bool }
 
     let id = UUID().uuidString.lowercased()
     let path: String
     let kind: HelixDocumentKind
     var url: URL { URL(fileURLWithPath: path) }
-    var name: String { title ?? url.lastPathComponent }
-    /// For a tab that is not a file: its title and what it shows.
-    private var title: String?
-    private(set) var panel: HelixEmbeddedPanel?
-    var embedded: (() -> AnyView)? { panel?.view }
+    var name: String { embedded?.title ?? url.lastPathComponent }
+    @Published var embedded: HelixEmbeddedTab?
+    var panel: HelixEmbeddedPanel? {
+        if case .artifact(_, _, let panel) = embedded { return panel }
+        return nil
+    }
     var hasPage: Bool { page is HelixRetainedViewer || panel?.live() == true }
 
     @Published private(set) var load = Load.loading
@@ -178,7 +216,8 @@ typealias HelixEmbeddedPanel = (view: () -> AnyView, live: () -> Bool, wake: () 
     @Published private(set) var findRequest = 0
     private var findOrigin: HelixFocusTarget?
     @Published private(set) var found = ""
-    @Published var source = false
+    @Published private(set) var source = false
+    @Published var canEditSource = false
     @Published var thumbnails = false
     @Published private(set) var dataStudio = false
     var hasDataEditor: Bool { HelixDocumentKind.dataEditorTypes.contains(url.pathExtension.lowercased()) }
@@ -188,6 +227,8 @@ typealias HelixEmbeddedPanel = (view: () -> AnyView, live: () -> Bool, wake: () 
     weak var viewer: HelixDocumentViewer?
     /// The tab's viewer, kept while another tab is shown.
     var page: HelixDocumentViewer?
+    /// A live HTML form can hold unsaved input while its source is visible.
+    var livePreview: HelixLiveHTML.Viewer?
     /// What an evicted viewer showed, for the next one.
     var kept: Any?
     /// Words in the find field.
@@ -233,12 +274,10 @@ typealias HelixEmbeddedPanel = (view: () -> AnyView, live: () -> Bool, wake: () 
         dataStudio = HelixDocumentKind.dataTypes.contains(url.pathExtension.lowercased())
     }
 
-    /// A tab for something that lives in the chat rather than on disk.
-    init(artifact key: String, title: String, panel: HelixEmbeddedPanel) {
-        path = "helix-artifact:" + key
-        kind = .artifact
-        self.title = title
-        self.panel = panel
+    init(embedded: HelixEmbeddedTab) {
+        path = ""
+        kind = .embedded
+        self.embedded = embedded
         load = .ready
     }
 
@@ -250,7 +289,7 @@ typealias HelixEmbeddedPanel = (view: () -> AnyView, live: () -> Bool, wake: () 
 
     /// Starts loading once. Views call this when the tab first appears.
     func start() {
-        guard kind != .artifact, opening == nil else { return }
+        guard kind != .embedded, opening == nil else { return }
         watcher = HelixFileWatcher(path: path) { [weak self] in Task { await self?.diskChanged() } }
         opening = Task { await read() }
     }
@@ -262,8 +301,11 @@ typealias HelixEmbeddedPanel = (view: () -> AnyView, live: () -> Bool, wake: () 
     var watching: [AnyCancellable] = []
 
     func stop() {
+        if case .terminal(let session) = embedded { session.close() }
         page?.close()
         page = nil
+        livePreview?.close()
+        livePreview = nil
         closeData()
         watcher?.stop()
         watcher = nil
@@ -284,11 +326,35 @@ typealias HelixEmbeddedPanel = (view: () -> AnyView, live: () -> Bool, wake: () 
         await edits?.value
     }
 
-    func go(to at: String) {
+    /// A file link requests the source lines. A comment or a saved scroll
+    /// position can refer to the same lines in Markdown preview.
+    func go(to at: String, fromLink: Bool = false) {
         guard !at.isEmpty else { return }
+        let lines = fromLink && HelixLocation(at).lines != nil
+        if kind == .html && lines && !source {
+            finding = false
+            showHTMLSource(true)
+        }
         location = at
         tokens += 1
-        reveal = Reveal(at: at, token: tokens)
+        reveal = Reveal(at: at, token: tokens, source: lines)
+    }
+
+    func toggleHTMLSource() async {
+        let showing = source
+        if showing {
+            await commit()
+            guard unsaved == nil, source == showing else { return }
+        }
+        showHTMLSource(!showing)
+    }
+
+    private func showHTMLSource(_ enabled: Bool) {
+        guard source != enabled else { return }
+        selection = nil
+        position = ""
+        canEditSource = false
+        source = enabled
     }
 
     private var needsModel: Bool { kind == .page }

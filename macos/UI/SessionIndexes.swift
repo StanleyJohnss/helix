@@ -1,16 +1,6 @@
 import Combine
 import Foundation
 
-/// A streamed reply changes only the events of the open chat. Such a snapshot
-/// reaches the views that observe this and leaves the rest of the window alone.
-/// A view that reads events has to observe it.
-@MainActor final class HelixStream: ObservableObject {
-    static let shared = HelixStream()
-    /// After such a snapshot was taken in, with the records that differ if they are
-    /// known. The chat's list draws it without SwiftUI.
-    let changed = PassthroughSubject<[HelixObject]?, Never>()
-}
-
 /// Keep stable indexes across event-only updates. Each projection can be
 /// observed independently. Session still publishes the complete snapshot.
 @MainActor final class HelixLibrary: ObservableObject {
@@ -44,7 +34,7 @@ import Foundation
     @Published private(set) var currentRuns: [HelixObject] = []
     private(set) var runPositions: [String: Int] = [:]
     private(set) var rootPositions: [Int] = []
-    private(set) var agentHues: [String: HelixHue] = [:]
+    private(set) var agents = HelixAgentIndex()
 
     func receive(_ snapshot: HelixObject) {
         let priorCount = currentRuns.count
@@ -52,7 +42,7 @@ import Foundation
         if snapshot["runs_after"] as? NSNumber == nil || currentRuns.count < priorCount {
             runPositions.removeAll()
             rootPositions.removeAll()
-            agentHues.removeAll()
+            agents = HelixAgentIndex()
         }
         // Run IDs, parents and insertion order are immutable within a chat.
         for index in runPositions.count..<currentRuns.count {
@@ -61,7 +51,7 @@ import Foundation
             if run.string("parent").isEmpty {
                 rootPositions.append(index)
             } else {
-                agentHues[run.recordID] = HelixHue.agent(agentHues.count)
+                agents.append(run.recordID)
             }
         }
     }

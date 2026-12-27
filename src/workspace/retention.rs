@@ -97,7 +97,11 @@ fn retire(app: &App, project: &str, cutoff: i64) -> Result<()> {
         } else if find(db, "SELECT project FROM workspace_prune WHERE project=?", [project])?.is_none() {
             return Ok(None);
         }
-        let mut statement = db.prepare("SELECT id FROM workspace_snapshots WHERE project=?")?;
+        let mut statement = db.prepare(
+            "SELECT id FROM workspace_snapshots WHERE project=?1
+             UNION ALL SELECT 'turn-'||c.baseline FROM workspace_changes c
+             JOIN workspace_snapshots s ON s.id=c.baseline WHERE s.project=?1"
+        )?;
         let retained = statement
             .query_map([project], |r| r.get(0))?
             .collect::<rusqlite::Result<BTreeSet<String>>>()?;
