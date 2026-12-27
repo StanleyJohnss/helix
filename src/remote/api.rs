@@ -70,6 +70,7 @@ fn display(mut data: Value) -> Value {
             "id",
             "thread",
             "parent",
+            "name",
             "root_run",
             "revision",
             "status",
@@ -108,7 +109,9 @@ fn display(mut data: Value) -> Value {
             keep(event, &["id", "run", "at", "kind", "text", "data"]);
             keep(
                 &mut event["data"],
-                &["title", "status", "question", "phase", "tool", "sent_at"],
+                &[
+                    "title", "status", "question", "phase", "tool", "sent_at", "child",
+                ],
             );
         }
     }

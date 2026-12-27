@@ -33,6 +33,7 @@ struct RemoteWebTests {
         try await wait("document.querySelector('#chats button')")
         try await perform("ui.chats.firstChild.click()")
         try await wait("ui.decisionBody.querySelector('textarea')")
+        try await wait("ui.questionLabel.textContent === 'Question · North Star'")
         // Reply HTML and unknown URL schemes must not become interactive DOM.
         try await wait("ui.messages.textContent.includes('<button>') && !ui.messages.querySelector('button,a')")
         try await wait("ui.messages.firstElementChild.querySelector('time').dateTime === new Date(2000).toISOString()")
@@ -65,13 +66,22 @@ struct RemoteWebTests {
         try await perform("""
             scrollToEnd();
             mergeHistory({events_after:11,page_events:4,runs:snapshot.runs,
-              events:Array.from({length:15},(_,n)=>({id:12+n,run:'r',kind:'tool',text:'Step '+n}))});
+              events:Array.from({length:12},(_,n)=>({id:12+n,run:'r',kind:'tool',text:'Step '+n})).concat([
+                {id:24,run:'agent',kind:'tool',text:'Review'},
+                {id:25,run:'child-0',kind:'tool',text:'Check'},
+                {id:26,run:'r',kind:'job',text:'Agent finished',data:{child:'agent',status:'completed'}}
+              ])});
             renderEvents()
             """)
         try await wait("page.length === 4 && earlier && ui.messages.textContent.includes('Original prompt')")
         try await wait("ui.messages.querySelector('details') && !ui.messages.querySelector('details p')")
         try await perform("ui.messages.querySelector('details').open = true")
         try await wait("ui.messages.querySelectorAll('details p').length === 4")
+        try await wait("""
+            ui.messages.textContent.includes('North Star · Review') &&
+            ui.messages.textContent.includes('Origami · Check') &&
+            ui.messages.textContent.includes('North Star · Finished')
+            """)
         // A removed worktree cannot send a pending edit to the main copy.
         try await perform("""
             snapshot.questions = [];
@@ -143,7 +153,9 @@ struct RemoteWebTests {
       return reply({
         provider: {account:server.account, label:server.account, model:'fixture-model', connected:true},
         cursor: server.revision, thread: selected, projects: [{id:'b',name:'Project B'}], threads: [{id:'t', updated:1, title:'Test'}],
-        runs: [{id:'r', thread:'t', status:'waiting'}, {id:'agent', thread:'t', parent:'r',status:'running'}],
+        runs: [{id:'r', thread:'t', status:'waiting'},
+          {id:'agent', thread:'t', parent:'r',status:'running',name:'North Star'},
+          {id:'child-0', thread:'t', parent:'r',status:'completed'}],
         ...(delta ? {lists_after:1, runs_after:1, events_after:10, threads:[], runs:[]} : {}),
         has_earlier: true, kept: [prompt],
         events: delta ? [{id:1,at:1,run:'r',kind:'tool',text:'Older edit'},
