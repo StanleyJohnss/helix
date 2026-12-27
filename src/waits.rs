@@ -249,6 +249,7 @@ pub fn enter(db: &Connection, run: &str, note: Option<&str>) -> Result<()> {
         Some("child") => "Waiting for an agent",
         Some("timer") => "Waiting for the timer",
         Some("answer") => "Waiting for your answer",
+        Some("wake") => "Waiting for you to retry",
         Some("interface") => "Waiting for the Helix window",
         _ => "Waiting for an event",
     };

@@ -214,6 +214,85 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     #[tokio::test]
+    async fn lead_request_failure_keeps_work_until_wake_or_stop() -> Result<()> {
+        for stop in [true, false] {
+            let (tmp, app, lead) = crate::tests::setup().await?;
+            let child = uuid();
+            tools::execute(
+                &app,
+                &lead,
+                &child,
+                "agent",
+                json!({"task": r#"fixture:[["Child receipt"]]"#}),
+                &app.shutdown,
+            )
+            .await?;
+            let job = uuid();
+            let token = app.shutdown.child_token();
+            app.jobs
+                .lock()
+                .insert(format!("{}:{job}", lead.id), token.clone());
+            app.transaction(|db| {
+                // Only dispatch the lead. Hold the agent and job in flight.
+                db.execute("UPDATE runs SET status='running' WHERE id=?", [&child])?;
+                db.execute("UPDATE runs SET status='ready' WHERE id=?", [&lead.id])?;
+                db.execute(
+                    "UPDATE events SET text=? WHERE run=? AND kind='user'",
+                    params![r#"fixture:[[{"drop":5,"midway":true},"Done"]]"#, lead.id],
+                )?;
+                db.execute(
+                    "INSERT INTO jobs(id,run,revision,args,status,started)
+                     VALUES(?,?,1,'{}','running',?)",
+                    params![job, lead.id, now()],
+                )?;
+                Ok(())
+            })?;
+            claim(&app)?;
+            tokio::time::timeout(Duration::from_secs(5), app.schedule.notified()).await?;
+            let wait: i64 = app.transaction(|db| {
+                assert_eq!(Run::get(db, &lead.id)?.status, "waiting");
+                Run::get(db, &child)?.check_effect(db)?;
+                let mut callback = lead.clone();
+                callback.job = Some(job.clone());
+                callback.check(db)?;
+                assert!(!token.is_cancelled());
+                Ok(db.query_row(
+                    "SELECT max(id) FROM events WHERE run=?
+                     AND json_extract(data,'$.phase')='waiting'",
+                    [&lead.id],
+                    |row| row.get(0),
+                )?)
+            })?;
+            if stop {
+                commands::handle(&app, "cancel", &json!({"run":lead.id}), &uuid()).await?;
+                assert!(token.is_cancelled());
+                assert_eq!(Run::get(&app.db.lock(), &child)?.status, "cancelled");
+                continue;
+            }
+            drive(&app, &child, &app.shutdown).await?;
+            assert_eq!(Run::get(&app.db.lock(), &child)?.status, "completed");
+            drop(app);
+
+            // The restart records an interrupted job. Neither receipt may
+            // resubmit the failed prompt before the owner wakes the lead.
+            let app = Service::open(tmp.path().canonicalize()?, true).await?;
+            assert_eq!(Run::get(&app.db.lock(), &lead.id)?.status, "waiting");
+            let args = json!({"run":lead.id,"account":lead.account,"revision":lead.revision,"wait_id":wait});
+            commands::handle(&app, "wake", &args, &uuid()).await?;
+            app.transaction(|db| {
+                assert_eq!(Run::get(db, &lead.id)?.status, "ready");
+                db.execute("UPDATE runs SET status='running' WHERE id=?", [&lead.id])?;
+                crate::runtime::receive(&app, db, &lead)?;
+                let replay = serde_json::to_string(&lead.history(db, &app.root).replay_items()?)?;
+                assert_eq!(replay.matches("Child receipt").count(), 1);
+                assert_eq!(replay.matches("Interrupted by service restart").count(), 1);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_failed_child_stops_its_jobs_and_descendants_but_wakes_the_parent() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let app = Service::open(tmp.path().canonicalize()?, true).await?;

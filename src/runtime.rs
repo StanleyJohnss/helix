@@ -177,6 +177,51 @@ async fn wait_for_retry(
     Ok(())
 }
 
+/// A paused owner blocks its agents' tools. Keep an interactive lead waiting
+/// instead, so their work can finish without retrying a rejected prompt when
+/// a result arrives. Wake, new input and Stop retain their normal semantics.
+async fn request_failed(app: &App, r: &Run, turn: &str, error: anyhow::Error) -> Result<()> {
+    if r.parent.is_some() || r.scheduled {
+        return Err(error);
+    }
+    const NOTE: &str = "Other work can finish. Review the request, then send a message or choose Wake to retry. Stop cancels the remaining work.";
+    let preserved = settle(app, |db| {
+        r.check(db)?;
+        // Only a settled failure can be retried here. A local intake or
+        // storage error may not have consumed the incoming message.
+        let failed = db
+            .prepare_cached("SELECT 1 FROM requests WHERE id=? AND status='failed'")?
+            .exists([turn])?;
+        if !failed || !(waits::outstanding(db, r, "child")? || waits::outstanding(db, r, "job")?) {
+            return Ok(false);
+        }
+        event(
+            db,
+            &r.id,
+            "error",
+            &clip(&error.to_string(), 2048),
+            json!({}),
+        )?;
+        db.execute(
+            "UPDATE runs SET wait_for='wake',wake_at=NULL WHERE id=?",
+            [&r.id],
+        )?;
+        // An owner message can arrive between the last intake and this write.
+        if store::pending(db, &r.id)? {
+            db.execute("UPDATE runs SET status='ready' WHERE id=?", [&r.id])?;
+        } else {
+            waits::enter(db, &r.id, Some(NOTE))?;
+        }
+        Ok(true)
+    })
+    .await?;
+    if !preserved {
+        return Err(error);
+    }
+    app.diagnostics.error("run.request", &error);
+    Ok(())
+}
+
 async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
     uploads::prepare_legacy(app, id, cancel).await?;
     let mut outage = Outage::default();
@@ -256,11 +301,11 @@ async fn drive(app: &App, id: &str, cancel: &CancellationToken) -> Result<()> {
                     continue;
                 }
                 let Some(kind) = helix_provider::interruption(&error) else {
-                    return Err(error);
+                    return request_failed(app, &r, &turn, error).await;
                 };
                 let first = outage.failures == 0;
                 if !outage.record(kind, app.fixture) {
-                    return Err(error);
+                    return request_failed(app, &r, &turn, error).await;
                 }
                 if first {
                     let detail = clip(&error.to_string(), 2048);
