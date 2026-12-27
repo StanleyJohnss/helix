@@ -120,7 +120,9 @@ struct HelixContextChip: View {
             .buttonStyle(.plain)
             .help([item.quote, item.comment].compactMap { $0 }.joined(separator: "\n\n"))
             .accessibilityLabel("Open " + summary)
-            if let remove { HelixIconButton("xmark", "Remove " + item.name, size: 22, glyphSize: 11, action: remove) }
+            if let remove { HelixIconButton("xmark", "Remove " + item.name, id: "context.remove.\(item.id)",
+                                            hint: "Removes this reference from the draft.",
+                                            size: 22, glyphSize: 11, action: remove) }
         }
         .font(.system(size: 12))
         .foregroundStyle(Color.helixConversation)

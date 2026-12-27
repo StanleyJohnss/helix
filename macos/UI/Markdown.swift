@@ -299,7 +299,7 @@ private struct MarkdownSegmentText: View {
                     if segment.continuedQuotes > 0 {
                         HStack(spacing: 11) {
                             ForEach(0..<segment.continuedQuotes, id: \.self) { _ in
-                                Rectangle().fill(Color.helixControl.opacity(0.55)).frame(width: 3, height: segment.gap)
+                                Rectangle().fill(Color.helixFrame).frame(width: 3, height: segment.gap)
                             }
                         }
                         .accessibilityHidden(true)
@@ -351,7 +351,7 @@ private struct MarkdownSection: View, Equatable {
                 HStack(spacing: 11) {
                     ForEach(0..<quotes, id: \.self) { depth in
                         let callout = depth == quotes - 1 ? nesting.callout : nil
-                        Rectangle().fill(callout?.color ?? .helixControl.opacity(0.55)).frame(width: 3)
+                        Rectangle().fill(callout?.color ?? .helixFrame).frame(width: 3)
                             .padding(.top, depth < continuedQuotes ? 0 : gap)
                     }
                 }
@@ -496,7 +496,8 @@ struct HelixCodeBlock: View {
                 Spacer()
                 if overflow {
                     HelixIconButton(wrap ? "arrow.left.and.right" : "return",
-                                    wrap ? "Scroll long lines" : "Wrap long lines", size: 24) {
+                                    wrap ? "Scroll long lines" : "Wrap long lines", id: "markdown.wrap",
+                                    hint: "Switches between wrapped lines and horizontal scrolling.", size: 24) {
                         wrap.toggle()
                     }
                 }
@@ -520,7 +521,8 @@ struct HelixCopyButton: View {
     @State private var copied = false
 
     var body: some View {
-        HelixIconButton(copied ? "checkmark" : "doc.on.doc", copied ? "Copied" : label, size: size) {
+        HelixIconButton(copied ? "checkmark" : "doc.on.doc", copied ? "Copied" : label, id: "markdown.copy",
+                        hint: "Copies this text to the clipboard.", size: size) {
             HelixFormat.copy(text)
             copied = true
         }

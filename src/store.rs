@@ -1,6 +1,9 @@
 use crate::*;
 use rusqlite::{OptionalExtension, Params, params};
 
+#[cfg(test)]
+mod migrations;
+
 /// During a swap, only the replacement window may inspect this uncommitted
 /// view. Closing the connection before activation rolls the entire upgrade back.
 #[must_use]

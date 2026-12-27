@@ -207,7 +207,7 @@ struct HelixAgentHistory {
                             HelixAgentEntry(session: session, entry: entry, item: item) { following = false }
                         }
                     } else if selected && error == nil && session.connected {
-                        ProgressView().controlSize(.small).frame(maxWidth: .infinity)
+                        ProgressView().helixStatus("activity.loading", "Loading agent conversation").controlSize(.small).frame(maxWidth: .infinity)
                     }
                     tail
                     Color.clear.frame(height: 12).id("end")

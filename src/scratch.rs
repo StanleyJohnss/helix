@@ -229,6 +229,8 @@ fn purge(home: &Path, legacy: &Path, token: &str, identity: &str) -> Result<bool
 }
 
 pub(crate) fn clear_directory(directory: &std::fs::File) -> Result<()> {
+    // SAFETY: removefile.h declares a directory fd, C path, optional opaque
+    // state and 32-bit removefile_flags_t, returning an int status.
     unsafe extern "C" {
         fn removefileat(
             fd: libc::c_int,

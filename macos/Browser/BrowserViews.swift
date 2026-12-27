@@ -45,7 +45,9 @@ private struct HelixPanelContent: View {
                 if let expanded {
                     let full = expanded.wrappedValue
                     HelixIconButton(full ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-                                    full ? "Restore Panel" : "Expand Panel") {
+                                    full ? "Restore Panel" : "Expand Panel", id: "browser.expand",
+                                    hint: "Switches between the split view and the full window.",
+                                    value: full ? "Full window" : "Split view") {
                         // Typing must not go to the composer behind the panel.
                         if !full, let window = workspace.anchor?.window, !workspace.hasFocus(in: window) {
                             window.makeFirstResponder(nil)
@@ -53,7 +55,8 @@ private struct HelixPanelContent: View {
                         expanded.wrappedValue.toggle()
                     }
                 }
-                HelixIconButton("sidebar.right", "Hide Panel", action: broker.hideBrowser)
+                HelixIconButton("sidebar.right", "Hide Panel", id: "browser.hide",
+                                hint: "Hides the panel and keeps its tabs.", action: broker.hideBrowser)
             }
             .padding(.leading, expanded?.wrappedValue == true ? controlsInset : 0)
             .padding(.horizontal, 10)
@@ -87,6 +90,7 @@ private struct HelixPanelContent: View {
         } isTargeted: { dropping = $0 }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Workspace")
+        .accessibilityIdentifier("helix.browser.panel")
     }
 
     private var addMenu: some View {
@@ -110,25 +114,36 @@ private struct HelixPanelContent: View {
         .frame(width: 29, height: 29)
         .help("New tab or open a file")
         .accessibilityLabel("Add Tab")
+        .accessibilityIdentifier("helix.browser.add")
+        .accessibilityHint("Opens a new web tab, a file or a recent document.")
         .task { await workspace.refreshRecents() }
     }
 
+    /// A VoiceOver move uses the same order and save path as a drop.
+    private func move(_ id: String, by step: Int, in order: [String]) -> (() -> Void)? {
+        guard let index = order.firstIndex(of: id), order.indices.contains(index + step) else { return nil }
+        return { workspace.move(id, onto: order[index + step], web: broker.tabs.map(\.id)) }
+    }
+
     private var tabStrip: some View {
-        ScrollViewReader { reader in
+        let order = broker.strip
+        return ScrollViewReader { reader in
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: 4) {
-                    ForEach(broker.strip, id: \.self) { id in
+                    ForEach(order, id: \.self) { id in
                         Group {
                             if let item = broker.tabs.first(where: { $0.id == id }) {
                                 BrowserTabLabel(tab: item,
                                                 selected: workspace.selected == nil && item === broker.current,
-                                                fresh: workspace.fresh.contains(id)) {
+                                                fresh: workspace.fresh.contains(id),
+                                                moveLeft: move(id, by: -1, in: order),
+                                                moveRight: move(id, by: 1, in: order)) {
                                     broker.select(item)
                                 } close: {
                                     broker.close(item)
                                 }
                             } else if let document = workspace.documents.first(where: { $0.id == id }) {
-                                documentTab(document)
+                                documentTab(document, in: order)
                             }
                         }
                         .draggable(Self.drag + id)
@@ -141,6 +156,9 @@ private struct HelixPanelContent: View {
                     }
                 }
             }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("helix.browser.tabs")
+            .accessibilityLabel("Document and web tabs")
             .onChange(of: workspace.selected?.id ?? broker.current?.id, initial: true) { _, id in
                 if let id { reader.scrollTo(id) }
             }
@@ -149,10 +167,12 @@ private struct HelixPanelContent: View {
 
     private static let drag = "helix-tab:"
 
-    private func documentTab(_ document: HelixDocumentTab) -> some View {
-        HelixTabLabel(title: document.name, icon: document.embedded?.icon ?? HelixDocumentKind.icon(document.path),
+    private func documentTab(_ document: HelixDocumentTab, in order: [String]) -> some View {
+        HelixTabLabel(id: document.id, title: document.name, icon: document.embedded?.icon ?? HelixDocumentKind.icon(document.path),
                       help: document.embedded?.help ?? document.path,
-                      selected: workspace.selected === document, fresh: workspace.fresh.contains(document.id)) {
+                      selected: workspace.selected === document, fresh: workspace.fresh.contains(document.id),
+                      moveLeft: move(document.id, by: -1, in: order),
+                      moveRight: move(document.id, by: 1, in: order)) {
             workspace.select(document)
         } close: {
             broker.close(document)
@@ -226,7 +246,7 @@ final class HelixAgentWindow: NSWindow {
         initialFirstResponder = nil
         makeFirstResponder(nil)
         let host = NSHostingView(rootView: VStack(spacing: 12) {
-            Image(systemName: "cursorarrow").font(.system(size: 30)).foregroundStyle(Color.helixMint)
+            Image(systemName: "cursorarrow").font(.system(size: 30)).foregroundStyle(Color.helixMint).accessibilityHidden(true)
             Text("No tabs open").font(.headline)
             Text("Astra’s pages will appear here. You can leave this window on another desktop.")
                 .foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 290)
@@ -274,9 +294,15 @@ private struct AgentBrowserPanel: View {
                 }
                 if broker.paused {
                     Button("Resume Control", action: broker.resume)
+                        .accessibilityIdentifier("helix.browser.resume")
+                        .accessibilityHint("Lets Astra continue in this browser.")
                 } else if broker.controllingBrowser {
                     Label("Astra", systemImage: "cursorarrow").foregroundStyle(Color.helixMint)
+                        .accessibilityIdentifier("helix.browser.agentStatus")
+                        .accessibilityLabel("Astra controls the browser")
                     Button("Take Control", action: broker.handoff)
+                        .accessibilityIdentifier("helix.browser.takeControl")
+                        .accessibilityHint("Pauses Astra so you can use this tab.")
                 }
             }
             .controlSize(.small)
@@ -290,6 +316,7 @@ private struct AgentBrowserPanel: View {
         .background(Color.helixSidebar)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Astra’s Browser")
+        .accessibilityIdentifier("helix.browser.agent")
     }
 }
 
@@ -349,6 +376,31 @@ private struct BrowserAddressBar: View {
     @FocusState.Binding var focused: Bool
     @Binding var invalid: Bool
     let broker: HelixBrowserBroker
+    @State private var returnTo: HelixFocusTarget?
+    private static let invalidHelp = "Enter a search or an HTTP or HTTPS address."
+
+    private func editAddress() {
+        let window = tab.addressArea?.window
+        guard window?.helixComposing != true else { return }
+        broker.manual(tab)
+        if !focused {
+            returnTo = HelixFocusTarget(in: window)
+            focused = true
+        } else if let editor = window?.firstResponder as? NSTextView, editor.isFieldEditor {
+            editor.selectAll(nil)
+        }
+    }
+
+    private func cancelAddress() {
+        guard tab.addressArea?.window?.helixComposing != true else { return }
+        let previous = returnTo
+        address = tab.shown
+        invalid = false
+        returnTo = nil
+        // AppKit ends field editing as it restores the previous responder.
+        // A second focus change from SwiftUI would clear that responder again.
+        if previous?.restore() != true { focused = false }
+    }
 
     private func navigate() {
         if let file = HelixDocumentAddress(typed: address) {
@@ -358,7 +410,11 @@ private struct BrowserAddressBar: View {
             broker.openDocument(file)
             return
         }
-        guard let url = HelixBrowserSafety.destination(for: address) else { invalid = true; return }
+        guard let url = HelixBrowserSafety.destination(for: address) else {
+            invalid = true
+            AccessibilityNotification.Announcement("Invalid address. " + Self.invalidHelp).post()
+            return
+        }
         broker.manual(tab)
         invalid = false
         focused = false
@@ -368,26 +424,38 @@ private struct BrowserAddressBar: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 2) {
-                HelixIconButton("chevron.left", "Back", size: 25) { broker.manual(tab); tab.web.goBack() }
+                HelixIconButton("chevron.left", "Back", id: "browser.back",
+                                hint: "Returns to the previous page in this tab.",
+                                size: 25) { broker.manual(tab); tab.web.goBack() }
                     .disabled(!tab.back).keyboardShortcut("[", modifiers: .command)
-                HelixIconButton("chevron.right", "Forward", size: 25) { broker.manual(tab); tab.web.goForward() }
+                HelixIconButton("chevron.right", "Forward", id: "browser.forward",
+                                hint: "Moves to the next page in this tab’s history.",
+                                size: 25) { broker.manual(tab); tab.web.goForward() }
                     .disabled(!tab.forward).keyboardShortcut("]", modifiers: .command)
                 HelixIconButton(tab.loading ? "xmark" : "arrow.clockwise",
-                                tab.loading ? "Stop loading" : "Reload", size: 25) {
+                                tab.loading ? "Stop loading" : "Reload", id: "browser.reload",
+                                hint: "Reloads the page or stops the current load.",
+                                value: tab.loading ? "Loading" : "", size: 25) {
                     broker.manual(tab)
                     if tab.loading { tab.stop() } else { tab.reload() }
                 }
                 .disabled(tab.shown.isEmpty && !tab.loading)
                 .keyboardShortcut("r", modifiers: .command)
                 HStack(spacing: 7) {
-                    Button { broker.manual(tab); focused = true } label: {
+                    Button(action: editAddress) {
                         Image(systemName: tab.shown.hasPrefix("https://") ? "lock" : "globe")
                             .font(.system(size: 12)).foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Focus address").keyboardShortcut("l", modifiers: .command)
+                    .accessibilityIdentifier("helix.browser.focusAddress")
+                    .accessibilityHint("Selects the address for editing. Command-L.")
                     TextField("Search the web or enter a URL", text: $address)
                         .textFieldStyle(.plain).focused($focused).focusEffectDisabled().onSubmit(navigate)
+                        .onExitCommand(perform: cancelAddress)
+                        .accessibilityIdentifier("helix.browser.address")
+                        .accessibilityLabel("Search the web or enter a URL")
+                        .accessibilityHint(invalid ? Self.invalidHelp : "Return opens the address. Escape cancels editing.")
                         .background(AddressArea(tab: tab).allowsHitTesting(false))
                         .lineLimit(1)
                         .onAppear { address = tab.shown; invalid = false }
@@ -397,18 +465,24 @@ private struct BrowserAddressBar: View {
                         .onChange(of: focused) { _, isEditing in
                             // AppKit can focus the first field just because the
                             // window appeared. Only real input is a handoff.
-                            if !isEditing { address = tab.shown; invalid = false }
+                            if !isEditing {
+                                address = tab.shown
+                                invalid = false
+                                returnTo = nil
+                            }
                         }
                     if invalid {
                         Image(systemName: "exclamationmark.circle.fill").foregroundStyle(Color.helixAmber)
-                            .help("Enter a search or an HTTP or HTTPS address.").accessibilityLabel("Invalid address")
+                            .help(Self.invalidHelp).helixStatus("browser.addressError", "Invalid address")
                     }
-                    if tab.loading { ProgressView().controlSize(.small) }
+                    if tab.loading {
+                        ProgressView().controlSize(.small).helixStatus("browser.loading", "Loading page")
+                    }
                 }
                 .padding(.horizontal, 10)
                 .frame(height: 32)
                 .background(Color.helixTint, in: HelixShape(9))
-                .overlay(HelixShape(9).strokeBorder(focused ? Color.helixMint : Color.helixLine))
+                .overlay(HelixShape(9).strokeBorder(focused ? Color.helixMint : Color.helixComposerLine, lineWidth: focused ? 2 : 1))
                 .padding(.leading, 5)
                 BrowserDevToolsButton(tab: tab, broker: broker)
             }
@@ -416,18 +490,27 @@ private struct BrowserAddressBar: View {
                 HStack(spacing: 8) {
                     if !tab.transfer.isEmpty {
                         Text(tab.transfer).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            .accessibilityIdentifier("helix.browser.transfer")
                     }
                     if let file = tab.saved {
                         Button("Open") { broker.openDocument(HelixDocumentAddress(path: file.path)) }
+                            .accessibilityIdentifier("helix.browser.openDownload")
+                            .accessibilityLabel("Open download")
+                            .accessibilityHint("Opens the saved file in this panel.")
                     }
                     if tab.pdf {
                         Button("Open as Document") { broker.manual(tab); tab.openAsDocument() }
+                            .accessibilityIdentifier("helix.browser.openDocument")
+                            .accessibilityHint("Opens this PDF in the document viewer.")
                     }
                 }
                 .buttonStyle(.helixSoft).controlSize(.small).padding(.leading, 6)
             }
         }
         .padding(.horizontal, 10).padding(.bottom, 10)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("helix.browser.toolbar")
+        .accessibilityLabel("Browser toolbar")
     }
 }
 
@@ -448,12 +531,14 @@ private struct BrowserTabLabel: View {
     @ObservedObject var tab: HelixWebTab
     let selected: Bool
     let fresh: Bool
+    var moveLeft: (() -> Void)?
+    var moveRight: (() -> Void)?
     let choose: () -> Void
     let close: () -> Void
     var body: some View {
-        HelixTabLabel(title: tab.isStartPage ? "New tab" : tab.title, icon: tab.isStartPage ? "plus" : "globe",
+        HelixTabLabel(id: tab.id, title: tab.isStartPage ? "New tab" : tab.title, icon: tab.isStartPage ? "plus" : "globe",
                       help: tab.isStartPage ? "Workspace" : tab.address, selected: selected, fresh: fresh,
-                      choose: choose, close: close)
+                      moveLeft: moveLeft, moveRight: moveRight, choose: choose, close: close)
     }
 }
 
@@ -510,6 +595,7 @@ private struct BrowserPageState: View {
     var body: some View {
         if let message = tab.failure {
             ContentUnavailableView("Page unavailable", systemImage: "network.slash", description: Text(message))
+                .accessibilityIdentifier("helix.browser.unavailable")
                 .background(Color.helixSidebar)
         }
     }
@@ -530,7 +616,10 @@ struct HelixChromePanel: View {
         VStack(alignment: .leading, spacing: 10) {
             if let site = personal.site {
                 Label(site, systemImage: "link").textSelection(.enabled)
+                    .accessibilityIdentifier("helix.settings.chrome.site")
                 Button("Disconnect Tab") { personal.disconnect() }
+                    .accessibilityIdentifier("helix.settings.chrome.disconnect")
+                    .accessibilityHint("Stops sharing the connected Chrome tab.")
             } else {
                 Text("Choose a single tab in Chrome. Switch tabs or click the extension again to disconnect.")
                     .foregroundStyle(.secondary)
@@ -546,6 +635,8 @@ struct HelixChromePanel: View {
                 }
             } else {
                 Button("Set Up Chrome…") { confirm = true }
+                    .accessibilityIdentifier("helix.settings.chrome.setup")
+                    .accessibilityHint("Explains how to connect a Chrome tab.")
                     .confirmationDialog("Set up Chrome tab sharing?", isPresented: $confirm) {
                         Button("Register Helper") { personal.register(true) }
                     } message: {
@@ -558,6 +649,8 @@ struct HelixChromePanel: View {
 
     @ViewBuilder private var chromeActions: some View {
         Button("Show Extension Folder") { personal.reveal() }
+            .accessibilityIdentifier("helix.settings.chrome.folder")
         Button("Remove Chrome Helper") { personal.register(false) }
+            .accessibilityIdentifier("helix.settings.chrome.remove")
     }
 }

@@ -4,14 +4,19 @@ import WebKit
 
 /// One tab of the shared strip.
 struct HelixTabLabel: View {
+    let id: String
     let title: String
     let icon: String
     let help: String
     let selected: Bool
     let fresh: Bool
+    var moveLeft: (() -> Void)?
+    var moveRight: (() -> Void)?
     let choose: () -> Void
     let close: () -> Void
     @State private var hover = false
+    @FocusState private var closeFocused: Bool
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
 
     var body: some View {
         HStack(spacing: 4) {
@@ -26,16 +31,27 @@ struct HelixTabLabel: View {
                 .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }
             .help(help)
-            .accessibilityLabel(fresh ? title + ", new" : title)
+            .accessibilityLabel(Text(verbatim: title))
+            .accessibilityIdentifier("helix.tab.select.\(id)")
+            .accessibilityValue(fresh ? "New" : "")
+            .accessibilityHint("Shows this tab in the panel.")
             .accessibilityAddTraits(selected ? [.isSelected] : [])
-            .accessibilityAction(named: "Close Tab", close)
-            HelixIconButton("xmark", "Close Tab", size: 20, glyphSize: 11, action: close)
-                .opacity(hover || selected ? 1 : 0)
+            .accessibilityActions {
+                Button("Close Tab", action: close)
+                if let moveLeft { Button("Move Tab Left", action: moveLeft) }
+                if let moveRight { Button("Move Tab Right", action: moveRight) }
+            }
+            HelixIconButton("xmark", "Close " + title, id: "tab.close.\(id)",
+                            hint: "Closes this tab and keeps the panel open if other tabs remain.",
+                            size: 20, glyphSize: 11, action: close)
+                .focused($closeFocused)
+                .opacity(hover || selected || closeFocused || voiceOver ? 1 : 0)
         }
         .font(.system(size: 12.5)).buttonStyle(.plain)
         .padding(.leading, 10).padding(.trailing, 4).frame(width: 148, height: 30)
         .foregroundStyle(selected ? Color.helixConversation : .helixMuted)
         .background(selected ? Color.helixTint : hover ? .helixHover : .clear, in: HelixShape(8))
+        .helixSelectionMark(selected)
         .overlay(HelixMiddleClick(action: close))
         .onHover { hover = $0 }
     }
@@ -83,7 +99,7 @@ struct HelixPanelFocus: NSViewRepresentable {
         deinit { if let monitor { NSEvent.removeMonitor(monitor) } }
 
         /// Returns true when the event was consumed.
-        private func seen(_ event: NSEvent) -> Bool {
+        func seen(_ event: NSEvent) -> Bool {
             guard let workspace, let window, event.window === window else { return false }
             if event.type != .keyDown {
                 let inside = bounds.contains(convert(event.locationInWindow, from: nil))
@@ -107,7 +123,8 @@ struct HelixPanelFocus: NSViewRepresentable {
                 return true
             }
             if key == "f", flags == .command, tab.kind != .other {
-                tab.finding = true
+                guard !window.helixComposing, !window.helixHasPopover else { return false }
+                tab.openFind(in: window)
                 return true
             }
             return false

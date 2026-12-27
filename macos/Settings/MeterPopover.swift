@@ -73,6 +73,7 @@ private struct MeterDismissal: NSViewRepresentable {
         var trigger = CGRect.zero
         var dismiss: () -> Void = {}
         private var monitor: Any?
+        private var origin: HelixFocusTarget?
         override var isFlipped: Bool { true }
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
@@ -83,6 +84,7 @@ private struct MeterDismissal: NSViewRepresentable {
             if let monitor { NSEvent.removeMonitor(monitor) }
             monitor = nil
             NotificationCenter.default.removeObserver(self)
+            origin = window.map(HelixFocusTarget.init(in:))
             guard let window else { return }
             NotificationCenter.default.addObserver(self, selector: #selector(close),
                 name: NSWindow.didResignKeyNotification, object: window)
@@ -94,11 +96,19 @@ private struct MeterDismissal: NSViewRepresentable {
 
         @objc private func close() { dismiss() }
 
+        // AppKit can route Escape to key equivalents without running local monitors.
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            event.type == .keyDown && handle(event)
+        }
+
         private func handle(_ event: NSEvent) -> Bool {
             guard let window else { return false }
             if event.type == .keyDown {
-                guard event.window === window, event.keyCode == 53 else { return false }
+                guard event.window === window, event.keyCode == 53, window.attachedSheet == nil,
+                      !window.helixComposing, !window.helixHasPopover else { return false }
                 dismiss()
+                // Typing can continue behind the meter. Keep the current insertion point.
+                if !(window.firstResponder is NSTextView) { origin?.restore() }
                 return true
             }
             if event.window === window {

@@ -21,6 +21,8 @@ struct HelixWindow: View {
     @AppStorage("HelixPanelWidth") private var savedPanelWidth = 376.0
     @State private var sidebarDrag: (start: CGFloat, width: CGFloat)?
     @State private var coveredBrowser = false
+    @State private var searchReturn: HelixFocusTarget?
+    @FocusState private var searchFocused: Bool
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.displayScale) private var scale
@@ -57,9 +59,11 @@ struct HelixWindow: View {
             // At intermediate widths a large panel can cover the chat instead of squeezing its controls.
             let splitPanel = wide && available - panelWidth >= Self.chatWidth
             let expanded = browser.isPresented && session.browserExpanded
+            let sidebarOverlay = compact && sidebarShown && !expanded
             // Open with 488 points for chat. A drag can give it the same minimum as the other panels.
             let initialLimit = available - 488
             let splitBrowser = initialLimit >= Self.minimumBrowserWidth
+            let covered = expanded || sidebarOverlay || (browser.isPresented ? !splitBrowser : panel != nil && !splitPanel)
             let maxBrowser = splitBrowser ? available - Self.chatWidth : available - (docked ? 30 : 88)
             let automatic = splitBrowser ? min(initialLimit, 560, max(380, (available * 0.42).rounded())) : 560
             let browserWidth = min(maxBrowser, max(Self.minimumBrowserWidth, preferredBrowserWidth ?? automatic))
@@ -72,7 +76,9 @@ struct HelixWindow: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(HelixBackdrop(color: .helixCanvas))
                 .allowsHitTesting(!expanded)
-                .accessibilityHidden(expanded)
+                // An overlay may leave the underlying AppKit text views mounted.
+                .accessibilityElement(children: covered ? .ignore : .contain)
+                .accessibilityHidden(covered)
                 .padding(.leading, expanded ? column : 0)
                 .padding(.trailing, browser.isPresented ? (splitBrowser ? browserWidth : 0)
                          : (splitPanel && panel != nil ? panelWidth : 0))
@@ -92,9 +98,10 @@ struct HelixWindow: View {
                         }
                     }
                     .frame(width: expanded ? proxy.size.width : browserWidth)
+                    .accessibilityHidden(sidebarOverlay)
                     .overlay(alignment: .leading) {
                         if !expanded {
-                            HelixPaneDivider(label: "Workspace width", width: browserWidth,
+                            HelixPaneDivider(id: "browser", label: "Workspace width", width: browserWidth,
                                              minimum: Self.minimumBrowserWidth, limit: maxBrowser,
                                              resize: { preferredBrowserWidth = $0 }, reset: { preferredBrowserWidth = nil })
                         }
@@ -105,10 +112,12 @@ struct HelixWindow: View {
                     }
                     HelixSidePanel(session: session, inspector: inspector)
                         .frame(width: panelWidth)
+                        .accessibilityHidden(sidebarOverlay)
+                        .accessibilityAction(.escape) { session.closePanel() }
                         .padding(.vertical, Self.margin)
                         .modifier(HelixPane(line: .leading))
                         .overlay(alignment: .leading) {
-                            HelixPaneDivider(label: "Panel width", width: panelWidth,
+                            HelixPaneDivider(id: "inspector", label: "Panel width", width: panelWidth,
                                              minimum: Self.minimumPanelWidth, limit: panelLimit,
                                              resize: { panelDrag = $0 }, reset: { savedPanelWidth = 376 }) {
                                 if let panelDrag { savedPanelWidth = Double(panelDrag) }
@@ -213,7 +222,12 @@ struct HelixWindow: View {
             }
             .onChange(of: session.sidebar) { _, open in
                 if !compact || open { session.browserExpanded = false }
-                if !open { HelixLayout.shared.editing = false }
+                if !open {
+                    HelixLayout.shared.editing = false
+                    // The sidebar can still be mounted during its exit animation.
+                    if searchFocused { searchReturn?.restore() }
+                    searchReturn = nil
+                }
                 if compact && open { browser.hideBrowser() }
             }
             .onChange(of: session.sidebarRequest) { if session.sidebarRequest != nil { session.browserExpanded = false } }
@@ -261,7 +275,10 @@ struct HelixWindow: View {
                     savedSidebarWidth = Double(clamped(current.start + value.translation.width))
                 })
             .onDisappear { sidebarDrag = nil }
+            .accessibilityIdentifier("helix.sidebar.width")
             .accessibilityLabel("Sidebar width")
+            .accessibilityHint("Adjusts the width in 32-point steps.")
+            .accessibilityAction(named: "Reset sidebar width") { savedSidebarWidth = 264 }
             .accessibilityValue("\(Int(width)) points")
             .accessibilityAdjustableAction { direction in
                 savedSidebarWidth = Double(clamped(width + (direction == .increment ? 32 : -32)))
@@ -269,7 +286,7 @@ struct HelixWindow: View {
     }
 
     private func sidebar(width: CGFloat, compact: Bool) -> some View {
-        HelixSidebar(session: session, compact: compact)
+        HelixSidebar(session: session, compact: compact, searchReturn: $searchReturn, focused: $searchFocused)
             .font(typography.regular(13))
             .foregroundStyle(Color.helixConversation)
             .padding(.top, Self.margin)
@@ -285,11 +302,13 @@ struct HelixWindow: View {
         HStack(spacing: 9) {
             if !docked {
                 if session.controlsInset > 0 { Color.clear.frame(width: max(0, session.controlsInset - 23)) }
-                HelixIconButton("sidebar.left", "Show Sidebar (⌘B)") { session.sidebar = true }
+                HelixIconButton("sidebar.left", "Show Sidebar (⌘B)", id: "sidebar.show",
+                                hint: "Shows the chat list and project navigation.") { session.sidebar = true }
             }
             if session.settingsOpen {
                 if !docked {
-                    HelixIconButton("chevron.left", "Back (Esc)") { session.closeSettings() }
+                    HelixIconButton("chevron.left", "Back (Esc)", id: "settings.back",
+                                    hint: "Closes Settings and returns to the previous page.") { session.closeSettings() }
                     Text("Settings").fontWeight(.semibold)
                 }
             } else if let thread = session.thread {
@@ -308,7 +327,8 @@ struct HelixWindow: View {
             }
             Spacer(minLength: 0)
             if browser.agentTab != nil {
-                HelixIconButton("eye", "Watch Browser", action: browser.watchBrowser)
+                HelixIconButton("eye", "Watch Browser", id: "browser.watch",
+                                hint: "Shows Astra’s current browser tab.", action: browser.watchBrowser)
             }
             if browser.paused {
                 Button("Resume Control", action: browser.resume).buttonStyle(.helixSoft)
@@ -319,11 +339,14 @@ struct HelixWindow: View {
             }
             if !docked { HelixUpdateButton(session: session) }
             if !docked && !session.settingsOpen {
-                HelixIconButton("square.and.pencil", "New Chat") { session.newChat() }
+                HelixIconButton("square.and.pencil", "New Chat", id: "chat.new",
+                                hint: "Opens a standalone draft.") { session.newChat() }
                     .disabled(!session.connected)
             }
             if !browser.isPresented && !session.settingsOpen {
-                HelixIconButton("rectangle.3.group", workspace.fresh.isEmpty ? "Show Workspace (⇧⌘B)" : "Show Workspace, new item (⇧⌘B)") {
+                HelixIconButton("rectangle.3.group", workspace.fresh.isEmpty ? "Show Workspace (⇧⌘B)" : "Show Workspace, new item (⇧⌘B)", id: "browser.show",
+                                hint: "Opens Workspace beside the chat.",
+                                value: workspace.fresh.isEmpty ? "" : "New item") {
                     browser.showBrowser()
                 }
                 .overlay(alignment: .topTrailing) {
@@ -341,6 +364,9 @@ struct HelixWindow: View {
         .font(typography.regular(13))
         .foregroundStyle(Color.helixConversation)
         .background(HelixDragRegion())
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Window toolbar")
+        .accessibilityIdentifier("helix.window.toolbar")
     }
 
     @ViewBuilder private var banners: some View {
@@ -354,10 +380,11 @@ struct HelixWindow: View {
         }
         if let error = session.failure {
             HStack {
-                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Color.helixAmber)
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Color.helixAmber).accessibilityHidden(true)
                 Text(error).textSelection(.enabled).lineLimit(4)
                 Spacer()
-                HelixIconButton("xmark", "Dismiss") { session.failure = nil }
+                HelixIconButton("xmark", "Dismiss", id: "error.dismiss",
+                                hint: "Closes this message.") { session.failure = nil }
             }
             .padding(.horizontal, 18).padding(.vertical, 6).background(Color.helixAmber.opacity(0.09))
         }
@@ -439,7 +466,7 @@ struct HelixEscapeKey: NSViewRepresentable {
                   !HelixBrowserBroker.shared.hasBrowserFocus(in: window),
                   !HelixBrowserBroker.shared.workspace.hasFocus(in: window),
                   // Escape closes an open popover first.
-                  window.childWindows?.contains(where: { $0.isVisible && $0.className.contains("Popover") }) != true
+                  !window.helixHasPopover
             else { return false }
             action()
             return true
@@ -468,6 +495,7 @@ private struct HelixPane: ViewModifier {
 }
 
 private struct HelixPaneDivider: View {
+    let id: String
     let label: String
     let width: CGFloat
     let minimum: CGFloat
@@ -485,13 +513,16 @@ private struct HelixPaneDivider: View {
         HelixPaneHandle(width: width, resize: adjust, reset: reset, finish: finish)
             .frame(width: 13)
             .background {
-                (hovered ? Color.helixMint : Color.helixLine).frame(width: hovered ? 2 : 1)
+                (hovered ? Color.helixMint : Color.helixFrame).frame(width: hovered ? 2 : 1)
             }
             .onHover { hovered = $0 }
             .offset(x: -6)
             .accessibilityElement()
             .accessibilityLabel(label)
+            .accessibilityIdentifier("helix." + id + ".width")
             .accessibilityValue("\(Int(width)) points")
+            .accessibilityHint("Adjusts the width in 32-point steps.")
+            .accessibilityAction(named: "Reset width", reset)
             .accessibilityAdjustableAction {
                 adjust(width + ($0 == .increment ? 32 : -32))
                 finish()
@@ -599,10 +630,11 @@ private struct HelixDragRegion: NSViewRepresentable {
     @ObservedObject var session: HelixSession
     let compact: Bool
     @State private var filter = ""
-    @State private var searching = false
+    private var searching: Bool { searchReturn != nil }
     @ObservedObject private var layout = HelixLayout.shared
     @ObservedObject private var archive = HelixArchive.shared
-    @FocusState private var focused: Bool
+    @Binding var searchReturn: HelixFocusTarget?
+    @FocusState.Binding var focused: Bool
 
     private var showingArchive: Bool { archive.browsing && !searching && !layout.editing }
 
@@ -613,9 +645,22 @@ private struct HelixDragRegion: NSViewRepresentable {
     }
 
     private func search(_ open: Bool) {
-        searching = open
-        if open { layout.editing = false }
-        if open { focused = true } else { filter = "" }
+        if open {
+            if !searching {
+                filter = ""
+                searchReturn = HelixFocusTarget(in: session.mainWindow)
+            }
+            layout.editing = false
+            focused = true
+        } else {
+            let previous = searchReturn
+            searchReturn = nil
+            filter = ""
+            focused = false
+            DispatchQueue.main.async {
+                if !searching && !HelixQuickOpenState.shared.presented { previous?.restore() }
+            }
+        }
     }
 
     var body: some View {
@@ -628,17 +673,24 @@ private struct HelixDragRegion: NSViewRepresentable {
                 }
                 Spacer(minLength: 0)
                 if !session.settingsOpen {
-                    HelixIconButton("magnifyingglass", "Search (⌘K)", selected: searching) { search(!searching) }
-                    HelixIconButton("clock", "Schedules (⌘2)", selected: session.page == .scheduled) {
+                    HelixIconButton("magnifyingglass", "Search (⌘K)", id: "sidebar.search",
+                                    hint: "Opens or closes chat search. Command-F also opens it.",
+                                    value: searching ? "Open" : "Closed",
+                                    selected: searching) { search(!searching) }
+                    HelixIconButton("clock", "Schedules (⌘2)", id: "sidebar.schedules",
+                                    hint: "Shows scheduled tasks and their history.",
+                                    selected: session.page == .scheduled) {
                         session.show(.scheduled)
                     }
                     .disabled(!session.connected)
-                    HelixIconButton("archivebox", "Archived Chats (⌘4)", selected: showingArchive) {
+                    HelixIconButton("archivebox", "Archived Chats (⌘4)", id: "sidebar.archivedChats",
+                                    hint: "Switches between active and archived chats.", selected: showingArchive) {
                         showArchive(!showingArchive)
                     }
                 }
                 if compact || !session.settingsOpen {
-                    HelixIconButton("sidebar.left", "Hide Sidebar (⌘B)") { session.sidebar = false }
+                    HelixIconButton("sidebar.left", "Hide Sidebar (⌘B)", id: "sidebar.hide",
+                                    hint: "Gives the chat more space.") { session.sidebar = false }
                 }
             }
             .foregroundStyle(Color.helixControl)
@@ -669,6 +721,10 @@ private struct HelixDragRegion: NSViewRepresentable {
             .helixMotion(HelixMotion.quick, value: session.settingsOpen)
         }
         .padding(.horizontal, 8)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(session.settingsOpen ? "Settings sidebar" : "Chat sidebar")
+        .accessibilityIdentifier("helix.sidebar")
+        .accessibilityAddTraits(compact ? .isModal : [])
         .task(id: session.sidebarRequest) {
             guard let request = session.sidebarRequest else { return }
             switch request {
@@ -694,10 +750,15 @@ private struct HelixDragRegion: NSViewRepresentable {
                     HStack(spacing: 6) {
                         HelixGlyph(.search).frame(width: 20).foregroundStyle(Color.helixMuted)
                         TextField("Find chats", text: $filter)
+                            .accessibilityIdentifier("helix.sidebar.searchField")
+                            .accessibilityLabel("Find chats")
+                            .accessibilityHint("Filters the sidebar. Escape clears the filter and returns to the previous field.")
                             .textFieldStyle(.plain)
                             .focused($focused)
-                            .onExitCommand { search(false) }
-                        HelixIconButton("xmark", "Close search", size: 22) { search(false) }
+                            .onExitCommand { if session.mainWindow?.helixComposing != true { search(false) } }
+                        HelixIconButton("xmark", "Close search", id: "sidebar.closeSearch",
+                                        hint: "Clears the filter and returns to the previous field.",
+                                        size: 22) { search(false) }
                             .foregroundStyle(Color.helixMuted)
                     }
                     .padding(.leading, 9).padding(.trailing, 5)
@@ -708,13 +769,13 @@ private struct HelixDragRegion: NSViewRepresentable {
                     HelixNewChatButton { session.newChat() }
                         .disabled(!session.connected)
                 }
-                HelixSidebarList(session: session, filter: filter) { project, section in
+                HelixSidebarList(session: session, filter: searching ? filter : "", searchOpen: searching) { project, section in
                     search(false)
                     session.newChat(in: project, section: section)
                 }
             }
             if !session.stopped { HelixUpdateStatus(session: session) }
-            Color.helixLine.frame(height: 1).padding(.horizontal, -8)
+            Color.helixLine.frame(height: 1).padding(.horizontal, -8).accessibilityHidden(true)
             HelixAccountButton(session: session)
                 .padding(.vertical, 7)
         }
@@ -743,6 +804,8 @@ private struct HelixNewChatButton: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("New Chat")
+        .accessibilityHint("Opens a standalone draft. Command-N.")
+        .accessibilityIdentifier("helix.sidebar.newChat")
         .onHover { hover = $0 }
     }
 }
@@ -761,7 +824,6 @@ struct HelixPopoverRow<Content: View>: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .focusEffectDisabled()
         .onHover { hover = $0 }
     }
 }

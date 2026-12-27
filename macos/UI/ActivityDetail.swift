@@ -207,11 +207,13 @@ import SwiftUI
             .frame(maxWidth: .infinity, alignment: .leading)
             // Keep the jump control off the result, even midway through a long report.
             if item.kind == .subagent, hasMoreBelow {
-                HelixIconButton("arrow.down", "Jump to latest message", size: 26) { jump += 1 }
+                HelixIconButton("arrow.down", "Jump to latest message", id: "activity.latest",
+                                hint: "Scrolls to the newest message in this task.", size: 26) { jump += 1 }
             }
             if item.kind == .subagent, !compact,
                let child = session.run(id: item.run), !child.string("cwd").isEmpty {
-                HelixIconButton("folder", "Show Working Folder", size: 26) { reveal(child) }
+                HelixIconButton("folder", "Show Working Folder", id: "activity.revealFolder",
+                                hint: "Opens the task’s working folder in Finder.", size: 26) { reveal(child) }
                     .help(child.string("cwd"))
             }
             if HelixStopButton.available(item, in: session) { actions }

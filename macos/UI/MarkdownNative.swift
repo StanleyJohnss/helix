@@ -247,7 +247,7 @@ struct MarkdownSegment {
                 font = .systemFont(ofSize: 11.5)
             }
             attributes[.font] = font
-            if intent.contains(.code) { attributes[.backgroundColor] = color(.helixLine) }
+            if intent.contains(.code) { attributes[.backgroundColor] = color(.helixTint) }
             if let tagged = run.swiftUI.backgroundColor { attributes[.backgroundColor] = color(tagged) }
             if intent.contains(.strikethrough) { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
             if run.swiftUI.underlineStyle != nil { attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue }
@@ -770,7 +770,7 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
                   let first = fragment.textLineFragments.first, let last = fragment.textLineFragments.last else { return true }
             let frame = fragment.layoutFragmentFrame
             let top = frame.minY + first.typographicBounds.minY, bottom = frame.minY + last.typographicBounds.maxY
-            NSColor(Color.helixControl.opacity(0.55)).setFill()
+            NSColor(Color.helixFrame).setFill()
             for depth in 0..<quote.depth {
                 let above = depth < quote.continued ? quote.gap : 0
                 NSRect(x: CGFloat(depth) * 14, y: top - above, width: 3, height: bottom - top + above).fill()
@@ -808,7 +808,7 @@ struct MarkdownNativeText: NSViewRepresentable {
     func updateNSView(_ view: MarkdownTextView, context: Context) {
         view.open = context.environment.openURL
         let ink = context.environment.helixLocalAccent.map { NSColor($0) }
-            ?? (inlineActions ? NSColor(Color.helixAccentText) : NSColor.helixLink)
+            ?? (inlineActions ? NSColor(Color.helixConversation) : NSColor.helixLink)
         if view.linkTextAttributes?[.foregroundColor] as? NSColor != ink {
             view.linkTextAttributes = [.foregroundColor: ink, .cursor: NSCursor.pointingHand]
         }

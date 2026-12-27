@@ -18,6 +18,7 @@ impl Events {
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: kqueue returned a fresh descriptor, owned only by this wrapper.
         Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
     }
 
@@ -78,6 +79,7 @@ impl Events {
                 return Ok(None);
             }
             if count > 0 {
+                // SAFETY: kevent reported filling the single event slot.
                 let event = unsafe { event.assume_init() };
                 if event.flags & libc::EV_ERROR != 0 {
                     return Err(io::Error::from_raw_os_error(event.data as i32));

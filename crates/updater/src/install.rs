@@ -2,7 +2,7 @@
 //! The helper never stops an existing UI or service and never opens the history database.
 use crate::{bundle::Info, manifest::Manifest, *};
 use std::{
-    ffi::{CString, OsStr},
+    ffi::CString,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::{
@@ -39,10 +39,8 @@ pub(crate) fn check_previous_failure(root: &Path, build: u64) -> Result<()> {
 }
 
 fn executable(pid: i32) -> Result<PathBuf> {
-    let mut path = [0u8; 4096];
-    let len = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
-    ensure!(len > 0, "The updating process has exited.");
-    Ok(Path::new(OsStr::from_bytes(&path[..len as usize])).canonicalize()?)
+    let path = helix_process::executable(pid).context("The updating process has exited.")?;
+    Ok(Path::new(&path).canonicalize()?)
 }
 
 fn binary(app: &Path, name: &str) -> PathBuf {
@@ -71,13 +69,8 @@ pub(crate) fn handoff(app: &Path, root: &Path, stage: &Path) -> Result<()> {
             .stdout
             .take()
             .context("Missing update helper confirmation pipe.")?;
-        let mut fd = libc::pollfd {
-            fd: pipe.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
         ensure!(
-            unsafe { libc::poll(&mut fd, 1, 20000) } > 0,
+            helix_process::readable(&pipe, Duration::from_secs(20))?,
             "The update helper did not start in time."
         );
         let mut ack = [0; 1];
@@ -197,6 +190,7 @@ fn stop(child: &mut Child, program: &Path) -> Result<()> {
     }
     let pid = child.id() as i32;
     if executable(pid).is_ok_and(|p| p == program) {
+        // SAFETY: pid is our unreaped child and the executable still matches.
         unsafe {
             libc::kill(pid, libc::SIGTERM);
         }
@@ -261,9 +255,10 @@ fn start(app: &Path, root: &Path, info: &Info) -> Result<()> {
 pub fn apply() -> Result<()> {
     let app = bundle::current()?;
     let info = Info::load(&app)?;
+    // SAFETY: getppid reads the calling process's parent ID without pointers.
     let parent = unsafe { libc::getppid() };
     ensure!(
-        unsafe { libc::geteuid() } != 0 && executable(parent)? == binary(&app, "helix-service"),
+        helix_process::effective_uid() != 0 && executable(parent)? == binary(&app, "helix-service"),
         "The installer must be launched by Helix."
     );
     let mut bytes = Vec::new();
@@ -301,6 +296,7 @@ pub fn apply() -> Result<()> {
     if failure.try_exists()? {
         fs::remove_file(&failure)?;
     }
+    // SAFETY: setsid takes no arguments and detaches only this helper.
     unsafe {
         libc::setsid();
     }

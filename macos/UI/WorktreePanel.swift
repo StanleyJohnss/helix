@@ -24,9 +24,12 @@ import SwiftUI
                 HelixGlyph(.split, size: 20).foregroundStyle(Color.helixAccentText)
                 Text(draft == nil ? "Git Worktrees" : "New Worktree").font(type.heading(19))
                 Spacer()
-                if busy || loading { ProgressView().controlSize(.small) }
+                if busy || loading {
+                    ProgressView().helixStatus("worktree.progress", "Updating worktrees").controlSize(.small)
+                }
                 if draft == nil {
-                    HelixIconButton("arrow.clockwise", "Refresh worktrees", size: 25) {
+                    HelixIconButton("arrow.clockwise", "Refresh worktrees", id: "worktree.refresh",
+                                    hint: "Checks the project for updated worktrees.", size: 25) {
                         Task { await refresh() }
                     }
                     .disabled(!session.connected || busy || loading)
@@ -54,9 +57,11 @@ import SwiftUI
             HStack {
                 Spacer()
                 Button(draft == nil ? "Done" : "Cancel") { session.dialog = nil }
+                    .accessibilityIdentifier("helix.worktree.close")
                     .keyboardShortcut(.cancelAction).disabled(busy)
                 if let draft {
                     Button("Create Worktree") { Task { await create(draft) } }
+                        .accessibilityIdentifier("helix.worktree.create")
                         .buttonStyle(.helixPrimary)
                         .keyboardShortcut(.defaultAction)
                         .disabled(!canCreate(draft))
@@ -79,10 +84,13 @@ import SwiftUI
                 .fixedSize(horizontal: false, vertical: true)
             Text("New branch").fontWeight(.medium).padding(.top, 4)
             TextField("helix/branch", text: $branch).accessibilityLabel("New branch")
+                .accessibilityIdentifier("helix.worktree.branch")
                 .font(type.code(13)).textFieldStyle(.roundedBorder)
             Text("Start from").fontWeight(.medium).padding(.top, 4)
             HStack(spacing: 6) {
                 TextField("Branch, tag or commit", text: $base).accessibilityLabel("Start from")
+                    .accessibilityIdentifier("helix.worktree.base")
+                    .accessibilityHint("Enter a branch, tag or commit.")
                     .font(type.code(13)).textFieldStyle(.roundedBorder)
                 if !branches.isEmpty {
                     Menu("Branches") {
@@ -127,12 +135,14 @@ import SwiftUI
                 Text(verbatim: item.checkedOut).font(type.code(13)).lineLimit(1).truncationMode(.middle)
                     .help(item.checkedOut)
                 Spacer(minLength: 0)
-                HelixIconButton("folder", "Show in Finder", size: 24) {
+                HelixIconButton("folder", "Show in Finder", id: "worktree.reveal.\(tree.id)",
+                                hint: "Opens the worktree folder in Finder.", size: 24) {
                     if !NSWorkspace.shared.open(URL(fileURLWithPath: tree.path, isDirectory: true)) {
                         error = "Couldn’t open the worktree folder."
                     }
                 }
-                HelixIconButton("doc.on.doc", "Copy path", size: 24) {
+                HelixIconButton("doc.on.doc", "Copy path", id: "worktree.copy.\(tree.id)",
+                                hint: "Copies this worktree’s full path.", size: 24) {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(tree.path, forType: .string)
                 }
@@ -161,6 +171,7 @@ import SwiftUI
                 }
                 Spacer(minLength: 0)
                 Button(item.missing ? "Detach" : "Remove Worktree") { Task { await remove(item) } }
+                    .accessibilityIdentifier("helix.worktree.remove.\(tree.id)")
                     .buttonStyle(.helixSoft).controlSize(.small).fixedSize()
                     .disabled(!item.removable)
                     .help(item.removable ? (item.missing ? "Forget the missing path" : "Remove this checkout and keep the branch") : item.reason)

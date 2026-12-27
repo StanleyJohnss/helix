@@ -153,6 +153,7 @@ struct HelixGlyph: View {
         } else {
             Image(systemName: symbol).font(.system(size: size * 0.8, weight: .medium))
                 .frame(minWidth: size, minHeight: size)
+                .accessibilityHidden(true)
         }
     }
 

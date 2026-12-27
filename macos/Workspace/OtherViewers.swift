@@ -186,6 +186,7 @@ struct HelixLiveHTML: NSViewRepresentable {
                                         in: nil, in: .defaultClient, completionHandler: nil)
             }
             update()
+            parent.tab.refreshFind(in: self)
         }
 
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
@@ -273,6 +274,7 @@ struct HelixSourceView: NSViewRepresentable {
         private struct Saved {
             var origin: CGPoint
             var selection: NSRange
+            var zoom: CGFloat
         }
 
         let tab: HelixDocumentTab
@@ -280,6 +282,11 @@ struct HelixSourceView: NSViewRepresentable {
         private let scroll = NSTextView.scrollableTextView()
         private var restoring: Saved?
         private var revision = -1
+        private var baseSize: CGFloat = 12
+        private var scale: CGFloat = 1
+        private var query = ""
+        private var index = -1
+        private var search: Task<[NSRange], Never>?
 
         init(_ tab: HelixDocumentTab) {
             self.tab = tab
@@ -287,6 +294,8 @@ struct HelixSourceView: NSViewRepresentable {
             content = scroll
             super.init()
             restoring = tab.kept as? Saved
+            if let restoring { scale = restoring.zoom }
+            tab.viewer = self
             scroll.drawsBackground = false
             guard let text = scroll.documentView as? NSTextView else { return }
             text.isEditable = false
@@ -296,24 +305,29 @@ struct HelixSourceView: NSViewRepresentable {
             text.delegate = self
             text.unregisterDraggedTypes()
             text.setAccessibilityLabel("Source of " + tab.name)
+            text.setAccessibilityIdentifier("helix.document.sourceText")
         }
 
         func update(size: CGFloat) {
             guard let text = scroll.documentView as? NSTextView else { return }
-            text.font = .monospacedSystemFont(ofSize: size, weight: .regular)
+            baseSize = size
+            text.font = .monospacedSystemFont(ofSize: size * scale, weight: .regular)
             text.textColor = NSColor(Color.helixConversation)
             if revision != tab.revision {
                 revision = tab.revision
+                search?.cancel()
+                search = nil
                 let handle = try? FileHandle(forReadingFrom: tab.url)
                 let data = (try? handle?.read(upToCount: 2 * 1024 * 1024)) ?? Data()
                 text.string = String(decoding: data, as: UTF8.self)
+                tab.refreshFind(in: self)
             }
         }
 
         func save() async -> Any? {
             if let restoring { return restoring }
             guard let text = scroll.documentView as? NSTextView else { return true }
-            return Saved(origin: scroll.contentView.bounds.origin, selection: text.selectedRange())
+            return Saved(origin: scroll.contentView.bounds.origin, selection: text.selectedRange(), zoom: scale)
         }
 
         func restore() {
@@ -326,11 +340,56 @@ struct HelixSourceView: NSViewRepresentable {
             scroll.reflectScrolledClipView(scroll.contentView)
         }
 
-        func find(_ query: String, step: Int) async -> (count: Int, index: Int) { (0, 0) }
-        func zoom(_ step: Int) {}
-        func clearSelection() {}
-        func commit() async {}
-        func close() { content.removeFromSuperview() }
+        func find(_ query: String, step: Int) async -> (count: Int, index: Int) {
+            guard let text = scroll.documentView as? NSTextView else { return (0, 0) }
+            if self.query != query || search == nil {
+                search?.cancel()
+                search = nil
+                self.query = query
+                index = -1
+                guard !query.isEmpty else { return (0, 0) }
+                // Match the displayed UTF-16 ranges off the main thread. Stepping through
+                // a result must not repeatedly rescan a large source file.
+                search = Task.detached(priority: .userInitiated) { [source = text.string] in
+                    let string = source as NSString
+                    var hits: [NSRange] = []
+                    var start = 0
+                    while start < string.length && !Task.isCancelled {
+                        let rest = NSRange(location: start, length: string.length - start)
+                        let hit = string.range(of: query, options: .caseInsensitive, range: rest)
+                        guard hit.location != NSNotFound, hit.length > 0 else { break }
+                        hits.append(hit)
+                        start = NSMaxRange(hit)
+                    }
+                    return hits
+                }
+            }
+            guard let search else { return (0, 0) }
+            let hits = await search.value
+            guard !search.isCancelled, !hits.isEmpty else { return (0, 0) }
+            if index < 0 { index = step < 0 ? hits.count - 1 : 0 }
+            else { index = (index + (step < 0 ? -1 : 1) + hits.count) % hits.count }
+            text.scrollRangeToVisible(hits[index])
+            text.showFindIndicator(for: hits[index])
+            return (hits.count, index + 1)
+        }
+
+        func zoom(_ step: Int) {
+            scale = step == 0 ? 1 : min(3, max(0.5, scale + CGFloat(step) * 0.1))
+            update(size: baseSize)
+        }
+
+        func clearSelection() {
+            if let text = scroll.documentView as? NSTextView {
+                text.setSelectedRange(NSRange(location: text.selectedRange().location, length: 0))
+            }
+        }
+
+        func close() {
+            search?.cancel()
+            if tab.viewer === self { tab.viewer = nil }
+            content.removeFromSuperview()
+        }
 
         func textViewDidChangeSelection(_ notification: Notification) {
             guard let text = notification.object as? NSTextView, let manager = text.layoutManager,

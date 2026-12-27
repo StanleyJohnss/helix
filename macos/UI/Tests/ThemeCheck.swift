@@ -281,6 +281,143 @@ struct ThemeCheck {
         }
     }
 
+    /// Composite each layer in sRGB before converting to linear light.
+    static func contrast(_ style: HelixStyle, _ name: NSAppearance.Name) -> Int {
+        let colors = style.palette
+        let high = name == .accessibilityHighContrastAqua || name == .accessibilityHighContrastDarkAqua
+        var checked = 0
+        func value(_ color: HelixTone) -> [Double] { rgba(color, name) }
+        func fill(_ color: HelixTone, _ base: [Double], opacity: Double = 1) -> [Double] {
+            var paint = value(color)
+            paint[3] *= opacity
+            return over(paint, base)
+        }
+        func pair(_ label: String, _ foreground: [Double], on base: [Double], minimum: Double) {
+            let result = ratio(foreground, base)
+            checked += 1
+            if result < minimum {
+                let actual = String(format: "%.4f", result)
+                failures.append("\(style.id) \(name.rawValue): \(label) \(actual) below \(minimum)")
+            }
+        }
+        func check(_ label: String, _ ink: HelixTone, on base: [Double], minimum: Double = 4.5) {
+            pair(label, fill(ink, base), on: base, minimum: minimum)
+        }
+        typealias Roles = [(String, HelixTone)]
+        func group(_ roles: Roles, on label: String, _ base: [Double], minimum: Double = 4.5) {
+            for (role, color) in roles { check("\(role) on \(label)", color, on: base, minimum: minimum) }
+        }
+
+        let canvas = value(colors.canvas)
+        let sidebar = fill(colors.sidebar, canvas), composer = fill(colors.surface, canvas)
+        let popover = fill(colors.popover, canvas), well = fill(colors.well, canvas)
+        let text: Roles = [("ink", colors.ink), ("output", colors.output), ("muted", colors.muted),
+                           ("accent", colors.accentText)]
+        let status: Roles = [("mint", colors.mint), ("azure", colors.azure), ("iris", colors.iris),
+                             ("rose", colors.rose), ("moss", colors.moss), ("bad", colors.bad), ("amber", colors.amber)]
+        let marks: Roles = [("machine", colors.machine), ("toggle", colors.toggle), ("send fill", colors.send),
+                            ("pane boundary", colors.frame), ("field boundary", colors.composerLine)]
+        let surfaces = [("canvas", canvas), ("sidebar", sidebar), ("composer", composer), ("popover", popover)]
+        for (label, base) in surfaces + [("well", well)] {
+            group(text + status, on: label, base)
+            group(marks, on: label, base, minimum: 3)
+        }
+        for (label, base) in surfaces {
+            group(text + status, on: "hovered \(label)", fill(colors.hover, base))
+            group(text, on: "tinted \(label)", fill(colors.tint, base))
+            check("tab selection mark on \(label)", colors.mint, on: fill(colors.tint, base), minimum: 3)
+            let selected = fill(colors.selection, base)
+            group(text, on: "selected \(label)", selected)
+            group(status + [("machine", colors.machine)], on: "selected \(label)", selected, minimum: 3)
+            let pressed = fill(colors.press, base)
+            check("pressed text on \(label)", colors.ink, on: pressed)
+            check("pressed detail on \(label)", colors.output, on: pressed)
+            check("pressed action on \(label)", colors.accentText, on: pressed)
+            check("pressed primary on \(label)", colors.sendInk, on: fill(colors.send, base, opacity: 0.9))
+        }
+
+        let gauge = fill(colors.press, composer)
+        check("context gauge", colors.output, on: gauge, minimum: 3)
+        check("full context gauge", colors.amber, on: gauge, minimum: 3)
+        check("selected warning", colors.amber, on: fill(colors.selection, composer))
+        let track = fill(colors.tint, popover)
+        check("plan balance", colors.output, on: track, minimum: 3)
+        for (label, hue) in [("usage", colors.mint), ("warning", colors.amber)] {
+            check("\(label) bar", hue, on: track, minimum: 3)
+            let cached = fill(hue, popover, opacity: 0.8)
+            pair("cached \(label)", cached, on: track, minimum: 3)
+            check("cached \(label) boundary", colors.popover, on: cached, minimum: 3)
+        }
+        let row = fill(colors.rowSelection, sidebar)
+        check("selected row", colors.rowSelectionInk, on: row)
+        check("selected row marks and details", colors.rowSelectionMark, on: row)
+        check("send", colors.sendInk, on: fill(colors.send, composer))
+        check("disabled send", colors.muted, on: fill(colors.tint, composer))
+        check("switch knob", colors.knob, on: value(colors.toggle), minimum: 3)
+        let address = fill(colors.tint, sidebar)
+        check("address field boundary", colors.composerLine, on: address, minimum: 3)
+        check("address field focus", colors.mint, on: address, minimum: 3)
+        check("invalid address", colors.amber, on: address, minimum: 3)
+        let bubble = fill(colors.bubble, canvas)
+        check("message bubble", colors.ink, on: bubble)
+        check("attachment name", colors.output, on: fill(colors.tint, bubble))
+        for (label, base) in [("message", bubble), ("editor", composer)] {
+            check("image reference in \(label)", colors.ink, on: fill(colors.mint, base, opacity: 0.18))
+        }
+
+        let choice = fill(colors.mint, composer, opacity: 0.09)
+        for (state, base) in [("plain", composer), ("chosen", choice), ("hovered", fill(colors.hover, composer))] {
+            check("\(state) answer", colors.ink, on: base)
+            check("\(state) answer shortcut", colors.muted, on: base)
+            check("\(state) radio", colors.mint, on: base, minimum: 3)
+            check("\(state) recommendation", colors.accentText, on: fill(colors.mint, base, opacity: 0.1))
+        }
+        for (label, hue) in status {
+            let badge = fill(hue, composer, opacity: 0.09)
+            check("\(label) agent", colors.output, on: badge)
+            check("\(label) agent mark", hue, on: badge, minimum: 3)
+        }
+        let history = fill(colors.mint, canvas, opacity: 0.045)
+        check("question history", colors.output, on: history)
+        check("skipped question", colors.muted, on: history)
+        check("warning", colors.amber, on: fill(colors.amber, canvas, opacity: 0.09))
+        check("document warning", colors.ink, on: fill(colors.amber, sidebar, opacity: 0.09))
+        for (label, base) in [("plain", canvas), ("hovered", fill(colors.hover, canvas))] {
+            check("\(label) failure", colors.bad, on: fill(colors.bad, base, opacity: 0.09))
+        }
+
+        let code: Roles = [("string", colors.syntaxString), ("literal", colors.syntaxLiteral),
+                           ("keyword", colors.syntaxKeyword), ("name", colors.syntaxName), ("removed", colors.syntaxRemoved)]
+        group(code + text, on: "chat fence", fill(colors.tint, canvas))
+        group(code, on: "well", well)
+        if !high {
+            for (label, hue) in [("addition", colors.syntaxString), ("removal", colors.syntaxRemoved)] {
+                group(code + text, on: label, fill(hue, well, opacity: 0.06))
+            }
+        }
+        let inline = fill(colors.tint, canvas)
+        check("inline code", colors.ink, on: inline)
+        check("quoted inline code", colors.output, on: inline)
+        check("line numbers", colors.muted, on: well)
+        check("spreadsheet header", colors.accentText, on: fill(colors.mint, sidebar, opacity: 0.13))
+        check("current search hit", colors.canvas, on: value(colors.amber))
+        for (label, base) in surfaces + [("well", well)] {
+            check("selected text on \(label)", colors.ink, on: fill(colors.azure, base, opacity: 0.28))
+            check("place on \(label)", colors.ink, on: fill(colors.mint, base, opacity: 0.32))
+            check("search hit on \(label)", colors.ink, on: fill(colors.amber, base, opacity: 0.34))
+        }
+        check("highlighted quote", colors.output, on: fill(colors.amber, canvas, opacity: 0.3))
+
+        let hues = [colors.mint, colors.azure, colors.iris, colors.rose, colors.moss].map(value)
+        for first in hues.indices {
+            for second in hues.indices where second > first {
+                let distance = (0..<3).map { pow(hues[first][$0] - hues[second][$0], 2) }.reduce(0, +).squareRoot()
+                expect(distance > 0.15, "\(style.id) \(name.rawValue): hues \(first) and \(second) too close")
+            }
+        }
+        return checked
+    }
+
     @MainActor static func main() throws {
         for style in HelixStyle.all {
             for face in [style.textFace, style.headFace, style.monoFace].compactMap({ $0 }) {
@@ -292,50 +429,19 @@ struct ThemeCheck {
         snippet.inlinePresentationIntent = .code
         expect(type.styled(snippet, at: 14).font == type.code(14 * 0.9), "inline code lost the theme's mono face")
 
-        var checked = 0
-        for style in HelixStyle.all {
+        let strongerInk = rgba(HelixColors.instrument.ink, .accessibilityHighContrastDarkAqua)
+        expect(strongerInk == [1, 1, 1, 1], "Increase Contrast did not resolve Instrument’s white ink")
+        expect(type.styled(snippet, at: 14).backgroundColor == .helixTint, "inline code needs a fill separate from borders")
+        var checked = 0, appearances = 0
+        for style in HelixStyle.builtIn {
             let names: [NSAppearance.Name] = switch style.modes {
             case .both: [.aqua, .darkAqua, .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua]
             case .light: [.aqua, .accessibilityHighContrastAqua]
             case .dark: [.darkAqua, .accessibilityHighContrastDarkAqua]
             }
             for name in names {
-                let colors = style.palette
-                func value(_ color: HelixTone) -> [Double] { rgba(color, name) }
-                func check(_ label: String, _ text: HelixTone, on surface: [Double]) {
-                    let result = ratio(over(value(text), surface), surface)
-                    checked += 1
-                    expect(result >= 4.5, "\(style.id) \(name.rawValue): \(label) \(String(format: "%.2f", result))")
-                }
-                let canvas = value(colors.canvas)
-                let surfaces = [("canvas", canvas), ("sidebar", over(value(colors.sidebar), canvas)),
-                                ("composer", over(value(colors.surface), canvas)), ("well", over(value(colors.well), canvas))]
-                let texts = [("ink", colors.ink), ("output", colors.output), ("muted", colors.muted),
-                             ("mint", colors.mint), ("azure", colors.azure), ("iris", colors.iris),
-                             ("rose", colors.rose), ("moss", colors.moss), ("accent", colors.accentText),
-                             ("bad", colors.bad), ("amber", colors.amber)]
-                for (surfaceName, surface) in surfaces {
-                    for (textName, text) in texts { check("\(textName) on \(surfaceName)", text, on: surface) }
-                }
-                for (textName, text) in [("string", colors.syntaxString), ("literal", colors.syntaxLiteral),
-                                         ("keyword", colors.syntaxKeyword), ("name", colors.syntaxName),
-                                         ("removed", colors.syntaxRemoved)] {
-                    check("\(textName) on well", text, on: surfaces[3].1)
-                }
-                check("bubble text", colors.ink, on: over(value(colors.bubble), canvas))
-                check("selected Quick Open detail", colors.output, on: over(value(colors.selection), value(colors.popover)))
-                check("selected row", colors.rowSelectionInk,
-                      on: over(value(colors.rowSelection), surfaces[1].1))
-                check("selected row marks", colors.rowSelectionMark,
-                      on: over(value(colors.rowSelection), surfaces[1].1))
-                check("send button", colors.sendInk, on: over(value(colors.send), surfaces[2].1))
-                let hues = [colors.mint, colors.azure, colors.iris, colors.rose, colors.moss].map(value)
-                for first in hues.indices {
-                    for second in hues.indices where second > first {
-                        let distance = (0..<3).map { pow(hues[first][$0] - hues[second][$0], 2) }.reduce(0, +).squareRoot()
-                        expect(distance > 0.15, "\(style.id) \(name.rawValue): hues \(first) and \(second) too close")
-                    }
-                }
+                appearances += 1
+                checked += contrast(style, name)
             }
         }
 
@@ -415,7 +521,7 @@ struct ThemeCheck {
             print(failures.joined(separator: "\n"))
             exit(1)
         }
-        print("themes: \(checked) contrast pairs, Cyrillic glyphs, persistence and theme files passed")
+        print("themes: \(HelixStyle.builtIn.count) presets, \(appearances) appearances, \(checked) contrast pairs, Cyrillic glyphs, persistence and theme files passed")
     }
 
     @MainActor static func sync(_ defaults: UserDefaults) {

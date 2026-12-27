@@ -130,6 +130,7 @@ struct HelixSlashPanel: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Commands and prompts")
+        .accessibilityIdentifier("helix.composer.commands")
     }
 
     private func heading(_ kind: HelixSlashEntry.Kind) -> some View {
@@ -150,11 +151,14 @@ struct HelixSlashPanel: View {
             }
             .padding(.horizontal, 10).frame(height: 30)
             .background(selected ? Color.helixSelection : .clear, in: HelixShape(8, .continuous))
+            .helixSelectionMark(selected)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .focusable(false)
         .id(item.id)
+        .accessibilityIdentifier("helix.composer.command.\(item.id)")
+        .accessibilityHint("Return or Tab accepts the selected item.")
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
@@ -187,7 +191,8 @@ struct HelixPromptStepView: View {
             HStack {
                 Text(verbatim: title).font(type.medium(13)).accessibilityAddTraits(.isHeader)
                 Spacer()
-                HelixIconButton("xmark", "Cancel", size: 23) { cancel() }
+                HelixIconButton("xmark", "Cancel", id: "prompt.cancel",
+                                hint: "Closes the prompt form and returns to the message.", size: 23) { cancel() }
             }
             switch step {
             case .fill(let prompt, _, _):
@@ -205,6 +210,7 @@ struct HelixPromptStepView: View {
                         .font(type.regular(11.5)).foregroundStyle(Color.helixMuted)
                     Spacer()
                     Button("Insert") { insert(prompt) }.buttonStyle(.helixPrimary)
+                        .accessibilityIdentifier("helix.prompt.insert")
                 }
             case .review(let folder, _, _):
                 HelixReviewFields(draft: draft, insert: review, folder: folder, ready: ready)
@@ -222,6 +228,7 @@ struct HelixPromptStepView: View {
                         .foregroundStyle(failure.isEmpty ? Color.helixMuted : .helixBad)
                     Spacer()
                     Button("Save Prompt") { save(body, sent) }.buttonStyle(.helixPrimary)
+                        .accessibilityIdentifier("helix.prompt.save")
                         .disabled(saving || !HelixPromptText.validName(name))
                 }
             }
@@ -259,6 +266,7 @@ struct HelixPromptStepView: View {
             .textFieldStyle(.plain).font(type.regular(13))
             .focused($focused, equals: id)
             .accessibilityLabel(label)
+            .accessibilityIdentifier("helix.prompt.field.\(id)")
             .padding(.horizontal, 10).frame(height: 30)
             .background(Color.helixTint, in: HelixShape(8, .continuous))
     }

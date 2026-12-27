@@ -80,6 +80,8 @@ struct HelixQuickKeySettings: View {
                 ForEach(HelixQuickKey.allCases) { Text($0.title).tag($0) }
             }
             .labelsHidden()
+            .accessibilityIdentifier("helix.settings.quickEntry")
+            .accessibilityHint("Choose how to open Quick Entry from another app.")
         }
         if keys.refused { SettingsWarning(message: "macOS didn’t accept this shortcut. Choose another one.") }
     }

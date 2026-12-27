@@ -160,12 +160,15 @@ struct Output {
 }
 
 /// Ends the command with everything it started, also when the caller goes away.
-struct Group(Option<i32>);
+struct Group(tokio::process::Child);
 impl Drop for Group {
     fn drop(&mut self) {
-        if let Some(pid) = self.0 {
+        // Child::id becomes None as soon as wait reaps the process, even
+        // if this future is dropped while draining the remaining pipe data.
+        if let Some(pid) = self.0.id() {
+            // SAFETY: user_command put this unreaped child in its own group.
             unsafe {
-                libc::kill(-pid, libc::SIGKILL);
+                libc::killpg(pid as libc::pid_t, libc::SIGKILL);
             }
         }
     }
@@ -195,11 +198,12 @@ async fn execute(
         _ = &mut time => bail!("It took longer than {limit} seconds."),
         command = helix_worker::user_command(cwd, Path::new("/bin/sh")) => command?,
     };
-    let mut child = command
+    let child = command
         .args(["-c", &hook.command])
         .spawn()
         .context("It could not start")?;
-    let mut group = Group(child.id().map(|id| id as i32));
+    let mut group = Group(child);
+    let child = &mut group.0;
     let mut stdin = child.stdin.take().context("Missing input")?;
     let out = child.stdout.take().context("Missing hook output pipe")?;
     let err = child.stderr.take().context("Missing hook error pipe")?;
@@ -229,7 +233,6 @@ async fn execute(
         }
         status
     };
-    group.0 = None;
     let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).trim().to_owned();
     Ok(Output {
         code: status.code(),

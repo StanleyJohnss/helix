@@ -23,6 +23,8 @@ struct NoticesPanel: View {
                     ForEach(HelixNotices.Mode.allCases, id: \.self) { Text($0.title).tag($0) }
                 }
                 .labelsHidden()
+                .accessibilityIdentifier("helix.settings.notifications")
+                .accessibilityHint("Choose when Helix sends notifications.")
                 .fixedSize()
             }
             Divider()
@@ -57,6 +59,7 @@ struct NoticesPanel: View {
                     do { try await notices.allow() } catch { failure = error.localizedDescription }
                 }
             }
+            .accessibilityIdentifier("helix.settings.notifications.permission")
         }
     }
 }

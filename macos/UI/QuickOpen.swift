@@ -7,16 +7,20 @@ import SwiftUI
 
     @Published private(set) var presented = false
     private weak var window: NSWindow?
-    private weak var responder: NSResponder?
+    private var target: HelixFocusTarget?
+    private weak var unfocusedDraft: HelixDraft?
     private var monitor: Any?
 
-    func toggle() {
+    func toggle(in window: NSWindow, session: HelixSession) {
         guard !presented else { close(); return }
-        window = NSApp.mainWindow ?? NSApp.keyWindow
-        guard window?.attachedSheet == nil else { return }
-        responder = window?.firstResponder
-        // A text field edits through a shared editor; remember the field.
-        if let editor = responder as? NSTextView, editor.isFieldEditor { responder = editor.delegate as? NSView }
+        guard window.attachedSheet == nil else { return }
+        self.window = window
+        target = HelixFocusTarget(in: window)
+        // A shortcut can arrive before the new editor is mounted. Remember
+        // which draft was open and resolve its view only when closing.
+        if window.firstResponder === window, !session.settingsOpen, let id = session.threadID {
+            unfocusedDraft = session.draft(id)
+        }
         presented = true
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             MainActor.assumeIsolated { self?.swallows(event) == true } ? nil : event
@@ -26,8 +30,9 @@ import SwiftUI
     /// The field is the only keyboard stop while this is up. SwiftUI never
     /// sees Shift-Tab, which would move on to the editor behind.
     func swallows(_ event: NSEvent) -> Bool {
-        presented && event.keyCode == 48 && (window == nil || event.window === window)
-            && event.modifierFlags.isDisjoint(with: [.command, .option])
+        guard presented, let window, event.window === window, event.keyCode == 48,
+              !window.helixComposing, window.attachedSheet == nil else { return false }
+        return event.modifierFlags.isDisjoint(with: [.command, .option, .control])
     }
 
     /// Focus goes back first, so an action that moves it elsewhere still wins.
@@ -36,8 +41,12 @@ import SwiftUI
         presented = false
         monitor.map(NSEvent.removeMonitor)
         monitor = nil
+        let previous = target, draft = unfocusedDraft
+        target = nil
+        unfocusedDraft = nil
+        window = nil
         DispatchQueue.main.async { [self] in
-            if let view = responder as? NSView, view.window === window { window?.makeFirstResponder(view) }
+            if !presented { previous?.restore(or: draft?.messageEditor) }
             action?()
         }
     }
@@ -95,37 +104,37 @@ private struct HelixQuickItem: Identifiable {
 
     private var commands: [HelixQuickItem] {
         var items: [HelixQuickItem] = []
-        func add(_ title: String, _ hint: String, _ icon: HelixIcon, _ action: @escaping () -> Void) {
-            items.append(HelixQuickItem(id: title, section: "Commands", title: title, hint: hint, icon: icon, action: action))
+        func add(_ id: String, _ title: String, _ hint: String, _ icon: HelixIcon, _ action: @escaping () -> Void) {
+            items.append(HelixQuickItem(id: "command." + id, section: "Commands", title: title, hint: hint, icon: icon, action: action))
         }
         if session.connected {
-            add("New Chat", "⌘N", .compose) { session.newChat() }
-            add("Manage Prompts", "", .edit) { session.openSettings("prompts") }
-            add("Schedules", "⌘2", .clock) { session.show(.scheduled) }
+            add("newChat", "New Chat", "⌘N", .compose) { session.newChat() }
+            add("prompts", "Manage Prompts", "", .edit) { session.openSettings("prompts") }
+            add("schedules", "Schedules", "⌘2", .clock) { session.show(.scheduled) }
         }
-        add("Settings", "⌘,", .gear) { session.openSettings() }
+        add("settings", "Settings", "⌘,", .gear) { session.openSettings() }
         if session.current {
             let shown = session.activityPresented
-            add(shown ? "Hide Activity" : "Show Activity", "⌥⌘I", .panel) {
+            add("activity", shown ? "Hide Activity" : "Show Activity", "⌥⌘I", .panel) {
                 if shown { session.closeActivity() } else { session.showActivity() }
             }
-            if session.panelTabs.contains(.changes) { add("Review Changes", "", .merge) { session.openTab(.changes) } }
-            add("Working Memory", "", .memory) { session.openTab(.memory) }
-            add("Usage Details", "⇧⌘U", .gauge) { session.showUsage() }
+            if session.panelTabs.contains(.changes) { add("changes", "Review Changes", "", .merge) { session.openTab(.changes) } }
+            add("memory", "Working Memory", "", .memory) { session.openTab(.memory) }
+            add("usage", "Usage Details", "⇧⌘U", .gauge) { session.showUsage() }
         }
         if let thread = session.thread, !session.composingNewChat, !thread.isActive {
             if HelixArchive.shared.contains(thread) {
-                add("Unarchive Chat", "", .resume) { session.unarchive([thread.recordID]) }
+                add("archive", "Unarchive Chat", "", .resume) { session.unarchive([thread.recordID]) }
             } else {
-                add("Archive Chat", "", .archive) { session.archive(thread) }
+                add("archive", "Archive Chat", "", .archive) { session.archive(thread) }
             }
         }
-        add("Archived Chats", "⌘4", .archive) { session.showSidebar(.archive) }
-        add("Customize Sidebar", "", .tune) { session.customizeSidebar() }
-        if !session.settingsOpen { add("Toggle Sidebar", "⌘B", .sidebar) { session.sidebar.toggle() } }
-        add("Toggle Workspace", "⇧⌘B", .workspace) { HelixBrowserBroker.shared.toggle() }
-        add("Open File…", "⌘O", .file) { HelixBrowserBroker.shared.chooseFile() }
-        add("Find Chats", "⌘K", .search) { session.showSidebar(.search) }
+        add("archived", "Archived Chats", "⌘4", .archive) { session.showSidebar(.archive) }
+        add("customize", "Customize Sidebar", "", .tune) { session.customizeSidebar() }
+        if !session.settingsOpen { add("sidebar", "Toggle Sidebar", "⌘B", .sidebar) { session.sidebar.toggle() } }
+        add("browser", "Toggle Workspace", "⇧⌘B", .workspace) { HelixBrowserBroker.shared.toggle() }
+        add("file", "Open File…", "⌘O", .file) { HelixBrowserBroker.shared.chooseFile() }
+        add("find", "Find Chats", "⌘K", .search) { session.showSidebar(.search) }
         if !text.isEmpty {
             for style in HelixStyle.all {
                 items.append(HelixQuickItem(id: "theme-" + style.id, section: "Commands",
@@ -266,6 +275,7 @@ private struct HelixQuickItem: Identifiable {
             .padding(.top, top)
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Quick open")
+            .accessibilityIdentifier("helix.quickOpen")
             .accessibilityAddTraits(.isModal)
             .accessibilityAction(.escape) { state.close() }
         }
@@ -287,11 +297,13 @@ private struct HelixQuickItem: Identifiable {
                 .font(.system(size: 16))
                 .focused($focused)
                 .accessibilityLabel("Search chats, messages and commands")
+                .accessibilityIdentifier("helix.quickOpen.search")
+                .accessibilityHint("Use the arrow keys to choose a result. Return opens it. Escape goes back.")
                 .onSubmit { if let chosen { run(chosen) } }
                 .onKeyPress(keys: [.return]) { press in
-                    press.modifiers.contains(.command) ? edit() : .ignored
+                    press.modifiers.contains(.command) && session.mainWindow?.helixComposing != true ? edit() : .ignored
                 }
-                .onExitCommand { state.close() }
+                .onExitCommand { if session.mainWindow?.helixComposing != true { state.close() } }
                 .onKeyPress(.downArrow) { move(1) }
                 .onKeyPress(.upArrow) { move(-1) }
         }
@@ -360,24 +372,31 @@ private struct HelixQuickItem: Identifiable {
             .padding(.horizontal, 10)
             .frame(height: item.excerpt == nil ? 32 : 46)
             .background(selected ? Color.helixSelection : .clear, in: HelixShape(8, .continuous))
+            .helixSelectionMark(selected)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .focusable(false)
         .id(item.id)
+        .accessibilityIdentifier("helix.quickOpen.result." + item.id)
         .accessibilityLabel(item.title)
+        .accessibilityHint(item.hint.isEmpty ? "Return opens the selected result." : item.hint)
         .accessibilityValue([item.detail, item.excerpt.map { String($0.characters) } ?? ""].filter { !$0.isEmpty }.joined(separator: ", "))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func move(_ step: Int) -> KeyPress.Result {
+        guard session.mainWindow?.helixComposing != true else { return .ignored }
         let items = results
         guard !items.isEmpty else { return .handled }
         index = (min(index, items.count - 1) + step + items.count) % items.count
         // Focus stays in the field, so say which row is chosen.
-        if let window = NSApp.mainWindow {
+        if let window = session.mainWindow {
+            let item = items[index]
+            let message = [item.title, item.detail, item.excerpt.map { String($0.characters) } ?? "", item.hint]
+                .filter { !$0.isEmpty }.joined(separator: ", ")
             NSAccessibility.post(element: window, notification: .announcementRequested, userInfo: [
-                .announcement: items[index].title, .priority: NSAccessibilityPriorityLevel.high.rawValue
+                .announcement: message, .priority: NSAccessibilityPriorityLevel.high.rawValue
             ])
         }
         return .handled

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Component checks for the panel. Pass a folder to also render its views there.
-# The sheet copy check uses the clipboard and puts its text back.
+# The sheet check restores clipboard items unless a newer copy replaced the fixture.
 # Pass --compile-only alone to check the build without running the viewer.
 set -eu
 macos="$(cd "$(dirname "$0")/../.." && pwd)"

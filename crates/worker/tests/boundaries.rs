@@ -159,9 +159,11 @@ async fn wait_for_external_file_then_open_the_image_in_scratch() -> Result<()> {
 async fn even_an_inheritable_control_descriptor_is_closed() -> Result<()> {
     let f = Fixture::new()?;
     let (control, _peer) = UnixStream::pair()?;
-    // F_DUPFD deliberately creates a new descriptor without close-on-exec.
+    // SAFETY: control stays open and F_DUPFD takes an integer lower bound.
+    // Deliberately create a duplicate without close-on-exec.
     let fd = unsafe { libc::fcntl(control.as_raw_fd(), libc::F_DUPFD, 80) };
     assert!(fd >= 80);
+    // SAFETY: the successful F_DUPFD returned a fresh fd with no other owner.
     let _inheritable = unsafe { OwnedFd::from_raw_fd(fd) };
     let command = format!("if (printf forged >&{fd}) 2>/dev/null; then exit 1; fi; printf closed");
     let result = f
@@ -406,6 +408,7 @@ async fn cancelled_interactive_job_cannot_continue_in_background() -> Result<()>
             .is_err()
     );
     tokio::time::timeout(Duration::from_secs(2), async {
+        // SAFETY: signal zero only probes the test child's existence.
         while unsafe { libc::kill(pid, 0) } == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

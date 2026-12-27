@@ -98,6 +98,14 @@ struct BrowserChecks {
               let search = editors.first(where: { $0.placeholderString == "Search files or enter a URL" }) else {
             throw HelixBrowserError("Missing focus targets in the test window")
         }
+        // A keyboard user can focus a toolbar control without clicking the panel first.
+        final class ToolbarButton: NSButton {
+            override var acceptsFirstResponder: Bool { true }
+        }
+        guard let panel = broker.workspace.anchor else { throw HelixBrowserError("No panel in the test window") }
+        let action = ToolbarButton(frame: NSRect(x: 6, y: 6, width: 24, height: 24))
+        panel.addSubview(action)
+        try require(window.makeFirstResponder(action) && broker.hasBrowserFocus(in: window), "Missed panel control focus")
         // A key equivalent can arrive before the next SwiftUI layout pass.
         try require(window.makeFirstResponder(search) && broker.hasBrowserFocus(in: window), "Missed file search focus")
         try require(!first.resident && !second.resident, "Blank tabs started WebKit")

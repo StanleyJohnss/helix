@@ -384,6 +384,8 @@ fn main() -> Result<()> {
         .transpose()?;
 
     // Keep service data private. User commands set their own creation mask on launch.
+    // SAFETY: these pointer-free calls affect only this process. Set the
+    // mask and detach the service before creating runtime threads.
     unsafe {
         libc::umask(0o077);
         libc::setsid();

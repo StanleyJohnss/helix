@@ -166,6 +166,7 @@ struct HelixSettings: View {
                             .font(.system(size: 24, weight: .semibold))
                             .helixTitle(24)
                             .accessibilityAddTraits(.isHeader)
+                            .accessibilityIdentifier("helix.settings.heading")
                         Text(model.pane.summary).foregroundStyle(Color.helixMuted)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -210,6 +211,7 @@ struct HelixSettings: View {
                 ServiceSwitchPanel(
                     title: "Fall back to CLAUDE.md",
                     detail: "Use CLAUDE.md in project folders where AGENTS.md and AGENTS.override.md are missing or empty. Changes apply to new tasks.",
+                    hint: "Applies to new tasks in projects without other instructions.",
                     session: model.claude)
             }
         case .prompts where service.stopped:
@@ -240,6 +242,7 @@ struct HelixSettings: View {
                     Shows a card on an empty chat when enough work has piled up to look for repeated commands. \
                     Counting happens on this Mac and uses no tokens. A review starts only when you click it.
                     """,
+                hint: "Shows suggestions based on repeated commands.",
                 session: model.workflow)
         }
         SettingsGroup("Daily card") {
@@ -251,6 +254,7 @@ struct HelixSettings: View {
                     Chats that used Gmail, scheduled tasks and messages that look like they hold a password or key are left out. \
                     This check can miss one. Turning this off deletes the tip.
                     """,
+                hint: "Uses recent messages and your ChatGPT plan. Turning it off deletes the tip.",
                 session: model.tip)
         }
     }
@@ -271,12 +275,13 @@ struct HelixSettingsSidebar: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 1) {
-            HelixNavRow("Back", "chevron.left", hint: "esc", action: onBack)
+            HelixNavRow("Back", "chevron.left", id: "settings.back", hint: "Closes Settings. Escape also goes back.", action: onBack)
                 .padding(.bottom, 8)
             ForEach(SettingsPane.allCases, id: \.self) { pane in
                 if pane == .appearance { heading("Preferences") }
                 if pane == .chatgpt { heading("Accounts") }
-                HelixNavRow(pane.title, pane.symbol, selected: pane == model.pane) {
+                HelixNavRow(pane.title, pane.symbol, id: "settings.pane.\(pane.rawValue)",
+                            selected: pane == model.pane, hint: pane.summary) {
                     model.select(pane)
                     onSelect()
                 }
@@ -313,7 +318,7 @@ final class SettingsSession<Status: Decodable>: ObservableObject {
     private(set) var subject: String?
     @Published private(set) var cancelling = false
     @Published private(set) var error: String?
-    private let prefix: String
+    fileprivate let prefix: String
     private let transport: Transport
     private let onChange: () -> Void
 
@@ -385,17 +390,21 @@ struct ConnectorPane<Status: Decodable, Content: View>: View {
             SettingsWarning(message: error)
             if session.status == nil && session.pending == nil {
                 Button("Try again") { session.perform("status") }
+                    .accessibilityIdentifier("helix.settings." + session.prefix + "retry")
             }
         }
         if let action = session.pending, action != "status" || session.status == nil {
             HStack {
-                ProgressView().controlSize(.small)
+                let status = action == "login" ? (session.cancelling ? "Cancelling sign-in…" : "Continue in your browser.")
+                    : action == "status" ? "Checking account…" : "Updating…"
+                ProgressView().controlSize(.small).helixStatus("settings." + session.prefix + "progress", status)
+                Text(status).accessibilityHidden(true)
                 if action == "login" {
-                    Text(session.cancelling ? "Cancelling sign-in…" : "Continue in your browser.")
                     Spacer()
                     Button("Cancel") { session.cancelLogin() }.disabled(session.cancelling)
-                } else {
-                    Text(action == "status" ? "Checking account…" : "Updating…")
+                        .accessibilityIdentifier("helix.settings." + session.prefix + "cancel")
+                        .accessibilityLabel("Cancel sign-in")
+                        .accessibilityHint("Stops waiting for the browser to finish signing in.")
                 }
             }
         }
@@ -469,6 +478,8 @@ struct SettingsWarning: View {
             Text(message).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
         } icon: {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Color.helixAmber)
+                .accessibilityHidden(true)
         }
+        .onChange(of: message, initial: true) { AccessibilityNotification.Announcement(message).post() }
     }
 }

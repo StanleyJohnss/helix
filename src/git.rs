@@ -221,7 +221,7 @@ async fn run(
                 .await
                 .is_err()
             {
-                // SAFETY: as above.
+                // SAFETY: the timed-out wait has not reaped the group leader.
                 unsafe { libc::kill(-group, libc::SIGKILL) };
                 let _ = child.wait().await;
             }

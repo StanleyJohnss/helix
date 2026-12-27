@@ -210,11 +210,16 @@ private struct HelixWorkflowCard: View {
                 .font(type.regular(11.5)).foregroundStyle(Color.helixMuted)
             HStack(spacing: 14) {
                 Button("Review Routine", action: review).buttonStyle(.helixPrimary).disabled(busy)
+                    .accessibilityIdentifier("helix.workflow.review")
+                    .accessibilityHint("Starts a review chat on your ChatGPT plan.")
                 Button("Later", action: later).buttonStyle(.plain).foregroundStyle(Color.helixOutput)
                     .help("Hide this for a week")
+                    .accessibilityIdentifier("helix.workflow.later")
+                    .accessibilityHint("Hides this suggestion for one week.")
                 Spacer()
                 Button("Settings…", action: settings).buttonStyle(.plain).foregroundStyle(Color.helixMuted)
                     .help("Turn Workflow Suggestions off")
+                    .accessibilityIdentifier("helix.workflow.settings")
             }
             .font(type.regular(12.5))
             .padding(.top, 6)
@@ -227,5 +232,6 @@ private struct HelixWorkflowCard: View {
         .overlay(HelixShape(14, .continuous).strokeBorder(Color.helixComposerLine))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Workflow suggestion")
+        .accessibilityIdentifier("helix.workflow.suggestion")
     }
 }

@@ -29,6 +29,8 @@ import SwiftUI
             .onHover { hover = $0 }
             .onDisappear { hover = false }
             .accessibilityLabel("Account menu")
+            .accessibilityIdentifier("helix.account.menu")
+            .accessibilityHint("Opens account actions, Settings and appearance modes.")
             .accessibilityValue(account.title)
             .popover(isPresented: $presented, arrowEdge: .top) {
                 HelixAccountMenu(session: session) { presented = false }
@@ -150,7 +152,7 @@ private struct HelixInitials: View {
     }
 
     private var line: some View {
-        Color.helixLine.frame(height: 1).padding(.vertical, 5)
+        Color.helixLine.frame(height: 1).padding(.vertical, 5).accessibilityHidden(true)
     }
 
     private func row(_ title: String, _ icon: HelixIcon, hint: String = "", perform: @escaping () -> Void) -> some View {
@@ -185,6 +187,8 @@ private struct HelixThemeSwitch: View {
                 .disabled(only != .both && theme != .system)
                 .help(only == .both || theme == .system ? theme.rawValue.capitalized : appearance.style.name + " is " + appearance.style.modeNote)
                 .accessibilityLabel(theme.rawValue.capitalized + " theme")
+                .accessibilityIdentifier("helix.account.appearance." + theme.rawValue)
+                .accessibilityHint("Changes the window appearance.")
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }

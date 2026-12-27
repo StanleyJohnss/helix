@@ -1,23 +1,6 @@
 import AppKit
 import SwiftUI
 
-typealias HelixObject = [String: Any]
-
-extension Dictionary where Key == String, Value == Any {
-    func string(_ key: String, _ fallback: String = "") -> String { self[key] as? String ?? fallback }
-    func flag(_ key: String) -> Bool { self[key] as? Bool == true }
-    func number(_ key: String) -> Int64 { (self[key] as? NSNumber)?.int64Value ?? 0 }
-    func object(_ key: String) -> HelixObject { self[key] as? HelixObject ?? [:] }
-    func rows(_ key: String) -> [HelixObject] { self[key] as? [HelixObject] ?? [] }
-    func strings(_ key: String) -> [String] { self[key] as? [String] ?? [] }
-    var recordID: String { string("id") }
-    var answeredAt: Int64 {
-        let completed = object("data").number("completed_at")
-        return completed > 0 ? completed : number("at")
-    }
-    var isActive: Bool { ["ready", "running", "waiting", "paused"].contains(string("status")) }
-}
-
 extension Notification.Name {
     /// The switch for the personal daily tip changed.
     static let helixDailyTip = Notification.Name("HelixDailyTip")
@@ -77,7 +60,7 @@ struct HelixPrimaryButtonStyle: ButtonStyle {
             .foregroundStyle(HelixStyle.current.primary.ink)
             .padding(.horizontal, large ? 16 : 12)
             .frame(height: large ? 32 : size == .small ? 24 : 28)
-            .background(HelixStyle.current.primary.fill.opacity(configuration.isPressed ? 0.8 : 1),
+            .background(HelixStyle.current.primary.fill.opacity(configuration.isPressed ? 0.9 : 1),
                         in: HelixShape(large ? 10 : 8, .continuous))
             .opacity(enabled ? 1 : 0.45)
             .contentShape(Rectangle())
@@ -142,10 +125,30 @@ extension View {
     }
 }
 
+extension View {
+    /// A small mark keeps the keyboard selection visible on subtle row fills.
+    func helixSelectionMark(_ selected: Bool, color: Color = .helixMint) -> some View {
+        overlay(alignment: .leading) {
+            if selected {
+                Capsule().fill(color).frame(width: 2, height: 14).padding(.leading, 2)
+                    .allowsHitTesting(false).accessibilityHidden(true)
+            }
+        }
+    }
+
+    /// Give a status a stable identity while its description changes.
+    func helixStatus(_ id: String, _ label: String) -> some View {
+        accessibilityIdentifier("helix." + id).accessibilityLabel(Text(verbatim: label))
+    }
+}
+
 /// One consistent hit area for icon buttons, including the keyboard focus ring.
 struct HelixIconButton: View {
     let icon: String
     let label: String
+    let identifier: String
+    let hint: String
+    let value: String
     var size: CGFloat = 29
     let glyphSize: CGFloat
     var circular = false
@@ -154,10 +157,14 @@ struct HelixIconButton: View {
     @State private var hover = false
     @Environment(\.isEnabled) private var isEnabled
 
-    init(_ icon: String, _ label: String, size: CGFloat = 29, glyphSize: CGFloat? = nil,
+    init(_ icon: String, _ label: String, id: String, hint: String, value: String = "",
+         size: CGFloat = 29, glyphSize: CGFloat? = nil,
          circular: Bool = false, selected: Bool = false, action: @escaping () -> Void) {
         self.icon = icon
         self.label = label
+        self.identifier = "helix." + id
+        self.hint = hint
+        self.value = value
         self.size = size
         self.glyphSize = glyphSize ?? (size < 26 ? 14 : 16)
         self.circular = circular
@@ -172,6 +179,7 @@ struct HelixIconButton: View {
                 .background {
                     if selected {
                         HelixShape(7, .continuous).fill(Color.helixSelection)
+                            .overlay(HelixShape(7, .continuous).strokeBorder(Color.helixMint, lineWidth: 1.5))
                     } else if hover && isEnabled {
                         if circular {
                             Circle().fill(Color.helixHover)
@@ -184,7 +192,10 @@ struct HelixIconButton: View {
         }
         .buttonStyle(.plain)
         .help(label)
-        .accessibilityLabel(label)
+        .accessibilityLabel(Text(verbatim: label))
+        .accessibilityIdentifier(identifier)
+        .accessibilityHint(Text(verbatim: hint))
+        .accessibilityValue(Text(verbatim: value))
         .accessibilityAddTraits(selected ? .isSelected : [])
         .onHover { hover = $0 && isEnabled }
         .onChange(of: isEnabled) { _, enabled in if !enabled { hover = false } }
@@ -194,6 +205,7 @@ struct HelixIconButton: View {
 
 /// A row that leads somewhere, in either sidebar.
 struct HelixNavRow: View {
+    let id: String
     let title: String
     let icon: String
     let selected: Bool
@@ -202,7 +214,8 @@ struct HelixNavRow: View {
     @State private var hovering = false
     @Environment(\.isEnabled) private var isEnabled
 
-    init(_ title: String, _ icon: String, selected: Bool = false, hint: String = "", action: @escaping () -> Void) {
+    init(_ title: String, _ icon: String, id: String, selected: Bool = false, hint: String = "", action: @escaping () -> Void) {
+        self.id = id
         self.title = title
         self.icon = icon
         self.selected = selected
@@ -225,11 +238,13 @@ struct HelixNavRow: View {
             .foregroundStyle(selected ? Color.helixRowSelectionInk : .helixConversation)
             .background(selected ? Color.helixRowSelection : (hovering && isEnabled) ? .helixHover : Color.clear,
                         in: HelixShape(10, .continuous))
+            .helixSelectionMark(selected, color: .helixRowSelectionMark)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("helix." + id)
         .accessibilityLabel(title)
-        .accessibilityValue(hint)
+        .accessibilityHint(hint)
         .accessibilityAddTraits(selected ? .isSelected : [])
         .onHover { hovering = $0 && isEnabled }
         .onChange(of: isEnabled) { _, enabled in if !enabled { hovering = false } }

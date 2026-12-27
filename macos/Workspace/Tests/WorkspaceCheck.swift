@@ -37,6 +37,63 @@ private struct Failure: LocalizedError {
         throw Failure(errorDescription: "Line \(line): \(message)")
     }
 
+    /// WKWebView's native Copy and Paste actions use the general pasteboard.
+    /// Read each representation before the first write invalidates the old items.
+    @MainActor struct SavedClipboard {
+        private let board: NSPasteboard
+        private let items: [NSPasteboardItem]
+
+        init(_ board: NSPasteboard) throws {
+            self.board = board
+            let original = board.changeCount
+            let previous = board.pasteboardItems ?? []
+            try require(!previous.isEmpty || (board.types ?? []).isEmpty, "unavailable clipboard items")
+            items = try previous.map { source in
+                let item = NSPasteboardItem()
+                for type in source.types {
+                    guard let data = source.data(forType: type), item.setData(data, forType: type) else {
+                        throw Failure(errorDescription: "Could not preserve a clipboard representation.")
+                    }
+                }
+                return item
+            }
+            try require(original == board.changeCount, "clipboard changed during capture")
+        }
+
+        func restore(after version: Int, matching text: String?) throws {
+            guard version == board.changeCount, board.string(forType: .string) == text else { return }
+            board.clearContents()
+            if !items.isEmpty { try require(board.writeObjects(items), "restore clipboard items") }
+        }
+    }
+
+    static func clipboardPreservation() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let first = NSPasteboardItem(), second = NSPasteboardItem()
+        let extra = NSPasteboard.PasteboardType("org.helix.fixture")
+        first.setString("first", forType: .string)
+        first.setData(Data([1, 2]), forType: extra)
+        second.setString("second", forType: .string)
+        board.clearContents()
+        try require(board.writeObjects([first, second]), "create clipboard fixture")
+        let saved = try SavedClipboard(board)
+        board.clearContents()
+        board.setString("fixture", forType: .string)
+        try saved.restore(after: board.changeCount, matching: "fixture")
+        let items = board.pasteboardItems ?? []
+        try require(items.count == 2 && items[0].data(forType: extra) == Data([1, 2])
+                    && items[1].string(forType: .string) == "second", "lost a clipboard item or representation")
+        let old = try SavedClipboard(board)
+        board.clearContents()
+        board.setString("fixture", forType: .string)
+        let version = board.changeCount
+        board.clearContents()
+        board.setString("new copy", forType: .string)
+        try old.restore(after: version, matching: "fixture")
+        try require(board.string(forType: .string) == "new copy", "overwrote a newer clipboard change")
+    }
+
     static func main() {
         NSApplication.shared.setActivationPolicy(.accessory)
         Task {
@@ -56,6 +113,7 @@ private struct Failure: LocalizedError {
                     print("PDF search checks passed")
                     exit(0)
                 }
+                try clipboardPreservation()
                 try addresses()
                 try rules()
                 try await model(folder)
@@ -731,12 +789,18 @@ private struct Failure: LocalizedError {
         try require(ink?.hasPrefix("rgba(") == true, "theme colors")
         // A background tab can receive a save and a theme switch in one update.
         // Keep its editor, apply the new theme and clear both faces on switching back.
+        let increased = HelixViewerTheme.values(dark: true, contrast: true, reduceMotion: true, size: 14, style: .instrument)
+        try require(increased["ink"] as? String == "rgba(255,255,255,1.000)", "viewer missed Increase Contrast")
         let ledger = HelixViewerTheme.values(dark: false, contrast: false, reduceMotion: true, size: 14, style: .ledger)
         let themed = try await web.callAsyncJavaScript("""
             const before = V.theme, field = document.querySelector('textarea');
             workspace.load(V.model, { ...V.options, theme: ledger, at: undefined });
             const font = node => getComputedStyle(node).fontFamily;
-            const ok = field === document.querySelector('textarea') &&
+            const row = document.querySelector('.code-sheet .row');
+            const sample = document.createElement('span');
+            sample.style.color = ledger.muted;
+            const ok = row && getComputedStyle(row, '::before').color === sample.style.color &&
+                field === document.querySelector('textarea') &&
                 font(document.body).includes('Iowan Old Style') && font(field).includes('PT Mono') &&
                 font(field) === font(document.querySelector('.code-sheet')) &&
                 ['well', 'frame', 'syntaxRemoved'].every(key => ledger[key] &&
@@ -928,13 +992,6 @@ private struct Failure: LocalizedError {
                     && service.changes.first?["value"] as? Int == 15, "cell \(service.changes)")
         try await wait("reload") { tab.version == "2" }
         try await Task.sleep(for: .milliseconds(300))
-        let board = NSPasteboard.general
-        let previous = board.string(forType: .string)
-        defer {
-            board.clearContents()
-            if let previous { board.setString(previous, forType: .string) }
-        }
-        board.clearContents()
         window.makeFirstResponder(web)
         try require(try await run(web, "return document.activeElement.className") as? String == "grid", "saving took the grid's focus")
         // A newer load waits while a cell is being typed.
@@ -950,14 +1007,32 @@ private struct Failure: LocalizedError {
             return open && [...document.querySelectorAll('.cell')].some(n => n.textContent === 'later')
                 && document.activeElement.className === 'grid'
             """) as? Bool == true, "a load interrupted an open cell")
-        NSApp.sendAction(#selector(NSText.copy(_:)), to: web, from: nil)
-        try await wait("copy") { board.string(forType: .string)?.isEmpty == false }
-        board.clearContents()
-        board.setString("1\t2\n3\t4", forType: .string)
-        let before = service.changes.count
-        NSApp.sendAction(#selector(NSText.paste(_:)), to: web, from: nil)
-        try await wait("paste") { service.changes.count > before }
-        try require((service.changes.last?["values"] as? [[Any]])?.count == 2, "pasted \(String(describing: service.changes.last))")
+        let board = NSPasteboard.general
+        let expected = try await run(web, "return V.view.table(V.view.sheet.state.area, 20000)") as? String
+        guard let expected, !expected.isEmpty else { throw Failure(errorDescription: "Missing test cell.") }
+        let saved = try SavedClipboard(board)
+        // A failed Copy must not pass just because the clipboard already holds the same text.
+        var version = board.clearContents()
+        var temporary: String?
+        do {
+            NSApp.sendAction(#selector(NSText.copy(_:)), to: web, from: nil)
+            try await wait("copy") { board.string(forType: .string) == expected }
+            // Only replace the fixture's copy.
+            try require(board.string(forType: .string) == expected, "clipboard changed before paste")
+            version = board.clearContents()
+            let paste = "1\t2\n3\t4"
+            try require(board.setString(paste, forType: .string), "prepare the test paste")
+            temporary = paste
+            version = board.changeCount
+            let before = service.changes.count
+            NSApp.sendAction(#selector(NSText.paste(_:)), to: web, from: nil)
+            try await wait("paste") { service.changes.count > before }
+            try require((service.changes.last?["values"] as? [[Any]])?.count == 2, "expected two pasted rows")
+        } catch {
+            try saved.restore(after: version, matching: temporary)
+            throw error
+        }
+        try saved.restore(after: version, matching: temporary)
         window.close()
         tab.stop()
 
@@ -1061,7 +1136,7 @@ private struct Failure: LocalizedError {
         let live = folder.appendingPathComponent("live.html")
         try Data("""
             <p>Apple and apple.</p><p hidden>apple</p><ul><li>APPLE</li><li>app<b>le</b></li></ul>
-            <script>const apple = 1</script>
+            <script>const apple = 1</script><!-- 🌙 今日 今日 -->
             """.utf8).write(to: live)
         tab = workspace.open(HelixDocumentAddress(path: live.path))
         await tab.settled()
@@ -1074,6 +1149,27 @@ private struct Failure: LocalizedError {
         try await wait("live find \(tab.found)") { tab.found == "1 of 4" }
         tab.find("apple", step: 1)
         try await wait("live find next \(tab.found)") { tab.found == "2 of 4" }
+
+        // Source owns the same toolbar. A match in a comment is absent from the rendered page.
+        tab.query = "今日"
+        tab.openFind(in: window)
+        tab.find(tab.query, step: 1)
+        try await wait("page matched a hidden comment") { tab.found == "No matches" }
+        await tab.toggleHTMLSource()
+        try await wait("source did not take over the toolbar") { tab.viewer is HelixSourceView.Viewer }
+        try await wait("source did not refresh search results") { tab.found == "1 of 2" }
+        tab.find("今日", step: -1)
+        try await wait("source find wraps backwards") { tab.found == "2 of 2" }
+        guard let viewer = tab.viewer as? HelixSourceView.Viewer,
+              let source = find(NSTextView.self, in: viewer.content), let size = source.font?.pointSize else {
+            throw Failure(errorDescription: "No source text.")
+        }
+        tab.viewer?.zoom(1)
+        try require((source.font?.pointSize ?? 0) > size, "source zoom")
+        tab.viewer?.zoom(0)
+        try require(source.font?.pointSize == size, "source zoom reset")
+        await tab.toggleHTMLSource()
+        try await wait("page kept source search results") { tab.found == "No matches" }
         window.close()
         tab.stop()
 

@@ -721,11 +721,25 @@ fn swaps(folder: &Path) -> bool {
     let Ok(folder) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else {
         return false;
     };
-    // SAFETY: both are plain numbers, for which zero is a value.
-    let (mut wanted, mut reply): (libc::attrlist, Reply) = unsafe { std::mem::zeroed() };
-    wanted.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
-    wanted.volattr = libc::ATTR_VOL_INFO | libc::ATTR_VOL_CAPABILITIES;
-    // SAFETY: the pointers live through the call and the size is the reply's.
+    let mut wanted = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: 0,
+        volattr: libc::ATTR_VOL_INFO | libc::ATTR_VOL_CAPABILITIES,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    let mut reply = Reply {
+        length: 0,
+        volume: libc::vol_capabilities_attr_t {
+            valid: [0; 4],
+            capabilities: [0; 4],
+        },
+    };
+    // SAFETY: folder is NUL-terminated. The only requested field follows
+    // the 32-bit length with Darwin's four-byte packing. Both buffers are
+    // live and the supplied byte count is exactly the writable reply size.
     let done = unsafe {
         libc::getattrlist(
             folder.as_ptr(),
@@ -739,7 +753,10 @@ fn swaps(folder: &Path) -> bool {
     let set = |set: libc::vol_capabilities_set_t| {
         set[libc::VOL_CAPABILITIES_INTERFACES] & libc::VOL_CAP_INT_RENAME_SWAP != 0
     };
-    done == 0 && set(volume.valid) && set(volume.capabilities)
+    done == 0
+        && reply.length as usize == size_of::<Reply>()
+        && set(volume.valid)
+        && set(volume.capabilities)
 }
 
 fn swap(a: &Path, b: &Path) -> std::io::Result<()> {

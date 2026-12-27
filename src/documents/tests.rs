@@ -1820,6 +1820,7 @@ async fn started(folder: &Path, ready: &tokio::net::UnixListener) -> Vec<i32> {
 
 /// No process and no zombie is left under these ids.
 async fn gone(pids: &[i32]) {
+    // SAFETY: signal zero checks for the helper without sending a signal.
     let alive = |pid: &i32| unsafe { libc::kill(*pid, 0) } == 0;
     for _ in 0..300 {
         if !pids.iter().any(alive) {
@@ -1829,6 +1830,7 @@ async fn gone(pids: &[i32]) {
     }
     let left: Vec<_> = pids.iter().filter(|p| alive(p)).collect();
     for pid in &left {
+        // SAFETY: the fixture reports positive PIDs for its shell and sleep child.
         unsafe { libc::kill(**pid, libc::SIGKILL) };
     }
     panic!("Still running: {left:?} of {pids:?}");

@@ -51,7 +51,9 @@ private struct TranscriptJump: View {
                 let bounds = area.frame(in: .local)
                 let margin = max(TranscriptView.margin, (bounds.width - TranscriptView.column) / 2)
                 let side: CGFloat = margin >= 44 ? 30 : 24
-                HelixIconButton("arrow.down", "Jump to latest", size: side, circular: true) { state.jump() }
+                HelixIconButton("arrow.down", "Jump to latest", id: "transcript.latest",
+                                hint: "Scrolls to the newest message in this chat.",
+                                size: side, circular: true) { state.jump() }
                     .background(Color.helixSurface, in: Circle())
                     .overlay(Circle().strokeBorder(Color.helixComposerLine))
                     .shadow(color: .black.opacity(0.08), radius: 4, y: 1)
@@ -669,8 +671,8 @@ struct HelixPageButton: View {
             Task { await load() }
         } label: {
             HStack(spacing: 6) {
-                if loading { ProgressView().controlSize(.mini) }
-                else { Image(systemName: symbol) }
+                if loading { ProgressView().controlSize(.mini).accessibilityHidden(true) }
+                else { Image(systemName: symbol).accessibilityHidden(true) }
                 Text(loading ? "Loading \(side) activity…" : "Show \(side) activity")
             }
             .font(.callout)
@@ -678,6 +680,8 @@ struct HelixPageButton: View {
             .background(Color.helixTint, in: Capsule())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("helix.chat.page.\(side)")
+        .accessibilityHint("Loads another page while keeping your place.")
         .frame(maxWidth: .infinity)
     }
 }

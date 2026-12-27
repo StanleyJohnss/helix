@@ -232,14 +232,16 @@ struct HelixDailyPad: View {
                     .id(turning.id)
             }
             HStack(spacing: 0) {
-                HelixIconButton("arrow.right", daily.tipWaiting ? "Next: a tip for you" : "Next card", size: 24, action: turn)
+                HelixIconButton("arrow.right", daily.tipWaiting ? "Next: a tip for you" : "Next card", id: "daily.next",
+                                hint: "Shows another card.", size: 24, action: turn)
                     .overlay(alignment: .topTrailing) {
                         if daily.tipWaiting {
                             Circle().fill(Color.helixMint).frame(width: 6, height: 6).padding(1)
                                 .allowsHitTesting(false).accessibilityHidden(true)
                         }
                     }
-                HelixIconButton("xmark", "Hide daily card", size: 24) { daily.shown = false }
+                HelixIconButton("xmark", "Hide daily card", id: "daily.hide",
+                                hint: "You can bring the card back in Appearance.", size: 24) { daily.shown = false }
             }
             .foregroundStyle(Color.helixControl)
             .padding(.top, 14).padding(.trailing, 10)

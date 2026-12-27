@@ -205,9 +205,12 @@ struct HelixDiffScope: Hashable {
                     }
                     .buttonStyle(.plain).foregroundStyle(Color.helixAccentText)
                     .help("Edit notes and choose which to send")
-                    .popover(isPresented: $reviewing, arrowEdge: .top) { list }
+                    .accessibilityIdentifier("helix.git.reviewNotes")
+                    .popover(isPresented: $reviewing, arrowEdge: .top) { list.helixDismissiblePopover() }
                     Spacer(minLength: 4)
-                    if notes.sending { ProgressView().controlSize(.small) }
+                    if notes.sending {
+                        ProgressView().helixStatus("git.sending", "Sending review notes").controlSize(.small)
+                    }
                     Button("Send to Chat") { Task { await notes.send(session) } }
                         .buttonStyle(.helixPrimary).controlSize(.small)
                         .help(notes.scope.thread == nil ? "Send the selected notes in a new project chat" : "Send the selected notes to Astra in this chat")
@@ -230,13 +233,16 @@ struct HelixDiffScope: Hashable {
                         }
                         .toggleStyle(.checkbox)
                         Spacer(minLength: 4)
-                        HelixIconButton("trash", "Remove note", size: 22) {
+                        HelixIconButton("trash", "Remove note", id: "git.removeNote.\(item.id.path).\(item.id.offset)",
+                                        hint: "Removes this note from the review draft.", size: 22) {
                             let key = item.id
                             notes.items.removeAll { $0.id == key }
                         }
                     }
                     Text(verbatim: item.point.key.source.label).font(.caption).foregroundStyle(Color.helixMuted)
                     TextField("Ask Astra about this change…", text: $item.text, axis: .vertical)
+                        .accessibilityIdentifier("helix.git.note.\(item.id.path).\(item.id.offset)")
+                        .accessibilityLabel("Review note for " + item.point.label)
                         .textFieldStyle(.plain).lineLimit(1...5)
                         .padding(8).background(Color.helixWell, in: HelixShape(7, .continuous))
                 }

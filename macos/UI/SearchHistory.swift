@@ -83,7 +83,7 @@ private struct HelixSourceChip: View {
                         .frame(width: 18, height: 18)
                         .background(domainColor, in: RoundedRectangle(cornerRadius: 3))
                 } else {
-                    Image(systemName: "globe").font(.system(size: 10)).frame(width: 18, height: 18)
+                    Image(systemName: "globe").accessibilityHidden(true).font(.system(size: 10)).frame(width: 18, height: 18)
                 }
                 Text(verbatim: source.title)
                     .font(type.regular(12))
@@ -93,7 +93,7 @@ private struct HelixSourceChip: View {
             .foregroundStyle(hover || focus ? Color.helixConversation : .helixChipText)
             .padding(.leading, 4).padding(.trailing, 4)
             .frame(maxWidth: .infinity, minHeight: 24, maxHeight: 24)
-            .background(hover || focus ? Color.helixPanelLine : .helixChip, in: Capsule())
+            .background(hover || focus ? Color.helixPress : .helixChip, in: Capsule())
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -107,6 +107,8 @@ private struct HelixSourceChip: View {
         .onDisappear { hover = false }
         .accessibilityLabel(source.title + ", " + source.host)
         .help(source.title + "\n" + source.url.absoluteString)
+        .accessibilityIdentifier("helix.source.\(source.host)\(source.url.path)")
+        .accessibilityHint("Opens the source. Use the shortcut menu to copy the link.")
         .contextMenu {
             Button("Copy Link") { HelixFormat.copy(source.url.absoluteString) }
             Button("Open in Default Browser") { NSWorkspace.shared.open(source.url) }

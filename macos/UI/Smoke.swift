@@ -35,8 +35,14 @@ import WebKit
                 output = root.appendingPathComponent("smoke-before.json")
             }
             window.alphaValue = 0
-            if steps.contains(where: { ["pressQuestion", "sendOption", "shortcut", "escape", "controls", "quickOpen", "keys", "click"].contains($0.string("cmd")) }) {
-                // AppKit routes local mouse events only after the window has a number.
+            if ProcessInfo.processInfo.environment["HELIX_UI_CHECK_AX"] == "1" {
+                // AXWindows only includes windows on the active Space. Keep this
+                // transparent fixture behind the user even when they switch Spaces.
+                window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+            }
+            if steps.contains(where: { $0.flag("accessibility") || ["pressQuestion", "pressAX", "sendOption", "shortcut", "escape",
+                                                        "controls", "quickOpen", "keys", "click"].contains($0.string("cmd")) }) {
+                // AppKit needs a window number for local events and the AX window list.
                 window.orderBack(nil)
             }
             session.exitForUpdate = {}
@@ -86,8 +92,6 @@ import WebKit
                 case "resize":
                     window.setContentSize(.init(width: CGFloat(max(540, min(step.number("width"), 1920))),
                                                 height: CGFloat(max(460, min(step.number("height"), 1400)))))
-                case "quickOpen":
-                    HelixQuickOpenState.shared.toggle()
                 case "closePanels":
                     let broker = HelixBrowserBroker.shared
                     if step.flag("tabs") {
@@ -290,7 +294,7 @@ import WebKit
                                "project": quick.project ?? "", "error": quick.error ?? "", "blocker": session.quickEntryBlocker ?? "",
                                "thread": thread, "selected": session.threadID ?? ""]
                 case "inspect":
-                    outcome = try await inspect(session, window)
+                    outcome = try await inspect(session, window, controls: step.flag("accessibility"))
                 case "textStyle":
                     let title = step.string("title")
                     guard ["Larger Text", "Smaller Text", "Actual Size", "Inter", "System"].contains(title),
@@ -368,7 +372,13 @@ import WebKit
                 case "quickOpen":
                     // Type and choose as a person would: through the field.
                     let quick = HelixQuickOpenState.shared
-                    if !quick.presented { quick.toggle() }
+                    // The soak check sends two bare toggles. A scripted
+                    // selection may continue typing into an open field.
+                    if step["text"] == nil, step["press"] == nil {
+                        quick.toggle(in: window, session: session)
+                        break
+                    }
+                    if !quick.presented { quick.toggle(in: window, session: session) }
                     try await Task.sleep(for: .milliseconds(300))
                     guard let field = window.firstResponder as? NSTextView, field.isFieldEditor else {
                         throw Failure("Quick Open did not take the keyboard.")
@@ -426,6 +436,30 @@ import WebKit
                         throw Failure("Command-W did not close the only tab while keeping the window.")
                     }
                     if HelixBrowserBroker.shared.paused { throw Failure("A shortcut paused manual control.") }
+                case "composition":
+                    guard let field = front(window).firstResponder as? NSTextView else {
+                        throw Failure("Missing text input for composition.")
+                    }
+                    if let commit = step["commit"] as? String {
+                        guard field.hasMarkedText() else { throw Failure("Composition ended before the commit.") }
+                        field.insertText(commit, replacementRange: field.markedRange())
+                    } else {
+                        field.setMarkedText("未", selectedRange: NSRange(location: 1, length: 0),
+                                            replacementRange: field.selectedRange())
+                    }
+                    let tab = try keyEvent("tab", in: front(window))
+                    var state = focus(session, window)
+                    state["trapped"] = HelixQuickOpenState.shared.swallows(tab)
+                    outcome = state
+                case "pressAX":
+                    let identifier = "helix." + step.string("control")
+                    let result = await HelixAccessibilityProbe.read(in: window.title, controls: true, press: identifier)
+                    guard result.pressed else {
+                        let count = result.controls.filter { $0["id"] == identifier }.count
+                        throw Failure("Could not press \(identifier) in the fixture window. Found \(count) matches.")
+                    }
+                    try await Task.sleep(for: .milliseconds(200))
+                    outcome = focus(session, window)
                 case "keys":
                     for key in step.strings("keys") {
                         try send(key, to: window)
@@ -671,6 +705,8 @@ import WebKit
                 case "show":
                     switch step.string("page") {
                     case "scheduled": session.show(.scheduled)
+                    case "newProject": session.dialog = .newProject
+                    case "updateError": session.showUpdateError(Failure("Fixture update failed"))
                     case "settings": session.openSettings(step.string("pane"))
                     case "usage": session.showUsage()
                     case "changes": session.inspector = .changes(session.projects.first?.recordID ?? "")
@@ -887,7 +923,12 @@ import WebKit
     // Send only to the isolated offscreen window. No global events or cursor changes.
     /// Drives the Git view of the first project's Changes panel.
     private static func git(_ session: HelixSession, _ step: HelixObject) async throws -> HelixObject {
-        UserDefaults.standard.set("git", forKey: "HelixChangesView")
+        // A fresh HOME can still share the fixture's saved AppKit preferences.
+        // Select Git only for this process and keep its other launch arguments.
+        let defaults = UserDefaults.standard
+        var arguments = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        arguments["HelixChangesView"] = "git"
+        defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
         session.inspector = .changes(session.projects.first?.recordID ?? "")
         func ready() -> Bool {
             guard let model = HelixGitModel.shown else { return false }
@@ -948,7 +989,7 @@ import WebKit
     }
 
     /// "a", "shift+tab" or "cmd+n". Only this process receives it.
-    private static func send(_ name: String, to window: NSWindow) throws {
+    private static func keyEvent(_ name: String, in target: NSWindow) throws -> NSEvent {
         let special: [String: (String, UInt16)] = [
             "tab": ("\t", 48), "return": ("\r", 36), "escape": ("\u{1b}", 53), "space": (" ", 49),
             "down": ("\u{F701}", 125), "up": ("\u{F700}", 126), "home": ("\u{F729}", 115), "end": ("\u{F72B}", 119),
@@ -963,14 +1004,22 @@ import WebKit
         var (text, code) = special[last] ?? (last, 0)
         if last == "tab", flags.contains(.shift) { text = "\u{19}" }
         if ["up", "down", "home", "end", "pageup", "pagedown"].contains(last) { flags.formUnion([.numericPad, .function]) }
-        code = code == 0 ? ["n": 45, "k": 40, "l": 37, "s": 1, "1": 18, "2": 19][last] ?? 0 : code
-        let target = front(window)
+        code = code == 0 ? ["n": 45, "k": 40, "l": 37, "e": 14, "b": 11, "f": 3, "s": 1, "1": 18, "2": 19][last.lowercased()] ?? 0 : code
         guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
             timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: target.windowNumber, context: nil,
             characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)
         else { throw Failure("No key event.") }
+        return event
+    }
+
+    private static func send(_ name: String, to window: NSWindow) throws {
+        let target = front(window)
+        let event = try keyEvent(name, in: target)
+        let flags = event.modifierFlags
         // AppKit runs key monitors first, but not in an inactive app. Ask this one directly.
         if HelixQuickOpenState.shared.swallows(event) { return }
+        if let panel = HelixBrowserBroker.shared.workspace.anchor as? HelixPanelFocus.Anchor,
+           panel.seen(event) { return }
         if flags.contains(.command), NSApp.mainMenu?.performKeyEquivalent(with: event) == true { return }
         if target.performKeyEquivalent(with: event) { return }
         target.sendEvent(event)
@@ -979,47 +1028,25 @@ import WebKit
     /// Where the keyboard is, and what it has changed.
     private static func focus(_ session: HelixSession, _ window: NSWindow) -> HelixObject {
         let target = front(window), draft = session.threadID.map(session.draft)
+        let editor = target.firstResponder as? NSTextView
         // The usage meter's panel is in the window itself.
         let meters = window.contentView.map { views($0).contains { String(reflecting: type(of: $0)).contains("MeterDismissal") } } == true ? 1 : 0
         return ["popovers": window.childWindows?.filter(\.isVisible).count ?? 0, "meters": meters, "window": target === window ? "main" : target === window.attachedSheet ? "sheet" : "popover",
                 "responder": target.firstResponder.map { String(describing: type(of: $0)) } ?? "",
-                "text": (target.firstResponder as? NSTextView)?.string ?? "",
+                "text": editor?.string ?? "", "marked": editor?.hasMarkedText() == true,
+                "composer": draft.map { editor?.editsHelixDraft($0) == true } ?? false,
+                "quick_open": HelixQuickOpenState.shared.presented, "dialog": session.dialog?.id ?? "",
+                "selection": editor.map { NSStringFromRange($0.selectedRange()) } ?? "",
                 "page": String(describing: session.page), "sidebar": session.sidebar, "failure": session.failure ?? "",
                 "draft": draft?.text ?? "", "fields": draft?.stepValues ?? [:], "folded": draft?.foldedRequests.count ?? 0,
                 "prompt": session.settings.prompts.name, "problem": session.settings.prompts.failure]
     }
 
-    /// Asks for the labels as a screen reader does. SwiftUI builds them for such
-    /// a client only, and an app may ask about itself without a permission.
-    /// macOS 27 can answer in-process on the calling thread. SwiftUI needs
-    /// the main queue there, while earlier systems dispatch to it themselves.
-    private nonisolated static func labels(in title: String) async -> [String] {
-        await withCheckedContinuation { done in
-            let queue: DispatchQueue
-            if #available(macOS 27, *) { queue = .main } else { queue = .global() }
-            queue.async {
-                func read(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
-                    var value: CFTypeRef?
-                    return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
-                }
-                var labels: [String] = []
-                func visit(_ element: AXUIElement, depth: Int) {
-                    guard depth < 24 else { return }
-                    if let label = read(element, kAXDescriptionAttribute) as? String, !label.isEmpty { labels.append(label) }
-                    for child in read(element, kAXChildrenAttribute) as? [AXUIElement] ?? [] { visit(child, depth: depth + 1) }
-                }
-                let windows = read(AXUIElementCreateApplication(getpid()), kAXWindowsAttribute) as? [AXUIElement] ?? []
-                for window in windows where read(window, kAXTitleAttribute) as? String == title { visit(window, depth: 0) }
-                done.resume(returning: labels)
-            }
-        }
-    }
-
-    private static func inspect(_ session: HelixSession, _ window: NSWindow) async throws -> HelixObject {
+    private static func inspect(_ session: HelixSession, _ window: NSWindow, controls: Bool) async throws -> HelixObject {
         try await Task.sleep(for: .milliseconds(200))
         guard let view = window.contentView else { throw Failure("Window content is missing.") }
         view.layoutSubtreeIfNeeded()
-        let labels = await labels(in: window.title)
+        let accessibility = await HelixAccessibilityProbe.read(in: window.title, controls: controls)
         let menus = NSApp.mainMenu?.items.flatMap { $0.submenu?.items.compactMap(\.title) ?? [] } ?? []
         let draft = session.threadID.map { session.draft($0) }
         let editor = draft.flatMap { current in
@@ -1048,8 +1075,9 @@ import WebKit
             "interface_pid": getpid(),
             "healthy_ms": session.healthyAt, "observed_ms": Int64(Date.now.timeIntervalSince1970 * 1000),
             "send_options": controlProbes["send-options"]?.contains { $0.view?.window === window } == true,
-            "labels": labels, "menus": menus, "notices": HelixNotices.shared.recorded, "editor": editor != nil,
+            "labels": accessibility.labels, "menus": menus, "notices": HelixNotices.shared.recorded, "editor": editor != nil,
                                    "row": draft?.visibleRow ?? "", "pinned": draft?.pinned ?? false]
+        if controls { report["ax"] = accessibility.controls }
         report["reading"] = session.reading != nil
         report["prompts"] = rows.filter { $0.id.hasPrefix("prompt-") }.map { $0.record.number("id") }
         report["corrections"] = rows.filter { $0.record.object("data").flag("correction") }.map(\.id)

@@ -1,12 +1,12 @@
 /* Colors arrive from the Helix theme as variables. These are the defaults. */
 :root {
   color-scheme: light;
-  --canvas: #fff; --sidebar: #f5f6f8; --surface: #fff; --ink: #17191d; --output: #4a4e57; --muted: #656a74; --faint: #a3a8b1;
+  --canvas: #fff; --sidebar: #f5f6f8; --surface: #fff; --ink: #17191d; --output: #4a4e57; --muted: #5f646f; --faint: #a3a8b1;
   --line: rgb(20 26 40 / .1); --hover: rgb(20 26 40 / .04); --selection: rgb(20 26 40 / .085); --tint: rgb(20 26 40 / .05);
-  --mint: #00749b; --azure: #275de1; --rose: #bb3980; --moss: #4e7811; --amber: #b97800; --bad: #c23a32; --iris: #6552dc; --accentText: #005f82;
-  --syntaxString: #527d12; --syntaxLiteral: #b97800; --syntaxKeyword: #6552dc; --syntaxName: #1f6fd6;
+  --mint: #00749b; --azure: #275de1; --rose: #b9387e; --moss: #4c7611; --amber: #855600; --bad: #ba3730; --iris: #6552dc; --accentText: #005f82;
+  --syntaxString: #187143; --syntaxLiteral: #924111; --syntaxKeyword: #7840a3; --syntaxName: #135d9c;
   --size: 14px; --pt: 1.3333px;
-  --well: #eef0f3; --frame: var(--line); --syntaxRemoved: #aa2b38;
+  --well: #eef0f3; --frame: rgb(20 26 40 / .49); --syntaxRemoved: #aa2b38;
   --system-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
   --font: var(--textFace, -apple-system), var(--system-font);
   --mono: var(--monoFace, ui-monospace), "SF Mono", Menlo, monospace;
@@ -75,14 +75,13 @@ html:not(.dark) .paper:not(.flow) { background: #fff; color: #17191d }
 .paper td > :last-child { margin-bottom: 0 }
 .paper img { vertical-align: bottom; height: auto }
 .paper .code { background: var(--tint); border-radius: 3px; padding: .05em .25em; font-size: .92em }
-.page-break { display: flex; align-items: center; gap: 10px; margin: 1.6em 0; color: var(--faint); font-size: 11px; user-select: none }
+.page-break { display: flex; align-items: center; gap: 10px; margin: 1.6em 0; color: var(--muted); font-size: 11px; user-select: none }
 .page-break::before, .page-break::after { content: ""; flex: 1; border-top: 1px dashed var(--line) }
 
 /* PowerPoint */
 .deck { margin: 0 auto; padding: 20px 0 40px; display: grid; gap: 22px }
 .slide { position: relative }
 .slide .number { display: flex; gap: 8px; font-size: 11px; color: var(--muted); margin-bottom: 5px; user-select: none }
-.slide .number span { color: var(--faint) }
 .slide .canvas { position: relative; overflow: hidden; color: #17191d; background-size: 100% 100%; box-shadow: 0 0 0 1px var(--line), 0 8px 28px -20px rgb(0 0 0 / .5); border-radius: 3px; line-height: 1.2; font-size: calc(18 * var(--pt)) }
 .slide.off .canvas { opacity: .45 }
 .shape { position: absolute; display: flex; flex-direction: column }
@@ -108,15 +107,15 @@ html:not(.dark) .paper:not(.flow) { background: #fff; color: #17191d }
 .formula { display: flex; align-items: center; height: 32px; flex: none; border-bottom: 1px solid var(--line); font-size: 12.5px }
 .formula .name { min-width: 74px; padding: 0 10px; color: var(--output); font-variant-numeric: tabular-nums; white-space: nowrap }
 .formula input { flex: 1; min-width: 0; height: 100%; border: 0; border-left: 1px solid var(--line); padding: 0 10px; background: none; outline: none; font-family: var(--mono); font-size: 12px }
-.formula input:focus { background: var(--tint) }
+.formula input:focus { background: var(--tint); outline: 2px solid var(--mint); outline-offset: -2px }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap }
 .formula .stale { padding: 0 10px; color: var(--amber); font-size: 11.5px; white-space: nowrap }
 .grid { position: relative; flex: 1; min-height: 0; overflow: auto; outline: none; overscroll-behavior: contain }
 .grid .view { position: sticky; top: 0; left: 0; overflow: hidden; user-select: none; -webkit-user-select: none; cursor: cell; touch-action: none }
 .grid .sizer { position: absolute; top: 0; left: 0; pointer-events: none }
 .cells { position: absolute; overflow: hidden; background: var(--canvas) }
-.cells.top.edge { border-bottom: 1.5px solid var(--faint) } .cells.side.edge { border-right: 1.5px solid var(--faint) }
-.cells.corner.edge { border-right: 1.5px solid var(--faint); border-bottom: 1.5px solid var(--faint) }
+.cells.top.edge { border-bottom: 1.5px solid var(--frame) } .cells.side.edge { border-right: 1.5px solid var(--frame) }
+.cells.corner.edge { border-right: 1.5px solid var(--frame); border-bottom: 1.5px solid var(--frame) }
 .rule { position: absolute; left: 0; height: 1px; background: var(--line) } .rule.up { top: 0; width: 1px }
 .cell { position: absolute; display: flex; align-items: flex-end; padding: 1px 5px 2px; overflow: hidden; white-space: pre; line-height: 1.25; background: var(--canvas); background-clip: padding-box; border: solid transparent; border-width: 0 1px 1px 0 }
 .cell span { flex: 1; min-width: 0; overflow: hidden }
@@ -161,7 +160,7 @@ html:not(.dark) .paper:not(.flow) { background: #fff; color: #17191d }
 .code-sheet { --gutter: calc(var(--digits) * 1ch + 30px) }
 .code-sheet, .code textarea { font: calc(var(--size) - 1px)/1.6 var(--mono); tab-size: 4; font-variant-ligatures: none }
 .code-sheet .row { position: relative; min-height: 1.6em; padding: 0 24px 0 var(--gutter); white-space: pre; content-visibility: auto; contain-intrinsic-height: auto 1.6em }
-.code-sheet .row::before { content: attr(data-line); position: absolute; left: 0; width: calc(var(--gutter) - 16px); text-align: right; color: var(--faint); user-select: none }
+.code-sheet .row::before { content: attr(data-line); position: absolute; left: 0; width: calc(var(--gutter) - 16px); text-align: right; color: var(--muted); user-select: none }
 .code-sheet.wraps .row { white-space: pre-wrap; overflow-wrap: anywhere }
 .code textarea {
   position: absolute; inset: 12px 0 0 0; width: 100%; height: calc(100% - 12px); margin: 0; border: 0; outline: none; resize: none; overflow: hidden; background: none;
@@ -188,7 +187,7 @@ html:not(.dark) .paper:not(.flow) { background: #fff; color: #17191d }
 .check { float: left; width: 14px; height: 14px; margin: .32em 0 0 -1.5em; border: 1.4px solid var(--muted); border-radius: 4px }
 .check.done { background: var(--mint); border-color: var(--mint) }
 .check.done::after { content: ""; display: block; width: 6px; height: 3px; margin: 2.5px 0 0 2.2px; border: solid var(--canvas); border-width: 0 0 1.6px 1.6px; transform: rotate(-45deg) }
-.markdown blockquote { padding-left: 14px; border-left: 3px solid var(--faint); color: var(--output) }
+.markdown blockquote { padding-left: 14px; border-left: 3px solid var(--frame); color: var(--output) }
 .markdown blockquote > :last-child { margin-bottom: 0 }
 .markdown .note { --hue: var(--azure); border-left-color: var(--hue); color: inherit }
 .note.tip { --hue: var(--mint) } .note.important { --hue: var(--iris) } .note.warning { --hue: var(--amber) } .note.caution { --hue: var(--bad) }

@@ -42,7 +42,7 @@ MUTATIONS = [
      SERVICE, "attacks::links_left"),
     ("attach-late-link", "files", [("src/commands.rs", "libc::O_NONBLOCK | libc::O_NOFOLLOW_ANY", "libc::O_NONBLOCK")],
      SERVICE, "attacks::links_left"),
-    ("read-other-memory", "files", [("crates/memory/src/archive.rs", "FROM memory_blocks b WHERE project=?1 AND (thread=?2 OR shared=1 OR {FAMILY_BLOCK}) AND id=?4",
+    ("read-other-memory", "files", [("crates/memory/src/archive/read.rs", "FROM memory_blocks b WHERE project=?1 AND (thread=?2 OR shared=1 OR {FAMILY_BLOCK}) AND id=?4",
                                      "FROM memory_blocks b WHERE (project=?1 OR 1) AND (thread=?2 OR 1 OR {FAMILY_BLOCK}) AND id=?4")],
      SERVICE, "attacks::a_source_id"),
     # Keep a throwing statement so Swift still type-checks the catch under -warnings-as-errors.

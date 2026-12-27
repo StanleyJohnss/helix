@@ -57,7 +57,7 @@ private struct ContextReading {
 
 @MainActor
 struct HelixUsageControl: View {
-    enum Meter { case usage, context }
+    enum Meter: String { case usage, context }
     static let panelWidth: CGFloat = 310
     typealias Compaction = @MainActor () async throws -> Bool
     private let account: String?
@@ -123,7 +123,7 @@ struct HelixUsageControl: View {
                     let now = Date.now
                     let windows = report.current(at: now)
                     let limit = windows.min { $0.remaining < $1.remaining }
-                    MeterButton(title: "Usage", value: limit.map { $0.percent + " left" },
+                    MeterButton(meter: .usage, title: "Usage", value: limit.map { $0.percent + " left" },
                                 hint: account == nil ? "Usage for this chat" : hint(windows, now: now),
                                 warning: paused || (limit?.remaining ?? 100) < 10, open: presented(.usage)) {
                         HelixGlyph(.gauge, size: 16)
@@ -132,7 +132,7 @@ struct HelixUsageControl: View {
                 .anchorPreference(key: MeterAnchors.self, value: .bounds) { [.usage: $0] }
             }
             if reading.input != nil || selected == .context {
-                MeterButton(title: "Context", value: reading.share, hint: reading.hint,
+                MeterButton(meter: .context, title: "Context", value: reading.share, hint: reading.hint,
                             warning: (reading.fraction ?? 0) >= 0.85, open: presented(.context)) {
                     gauge
                 }
@@ -157,6 +157,10 @@ struct HelixUsageControl: View {
                     case .context: contextDetails
                     }
                 }
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("helix.meter." + selected.rawValue)
+                .accessibilityLabel(selected == .usage ? "Usage details" : "Context details")
+                .accessibilityAction(.escape) { self.selected = nil }
                 .id(selected)
                 .transition(.scale(scale: 0.96, anchor: .bottom).combined(with: .opacity))
             }
@@ -262,10 +266,11 @@ struct HelixUsageControl: View {
                 } label: {
                     HStack(spacing: 5) {
                         Text("Manage usage")
-                        Image(systemName: "arrow.up.right").font(.caption)
+                        Image(systemName: "arrow.up.right").font(.caption).accessibilityHidden(true)
                     }
                 }
                 .help("Open ChatGPT usage in your default browser")
+                .accessibilityIdentifier("helix.meter.manage")
                 #if HELIX_UI_TESTING
                 .disabled(true)
                 #endif
@@ -277,6 +282,9 @@ struct HelixUsageControl: View {
                 }
                 .fixedSize()
                 .help("Show chat usage details")
+                .accessibilityIdentifier("helix.meter.details")
+                .accessibilityLabel("Chat usage details")
+                .accessibilityHint("Shows a breakdown of usage for this chat.")
             }
         }
         .buttonStyle(UsageActionStyle())
@@ -310,24 +318,26 @@ struct HelixUsageControl: View {
         return amount < 0.0001 ? "<" + 0.0001.formatted(small) : amount.formatted(small)
     }
 
-    private static var cachedShade: Color { .helixMint.opacity(0.55) }
+    private var usedShade: Color { (reading.fraction ?? 0) >= 0.85 ? .helixAmber : .helixMint }
+    private var cachedShade: Color { usedShade.opacity(0.8) }
 
     private var contextBar: some View {
         let used = min(1, max(0, reading.fraction ?? 0))
         let cached = used * min(1, max(0, reading.cacheShare ?? 0))
-        let full = used >= 0.85
         let mark = reading.limit.flatMap { limit in reading.window.map { Double(limit) / Double($0) } }
         return GeometryReader { track in
             ZStack(alignment: .leading) {
-                Color.helixLine
+                Color.helixTint
                 if used > 0 {
-                    (full ? Color.helixAmber : .helixMint)
-                        .frame(width: max(4, track.size.width * used))
+                    usedShade.frame(width: max(4, track.size.width * used))
                 }
                 if cached > 0 {
-                    // The cached part of the input is the lighter shade.
-                    Color.helixPopover.opacity(0.45)
+                    // The seam distinguishes cached input even when both shades look alike.
+                    Color.helixPopover.overlay(cachedShade)
                         .frame(width: track.size.width * cached)
+                        .overlay(alignment: .trailing) {
+                            if cached < used { Color.helixPopover.frame(width: 1) }
+                        }
                 }
             }
             .clipShape(Capsule())
@@ -352,8 +362,8 @@ struct HelixUsageControl: View {
             }
         }
         return HStack(spacing: 12) {
-            key(.helixMint, "Used")
-            if reading.cached != nil { key(Self.cachedShade, "Cached") }
+            key(usedShade, "Used")
+            if reading.cached != nil { key(cachedShade, "Cached") }
             Spacer(minLength: 0)
             if let limit = reading.limit { Text("Near limit at " + short(limit)) }
         }
@@ -414,7 +424,8 @@ private struct ResetNoticeRow: View {
                     Text(notice.text).frame(maxWidth: .infinity, alignment: .leading)
                 }
                 if notice.dismissible {
-                    HelixIconButton("xmark", "Dismiss reset notice", size: 22, glyphSize: 12) {
+                    HelixIconButton("xmark", "Dismiss reset notice", id: "usage.reset.dismiss",
+                                    hint: "Hides this notice without changing reset alerts.", size: 22, glyphSize: 12) {
                         resets.dismiss(notice.id)
                     }
                 }
@@ -459,6 +470,8 @@ private struct MissingPlanReading: View {
                     website.show(account, name: name)
                 }
                 .buttonStyle(UsageActionStyle())
+                .accessibilityIdentifier("helix.meter.usage.signIn")
+                .accessibilityHint("Opens a separate window to connect ChatGPT Usage.")
             }
         }
         .font(.callout).foregroundStyle(.secondary)
@@ -497,6 +510,7 @@ private struct UsageActionStyle: ButtonStyle {
 }
 
 private struct MeterButton<Icon: View>: View {
+    let meter: HelixUsageControl.Meter
     let title: String
     let value: String?
     let hint: String
@@ -529,10 +543,11 @@ private struct MeterButton<Icon: View>: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .focusEffectDisabled()
         .help(hint)
         .accessibilityLabel(title)
-        .accessibilityValue(hint)
+        .accessibilityIdentifier("helix.composer." + meter.rawValue)
+        .accessibilityValue((open ? "Expanded, " : "Collapsed, ") + hint)
+        .accessibilityHint(open ? "Hides the details. Escape also closes them." : "Shows details above the message field.")
         .onHover { hovering = $0 }
         .helixMotion(HelixMotion.quick, value: open)
         .onChange(of: open) { _, open in if !open { hovering = false } }
@@ -564,10 +579,12 @@ private struct CompactContext: View {
                 }
                 .disabled(busy || action == nil)
                 .help("Use saved instructions, notes and source links on the next request. The original chat stays available.")
+                .accessibilityIdentifier("helix.meter.compact")
                 if let showMemory {
                     Spacer()
                     Button("Working memory", action: showMemory)
                         .help("Open working notes and version history")
+                        .accessibilityIdentifier("helix.meter.memory")
                 }
             }
             .buttonStyle(.bordered)
@@ -624,7 +641,7 @@ private struct UsageBar: View {
             }
             GeometryReader { track in
                 ZStack(alignment: .leading) {
-                    Capsule().fill(Color.helixLine)
+                    Capsule().fill(Color.helixTint)
                     if limit.remaining > 0 {
                         Capsule().fill(limit.remaining < 10 ? Color.helixAmber : fill)
                             .frame(width: max(4, track.size.width * limit.remaining / 100))

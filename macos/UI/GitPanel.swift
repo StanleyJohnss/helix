@@ -277,7 +277,7 @@ import SwiftUI
                 VStack(spacing: 0) {
                     header(state)
                     Divider()
-                    HelixSegments(items: HelixGitPage.allCases.map { ($0, $0.rawValue, nil) }, selection: $page)
+                    HelixSegments(id: "git.page", label: "Git views", items: HelixGitPage.allCases.map { ($0, $0.rawValue, nil) }, selection: $page)
                         .padding(.horizontal, 10).padding(.vertical, 6)
                     if let error = model.error {
                         let message = Text(verbatim: error).font(.callout).foregroundStyle(Color.helixBad)
@@ -330,7 +330,7 @@ import SwiftUI
             Text(verbatim: error).font(.callout).foregroundStyle(Color.helixBad).textSelection(.enabled)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading).padding(12)
         } else {
-            ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+            ProgressView().helixStatus("git.loading", "Loading Git status").controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
@@ -347,17 +347,22 @@ import SwiftUI
                 let ahead = state.number("ahead"), behind = state.number("behind"), gone = state["ahead"] is NSNull
                 Text(verbatim: gone ? "Upstream gone" : "↑\(ahead) ↓\(behind)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                     .help(gone ? "\(state.string("upstream")) no longer exists" : "\(ahead) ahead of and \(behind) behind \(state.string("upstream")), as of the last fetch")
+                    .accessibilityIdentifier("helix.git.upstream")
                     .accessibilityLabel(gone ? "Upstream gone" : "\(ahead) ahead, \(behind) behind \(state.string("upstream"))")
             }
-            if model.busy != nil || model.readingHub { ProgressView().controlSize(.small) }
+            if model.busy != nil || model.readingHub {
+                ProgressView().helixStatus("git.progress", "Updating Git status").controlSize(.small)
+            }
             if !copy {
-                HelixIconButton("doc.text.magnifyingglass", "Review changes with Astra", size: 25) {
+                HelixIconButton("doc.text.magnifyingglass", "Review changes with Astra", id: "git.startReview",
+                                hint: "Asks a new agent to review this folder’s changes.", size: 25) {
                     let main = session.projects.first { $0.recordID == model.project }?.string("path") == model.folder
                     session.startReview(project: model.project, folder: main ? nil : model.folder)
                 }
                 .disabled(!session.connected)
             }
-            HelixIconButton("arrow.clockwise", "Refresh", size: 25) {
+            HelixIconButton("arrow.clockwise", "Refresh", id: "git.refresh",
+                            hint: "Reads the latest status from Git.", size: 25) {
                 Task {
                     model.error = nil
                     model.notice = nil
@@ -417,10 +422,12 @@ import SwiftUI
             .contentShape(Rectangle())
             .onTapGesture(count: 2) { open(path) }
             .onTapGesture { detail = .file(path: path, staged: staged) }
-            HelixIconButton("doc.text.magnifyingglass", "Review changes to " + path, size: 22) {
+            HelixIconButton("doc.text.magnifyingglass", "Review changes to " + path, id: "git.review.\(staged).\(path)",
+                            hint: "Opens this file’s diff.", size: 22) {
                 detail = .file(path: path, staged: staged)
             }
-            HelixIconButton(staged ? "minus" : "plus", "\(staged ? "Unstage" : "Stage") \(path)", size: 22) {
+            HelixIconButton(staged ? "minus" : "plus", "\(staged ? "Unstage" : "Stage") \(path)", id: "git.stage.\(staged).\(path)",
+                            hint: "Changes which edits are included in the next commit.", size: 22) {
                 Task { await model.stage(!staged, [file]) }
             }
             .disabled(locked)
@@ -441,9 +448,11 @@ import SwiftUI
 
     // MARK: Commit and push
 
-    private func field(_ label: String, _ text: Binding<String>, lines: ClosedRange<Int> = 1...1) -> some View {
+    private func field(_ label: String, _ text: Binding<String>, id: String, lines: ClosedRange<Int> = 1...1) -> some View {
         TextField(label, text: text, axis: lines.upperBound > 1 ? .vertical : .horizontal)
             .textFieldStyle(.plain).font(.callout).lineLimit(lines)
+            .accessibilityLabel(Text(verbatim: label))
+            .accessibilityIdentifier("helix.git." + id)
             .padding(.horizontal, 8).padding(.vertical, 6)
             .background(Color.helixCanvas, in: HelixShape(7, .continuous))
             .overlay(HelixShape(7, .continuous).strokeBorder(Color.helixComposerLine, lineWidth: 1))
@@ -451,9 +460,11 @@ import SwiftUI
 
     private var commit: some View {
         VStack(alignment: .trailing, spacing: 8) {
-            field("Commit message", $model.message, lines: 2...8)
+            field("Commit message", $model.message, id: "message", lines: 2...8)
             Button(model.busy == "commit" ? "Committing…" : "Commit") { Task { await model.commit() } }
                 .buttonStyle(.helixPrimary).disabled(!model.canCommit || !session.connected)
+                .accessibilityIdentifier("helix.git.commit")
+                .accessibilityHint("Creates a local commit with the staged changes.")
         }
     }
 
@@ -477,6 +488,8 @@ import SwiftUI
                         Task { await model.pushBranch() }
                     }
                     .buttonStyle(.helixSoft).disabled(locked || (published && ahead == 0))
+                    .accessibilityIdentifier("helix.git.push")
+                    .accessibilityHint("Sends this branch to the remote repository.")
                 }
                 if published, behind > 0 {
                     note("The remote branch has \(behind) \(behind == 1 ? "commit" : "commits") that this one lacks. Bring them in before pushing.")
@@ -523,14 +536,16 @@ import SwiftUI
         if model.request.open {
             VStack(alignment: .leading, spacing: 8) {
                 heading("New pull request")
-                field("Title", $model.request.title)
-                field("Description", $model.request.details, lines: 3...10)
-                field("Base branch", $model.request.base)
+                field("Title", $model.request.title, id: "pull.title")
+                field("Description", $model.request.details, id: "pull.description", lines: 3...10)
+                field("Base branch", $model.request.base, id: "pull.base")
                 Toggle("Draft", isOn: $model.request.draft).toggleStyle(.checkbox).font(.callout)
+                    .accessibilityIdentifier("helix.git.pull.draft")
                 Text(verbatim: "\(head) → \(repo.string("name")) \(model.request.base)").font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Button("Cancel") { model.request.open = false }.buttonStyle(.helixSoft)
+                        .accessibilityIdentifier("helix.git.pull.cancel")
                     Spacer()
                     Button(model.busy == "pr_create" ? "Creating…" : "Create Pull Request") {
                         Task {
@@ -539,6 +554,8 @@ import SwiftUI
                         }
                     }
                     .buttonStyle(.helixPrimary)
+                    .accessibilityIdentifier("helix.git.pull.create")
+                    .accessibilityHint("Opens a pull request on GitHub.")
                     .disabled(locked || model.request.title.trimmingCharacters(in: .whitespaces).isEmpty
                               || model.request.base.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
@@ -551,6 +568,8 @@ import SwiftUI
                      : "Publish the branch to open a pull request in \(repo.string("name")).")
                 Spacer(minLength: 8)
                 Button("New Pull Request…") { model.compose() }.buttonStyle(.helixSoft)
+                    .accessibilityIdentifier("helix.git.pull.compose")
+                    .accessibilityHint("Opens the form for a new pull request.")
                     .disabled(locked || model.push?.flag("published") != true)
             }
         }
@@ -563,7 +582,7 @@ import SwiftUI
                 Text(verbatim: "#\(pull.number("number")) \(pull.string("title"))").font(.callout.weight(.medium))
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 8)
-                external(pull.string("url"), "Open on GitHub")
+                external(pull.string("url"), "Open pull request on GitHub", id: "pull")
             }
             note([state == "OPEN" && pull.flag("draft") ? "Draft" : state.capitalized,
                   "into \(hub.object("repo").string("name")) \(pull.string("base"))",
@@ -592,14 +611,16 @@ import SwiftUI
         }
     }
 
-    @ViewBuilder private func external(_ address: String, _ label: String) -> some View {
+    @ViewBuilder private func external(_ address: String, _ label: String, id: String) -> some View {
         if let url = HelixFormat.webURL(address) {
-            HelixIconButton("arrow.up.right", label, size: 22) { NSWorkspace.shared.open(url) }
+            HelixIconButton("arrow.up.right", label, id: "git.open." + id,
+                            hint: "Opens the link in the default browser.", size: 22) { NSWorkspace.shared.open(url) }
         }
     }
 
     private func check(_ item: HelixObject) -> some View {
-        let state = item.string("state")
+        let state = item.string("state"), name = item.string("name")
+        let id = "check." + item.string("workflow") + "." + name
         let look: (String, Color, String) = switch state {
         case "passed": ("checkmark.circle", .helixMuted, "Passed")
         case "failed": ("xmark.circle", .helixBad, "Failed")
@@ -607,18 +628,24 @@ import SwiftUI
         default: ("clock", .helixAmber, "Pending")
         }
         return HStack(spacing: 6) {
-            Image(systemName: look.0).foregroundStyle(look.1).accessibilityLabel(look.2)
-            Text(verbatim: item.string("name")).font(.callout).lineLimit(1).truncationMode(.middle)
+            Image(systemName: look.0).foregroundStyle(look.1).accessibilityHidden(true)
+            Text(verbatim: name).font(.callout).lineLimit(1).truncationMode(.middle)
+                .accessibilityIdentifier("helix.git." + id)
+                .accessibilityLabel(Text(verbatim: name))
+                .accessibilityValue(Text(verbatim: look.2))
             Spacer(minLength: 0)
             if state == "failed" {
                 Button("Send to Chat") { Task { await model.send(check: item) } }.buttonStyle(.helixSoft)
+                    .accessibilityIdentifier("helix.git.quote." + id)
+                    .accessibilityHint(Text(verbatim: "Adds the failure for \(name) to the draft."))
             }
-            external(item.string("url"), "Open \(item.string("name"))")
+            external(item.string("url"), "Open \(name)", id: id)
         }
     }
 
     private func comment(_ item: HelixObject) -> some View {
         let path = item.string("path"), line = item.number("line")
+        let id = "comment." + (URL(string: item.string("url"))?.fragment ?? item.string("date"))
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Text(verbatim: item.string("author", "Someone")).font(.caption.weight(.medium))
@@ -633,7 +660,9 @@ import SwiftUI
                 .lineLimit(12).fixedSize(horizontal: false, vertical: true)
             HStack(spacing: 4) {
                 Button("Send to Chat") { Task { await model.send(comment: item) } }.buttonStyle(.helixSoft)
-                external(item.string("url"), "Open on GitHub")
+                    .accessibilityIdentifier("helix.git.quote." + id)
+                    .accessibilityHint("Adds this comment to the draft.")
+                external(item.string("url"), "Open comment on GitHub", id: id)
             }
         }
         .padding(10)

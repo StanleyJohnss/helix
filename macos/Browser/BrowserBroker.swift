@@ -444,6 +444,9 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
               let responder = window.firstResponder as? NSView else { return false }
         if tab.resident, tab.web.window === window,
            responder === tab.web || responder.isDescendant(of: tab.web) { return true }
+        // A toolbar button can own the keyboard before the user has clicked in the panel.
+        // The last mouse event alone is not evidence that Command-W belongs to this tab.
+        if window !== agentWindow, responder is NSControl, workspace.contains(responder, in: window) { return true }
         guard let editor = responder as? NSTextView, editor.isFieldEditor,
               let field = editor.delegate as? NSTextField, let area = tab.addressArea,
               area.window === window, field.window === window else { return false }

@@ -49,7 +49,11 @@ import SwiftUI
                 HelixUsageDetails(session: session)
                 HStack {
                     Spacer()
-                    Button("Done") { session.dialog = nil }.keyboardShortcut(.defaultAction)
+                    Button("Done") { session.dialog = nil }
+                        .accessibilityIdentifier("helix.usage.done")
+                        .accessibilityHint("Returns to the chat.")
+                        .keyboardShortcut(.defaultAction)
+                        .background(HelixEscapeKey(enabled: true) { session.dialog = nil })
                 }
             case .update:
                 HelixUpdateDetails(session: session)
@@ -64,6 +68,22 @@ import SwiftUI
         }
         .padding(24)
         .frame(width: 430)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(title)
+        .accessibilityIdentifier("helix.dialog." + dialog.id)
+        .accessibilityAddTraits(.isModal)
+    }
+
+    private var title: String {
+        switch dialog {
+        case .newProject, .linkProject: "New Project"
+        case .projectFolders: "Project Folders"
+        case .worktrees: "Git Worktrees"
+        case .usage: "Chat usage"
+        case .update: "Helix updates"
+        case .deleteProject: "Delete Project"
+        case .deleteThread: "Delete Chat"
+        }
     }
 
     private var linking: String? {
@@ -81,6 +101,9 @@ import SwiftUI
                     .fixedSize(horizontal: false, vertical: true)
             }
             TextField("Project name", text: $name)
+                .accessibilityIdentifier("helix.project.name")
+                .accessibilityLabel("Project name")
+                .accessibilityHint("Name the project as it will appear in the sidebar.")
                 .textFieldStyle(.roundedBorder)
                 .controlSize(.large)
             folders(nil)
@@ -93,6 +116,7 @@ import SwiftUI
                                        folders: Array(directories.dropFirst()), forChat: linking)
                 }
                     .keyboardShortcut(.defaultAction)
+                    .accessibilityIdentifier("helix.project.create")
                     .disabled(validName.isEmpty || !session.connected || session.working.contains("newProject"))
                     .disabled(linking != nil && (session.threadID != linking || !session.canAssignProject))
             }
@@ -119,6 +143,8 @@ import SwiftUI
                 Text(directories.isEmpty ? "New folder managed by Helix" : "Folders")
                 Spacer()
                 Button("Add Folders…", action: chooseFolders)
+                    .accessibilityIdentifier("helix.project.addFolders")
+                    .accessibilityHint("Opens a folder picker. The first folder is the primary folder.")
             }
             if !directories.isEmpty {
                 ScrollView {
@@ -126,13 +152,15 @@ import SwiftUI
                         ForEach(directories, id: \.self) { path in
                             let primary = path == directories.first
                             HStack(spacing: 6) {
-                                Image(systemName: "folder").foregroundStyle(.secondary)
+                                Image(systemName: "folder").foregroundStyle(.secondary).accessibilityHidden(true)
                                 Text(verbatim: path)
                                     .lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(path)
                                 Spacer(minLength: 0)
                                 if primary { Text("Primary").font(.caption).foregroundStyle(.secondary) }
                                 if !primary || project == nil {
-                                    HelixIconButton("xmark.circle", "Remove " + path, size: 24) {
+                                    HelixIconButton("xmark.circle", "Remove " + path, id: "project.removeFolder.\(path)",
+                                                    hint: "Removes the folder from this list. Its files stay on disk.",
+                                                    size: 24) {
                                         directories.removeAll { $0 == path }
                                     }
                                 }
@@ -189,6 +217,8 @@ import SwiftUI
                         if case .changes(item.recordID) = session.inspector { session.inspector = nil }
                     }
                 }
+                .accessibilityIdentifier("helix.dialog.delete." + type)
+                .accessibilityHint(message)
                 .disabled(session.working.contains("delete") || !session.connected)
             }
         }
@@ -196,6 +226,8 @@ import SwiftUI
 
     private var cancel: some View {
         Button("Cancel") { session.dialog = nil }
+            .accessibilityIdentifier("helix.dialog.cancel")
+            .accessibilityHint("Closes the dialog without applying changes.")
             .keyboardShortcut(.cancelAction)
             .disabled(session.working.contains("delete") || session.working.contains("newProject") || session.working.contains("folders"))
     }

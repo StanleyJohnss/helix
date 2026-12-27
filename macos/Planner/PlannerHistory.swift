@@ -18,7 +18,8 @@ struct PlannerHistory: View {
                 Text("Run history").font(.headline).accessibilityAddTraits(.isHeader)
                 Spacer()
                 if task.last != nil {
-                    HelixIconButton("arrow.clockwise", "Refresh run history", size: 23) {
+                    HelixIconButton("arrow.clockwise", "Refresh run history", id: "schedule.refresh",
+                                    hint: "Loads the latest runs of this task.", size: 23) {
                         Task { await load(reload: true) }
                     }
                     .disabled(loading)
@@ -33,12 +34,15 @@ struct PlannerHistory: View {
                     Divider()
                 }
                 if loading {
-                    ProgressView().controlSize(.small)
+                    ProgressView().controlSize(.small).helixStatus("schedule.history.progress", "Loading run history")
                 } else if let error {
                     Text(error.message).foregroundStyle(Color.helixBad).textSelection(.enabled)
                     Button("Try again") { Task { await load(reload: error.reload) } }
+                        .accessibilityIdentifier("helix.schedule.history.retry")
+                        .accessibilityLabel("Retry loading run history")
                 } else if more && !records.isEmpty {
                     Button("Show earlier runs") { Task { await load() } }
+                        .accessibilityIdentifier("helix.schedule.history.more")
                 } else if records.isEmpty {
                     Text("No saved runs.").foregroundStyle(Color.helixOutput)
                 }
@@ -92,6 +96,8 @@ private struct PlannerRunEntry: View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 8) {
                 Label(run.status.capitalized, systemImage: symbol)
+                    .accessibilityIdentifier("helix.schedule.history.status.\(run.id)")
+                    .accessibilityLabel("\(run.status.capitalized)")
                     .foregroundStyle(run.status == "failed" ? Color.helixAmber : Color.helixConversation)
                     .fixedSize()
                 Text(plannerStamp(run.actual, zone: run.zone))
@@ -102,6 +108,8 @@ private struct PlannerRunEntry: View {
                     .foregroundStyle(Color.helixMint)
                     .fixedSize()
                     .accessibilityHint("Open the conversation for this run")
+                    .accessibilityIdentifier("helix.schedule.history.chat." + run.id)
+                    .accessibilityLabel("View chat for \(plannerStamp(run.actual, zone: run.zone))")
             }
             if run.manual == true {
                 Text(run.trigger == nil ? "Manual run" : "Manual run · \(run.delay)").font(.callout).foregroundStyle(Color.helixOutput)

@@ -37,6 +37,8 @@ impl Capture {
     }
 
     pub fn result(self, status: ExitStatus, reason: Option<&str>) -> Result<Value> {
+        // The child can exit before the final drain reaches the archive limit.
+        let reason = reason.or(self.full.then_some("output_limit"));
         let ok = reason.is_none() && status.success();
         let mut value = json!({
             "ok": ok, "exit_code": status.code(), "signal": status.signal(),
@@ -194,4 +196,20 @@ fn fuzz_worker_output() {
             assert!(info["width"].is_u64() && info["height"].is_u64());
         }
     });
+}
+
+#[test]
+fn a_full_archive_during_the_final_drain_reports_the_limit() {
+    let capture = Capture {
+        image: false,
+        full: true,
+        bytes: MAX_OUTPUT,
+        first: vec![],
+        last: vec![],
+    };
+    // The child exit won the select before the final queued bytes were read.
+    let result = capture.result(ExitStatus::from_raw(0), None).unwrap();
+    assert_eq!(result["ok"], false);
+    assert_eq!(result["truncated"], true);
+    assert_eq!(result["stop_reason"], "output_limit");
 }

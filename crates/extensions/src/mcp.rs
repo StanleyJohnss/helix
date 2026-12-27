@@ -36,9 +36,8 @@ struct ServerProcess(Child);
 
 impl ServerProcess {
     fn running(&self) -> bool {
-        self.0
-            .id()
-            .is_some_and(|pid| matches!(helix_worker::has_exited(pid), Ok(false)))
+        let Some(pid) = self.0.id() else { return false };
+        matches!(helix_process::child_exited(pid), Ok(false))
     }
 
     fn stop(&self) {

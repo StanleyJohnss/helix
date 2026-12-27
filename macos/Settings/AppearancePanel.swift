@@ -27,6 +27,9 @@ struct AppearancePanel: View {
                     get: { appearance.selection.paired },
                     set: { appearance.selection.matchSystem($0) }))
                     .toggleStyle(.switch)
+                    .accessibilityIdentifier("helix.settings.appearance.matchSystem")
+                    .accessibilityLabel("Match System with Separate Themes")
+                    .accessibilityHint("Uses a different theme for each system appearance.")
                 if appearance.selection.paired {
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 22) { pair }
@@ -84,10 +87,9 @@ struct AppearancePanel: View {
         SettingsGroup("Chat text") {
             SettingsRow("Font") {
                 if HelixTypography.available || HelixStyle.current.textFace != nil {
-                    HelixSegments(items: [(value: false, title: HelixStyle.current.textFace ?? "Inter", icon: nil),
+                    HelixSegments(id: "settings.font", label: "Chat font", items: [(value: false, title: HelixStyle.current.textFace ?? "Inter", icon: nil),
                                           (value: true, title: "System", icon: nil)],
                                   selection: $appearance.typography.system)
-                        .accessibilityElement(children: .contain).accessibilityLabel("Chat font")
                 } else {
                     Text("System").foregroundStyle(.secondary)
                 }
@@ -99,10 +101,12 @@ struct AppearancePanel: View {
                         .buttonStyle(.link)
                         .disabled(Int(type.size) == HelixTypography.normal)
                         .accessibilityLabel("Reset text size to \(HelixTypography.normal) points")
+                        .accessibilityIdentifier("helix.settings.font.reset")
                     Text("\(Int(type.size)) pt").monospacedDigit()
                     Stepper("Chat text size", value: $appearance.typography.size,
                             in: CGFloat(HelixTypography.sizes.lowerBound)...CGFloat(HelixTypography.sizes.upperBound))
                         .labelsHidden()
+                        .accessibilityIdentifier("helix.settings.font.size")
                         .accessibilityValue("\(Int(type.size)) points")
                 }
             }
@@ -131,10 +135,12 @@ struct AppearancePanel: View {
             ForEach(HelixStyle.all.filter { $0.modes != .dark }) { Text($0.name).tag($0.id) }
         }
         .accessibilityLabel("Light theme")
+        .accessibilityIdentifier("helix.settings.appearance.light")
         Picker("Dark", selection: $appearance.selection.dark) {
             ForEach(HelixStyle.all.filter { $0.modes != .light }) { Text($0.name).tag($0.id) }
         }
         .accessibilityLabel("Dark theme")
+        .accessibilityIdentifier("helix.settings.appearance.dark")
     }
 }
 
@@ -174,6 +180,8 @@ struct AppearancePanel: View {
             if !message.isEmpty {
                 Label(message, systemImage: failed ? "exclamationmark.triangle" : "checkmark.circle")
                     .font(.callout).foregroundStyle(failed ? Color.helixBad : Color.helixOutput)
+                    .accessibilityIdentifier("helix.settings.appearance.fileResult")
+                    .onChange(of: message, initial: true) { AccessibilityNotification.Announcement(message).post() }
                     .fixedSize(horizontal: false, vertical: true)
             } else if custom {
                 Text("Using \(appearance.selection.style.name)").font(.callout).foregroundStyle(Color.helixMuted)
@@ -259,6 +267,7 @@ struct AppearancePanel: View {
                     return "Choose the copy below to see your edits as you save."
                 }
             }
+            .accessibilityIdentifier("helix.settings.appearance.duplicate")
             Button("Open Themes Folder") {
                 perform {
                     guard NSWorkspace.shared.open(try appearance.themesDirectory()) else {
@@ -267,6 +276,7 @@ struct AppearancePanel: View {
                     return ""
                 }
             }
+            .accessibilityIdentifier("helix.settings.appearance.folder")
             Divider()
             Button("Import Theme…", action: importFile)
             Button("Export…") {
@@ -289,6 +299,9 @@ struct AppearancePanel: View {
         }
         .menuStyle(.borderlessButton).menuIndicator(.hidden)
         .fixedSize().help("More theme actions")
+        .accessibilityIdentifier("helix.settings.appearance.files")
+        .accessibilityLabel("Import or export a theme")
+        .accessibilityHint("Shows file actions for custom themes.")
     }
 
     private func perform(_ operation: () throws -> String) {
@@ -343,6 +356,8 @@ private struct DockIconChoice: View {
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
         .accessibilityLabel("\(icon.rawValue.capitalized) Dock icon")
+        .accessibilityIdentifier("helix.settings.dock.\(icon.rawValue)")
+        .accessibilityHint("Changes the Helix icon in the Dock.")
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
@@ -379,6 +394,9 @@ private struct ThemeChoice: View {
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
         .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("helix.settings.mode.\(theme.rawValue)")
+        .accessibilityLabel("\(theme.rawValue.capitalized) mode")
+        .accessibilityHint("Changes the window appearance.")
     }
 
     private var preview: some View {
@@ -444,6 +462,10 @@ private struct StyleChoice: View {
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
         .help(style.name)
+        .accessibilityIdentifier("helix.settings.theme." + style.id)
+        .accessibilityLabel(Text(verbatim: style.name))
+        .accessibilityValue(style.modes == .both ? "Light and dark" : style.modeNote)
+        .accessibilityHint("Applies this theme and turns off separate light and dark themes.")
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 

@@ -3,6 +3,7 @@ use std::path::Path;
 
 fn main() -> Result<()> {
     // Updater staging directories, handoff files and signing keys belong to the current user.
+    // SAFETY: only this process's mask changes, before creating files or threads.
     unsafe {
         libc::umask(0o077);
     }

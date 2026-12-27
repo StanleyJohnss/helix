@@ -51,14 +51,18 @@ struct HelixMacControlsPanel: View {
                     Button("Show in Finder") {
                         NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
                     }
+                    .accessibilityIdentifier("helix.settings.mac.reveal")
+                    .accessibilityLabel("Show Helix in Finder")
                 }
             }
             HStack(spacing: 10) {
                 Button("Verify Access") { Task { await access.verifyScreenRecording() } }
                     .help("Check both permissions without taking a snapshot. macOS may ask for access.")
+                    .accessibilityIdentifier("helix.settings.mac.verify")
                 if canRestart && needsAccess {
                     Button("Restart Helix", action: restart)
                         .help("Restart if macOS hasn’t applied a new permission.")
+                        .accessibilityIdentifier("helix.settings.mac.restart")
                 }
             }
             .disabled(access.checking)
@@ -102,6 +106,9 @@ struct HelixMacControlsPanel: View {
                 Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.helixMint).accessibilityHidden(true)
             }
             Text(status).font(.callout).foregroundStyle(.secondary)
+                .accessibilityIdentifier("helix.settings.mac.status." + destination)
+                .accessibilityLabel(name + " access")
+                .accessibilityValue(status)
         }
         let settings = Button {
             #if !HELIX_UI_TESTING
@@ -112,6 +119,8 @@ struct HelixMacControlsPanel: View {
             Text(allowed ? "Manage…" : "Open Settings…").frame(minWidth: 96)
         }
         .accessibilityLabel("Manage \(name) in System Settings")
+        .accessibilityIdentifier("helix.settings.mac.open." + destination)
+        .accessibilityHint("Opens this permission in macOS System Settings.")
         .disabled(access.checking)
         return ViewThatFits(in: .horizontal) {
             HStack(spacing: 10) {

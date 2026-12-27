@@ -43,18 +43,21 @@ struct HelixSelectionBar: View {
 
     var body: some View {
         HStack(spacing: 2) {
-            button("Ask Astra", action: ask)
-            button("Comment", action: comment)
-            if let copy { button("Copy", action: copy) }
+            button("Ask Astra", id: "ask", hint: "Adds the selection to your message.", action: ask)
+            button("Comment", id: "comment", hint: "Writes a comment on this selection.", action: comment)
+            if let copy { button("Copy", id: "copy", hint: "Copies the selected text.", action: copy) }
         }
         .padding(3)
         .modifier(HelixFloating())
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Selection")
+        .accessibilityIdentifier("helix.selection")
     }
 
-    private func button(_ title: String, action: @escaping () -> Void) -> some View {
+    private func button(_ title: String, id: String, hint: String, action: @escaping () -> Void) -> some View {
         Button(action: action) { HelixBarLabel(title) }.buttonStyle(.plain)
+            .accessibilityIdentifier("helix.selection." + id)
+            .accessibilityHint(hint)
     }
 }
 
@@ -82,6 +85,7 @@ struct HelixCommentEditor: View {
     let save: (String) -> Void
     @State private var text = ""
     @FocusState private var focused: Bool
+    @State private var anchor = HelixFocusAnchor()
 
     private var trimmed: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -90,13 +94,20 @@ struct HelixCommentEditor: View {
             TextField("Add a comment…", text: $text, axis: .vertical)
                 .textFieldStyle(.plain).font(.system(size: 13)).lineLimit(2...6)
                 .focused($focused)
-                .onExitCommand(perform: cancel)
+                .background(anchor.allowsHitTesting(false))
+                .onExitCommand { if anchor.window?.helixComposing != true { cancel() } }
                 .accessibilityLabel("Comment")
+                .accessibilityIdentifier("helix.comment.text")
+                .accessibilityHint("Command-Return saves. Escape cancels.")
             HStack(spacing: 6) {
                 Button("Cancel", action: cancel).buttonStyle(.helixSoft).keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier("helix.comment.cancel")
+                    .accessibilityLabel("Cancel editing comment")
                 Button(action) { save(trimmed) }
                     .buttonStyle(.helixPrimary).controlSize(.small)
                     .keyboardShortcut(.return, modifiers: .command)
+                    .accessibilityIdentifier("helix.comment.save")
+                    .accessibilityHint("Saves this comment.")
                     .disabled(trimmed.isEmpty)
             }
         }
@@ -104,6 +115,10 @@ struct HelixCommentEditor: View {
         .frame(width: 270)
         .modifier(HelixFloating(radius: 12))
         .onChange(of: text) { keep(text) }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("helix.comment.editor")
+        .accessibilityLabel("Comment editor")
+        .accessibilityAction(.escape, cancel)
         .task {
             text = initial
             await Task.yield()
@@ -135,9 +150,11 @@ struct HelixCommentThread: View {
                 HStack(spacing: 6) {
                     Text(comment.author == "astra" ? "Astra" : "You").font(.system(size: 12, weight: .medium))
                     Text(comment.draft ? "Draft" : comment.resolved ? "Resolved" : "Sent")
+                        .accessibilityIdentifier("helix.comment.status")
                         .font(.system(size: 11)).foregroundStyle(Color.helixMuted)
                     Spacer(minLength: 8)
-                    HelixIconButton("xmark", "Close comment", size: 22, glyphSize: 11, action: close)
+                    HelixIconButton("xmark", "Close comment", id: "comment.close",
+                                    hint: "Closes the comment editor.", size: 22, glyphSize: 11, action: close)
                 }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
@@ -161,13 +178,22 @@ struct HelixCommentThread: View {
                 HStack(spacing: 6) {
                     if comment.draft {
                         Button("Edit") { editing = true }.buttonStyle(.helixSoft)
+                            .accessibilityIdentifier("helix.comment.edit")
+                            .accessibilityLabel("Edit draft comment")
                         Button("Delete") { change("delete", nil); close() }.buttonStyle(.helixSoft)
+                            .accessibilityIdentifier("helix.comment.delete")
+                            .accessibilityLabel("Delete comment")
                         Spacer(minLength: 0)
                         Button("Send", action: send).buttonStyle(.helixPrimary).controlSize(.small)
+                            .accessibilityIdentifier("helix.comment.send")
+                            .accessibilityLabel("Send comment to Astra")
                     } else {
                         Button(comment.resolved ? "Reopen" : "Resolve") { change(comment.resolved ? "reopen" : "resolve", nil) }
+                            .accessibilityIdentifier("helix.comment.resolve")
                             .buttonStyle(.helixSoft)
                         Button("Delete") { change("delete", nil); close() }.buttonStyle(.helixSoft)
+                            .accessibilityIdentifier("helix.comment.delete")
+                            .accessibilityLabel("Delete comment")
                         Spacer(minLength: 0)
                     }
                 }
@@ -177,6 +203,11 @@ struct HelixCommentThread: View {
             .padding(10)
             .frame(width: 290)
             .modifier(HelixFloating(radius: 12))
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Document comment")
+            .accessibilityIdentifier("helix.comment.thread")
+            .accessibilityAction(.escape, close)
+            .onExitCommand(perform: close)
         }
     }
 }
@@ -196,6 +227,9 @@ struct HelixCommentTray: View {
                     .font(.system(size: 13, weight: .medium)).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("helix.comment.drafts")
+            .accessibilityValue(listed ? "Expanded" : "Collapsed")
+            .accessibilityHint("Shows draft comments before you send them.")
             .popover(isPresented: $listed, arrowEdge: .top) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
@@ -210,7 +244,11 @@ struct HelixCommentTray: View {
                                     .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
-                                HelixIconButton("xmark", "Delete comment", size: 22, glyphSize: 11) { remove(comment) }
+                                .accessibilityIdentifier("helix.comment.open." + comment.id)
+                                .accessibilityHint("Opens this draft at its location in the document.")
+                                HelixIconButton("xmark", "Delete comment", id: "comment.delete.\(comment.id)",
+                                                hint: "Removes this draft comment.",
+                                                size: 22, glyphSize: 11) { remove(comment) }
                             }
                             .padding(.horizontal, 10).padding(.vertical, 6)
                         }
@@ -224,10 +262,12 @@ struct HelixCommentTray: View {
             }
             Spacer(minLength: 0)
             Button("Send to Astra", action: send).buttonStyle(.helixPrimary).controlSize(.small)
+                .accessibilityIdentifier("helix.comment.sendAll")
+                .accessibilityHint("Sends all draft comments for this document.")
         }
         .foregroundStyle(Color.helixConversation)
         .padding(.horizontal, 14).frame(height: 40)
-        .overlay(alignment: .top) { Color.helixLine.frame(height: 1) }
+        .overlay(alignment: .top) { Color.helixLine.frame(height: 1).accessibilityHidden(true) }
     }
 }
 
@@ -257,7 +297,7 @@ struct HelixBar<Actions: View>: View {
         .lineLimit(nil)
         .padding(.horizontal, 14).padding(.vertical, 6)
         .background(warning ? Color.helixAmber.opacity(0.09) : .clear)
-        .overlay(alignment: .bottom) { Color.helixLine.frame(height: 1) }
+        .overlay(alignment: .bottom) { Color.helixLine.frame(height: 1).accessibilityHidden(true) }
     }
 
     private var label: some View { Text(verbatim: text).textSelection(.enabled) }

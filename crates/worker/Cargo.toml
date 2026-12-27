@@ -4,7 +4,11 @@ version = "0.3.6"
 edition = "2024"
 license.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
+helix-process = { path = "../process" }
 anyhow.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["fs", "net", "process", "signal", "time"] }

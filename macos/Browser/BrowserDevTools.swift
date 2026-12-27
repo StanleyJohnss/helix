@@ -7,7 +7,8 @@ struct BrowserDevToolsButton: View {
     let broker: HelixBrowserBroker
 
     var body: some View {
-        HelixIconButton("chevron.left.forwardslash.chevron.right", "DevTools", size: 27,
+        HelixIconButton("chevron.left.forwardslash.chevron.right", "DevTools", id: "devTools.toggle",
+                        hint: "Shows or hides DevTools for this page. Option-Command-J.", size: 27,
                         selected: tab.devToolsVisible) {
             broker.manual(tab)
             tab.devToolsVisible.toggle()
@@ -83,9 +84,11 @@ private struct BrowserDevToolsDrawer: View {
                 }
                 Spacer(minLength: 0)
                 viewport
-                HelixIconButton("safari", "Safari Web Inspector", size: 24) { showSafari = true }
+                HelixIconButton("safari", "Safari Web Inspector", id: "devTools.safari",
+                                hint: "Shows how to inspect this page with Safari.", size: 24) { showSafari = true }
                     .popover(isPresented: $showSafari) { inspectorHelp }
-                HelixIconButton("xmark", "Close DevTools", size: 24) {
+                HelixIconButton("xmark", "Close DevTools", id: "devTools.close",
+                                hint: "Keeps the page open.", size: 24) {
                     broker.manual(tab)
                     tab.devToolsVisible = false
                 }
@@ -204,7 +207,8 @@ private struct BrowserDevToolsDrawer: View {
                 }
                 Text(countLabel(filtered.count)).foregroundStyle(Color.helixMuted)
                 Spacer()
-                HelixIconButton("trash", "Clear " + pane.rawValue, size: 22) { clear() }
+                HelixIconButton("trash", "Clear " + pane.rawValue, id: "devTools.clear",
+                                hint: "Removes the recorded entries from this panel.", size: 22) { clear() }
                     .disabled(rows.isEmpty)
             }
             .controlSize(.small).padding(.horizontal, 10).padding(.vertical, 4)
@@ -232,7 +236,8 @@ private struct BrowserDevToolsDrawer: View {
                     TextField("Evaluate JavaScript", text: $expression)
                         .textFieldStyle(.plain).font(.system(size: 12, design: .monospaced))
                         .onSubmit(evaluate)
-                    HelixIconButton("return", "Run JavaScript", size: 22, action: evaluate)
+                    HelixIconButton("return", "Run JavaScript", id: "devTools.run",
+                                    hint: "Evaluates the expression on this page.", size: 22, action: evaluate)
                         .disabled(expression.isEmpty || tab.loading)
                 }
                 .padding(.horizontal, 10).padding(.vertical, 5)

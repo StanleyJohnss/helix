@@ -46,14 +46,14 @@ struct HelixSolidPanel: View {
                     HStack(spacing: 0) {
                         stage
                         if model.drawer != nil {
-                            Color.helixLine.frame(width: 1)
+                            Color.helixLine.frame(width: 1).accessibilityHidden(true)
                             HelixSolidDrawer(model: model).frame(width: 300)
                         }
                     }
                 } else {
                     stage
                     if model.drawer != nil {
-                        Color.helixLine.frame(height: 1)
+                        Color.helixLine.frame(height: 1).accessibilityHidden(true)
                         HelixSolidDrawer(model: model).frame(height: min(300, space.size.height * 0.45))
                     }
                 }
@@ -65,13 +65,14 @@ struct HelixSolidPanel: View {
     private var stage: some View {
         ZStack {
             HelixSolidCanvas(model: model)
-            if !model.ready { ProgressView().controlSize(.small).accessibilityLabel("Building the model") }
+            if !model.ready { ProgressView().controlSize(.small).helixStatus("solid.progress", "Building the model") }
             VStack(alignment: .leading, spacing: 8) {
                 if let hit = model.chosen { HelixSolidCard(model: model, hit: hit, ask: ask, comment: comment) }
                 if let measured = model.measured { HelixMeasureCard(measured: measured) }
                 Spacer(minLength: 0)
                 if let failure = model.failure {
                     Text(failure).font(.system(size: 12)).foregroundStyle(Color.helixBad).textSelection(.enabled).lineLimit(6)
+                        .accessibilityIdentifier("helix.solid.failure")
                         .padding(.horizontal, 10).padding(.vertical, 7).modifier(HelixFloating())
                 }
                 HelixSolidStrip(model: model)
@@ -102,7 +103,10 @@ private struct HelixSolidBar: View {
             .menuStyle(.borderlessButton).fixedSize()
             .padding(.horizontal, 6)
             .help("How the model is drawn")
-            .accessibilityLabel("Display mode, " + model.mode.title)
+            .accessibilityIdentifier("helix.solid.mode")
+            .accessibilityLabel("Display mode")
+            .accessibilityValue(model.mode.title)
+            .accessibilityHint("Changes how the model is drawn.")
             Menu {
                 ForEach(HelixSolidCamera.names, id: \.name) { view in Button(view.name.capitalized) { model.look(view.name) } }
                 Divider()
@@ -111,13 +115,25 @@ private struct HelixSolidBar: View {
                 .menuStyle(.borderlessButton).fixedSize()
                 .padding(.horizontal, 6)
                 .help("Look from a side")
-            HelixIconButton("arrow.up.left.and.down.right.magnifyingglass", "Fit (F)", size: 26) { model.fit() }
-            HelixIconButton("ruler", "Measure between two points", size: 26, selected: model.measuring) {
+                .accessibilityIdentifier("helix.solid.view")
+                .accessibilityLabel("View direction")
+                .accessibilityHint("Looks at the model from a side or fits it in the view.")
+            HelixIconButton("arrow.up.left.and.down.right.magnifyingglass", "Fit (F)", id: "solid.fit",
+                            hint: "Frames the entire model.", size: 26) { model.fit() }
+            HelixIconButton("ruler", "Measure between two points", id: "solid.measure",
+                            hint: "Click two points or use Option and the arrow keys to move, then Return to pick a point.",
+                            value: model.measuring ? "Measuring" : "Off",
+                            size: 26, selected: model.measuring) {
                 model.measuring.toggle()
-                if model.measuring { model.choose(nil) }
+                if model.measuring {
+                    model.choose(nil)
+                    if let view = model.view { view.window?.makeFirstResponder(view) }
+                }
             }
             if !model.hidden.isEmpty {
                 Button("Show All") { model.showAll() }.buttonStyle(.helixSoft).padding(.leading, 4)
+                    .accessibilityIdentifier("helix.solid.showAll")
+                    .accessibilityLabel("Show all parts")
             }
             Spacer(minLength: 4)
             ForEach(HelixSolidModel.Drawer.allCases.filter { $0 != .parameters || !model.scene.params.isEmpty }) { drawer in
@@ -127,8 +143,11 @@ private struct HelixSolidBar: View {
         .font(.system(size: 12.5))
         .foregroundStyle(Color.helixConversation)
         .padding(.leading, 6).padding(.trailing, 8).frame(height: 34)
-        .overlay(alignment: .bottom) { Color.helixLine.frame(height: 1) }
+        .overlay(alignment: .bottom) { Color.helixLine.frame(height: 1).accessibilityHidden(true) }
         .disabled(!model.ready)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("helix.solid.toolbar")
+        .accessibilityLabel("3D model toolbar")
     }
 
     @ViewBuilder private func drawerButton(_ drawer: HelixSolidModel.Drawer) -> some View {
@@ -138,7 +157,10 @@ private struct HelixSolidBar: View {
             model.refreshMode()
         }
         if narrow {
-            HelixIconButton(icon, drawer.rawValue, size: 26, selected: model.drawer == drawer, action: action)
+            HelixIconButton(icon, drawer.rawValue, id: "solid.drawer.\(drawer.rawValue)",
+                            hint: "Shows or hides this panel of model controls.",
+                            value: model.drawer == drawer ? "Open" : "Closed",
+                            size: 26, selected: model.drawer == drawer, action: action)
         } else {
             Button(action: action) {
                 Text(drawer.rawValue).padding(.horizontal, 8).frame(height: 26)
@@ -147,6 +169,9 @@ private struct HelixSolidBar: View {
             }
             .buttonStyle(.plain)
             .accessibilityAddTraits(model.drawer == drawer ? .isSelected : [])
+            .accessibilityIdentifier("helix.solid.drawer." + drawer.rawValue)
+            .accessibilityValue(model.drawer == drawer ? "Open" : "Closed")
+            .accessibilityHint("Shows or hides this panel of model controls.")
         }
     }
 }
@@ -164,7 +189,8 @@ private struct HelixSolidCard: View {
                 HStack(spacing: 6) {
                     Text(verbatim: part.name).font(.system(size: 13, weight: .semibold)).lineLimit(1)
                     Spacer(minLength: 0)
-                    HelixIconButton("xmark", "Clear selection", size: 20, glyphSize: 10) { model.choose(nil) }
+                    HelixIconButton("xmark", "Clear selection", id: "solid.clearSelection",
+                                    hint: "Clears the selected part.", size: 20, glyphSize: 10) { model.choose(nil) }
                 }
                 if part.faces.indices.contains(hit.face) {
                     Text(verbatim: part.faces[hit.face]).foregroundStyle(Color.helixMuted).lineLimit(1).truncationMode(.middle)
@@ -173,7 +199,11 @@ private struct HelixSolidCard: View {
                 Text(verbatim: part.sizeText).foregroundStyle(Color.helixMuted).monospacedDigit()
                 HStack(spacing: 4) {
                     Button("Ask Astra", action: ask)
+                        .accessibilityIdentifier("helix.solid.ask")
+                        .accessibilityHint("Adds this part and its picture to your message.")
                     Button("Comment", action: comment)
+                        .accessibilityIdentifier("helix.solid.comment")
+                        .accessibilityHint("Starts a comment on the selected part.")
                     Menu {
                         if model.scene.parts.count > 1 {
                             Button("Isolate") { model.isolate(part.id) }
@@ -184,6 +214,8 @@ private struct HelixSolidCard: View {
                     } label: { Image(systemName: "ellipsis").frame(width: 16, height: 16) }
                         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                         .accessibilityLabel("More for " + part.name)
+                        .accessibilityIdentifier("helix.solid.more")
+                        .accessibilityHint("Shows actions for this part.")
                 }
                 .buttonStyle(.helixSoft).padding(.top, 5)
             }
@@ -192,6 +224,7 @@ private struct HelixSolidCard: View {
             .modifier(HelixFloating())
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Selected part")
+            .accessibilityIdentifier("helix.solid.selectedPart")
         }
     }
 }
@@ -213,13 +246,18 @@ private struct HelixMeasureCard: View {
                     Text("Between the faces " + HelixSolidFormat.length(gap) + " mm").foregroundStyle(Color.helixMuted)
                 }
             } else {
-                Text("Click the second point").foregroundStyle(Color.helixMuted)
+                Text("Choose the second point").foregroundStyle(Color.helixMuted)
             }
         }
         .font(.system(size: 12)).monospacedDigit()
         .padding(.horizontal, 10).padding(.vertical, 8)
         .modifier(HelixFloating())
         .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("helix.solid.measurement")
+        .onChange(of: measured, initial: true) {
+            let result = measured.distance.map { "Distance " + HelixSolidFormat.length($0) + " millimeters." }
+            AccessibilityNotification.Announcement(result ?? "First point set. Choose the second point.").post()
+        }
     }
 }
 
@@ -230,6 +268,7 @@ private struct HelixSolidStrip: View {
     var body: some View {
         if let note = model.note {
             Text(note).font(.system(size: 12)).foregroundStyle(Color.helixMuted).textSelection(.enabled).lineLimit(5)
+                .accessibilityIdentifier("helix.solid.note")
                 .padding(.horizontal, 10).padding(.vertical, 7).modifier(HelixFloating())
         } else if let content {
             content
@@ -237,7 +276,7 @@ private struct HelixSolidStrip: View {
                 .padding(.horizontal, 10).padding(.vertical, 7)
                 .modifier(HelixFloating())
         } else if model.measuring, model.measured == nil {
-            Text("Click two points. Corners snap.").font(.system(size: 12)).foregroundStyle(Color.helixMuted)
+            Text("Choose two points. Corners snap.").font(.system(size: 12)).foregroundStyle(Color.helixMuted)
                 .padding(.horizontal, 10).padding(.vertical, 7).modifier(HelixFloating())
         }
     }
@@ -248,6 +287,8 @@ private struct HelixSolidStrip: View {
         case .exploded: AnyView(HStack(spacing: 8) {
             Text("Apart").foregroundStyle(Color.helixMuted)
             Slider(value: $model.explode, in: 0...1).controlSize(.small).frame(maxWidth: 260).accessibilityLabel("Distance between parts")
+                .accessibilityIdentifier("helix.solid.explode")
+                .accessibilityValue("\(Int((model.explode * 100).rounded())) percent")
             Text("\(Int((model.explode * 100).rounded()))%").frame(width: 38, alignment: .trailing)
         })
         case .printing: AnyView(printing)
@@ -263,15 +304,21 @@ private struct HelixSolidStrip: View {
                 ForEach(0..<3, id: \.self) { Text(["X", "Y", "Z"][$0]).tag($0) }
             }
             .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
+            .accessibilityIdentifier("helix.solid.cut.axis")
+            .accessibilityLabel("Cut axis")
             Slider(value: $model.cut.at, in: model.reach).controlSize(.small).frame(maxWidth: 240).accessibilityLabel("Place of the cut")
+            .accessibilityIdentifier("helix.solid.cut.position")
+            .accessibilityValue(HelixSolidFormat.number(Double(model.cut.at), 1) + " millimeters")
             Text(HelixSolidFormat.number(Double(model.cut.at), 1) + " mm").frame(width: 62, alignment: .trailing)
-            HelixIconButton("arrow.left.and.right", "Show the other half", size: 22, glyphSize: 12) { model.cut.flipped.toggle() }
+            HelixIconButton("arrow.left.and.right", "Show the other half", id: "solid.reverseCut",
+                            hint: "Switches which side of the cut is visible.",
+                            size: 22, glyphSize: 12) { model.cut.flipped.toggle() }
         }
     }
 
     private var printing: some View {
         HStack(spacing: 10) {
-            if model.checking { ProgressView().controlSize(.mini) }
+            if model.checking { ProgressView().controlSize(.mini).helixStatus("solid.printCheck", "Checking printability") }
             swatch(Color(nsColor: HelixTone.srgb(0xED592E)), "Needs support")
             swatch(Color(nsColor: HelixTone.srgb(0xFABD29)), "Thin wall")
         }
@@ -292,10 +339,15 @@ private struct HelixSolidStrip: View {
                         ForEach(model.scene.cases.indices, id: \.self) { Text(model.scene.cases[$0].name).tag($0) }
                     }
                     .labelsHidden().controlSize(.small).fixedSize()
+                    .accessibilityIdentifier("helix.solid.load")
+                    .accessibilityLabel("Load case")
+                    .accessibilityHint("Chooses the load to estimate stress.")
                 } else if let only = model.scene.cases.first {
                     Text(verbatim: only.name).lineLimit(1)
                 }
                 Toggle("Bend ×" + HelixSolidFormat.number(model.exaggeration, 0), isOn: $model.bend).toggleStyle(.checkbox).controlSize(.small)
+                    .accessibilityIdentifier("helix.solid.bend")
+                    .accessibilityHint("Shows the estimated deformation at this magnification.")
             }
             if let strain = model.strain {
                 HStack(spacing: 6) {
@@ -312,8 +364,8 @@ private struct HelixSolidStrip: View {
                 Text("An estimate. Test anything that carries people or loads.").foregroundStyle(Color.helixMuted)
             } else {
                 HStack(spacing: 6) {
-                    ProgressView().controlSize(.mini)
-                    Text("Calculating").foregroundStyle(Color.helixMuted)
+                    ProgressView().controlSize(.mini).accessibilityHidden(true)
+                    Text("Calculating").helixStatus("solid.stress", "Calculating stress").foregroundStyle(Color.helixMuted)
                 }
             }
         }
@@ -321,12 +373,16 @@ private struct HelixSolidStrip: View {
 
     private var physics: some View {
         HStack(spacing: 6) {
-            HelixIconButton(model.playing ? "pause.fill" : "play.fill", model.playing ? "Pause" : "Play", size: 24, glyphSize: 12) {
+            HelixIconButton(model.playing ? "pause.fill" : "play.fill", model.playing ? "Pause" : "Play", id: "solid.play",
+                            hint: "Starts or pauses motion in the model.",
+                            value: model.playing ? "Playing" : "Paused", size: 24, glyphSize: 12) {
                 model.togglePlay()
             }
-            HelixIconButton("arrow.counterclockwise", "Reset", size: 24, glyphSize: 12) { model.resetMotion() }
+            HelixIconButton("arrow.counterclockwise", "Reset", id: "solid.reset",
+                            hint: "Returns the motion to its starting position.",
+                            size: 24, glyphSize: 12) { model.resetMotion() }
             VStack(alignment: .leading, spacing: 1) {
-                if !model.motion.isEmpty { Text(model.motion) }
+                if !model.motion.isEmpty { Text(model.motion).accessibilityIdentifier("helix.solid.motion") }
                 Text("Click a part to push it, drag to pull").foregroundStyle(Color.helixMuted)
             }
         }
@@ -404,7 +460,13 @@ private struct HelixSolidDrawer: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(chosen ? .isSelected : [])
-                HelixIconButton(hidden ? "eye.slash" : "eye", (hidden ? "Show " : "Hide ") + part.name, size: 22, glyphSize: 12) {
+                .accessibilityIdentifier("helix.solid.part." + part.id)
+                .accessibilityLabel(Text(verbatim: part.name))
+                .accessibilityValue([hidden ? "Hidden" : "Visible", part.material, HelixSolidFormat.mass(part.mass)].joined(separator: ", "))
+                .accessibilityHint("Selects this part in the model.")
+                HelixIconButton(hidden ? "eye.slash" : "eye", (hidden ? "Show " : "Hide ") + part.name, id: "solid.visibility.\(part.id)",
+                                hint: "Changes whether this part is visible in the model.",
+                                value: hidden ? "Hidden" : "Visible", size: 22, glyphSize: 12) {
                     model.toggle(part.id)
                 }
             }
@@ -430,6 +492,8 @@ private struct HelixParamRow: View {
                 Spacer(minLength: 6)
                 if param.formula == nil {
                     TextField(param.label, text: $text)
+                        .accessibilityIdentifier("helix.solid.parameter.\(param.id)")
+                        .accessibilityHint("Return applies the value. Escape restores the previous value.")
                         .textFieldStyle(.plain).multilineTextAlignment(.trailing).monospacedDigit()
                         .focused($typing)
                         .padding(.horizontal, 6).frame(width: 62, height: 22)
@@ -448,6 +512,7 @@ private struct HelixParamRow: View {
                 }
                 .controlSize(.small)
                 .accessibilityLabel(param.label)
+                .accessibilityIdentifier("helix.solid.slider.\(param.id)")
                 .accessibilityValue(HelixSolidFormat.number(value, 3) + " " + param.unit)
             }
         }
@@ -477,9 +542,12 @@ private struct HelixBuildList: View {
             HStack(spacing: 6) {
                 ForEach(["stl", "3mf", "step", "glb"], id: \.self) { type in
                     Button(type.uppercased()) { Task { await model.export(type) } }.accessibilityLabel("Export " + type.uppercased())
+                        .accessibilityIdentifier("helix.solid.export.\(type)")
                 }
                 if let exported = model.exported {
                     Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([exported]) }
+                        .accessibilityIdentifier("helix.solid.revealExport")
+                        .accessibilityLabel("Show exported file in Finder")
                 }
             }
             .buttonStyle(.helixSoft)
@@ -490,7 +558,7 @@ private struct HelixBuildList: View {
                 } else {
                     ForEach(warnings, id: \.self) { warning in
                         Label { Text(verbatim: warning).textSelection(.enabled) } icon: {
-                            Image(systemName: "exclamationmark.triangle").foregroundStyle(Color.helixAmber)
+                            Image(systemName: "exclamationmark.triangle").foregroundStyle(Color.helixAmber).accessibilityHidden(true)
                         }
                     }
                 }
@@ -498,8 +566,8 @@ private struct HelixBuildList: View {
                 fits(report.rows("fits"))
             } else if model.note == nil {
                 HStack(spacing: 6) {
-                    ProgressView().controlSize(.mini)
-                    Text("Checking the model").foregroundStyle(Color.helixMuted)
+                    ProgressView().controlSize(.mini).accessibilityHidden(true)
+                    Text("Checking the model").accessibilityIdentifier("helix.solid.report").foregroundStyle(Color.helixMuted)
                 }
             }
         }

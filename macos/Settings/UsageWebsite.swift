@@ -292,21 +292,29 @@ private struct UsageLogin: View {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
                     Text(source.host).font(.headline)
+                        .accessibilityAddTraits(.isHeader)
+                        .accessibilityIdentifier("helix.usage.login.host")
                     if let preview = source.preview {
                         Text(preview.windows.map { $0.label + " · " + $0.percent + " left" }.joined(separator: "  "))
+                            .accessibilityIdentifier("helix.usage.login.preview")
                     } else {
                         Text(source.message ?? "Checking limits…").foregroundStyle(.secondary)
+                            .accessibilityIdentifier("helix.usage.login.status")
                     }
                     Text("Check that the account and workspace match Helix. Helix can’t verify them.")
                         .font(.callout).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("Open Usage", action: source.load).buttonStyle(.helixSoft)
+                    .accessibilityIdentifier("helix.usage.login.open")
+                    .accessibilityHint("Loads the ChatGPT Usage page in this window.")
                 Button("Use these limits", action: source.confirm)
                     .buttonStyle(.helixPrimary).disabled(source.preview == nil)
+                    .accessibilityIdentifier("helix.usage.login.confirm")
+                    .accessibilityHint("Connects these limits to the selected Helix account.")
             }
             .padding()
-            Divider()
+            Divider().accessibilityHidden(true)
             UsagePageView(page: page)
         }
         .background(Color.helixSurface)
@@ -328,11 +336,17 @@ struct HelixUsageConnection: View {
                     wantsSignIn = on
                     if !on && enabled { source.disconnect(account) }
                 })).toggleStyle(.checkbox)
+                .accessibilityIdentifier("helix.settings.usage.link")
+                .accessibilityHint(enabled ? "Turning this off clears the separate Usage sign-in."
+                                    : wantsSignIn ? "Hides the sign-in option."
+                                    : "Shows the option to sign in to ChatGPT Usage.")
                 Spacer()
                 if enabled || wantsSignIn {
                     Button(enabled ? "Reconnect…" : "Sign in…") {
                         source.show(account, name: name)
                     }.buttonStyle(.link)
+                    .accessibilityIdentifier("helix.settings.usage.signIn")
+                    .accessibilityHint("Opens a separate window to connect ChatGPT Usage.")
                 }
             }
             Group {
@@ -345,6 +359,7 @@ struct HelixUsageConnection: View {
                 }
             }
             .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            .accessibilityIdentifier("helix.settings.usage.status")
         }
         .onChange(of: enabled) { wantsSignIn = false }
         .task(id: account) { source.refresh(account, maxAge: 60) }

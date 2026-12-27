@@ -107,7 +107,11 @@ struct ChatGPTPanel: View {
                 Divider()
                 let canSwitch = status.accounts.contains { $0.id != status.account }
                 DisclosureGroup(canSwitch ? "Manage accounts" : "Add another account") { accounts }
+                    .accessibilityIdentifier("helix.settings.provider.accounts")
             }
+        }
+        .onChange(of: status.connected) { _, connected in
+            if connected { AccessibilityNotification.Announcement("Signed in to ChatGPT.").post() }
         }
         if let id = status.account {
             // Usually empty, so it must not add a second gap below the plan.
@@ -133,9 +137,12 @@ struct ChatGPTPanel: View {
                     .lineLimit(2).truncationMode(.middle)
                     .textSelection(.enabled).help(name)
                 Text("Signed in").font(.callout).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("helix.settings.provider.state")
             }
             Spacer(minLength: 0)
             Button("Sign out…") { showSignOut = true }
+                .accessibilityIdentifier("helix.settings.provider.signOut")
+                .accessibilityHint("Reviews what happens to active tasks before signing out.")
                 .fixedSize()
                 .confirmationDialog("Sign out of ChatGPT?", isPresented: $showSignOut) {
                     Button("Sign out", role: .destructive) {
@@ -163,10 +170,11 @@ struct ChatGPTPanel: View {
                     Button(action: HelixFormat.manageUsage) {
                         HStack(spacing: 5) {
                             Text("Manage usage")
-                            Image(systemName: "arrow.up.right").font(.caption)
+                            Image(systemName: "arrow.up.right").font(.caption).accessibilityHidden(true)
                         }
                     }
                     .help("Open ChatGPT Usage in your default browser.")
+                    .accessibilityIdentifier("helix.settings.provider.usage")
                 }
                 if provider.string("account") == id { HelixPlanLimits(provider: provider) }
                 if let issue = status.availabilityIssue {
@@ -194,12 +202,16 @@ struct ChatGPTPanel: View {
 
     @ViewBuilder private func usageActions(_ id: String) -> some View {
         Button("Manage usage", action: HelixFormat.manageUsage).buttonStyle(.helixPrimary)
+            .accessibilityIdentifier("helix.settings.provider.usage")
+            .accessibilityHint("Opens ChatGPT Usage in your default browser.")
         checkAgain(id)
         Button("Resume requests") { session.perform("resume", ["account": id]) }
+            .accessibilityIdentifier("helix.settings.provider.resume")
     }
 
     private func checkAgain(_ id: String) -> some View {
         Button("Check again") { session.perform("models", ["account": id]) }
+            .accessibilityIdentifier("helix.settings.provider.refresh")
     }
 
     private var accounts: some View {
@@ -210,6 +222,8 @@ struct ChatGPTPanel: View {
                         finishSignOut(account.id)
                     } else if account.connected {
                         Button("Use account") { session.perform("select", ["account": account.id]) }
+                            .accessibilityIdentifier("helix.settings.provider.use." + account.id)
+                            .accessibilityLabel("Use " + status.displayName(account.id, profile: account.display_name))
                     } else {
                         login(account.id)
                     }
@@ -229,10 +243,13 @@ struct ChatGPTPanel: View {
         }
         .buttonStyle(.helixPrimary)
         .controlSize(.large)
+        .accessibilityIdentifier("helix.settings.provider.login." + (account ?? "new"))
+        .accessibilityHint("Opens the ChatGPT sign-in page in your browser.")
     }
 
     private func finishSignOut(_ id: String) -> some View {
         Button("Finish sign-out") { session.perform("logout", ["account": id]) }
             .help("Retry removing credentials from Keychain.")
+            .accessibilityIdentifier("helix.settings.provider.finishSignOut.\(id)")
     }
 }

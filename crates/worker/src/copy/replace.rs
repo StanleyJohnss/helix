@@ -4,8 +4,7 @@
 use super::{
     CONFLICT,
     access::{
-        Kind, errno, keeps_modes, last_error, open_at, open_parent, rename_at, spare_name, stat_at,
-        unlink_at,
+        Kind, errno, keeps_modes, open_at, open_parent, rename_at, spare_name, stat_at, unlink_at,
     },
     tree::hash_at,
 };
@@ -15,7 +14,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs::File,
     io::Write,
-    os::fd::{AsRawFd, OwnedFd},
+    os::{fd::OwnedFd, unix::fs::PermissionsExt},
     path::Path,
 };
 
@@ -71,10 +70,8 @@ fn stage(dir: &OwnedFd, name: &OsStr, data: &[u8], exec: bool) -> Result<OsStrin
     let mut file = File::from(fd);
     let written = (|| -> Result<()> {
         file.write_all(data)?;
-        // SAFETY: valid descriptor.
-        if unsafe { libc::fchmod(file.as_raw_fd(), perm as libc::mode_t) } != 0 {
-            return Err(last_error("Cannot set permissions"));
-        }
+        file.set_permissions(std::fs::Permissions::from_mode(perm))
+            .context("Cannot set permissions")?;
         file.sync_all()?;
         Ok(())
     })();

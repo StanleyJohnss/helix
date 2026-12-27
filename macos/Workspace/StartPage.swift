@@ -18,6 +18,7 @@ import SwiftUI
     @State private var pending: String?
     @State private var selection = 0
     @State private var invalid = false
+    @State private var returnTo: HelixFocusTarget?
 
     private var query: String { entry.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -87,12 +88,39 @@ import SwiftUI
             HelixGlyph(.workspace, size: 19).foregroundStyle(Color.helixMint)
             Text("Workspace").font(.system(size: 16, weight: .semibold))
                 .fixedSize().accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("helix.workspace.start")
             Spacer(minLength: 2)
             if let root = roots.first {
                 Text(verbatim: (root as NSString).lastPathComponent)
                     .font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
                     .foregroundStyle(Color.helixMuted).help(root)
             }
+        }
+    }
+
+    private func focusSearch() {
+        let window = tab.addressArea?.window
+        guard window?.helixComposing != true else { return }
+        if !focused {
+            returnTo = HelixFocusTarget(in: window)
+            focused = true
+        } else if let editor = window?.firstResponder as? NSTextView, editor.isFieldEditor {
+            editor.selectAll(nil)
+        }
+    }
+
+    private func cancelSearch() {
+        guard tab.addressArea?.window?.helixComposing != true else { return }
+        if let previous = returnTo {
+            returnTo = nil
+            webOnly = false
+            entry = ""
+            invalid = false
+            if !previous.restore() { focused = false }
+        } else if webOnly || !entry.isEmpty {
+            reset()
+        } else {
+            focused = false
         }
     }
 
@@ -105,21 +133,25 @@ import SwiftUI
                 .onSubmit(submit)
                 .onKeyPress(.downArrow) { move(1) }
                 .onKeyPress(.upArrow) { move(-1) }
-                .onExitCommand {
-                    if webOnly || !entry.isEmpty { reset() } else { focused = false }
-                }
+                .onExitCommand(perform: cancelSearch)
+                .onChange(of: focused) { if !focused { returnTo = nil } }
+                .accessibilityIdentifier("helix.browser.address")
+                .accessibilityLabel(webOnly ? "Search the web or enter a URL" : "Search files or enter a URL")
+                .accessibilityHint("Return opens the selection. Escape cancels editing.")
             if busy { ProgressView().controlSize(.small) }
             if !entry.isEmpty || webOnly {
-                HelixIconButton("xmark", webOnly ? "Search files and web" : "Clear search", size: 20, action: reset)
+                HelixIconButton("xmark", webOnly ? "Search files and web" : "Clear search", id: "workspace.clear",
+                                hint: "Clears the field and restores file and web search.", size: 20, action: reset)
             } else {
-                Button("⌘L") { focused = true }
+                Button("⌘L", action: focusSearch)
                     .buttonStyle(.plain).foregroundStyle(Color.helixMuted)
                     .font(.system(size: 11, weight: .medium))
                     .accessibilityLabel("Focus search")
+                    .accessibilityIdentifier("helix.browser.focusAddress")
             }
         }
         .background {
-            Button("Focus search") { focused = true }.keyboardShortcut("l", modifiers: .command)
+            Button("Focus search", action: focusSearch).keyboardShortcut("l", modifiers: .command)
                 .opacity(0).accessibilityHidden(true)
         }
         .padding(.horizontal, 12).frame(height: 42)
@@ -153,18 +185,20 @@ import SwiftUI
                 Shortcut("Terminal", "terminal", .helixIris) { broker.openTerminal(in: roots.first) }
                     .help(roots.first ?? "Choose a folder to open in Terminal")
                 Shortcut("Files", "folder", .helixAmber) { broker.useStartPage(broker.chooseFile) }
+                    .accessibilityIdentifier("helix.workspace.openFile")
                     .help("Open files or drop them here")
                 Shortcut("Web", "globe", .helixAzure) {
                     webOnly = true
                     focused = true
                 }
+                .accessibilityIdentifier("helix.workspace.browse")
                 .help("Search the web or open a local server")
             }
             if !workspace.recents.isEmpty {
                 header("Recent").padding(.top, 12)
                 VStack(spacing: 0) {
                     ForEach(workspace.recents.prefix(8)) { item in
-                        HelixNavRow(item.name, HelixDocumentKind.icon(item.path)) { open(.init(path: item.path)) }
+                        HelixNavRow(item.name, HelixDocumentKind.icon(item.path), id: "workspace.recent.\(item.id)") { open(.init(path: item.path)) }
                             .help(item.path)
                     }
                 }
@@ -188,10 +222,10 @@ import SwiftUI
                     }
                     if !busy {
                         if files.isEmpty, let local = typedFile {
-                            HelixNavRow(query, HelixDocumentKind.icon(local.path), selected: true) { open(local) }
+                            HelixNavRow(query, HelixDocumentKind.icon(local.path), id: "workspace.localFile", selected: true) { open(local) }
                         } else if let url = HelixBrowserSafety.destination(for: query) {
                             HelixNavRow(url.host == "www.google.com" && url.path == "/search" ? "Search the web" : "Open in Web",
-                                        "globe", selected: selection == files.count) { navigate(url) }
+                                        "globe", id: "workspace.webResult", selected: selection == files.count) { navigate(url) }
                                 .id(files.count)
                         }
                     }

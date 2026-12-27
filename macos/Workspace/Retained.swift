@@ -75,6 +75,7 @@ extension HelixDocumentTab {
             livePreview = nil
             viewer = live
             self.viewer = live
+            refreshFind(in: live)
         } else {
             viewer = make()
         }

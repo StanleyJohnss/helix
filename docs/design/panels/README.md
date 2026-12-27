@@ -11,7 +11,7 @@ The [first mockup](index.html) shows the original layout. The app now puts custo
 
 ## Right panel
 
-- Activity, Changes, Memory and Usage are tabs of one panel. Changes appears only in a chat with a project.
+- The panel has Activity, Changes and Memory tabs. Changes appears only in a chat with a project. Usage opens in a separate sheet.
 - Tabs can be reordered and hidden, but one always stays. When they don't fit, only the selected tab shows its name.
 - Width is 320–560 pt, dragged at the edge. A double click restores 376. The chat keeps at least 416 pt.
 - Each chat remembers its tab. A hidden tab opened from a menu shows for that visit. The panel stays open from chat to chat unless it would cover the chat or the browser is open. Under an open browser only Activity fits.
@@ -19,8 +19,8 @@ The [first mockup](index.html) shows the original layout. The app now puts custo
 ## Build
 
 1. `Layout.swift`: order, hidden groups, row height, tabs, tab per chat (last 200) in `layout.json`, saved before it is shown, with an unreadable file kept aside as `sections.json` does. Icon and color are optional fields in `sections.json`. No database change.
-2. `Sidebar.swift`: groups drawn in the saved order, smart groups, editor, section popover.
-3. `Inspector.swift`, `Session.swift`, `Window.swift`: four tabs, tab per chat, resizable width.
+2. `Sidebar.swift` draws groups in their saved order. `SidebarSections.swift` and `SidebarRows.swift` handle section controls, chats and projects.
+3. `Inspector.swift` draws the tabs, `SessionInspector.swift` restores the selection for each chat and `Window.swift` handles panel width.
 4. Checks: `check-sections.sh` extended with order, hiding, old files and tab memory; captures in every theme; `ui.sh`; one Opus review.
 
 Drag also works from the keyboard and VoiceOver through Move Up and Move Down. Reduce Motion turns the reorder animation off.

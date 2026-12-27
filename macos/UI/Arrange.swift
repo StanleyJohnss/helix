@@ -161,6 +161,7 @@ extension HelixPanelTab {
 
 /// A grip, what the row stands for, and the eye that shows or hides it.
 private struct HelixArrangeRow<Mark: View>: View {
+    let id: String
     let title: String
     var note = ""
     let hidden: Bool
@@ -180,7 +181,9 @@ private struct HelixArrangeRow<Mark: View>: View {
             }
             .padding(.leading, 3)
             Spacer(minLength: 4)
-            HelixIconButton(hidden ? "eye.slash" : "eye", (hidden ? "Show " : "Hide ") + title, size: 26, action: toggle)
+            HelixIconButton(hidden ? "eye.slash" : "eye", (hidden ? "Show " : "Hide ") + title, id: "layout.visibility.\(id)",
+                            hint: "Shows or hides this item without changing its position.",
+                            value: hidden ? "Hidden" : "Visible", size: 26, action: toggle)
                 .foregroundStyle(hidden ? Color.helixMuted : .helixOutput)
                 .disabled(locked)
                 .opacity(locked ? 0.35 : 1)
@@ -212,6 +215,7 @@ private struct HelixArrangeRow<Mark: View>: View {
                 Text("Customize Sidebar").fontWeight(.semibold).accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 4)
                 Button("Done") { layout.editing = false }
+                    .accessibilityIdentifier("helix.sidebar.finishLayout")
                     .buttonStyle(.helixPrimary)
                     .help("Back to chats (Esc)")
             }
@@ -233,13 +237,13 @@ private struct HelixArrangeRow<Mark: View>: View {
                         .id(adding)
                         .padding(.top, 6)
                     } else {
-                        HelixAddRow(title: "Add Section") { adding = UUID() }.padding(.top, 6)
+                        HelixAddRow(id: "addSection", title: "Add Section") { adding = UUID() }.padding(.top, 6)
                     }
                     Text("Row height").font(.system(size: 12, weight: .medium)).foregroundStyle(Color.helixMuted)
                         .padding(.leading, 9).padding(.top, 18).padding(.bottom, 6)
-                    HelixSegments(items: [(value: false, title: "Comfortable", icon: nil), (value: true, title: "Compact", icon: nil)],
+                    HelixSegments(id: "sidebar.spacing", label: "Chat row spacing", items: [(value: false, title: "Comfortable", icon: nil), (value: true, title: "Compact", icon: nil)],
                                   selection: Binding { layout.compact } set: { saved(layout.setCompact($0)) }, fill: true)
-                    HelixAddRow(title: "Restore Defaults", icon: .reset, help: "Usual order, groups and row height. Sections stay.") {
+                    HelixAddRow(id: "restore", title: "Restore Defaults", icon: .reset, help: "Usual order, groups and row height. Sections stay.") {
                         saved(layout.reset())
                     }
                     .padding(.top, 14)
@@ -259,11 +263,11 @@ private struct HelixArrangeRow<Mark: View>: View {
         let hidden = layout.isHidden(id)
         let toggle = { saved(layout.setHidden(id, !hidden)) }
         if let group = HelixLayout.Group(rawValue: id) {
-            HelixArrangeRow(title: group.title, note: group.note, hidden: hidden, toggle: toggle) {
+            HelixArrangeRow(id: id, title: group.title, note: group.note, hidden: hidden, toggle: toggle) {
                 HelixGlyph(group.icon).foregroundStyle(Color.helixMuted)
             }
         } else if let section = sections.all.first(where: { $0.id == id }) {
-            HelixArrangeRow(title: section.name, hidden: hidden, toggle: toggle) {
+            HelixArrangeRow(id: id, title: section.name, hidden: hidden, toggle: toggle) {
                 HelixSectionButton(section: section, open: Binding { styling == id } set: { styling = $0 ? id : nil })
             }
         }
@@ -297,6 +301,8 @@ private struct HelixSectionButton: View {
         .onHover { hover = $0 }
         .help("Name, icon and color")
         .accessibilityLabel("Name, icon and color of " + section.name)
+        .accessibilityIdentifier("helix.sidebar.style.\(section.id)")
+        .accessibilityHint("Opens section settings.")
         .popover(isPresented: $open, arrowEdge: .trailing) { HelixSectionStyle(id: section.id) }
     }
 }
@@ -317,6 +323,8 @@ private struct HelixSectionButton: View {
             let color = HelixSectionLook.color(section.color)
             VStack(alignment: .leading, spacing: 10) {
                 TextField("Section name", text: $name)
+                    .accessibilityIdentifier("helix.layout.sectionName")
+                    .accessibilityHint("Saves the name when the picker closes.")
                     .textFieldStyle(.plain)
                     .focused($focused)
                     .onSubmit(rename)
@@ -327,7 +335,7 @@ private struct HelixSectionButton: View {
                 LazyVGrid(columns: Array(repeating: GridItem(.fixed(30), spacing: 4), count: 6), spacing: 4) {
                     ForEach(HelixSectionLook.icons, id: \.self) { icon in
                         let on = section.icon == icon.rawValue
-                        HelixSwatchButton(label: HelixSectionLook.names[icon] ?? "", on: on, wash: on ? color.opacity(0.18) : nil) {
+                        HelixSwatchButton(id: "icon." + icon.rawValue, label: HelixSectionLook.names[icon] ?? "", on: on, wash: on ? color.opacity(0.18) : nil) {
                             // The chosen icon goes when it is picked again.
                             failed = !sections.style(id, icon: on ? nil : icon.rawValue, color: section.color)
                         } content: {
@@ -339,7 +347,7 @@ private struct HelixSectionButton: View {
                 HStack(spacing: 4) {
                     ForEach(HelixSectionLook.hues, id: \.self) { hue in
                         let on = (section.color ?? "gray") == hue
-                        HelixSwatchButton(label: HelixSectionLook.colorName(hue), on: on, wash: nil) {
+                        HelixSwatchButton(id: "color." + hue, label: HelixSectionLook.colorName(hue), on: on, wash: nil) {
                             failed = !sections.style(id, icon: section.icon, color: hue)
                         } content: {
                             Circle().fill(HelixSectionLook.color(hue)).frame(width: 14, height: 14)
@@ -349,7 +357,7 @@ private struct HelixSectionButton: View {
                     }
                 }
                 Color.helixLine.frame(height: 1)
-                HelixAddRow(title: "Remove Section", icon: .x, help: "Its chats return to their project or to Chats.") {
+                HelixAddRow(id: "removeSection", title: "Remove Section", icon: .x, help: "Its chats return to their project or to Chats.") {
                     failed = !sections.remove(id)
                     if !failed { dismiss() }
                 }
@@ -370,6 +378,7 @@ private struct HelixSectionButton: View {
 }
 
 private struct HelixSwatchButton<Content: View>: View {
+    let id: String
     let label: String
     let on: Bool
     let wash: Color?
@@ -388,6 +397,8 @@ private struct HelixSwatchButton<Content: View>: View {
         .onHover { hover = $0 }
         .help(label)
         .accessibilityLabel(label)
+        .accessibilityIdentifier("helix.layout." + id)
+        .accessibilityHint(on && id.hasPrefix("icon.") ? "Removes this icon." : "Applies this choice immediately.")
         .accessibilityAddTraits(on ? .isSelected : [])
     }
 }
@@ -407,7 +418,7 @@ private struct HelixSwatchButton<Content: View>: View {
         } row: { id in
             if let tab = HelixPanelTab(rawValue: id) {
                 let hidden = layout.isHidden(tab)
-                HelixArrangeRow(title: tab.title, note: tab == .changes ? "In chats with a project" : "", hidden: hidden,
+                HelixArrangeRow(id: id, title: tab.title, note: tab == .changes ? "In chats with a project" : "", hidden: hidden,
                                 locked: !hidden && !layout.canHide(tab), toggle: { saved(layout.setHidden(tab, !hidden)) }) {
                     HelixGlyph(tab.icon).foregroundStyle(Color.helixMuted)
                 }

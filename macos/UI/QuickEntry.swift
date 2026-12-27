@@ -179,7 +179,7 @@ final class HelixQuickPanel: NSPanel {
     override func sendEvent(_ event: NSEvent) {
         // Esc while an input method is composing belongs to the input method.
         if event.type == .keyDown, event.keyCode == UInt16(kVK_Escape),
-           (firstResponder as? NSTextView)?.hasMarkedText() != true {
+           !helixComposing, !helixHasPopover, attachedSheet == nil {
             dismiss()
             return
         }
@@ -220,10 +220,11 @@ struct HelixQuickEntryView: View {
                 }
                 ZStack(alignment: .topLeading) {
                     if draft.text.isEmpty {
-                        Text("Message Helix").font(type.body).foregroundStyle(Color.helixPlaceholder).allowsHitTesting(false)
+                        Text("Message Helix").font(type.body).foregroundStyle(Color.helixPlaceholder)
+                            .allowsHitTesting(false).accessibilityHidden(true)
                     }
                     HelixMessageEditor(draft: draft, slash: slash, height: $height, writing: $writing, focused: $focused,
-                                       attach: attach, paste: { data in
+                                       scope: "quickEntry", attach: attach, paste: { data in
                                            session.attachPaste(data, to: draft) { state.error = $0 }
                                        }) {
                                            if canSend { send() }
@@ -291,6 +292,8 @@ struct HelixQuickEntryView: View {
         .help("Choose a model and reasoning effort for this chat")
         .accessibilityLabel("Model and reasoning effort")
         .accessibilityValue(summary)
+        .accessibilityIdentifier("helix.quickEntry.model")
+        .accessibilityHint("Choose the model and effort for this chat.")
         .overlay(alignment: .trailing) {
             Color.clear.frame(width: HelixEffortLabel.anchorWidth).allowsHitTesting(false).accessibilityHidden(true)
                 .popover(isPresented: $state.choosingModel, arrowEdge: .bottom) {
@@ -308,7 +311,8 @@ struct HelixQuickEntryView: View {
 
     private var controls: some View {
         HStack(spacing: 8) {
-            HelixIconButton("plus", "Attach files or folders", size: 28, action: choose)
+            HelixIconButton("plus", "Attach files or folders", id: "quickEntry.attach",
+                            hint: "Opens a file picker for this draft.", size: 28, action: choose)
             Menu {
                 Picker("Project", selection: $state.project) {
                     Text("No project").tag(String?.none)
@@ -320,7 +324,10 @@ struct HelixQuickEntryView: View {
             }
             .menuStyle(.borderlessButton)
             .frame(maxWidth: 225, alignment: .leading)
-            .accessibilityLabel("Project, " + (project?.string("name") ?? "none"))
+            .accessibilityLabel("Project")
+            .accessibilityValue(project?.string("name") ?? "No project")
+            .accessibilityIdentifier("helix.quickEntry.project")
+            .accessibilityHint("Choose where to start the chat.")
             .help(project?.folderHint ?? "Start the chat without a project")
             Spacer(minLength: 8)
             modelButton.layoutPriority(1)
@@ -334,6 +341,8 @@ struct HelixQuickEntryView: View {
             .buttonStyle(HelixPressStyle())
             .disabled(!canSend)
             .accessibilityLabel(draft.sending ? "Starting" : "Start chat")
+            .accessibilityIdentifier("helix.quickEntry.send")
+            .accessibilityHint("Sends this message in a new chat.")
             .help("Return starts a chat. Shift-Return adds a line. Esc closes.")
         }
         .font(type.regular(13))

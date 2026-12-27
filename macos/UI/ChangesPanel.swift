@@ -223,7 +223,7 @@ import SwiftUI
         let selected = items.contains { $0.0 == wanted } ? wanted : items[0].0
         VStack(spacing: 0) {
             if items.count > 1 {
-                HelixSegments(items: items, selection: Binding(get: { selected }, set: {
+                HelixSegments(id: "changes.tab", label: "Changes tabs", items: items, selection: Binding(get: { selected }, set: {
                     choice = $0
                     if copy, $0 != "task" { preferred = $0 }
                 }), fill: true)
@@ -335,14 +335,19 @@ import SwiftUI
                 }
             }
             Spacer(minLength: 0)
-            if model.loading { ProgressView().controlSize(.small) }
+            if model.loading {
+                ProgressView().helixStatus("changes.refreshing", "Checking for changes").controlSize(.small)
+            }
             Button("Review…") {
                 let main = projectRecord?.string("path") == model.folder
                 session.startReview(project: model.project, folder: main ? nil : model.folder)
             }
             .buttonStyle(.helixSoft).disabled(!session.connected)
             .help("Have a new agent look for defects in the changes")
-            HelixIconButton("arrow.clockwise", "Refresh", size: 25) { Task { await model.refresh() } }
+            .accessibilityIdentifier("helix.changes.review")
+            HelixIconButton("arrow.clockwise", "Refresh", id: "changes.refresh",
+                            hint: "Checks the working copy for new changes.",
+                            size: 25) { Task { await model.refresh() } }
                 .disabled(model.loading || !session.connected)
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
@@ -350,7 +355,9 @@ import SwiftUI
 
     @ViewBuilder private var content: some View {
         if !model.loaded {
-            if model.error == nil { ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity) }
+            if model.error == nil {
+                ProgressView().helixStatus("changes.loading", "Loading changes").frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
             else { Spacer() }
         } else if !model.copy && model.worktree == nil {
             HelixEmptyPage("No working copy", icon: "folder")
@@ -396,6 +403,8 @@ import SwiftUI
                     set: { if $0 { model.checked.insert(file.path) } else { model.checked.remove(file.path) } }
                 ))
                 .toggleStyle(.checkbox).labelsHidden().disabled(!file.applicable).padding(.top, 1)
+                .accessibilityIdentifier("helix.changes.include.\(file.path)")
+                .accessibilityHint("Include this file when you apply changes.")
             }
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
@@ -416,6 +425,11 @@ import SwiftUI
         .padding(.horizontal, 12).padding(.vertical, 5)
         .background(selected ? Color.helixTint : .clear)
         .contentShape(Rectangle())
+        .focusable()
+        .onKeyPress(.return) {
+            model.selection = file.path
+            return .handled
+        }
         .onTapGesture(count: 2) { if canOpen { open(file) } }
         .onTapGesture { model.selection = file.path }
         .contextMenu {
@@ -427,6 +441,9 @@ import SwiftUI
             }
         }
         .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("helix.changes.file." + file.path)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityAction(named: "Show diff") { model.selection = file.path }
         .accessibilityActions {
             if canOpen { Button("Open in Panel") { open(file) } }
         }
@@ -454,7 +471,7 @@ import SwiftUI
     }
 
     private func warning(_ text: String, _ symbol: String) -> some View {
-        Label { Text(text).fixedSize(horizontal: false, vertical: true) } icon: { Image(systemName: symbol) }
+        Label { Text(text).fixedSize(horizontal: false, vertical: true) } icon: { Image(systemName: symbol).accessibilityHidden(true) }
             .font(.caption).foregroundStyle(Color.helixAmber)
     }
 
@@ -552,7 +569,7 @@ import SwiftUI
                 Text(verbatim: error).foregroundStyle(Color.helixBad).textSelection(.enabled).padding(12)
                 Button("Retry") { retry += 1 }.buttonStyle(.helixSoft)
             } else {
-                ProgressView().controlSize(.small)
+                ProgressView().helixStatus("changes.diff", "Loading the diff").controlSize(.small)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

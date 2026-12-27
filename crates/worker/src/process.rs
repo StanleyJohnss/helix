@@ -39,25 +39,7 @@ pub(super) fn helper() -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Inspect a direct child without reaping it. Its PID must remain reserved
-/// until the caller has stopped any helpers in the same process group.
-pub fn has_exited(pid: u32) -> io::Result<bool> {
-    loop {
-        // SAFETY: waitid writes to the supplied siginfo_t. A zero PID means
-        // WNOHANG found no exit to report.
-        unsafe {
-            let mut info: libc::siginfo_t = std::mem::zeroed();
-            let flags = libc::WEXITED | libc::WNOWAIT | libc::WNOHANG;
-            if libc::waitid(libc::P_PID, pid, &mut info, flags) == 0 {
-                return Ok(info.si_pid() != 0);
-            }
-        }
-        let error = Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
-}
+pub use helix_process::child_exited as has_exited;
 
 /// Wait for a direct child, leaving cleanup and reaping to its owner.
 pub async fn wait_for_exit(pid: u32) -> io::Result<()> {

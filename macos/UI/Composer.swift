@@ -1,6 +1,4 @@
 import AppKit
-import ImageIO
-import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -129,6 +127,8 @@ struct HelixComposer: View {
         .help(canChange ? "Choose a model and reasoning effort" : "Model and effort are fixed for this task.")
         .accessibilityLabel("Model and reasoning effort")
         .accessibilityValue(modelSummary)
+        .accessibilityIdentifier("helix.composer.model")
+        .accessibilityHint(canChange ? "Choose the model and effort with Shift-Command-E." : "View the settings for this task.")
         .keyboardShortcut("e", modifiers: [.command, .shift])
         .overlay(alignment: .trailing) {
             Color.clear.frame(width: HelixEffortLabel.anchorWidth).allowsHitTesting(false).accessibilityHidden(true)
@@ -285,6 +285,7 @@ struct HelixComposer: View {
 
     private func messageField(height: CGFloat, tight: Bool, answering: Bool, answerHeight: CGFloat) -> some View {
         let border = HelixShape(20, .continuous)
+        let highlight = hoveringFiles || (focused && !answering)
         let lift = HelixStyle.current.lift
         return VStack(alignment: .leading, spacing: 6) {
             if let question = session.selectedQuestion {
@@ -306,6 +307,7 @@ struct HelixComposer: View {
                             .font(type.body)
                             .foregroundStyle(Color.helixPlaceholder)
                             .allowsHitTesting(false)
+                            .accessibilityHidden(true)
                     }
                     HelixMessageEditor(draft: draft, slash: slash, height: $editorHeight, writing: Binding { writingMessage } set: { writingMessage = $0 },
                                        focused: $focused, returning: settled,
@@ -327,9 +329,8 @@ struct HelixComposer: View {
                         x: lift?.x ?? 0, y: lift?.y ?? 2)
         }
         .overlay {
-            let focus = HelixStyle.current.overridesAccent ? Color.helixSurfaceMint : .helixConversation.opacity(0.25)
-            border.strokeBorder(hoveringFiles ? Color.helixSurfaceMint : focused && !answering ? focus : .helixComposerLine,
-                                lineWidth: hoveringFiles ? 2 : max(1, HelixStyle.current.frame))
+            border.strokeBorder(highlight ? Color.helixSurfaceMint : .helixComposerLine,
+                                lineWidth: max(highlight ? 2 : 1, HelixStyle.current.frame))
                 .helixMotion(HelixMotion.quick, value: focused)
                 .allowsHitTesting(false)
         }
@@ -430,7 +431,8 @@ struct HelixComposer: View {
         let stopButton = answering || (active != nil && !hasMessage && draft.pendingPaste == 0)
         let canChange = active == nil && !session.otherAccount
         return HStack(spacing: 0) {
-            HelixIconButton("plus", "Attach files or folders", size: 28) {
+            HelixIconButton("plus", "Attach files or folders", id: "composer.attach",
+                            hint: "Opens a file picker. You can select more than one item.", size: 28) {
                 let panel = NSOpenPanel()
                 panel.canChooseDirectories = true
                 panel.canChooseFiles = true
@@ -464,7 +466,8 @@ struct HelixComposer: View {
                 .disabled(session.working.contains("control-" + run.recordID) || !session.connected)
                 .help("Stop task")
                 .accessibilityLabel("Stop task")
-                .questionControl("stop")
+                .accessibilityHint("Stops the current task and its subagents.")
+                .questionControl("stop", in: "composer")
                 .padding(.trailing, 7)
                 .transition(.opacity)
 
@@ -478,7 +481,8 @@ struct HelixComposer: View {
                     .disabled(!canSend)
                     .help("Choose when to send")
                     .accessibilityLabel("Send options")
-                    .questionControl("send-options")
+                    .accessibilityHint("Choose whether to queue, interrupt or send at the next opportunity.")
+                    .questionControl("send-options", in: "composer")
                 }
             }
             if active != nil || !stopButton { mainButton(stops: stopButton) }
@@ -524,7 +528,9 @@ struct HelixComposer: View {
         .help(stops ? "Stop task" : active == nil ? "Return to send. Shift-Return for a new line." : sendingWakesRun
               ? "Return wakes this task and sends your message. Running commands keep going."
               : "Return sends at the next safe moment without stopping work.")
-        .questionControl(stops ? "stop" : "send")
+        .accessibilityHint(stops ? "Stops the current task and its subagents." : active == nil ? "Press Return to send."
+                           : sendingWakesRun ? "Resumes the waiting task with this message." : "Sends at the next safe moment.")
+        .questionControl(stops ? "stop" : "send", in: "composer")
         .contextMenu {
             if !stops, let run = active { sendOptions(run) }
         }
@@ -597,7 +603,8 @@ struct HelixComposer: View {
                                     .buttonStyle(.link).fixedSize()
                                     .help("Send at the next safe moment without stopping work.")
                             }
-                            HelixIconButton("arrow.uturn.backward", "Return to draft", size: 23) {
+                            HelixIconButton("arrow.uturn.backward", "Return to draft", id: "composer.retract.\(item.recordID)",
+                                            hint: "Moves this follow-up back into the message field.", size: 23) {
                                 session.retract(item)
                             }.disabled(draft.sending)
                         }
@@ -639,434 +646,5 @@ struct HelixComposer: View {
             do { try await session.submit(threadID, to: target, delivery: delivery) }
             catch { session.failure = error.localizedDescription }
         }
-    }
-}
-
-/// Keep the editable string plain. Only references to an attached image are tags.
-enum HelixScreenTags {
-    static let pattern = try! NSRegularExpression(pattern: #"\[Screen ([1-9][0-9]*)\]"#)
-
-    static func matches(in text: String, count: Int) -> [(range: NSRange, number: Int)] {
-        guard count > 0, text.contains("[Screen ") else { return [] }
-        let source = text as NSString
-        return pattern.matches(in: text, range: NSRange(location: 0, length: source.length)).compactMap { match in
-            guard let number = Int(source.substring(with: match.range(at: 1))), number <= count else { return nil }
-            return (match.range, number)
-        }
-    }
-
-    static func remap(_ text: String, count: Int, to newNumber: (Int) -> Int?) -> String {
-        let result = NSMutableString(string: text)
-        for (range, number) in matches(in: text, count: count).reversed() {
-            let next = newNumber(number)
-            if next != number { result.replaceCharacters(in: range, with: next.map { "[Screen \($0)]" } ?? "") }
-        }
-        return result as String
-    }
-}
-
-extension HelixDraft {
-    func insertScreens(_ numbers: Range<Int>) {
-        guard !numbers.isEmpty else { return }
-        let tags = numbers.map { "[Screen \($0)]" }.joined(separator: " ")
-        guard let editor = messageEditor, editor.string == text, editor.isEditable, !editor.hasMarkedText() else {
-            text += tags
-            return
-        }
-        // Attaching a file must never overwrite the selected part of a draft.
-        let insertion = NSRange(location: NSMaxRange(editor.selectedRange()), length: 0)
-        editor.breakUndoCoalescing()
-        editor.setSelectedRange(insertion)
-        editor.insertText(tags, replacementRange: insertion)
-        editor.breakUndoCoalescing()
-    }
-
-    func removeScreen(_ removed: Int, count: Int) {
-        let updated = HelixScreenTags.remap(text, count: count) { number in
-            if number == removed { return nil }
-            return number > removed ? number - 1 : number
-        }
-        if text != updated { text = updated }
-    }
-
-    /// A queued follow-up can come back to a draft with its own attachments.
-    func retractedText(_ text: String, from paths: [String]) -> String {
-        let current = screens
-        let positions = paths.compactMap { path in current.firstIndex { $0.path == path } }
-        return HelixScreenTags.remap(text, count: positions.count) { positions[$0 - 1] + 1 }
-    }
-}
-
-/// The files of an unsent message, in one row.
-struct HelixDraftFiles: View {
-    @ObservedObject var draft: HelixDraft
-    let remove: (String) -> Void
-    @State private var preview: URL?
-
-    var body: some View {
-        let screens = draft.screens
-        ScrollView(.horizontal, showsIndicators: false) {
-            LazyHStack(spacing: 7) {
-                ForEach(draft.attachments) { item in
-                    if let path = item.path {
-                        let number = screens.firstIndex { $0.id == item.id }.map { $0 + 1 }
-                        HelixDraftAttachment(path: path, number: number, preview: $preview) { remove(path) }
-                    }
-                }
-                if draft.pendingPaste > 0 {
-                    ProgressView().controlSize(.small).accessibilityLabel("Attaching image")
-                }
-            }
-            .padding(.horizontal, 4)
-        }
-        .frame(height: screens.isEmpty ? 28 : 40)
-        .quickLookPreview($preview)
-    }
-}
-
-private struct HelixDraftAttachment: View {
-    let path: String
-    let number: Int?
-    @Binding var preview: URL?
-    let remove: () -> Void
-    @State private var thumbnail: CGImage?
-    @State private var folder = false
-
-    private var name: String { (path as NSString).lastPathComponent }
-
-    var body: some View {
-        Group {
-            if let number, !folder {
-                let label = "Screen \(number)"
-                HStack(spacing: 3) {
-                    Button { preview = URL(fileURLWithPath: path) } label: {
-                        HStack(spacing: 7) {
-                            Group {
-                                if let thumbnail {
-                                    Image(decorative: thumbnail, scale: 1).resizable().scaledToFill()
-                                } else {
-                                    Image(systemName: "photo").foregroundStyle(Color.helixControl)
-                                }
-                            }
-                            .frame(width: 42, height: 32)
-                            .clipShape(HelixShape(6))
-                            Text(verbatim: label).font(.callout.weight(.medium)).foregroundStyle(Color.helixConversation)
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Preview " + label)
-                    .contextMenu {
-                        Button("Open in Helix") { HelixBrowserBroker.shared.openDocument(HelixDocumentAddress(path: path)) }
-                    }
-                    HelixIconButton("xmark", "Remove " + label, size: 24, action: remove)
-                }
-                .padding(4)
-                .background(Color.helixTint, in: HelixShape(10))
-            } else {
-                HStack(spacing: 6) {
-                    Button {
-                        if folder { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
-                        else { HelixBrowserBroker.shared.openDocument(HelixDocumentAddress(path: path)) }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: folder ? "folder" : "doc")
-                            Text(verbatim: name)
-                                .lineLimit(1).truncationMode(.middle).frame(maxWidth: 180)
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Open " + name)
-                    HelixIconButton("xmark", "Remove " + name, size: 24, action: remove)
-                }
-                .font(.callout)
-                .padding(.leading, 9).padding(.trailing, 2).frame(height: 28)
-                .background(Color.helixTint, in: HelixShape(8))
-            }
-        }
-        .help(path)
-        .task(id: path) {
-            let path = path
-            let image = number != nil
-            let result = await Task.detached(priority: .utility) { Self.preview(path, image: image) }.value
-            guard !Task.isCancelled else { return }
-            folder = result.folder
-            thumbnail = result.thumbnail
-        }
-    }
-
-    // Query metadata and downsample outside the main actor. A large image
-    // never needs a full-size decoded bitmap just to draw a draft thumbnail.
-    private nonisolated static func preview(_ path: String, image: Bool) -> (folder: Bool, thumbnail: CGImage?) {
-        let url = URL(filePath: path, directoryHint: .inferFromPath)
-        let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
-        if values?.isDirectory == true { return (true, nil) }
-        guard values?.isRegularFile == true, image,
-              let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
-        else { return (false, nil) }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 224,
-            kCGImageSourceShouldCacheImmediately: true
-        ]
-        return (false, CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary))
-    }
-}
-
-/// Native marked text, undo and selection. A composing IME consumes Return
-/// before the editor receives the command to send.
-struct HelixMessageEditor: NSViewRepresentable {
-    @Environment(\.helixType) private var type
-    @ObservedObject var draft: HelixDraft
-    let slash: HelixSlashController
-    @Binding var height: CGFloat
-    @Binding var writing: Bool
-    @Binding var focused: Bool
-    var returning = false
-    let attach: ([URL]) -> Void
-    let paste: (Data) -> Void
-    let send: () -> Void
-
-    func makeCoordinator() -> Coordinator { Coordinator(self) }
-
-    static func rememberSelection(in window: NSWindow?) {
-        guard let text = window?.firstResponder as? NSTextView,
-              let editor = text.delegate as? Coordinator, text.string == editor.parent.draft.text else { return }
-        editor.parent.draft.themeSelection = text.selectedRange()
-    }
-
-    func makeNSView(context: Context) -> NSScrollView {
-        let scroll = HelixDraftTextView.scrollableTextView()
-        scroll.drawsBackground = false
-        scroll.backgroundColor = .clear
-        scroll.contentView.drawsBackground = false
-        scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
-        scroll.borderType = .noBorder
-        guard let text = scroll.documentView as? HelixDraftTextView else { return scroll }
-        text.attached = { [weak coordinator = context.coordinator] view in
-            coordinator?.updateFocus(view)
-        }
-        text.focusChanged = { [weak coordinator = context.coordinator] on in coordinator?.parent.focused = on }
-        text.attach = { [weak coordinator = context.coordinator] urls in coordinator?.parent.attach(urls) }
-        text.pasteImage = { [weak coordinator = context.coordinator] data in coordinator?.parent.paste(data) }
-        text.drawsBackground = false
-        text.backgroundColor = .clear
-        text.isRichText = false
-        text.importsGraphics = false
-        text.allowsUndo = true
-        text.isAutomaticQuoteSubstitutionEnabled = false
-        text.isAutomaticDashSubstitutionEnabled = false
-        text.isAutomaticTextReplacementEnabled = false
-        text.textContainerInset = .zero
-        text.textContainer?.lineFragmentPadding = 0
-        text.font = type.editor
-        text.textColor = NSColor(Color.helixConversation)
-        text.insertionPointColor = NSColor(Color.helixSurfaceMint)
-        text.string = draft.text
-        if let selection = draft.themeSelection {
-            draft.themeSelection = nil
-            text.setSelectedRange(selection)
-        }
-        text.setAccessibilityLabel("Message Helix")
-        text.delegate = context.coordinator
-        draft.messageEditor = text
-        context.coordinator.highlightScreens(in: text)
-        slash.edit(text, of: draft)
-        return scroll
-    }
-
-    func updateNSView(_ scroll: NSScrollView, context: Context) {
-        guard let text = scroll.documentView as? NSTextView else { return }
-        let coordinator = context.coordinator
-        coordinator.parent = self
-        text.isEditable = !draft.sending
-        text.textColor = NSColor(Color.helixConversation)
-        text.insertionPointColor = NSColor(Color.helixSurfaceMint)
-        if !text.hasMarkedText(), text.font != type.editor {
-            text.font = type.editor
-            coordinator.invalidateMeasurement()
-        }
-        if text.string != draft.text, !text.hasMarkedText() {
-            coordinator.invalidateMeasurement()
-            coordinator.updating = true
-            text.string = draft.text
-            text.setSelectedRange(NSRange(location: text.string.utf16.count, length: 0))
-            coordinator.updating = false
-            text.undoManager?.removeAllActions(withTarget: text)
-            let slash = slash
-            DispatchQueue.main.async { slash.update(text) }
-        }
-        coordinator.highlightScreens(in: text)
-        DispatchQueue.main.async {
-            coordinator.updateFocus(text)
-            coordinator.measure(text)
-        }
-    }
-
-    @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
-        var parent: HelixMessageEditor
-        var focus = -1
-        var updating = false
-
-        init(_ parent: HelixMessageEditor) { self.parent = parent }
-        func updateFocus(_ text: NSTextView) {
-            let draft = parent.draft
-            let request = draft.focus
-            guard focus != request, parent.slash.editor === text,
-                  let window = text.window, text.isEditable else { return }
-            // A returning editor leaves search alone. A new explicit request
-            // stays pending until the mounted editor actually takes focus.
-            if draft.focusSeen == request, let responder = window.firstResponder as? NSTextView,
-               (parent.returning && responder.isEditable && !(responder is HelixDraftTextView)) || responder.isFieldEditor {
-                focus = request
-                return
-            }
-            if window.makeFirstResponder(text), window.firstResponder === text {
-                focus = request
-                draft.focusSeen = request
-            }
-        }
-
-        func textDidBeginEditing(_ notification: Notification) {
-            parent.writing = true
-        }
-        func textDidChange(_ notification: Notification) {
-            guard let text = notification.object as? NSTextView else { return }
-            invalidateMeasurement()
-            parent.writing = text.hasMarkedText() || !text.string.isEmpty
-            parent.draft.text = text.string
-            parent.slash.update(text)
-            measure(text)
-        }
-        func textViewDidChangeSelection(_ notification: Notification) {
-            // Text set from the draft reports itself after the view update.
-            guard !updating, let text = notification.object as? NSTextView, text.string == parent.draft.text else { return }
-            parent.slash.update(text)
-        }
-        private var highlighted: (text: String, count: Int)?
-        func highlightScreens(in text: NSTextView) {
-            guard !text.hasMarkedText(), let layout = text.layoutManager else { return }
-            let count = parent.draft.screens.count
-            guard highlighted?.count != count || highlighted?.text != text.string else { return }
-            defer { highlighted = (text.string, count) }
-            guard count > 0 || (highlighted?.count ?? 0) > 0 else { return }
-            let all = NSRange(location: 0, length: text.string.utf16.count)
-            layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: all)
-            layout.removeTemporaryAttribute(.foregroundColor, forCharacterRange: all)
-            for tag in HelixScreenTags.matches(in: text.string, count: count) {
-                layout.addTemporaryAttributes([.backgroundColor: NSColor(Color.helixSurfaceMint.opacity(0.18)),
-                                               .foregroundColor: NSColor(Color.helixSurfaceAccentText)],
-                                              forCharacterRange: tag.range)
-            }
-        }
-        private var measured: (width: CGFloat, height: CGFloat)?
-        func invalidateMeasurement() { measured = nil }
-
-        func measure(_ text: NSTextView) {
-            guard let container = text.textContainer, let manager = text.layoutManager else { return }
-            let width = container.containerSize.width
-            if !text.hasMarkedText(), let measured, measured.width == width {
-                if parent.height != measured.height { parent.height = measured.height }
-                return
-            }
-            manager.ensureLayout(for: container)
-            let bottom = max(manager.usedRect(for: container).maxY, manager.extraLineFragmentRect.maxY)
-            let next = min(160, max(40, ceil(bottom) + 1))
-            measured = text.hasMarkedText() ? nil : (width, next)
-            if parent.height != next { parent.height = next }
-        }
-        func textView(_ text: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-            // Shift-Return stays a new line while the list is open.
-            let shifted = NSApp.currentEvent?.modifierFlags.contains(.shift) == true
-            if !shifted, parent.slash.handle(commandSelector, text) { return true }
-            guard commandSelector == #selector(NSResponder.insertNewline(_:)), !text.hasMarkedText() else { return false }
-            if NSApp.currentEvent?.modifierFlags.contains(.shift) == true { return false }
-            parent.send()
-            return true
-        }
-    }
-}
-
-#if HELIX_UI_TESTING
-extension NSTextView {
-    /// During a transition the outgoing chat can still have a mounted editor.
-    func editsHelixDraft(_ draft: HelixDraft) -> Bool {
-        (delegate as? HelixMessageEditor.Coordinator)?.parent.draft === draft
-    }
-}
-#endif
-
-/// AppKit delivers the user's chosen paste or drop here. Leave ordinary
-/// text, including rich text converted to plain text, to NSTextView.
-private final class HelixDraftTextView: NSTextView {
-    var attach: (([URL]) -> Void)?
-    var pasteImage: ((Data) -> Void)?
-    var focusChanged: ((Bool) -> Void)?
-    var attached: ((NSTextView) -> Void)?
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        guard window != nil else { return }
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.attached?(self)
-        }
-    }
-
-    private static let images: [NSPasteboard.PasteboardType] = [.png, .tiff, .init(UTType.jpeg.identifier)]
-
-    override func becomeFirstResponder() -> Bool {
-        let accepted = super.becomeFirstResponder()
-        if accepted { DispatchQueue.main.async { [weak self] in self?.focusChanged?(true) } }
-        return accepted
-    }
-
-    override func resignFirstResponder() -> Bool {
-        let accepted = super.resignFirstResponder()
-        if accepted { DispatchQueue.main.async { [weak self] in self?.focusChanged?(false) } }
-        return accepted
-    }
-
-    override var readablePasteboardTypes: [NSPasteboard.PasteboardType] {
-        [.fileURL] + Self.images + super.readablePasteboardTypes
-    }
-
-    override func readSelection(from board: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
-        guard isEditable else { return false }
-        if type == .fileURL, let attach,
-           let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
-           !urls.isEmpty {
-            attach(urls)
-            return true
-        }
-        if Self.images.contains(type), let pasteImage {
-            var pasted = false
-            for item in board.pasteboardItems ?? [] {
-                guard let format = item.availableType(from: Self.images), let data = item.data(forType: format) else { continue }
-                pasteImage(data)
-                pasted = true
-            }
-            if pasted { return true }
-        }
-        return super.readSelection(from: board, type: type)
-    }
-}
-
-enum HelixPasteImage {
-    /// Preserve PNG screenshots verbatim. ImageIO converts TIFF and JPEG
-    /// representations on the session's background attachment task.
-    nonisolated static func png(_ data: Data) throws -> Data {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              CGImageSourceGetCount(source) > 0, CGImageSourceGetStatus(source) == .statusComplete
-        else { throw CocoaError(.fileReadCorruptFile) }
-        if CGImageSourceGetType(source) as String? == UTType.png.identifier { return data }
-        let output = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(output, UTType.png.identifier as CFString, 1, nil)
-        else { throw CocoaError(.fileWriteUnknown) }
-        CGImageDestinationAddImageFromSource(destination, source, 0, nil)
-        guard CGImageDestinationFinalize(destination) else { throw CocoaError(.fileWriteUnknown) }
-        return output as Data
     }
 }

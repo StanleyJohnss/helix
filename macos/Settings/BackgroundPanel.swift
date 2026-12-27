@@ -144,6 +144,8 @@ private struct CommandLineRow: View {
                 NSPasteboard.general.setString(Self.command(for: Bundle.main.bundlePath), forType: .string)
                 copied = true
             }
+            .accessibilityIdentifier("helix.settings.copyInstallCommand")
+            .accessibilityHint("Copies a command to run in Terminal.")
         }
     }
 
@@ -236,6 +238,8 @@ struct BackgroundPanel: View {
                     SettingsRow("Running in this session",
                                 detail: "You can quit the interface. Tasks keep running until you log out of macOS.") {
                         Button("Stop Service…", role: .destructive, action: stop)
+                            .accessibilityIdentifier("helix.settings.background.stop")
+                            .accessibilityHint("Asks before stopping the per-user Helix service.")
                     }
                 }
             } else {
@@ -245,17 +249,25 @@ struct BackgroundPanel: View {
             }
         } else {
             ProgressView("Checking the current session…").controlSize(.small)
+                .accessibilityIdentifier("helix.settings.background.check")
         }
     }
 
     private func serviceRow(_ feature: Feature, status: HelixServices.Registration) -> some View {
         SettingsRow(feature.title, detail: detail(for: feature, status: status)) {
             HStack(spacing: 10) {
-                if controls.pending == feature { ProgressView().controlSize(.small) }
+                if controls.pending == feature {
+                    ProgressView().controlSize(.small)
+                        .helixStatus("settings.background.progress." + feature.id, "Updating " + feature.title)
+                }
                 if status == .repair {
                     Button("Remove Helper…") { disabling = feature }
+                        .accessibilityIdentifier("helix.settings.background.remove.\(feature.id)")
+                        .accessibilityLabel("Remove helper for \(feature.title)")
                 } else if status == .approval {
                     Button("Cancel Request…") { disabling = feature }
+                        .accessibilityIdentifier("helix.settings.background.cancel.\(feature.id)")
+                        .accessibilityLabel("Cancel request for \(feature.title)")
                 }
                 Toggle(feature.title, isOn: Binding(
                     get: { controls.isOn(feature) },
@@ -266,6 +278,9 @@ struct BackgroundPanel: View {
                 ))
                 .toggleStyle(.switch)
                 .labelsHidden()
+                .accessibilityIdentifier("helix.settings.background." + feature.id)
+                .accessibilityLabel(feature.title)
+                .accessibilityHint(detail(for: feature, status: status))
                 .disabled(!status.canEnable && status != .enabled)
             }
             .disabled(service.stopped)

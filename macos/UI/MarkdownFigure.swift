@@ -42,7 +42,8 @@ struct MarkdownFigure: View {
     }
 
     private var toggle: some View {
-        HelixIconButton(code ? "chart.xyaxis.line" : "chevron.left.forwardslash.chevron.right", code ? "Show drawing" : "Show source", size: 24) {
+        HelixIconButton(code ? "chart.xyaxis.line" : "chevron.left.forwardslash.chevron.right", code ? "Show drawing" : "Show source", id: "markdown.figureSource",
+                        hint: "Switches between the figure and its source.", size: 24) {
             code.toggle()
         }
             .foregroundStyle(Color.helixOutput)
@@ -128,7 +129,7 @@ private struct FlowView: View {
                         .frame(width: frame.width, height: frame.height)
                         .background {
                             NodeShape(kind: node.shape).fill(node.shape == .dot ? Color.helixOutput : .helixSurface)
-                            NodeShape(kind: node.shape).stroke(hover == index ? Color.helixMint : .helixControl.opacity(0.55), lineWidth: hover == index ? 1.6 : 1)
+                            NodeShape(kind: node.shape).stroke(hover == index ? Color.helixMint : .helixFrame, lineWidth: hover == index ? 1.6 : 1)
                         }
                         .contentShape(Rectangle())
                         .onHover { inside in if inside { hover = index } else if hover == index { hover = nil } }

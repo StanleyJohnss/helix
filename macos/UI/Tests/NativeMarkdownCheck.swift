@@ -438,6 +438,10 @@ import SwiftUI
         guard found.first?.copyText == "A link and Sources/App.swift here.\nSecond line.\n1. One\n2. Two" else {
             fail("Copied text differs: \(found.first?.copyText.debugDescription ?? "none")")
         }
+        guard let prose = found.first?.textStorage,
+              let offset = prose.string.range(of: "Sources/App.swift")?.lowerBound.utf16Offset(in: prose.string),
+              let fill = prose.attribute(.backgroundColor, at: offset, effectiveRange: nil) as? NSColor,
+              fill == MarkdownNative.color(.helixTint) else { fail("Inline code used the wrong background.") }
         guard found.last?.string == "let a = 1" else { fail("Code differs.") }
         let recipe = "\t@echo \"Привет\"\n\t$(MAKE)\tcheck"
         let block = MarkdownCodeView(frame: .zero)
