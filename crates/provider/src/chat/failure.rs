@@ -385,6 +385,9 @@ impl Failure {
     fn guidance(&self) -> &'static str {
         match &*self.code {
             EXCEEDED => LIMIT,
+            "invalid_prompt" => {
+                "ChatGPT rejected the prompt. Review the request before sending again."
+            }
             _ if self.temporary() && self.status == 429 || self.code == "rate_limit_exceeded" => {
                 "ChatGPT is receiving too many requests. Try again shortly."
             }
