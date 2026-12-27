@@ -8,6 +8,8 @@ Please follow the [code of conduct](CODE_OF_CONDUCT.md) in project discussions a
 
 Submit code you have the right to share under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`). Identify any third-party material in your pull request and include its license and required notices.
 
+The project owner has approved distributing the Helix icon, logo, illustrations and sample screenshots with the source code. See [third-party notices](docs/README.md#performance-and-licensing) for bundled components.
+
 ## Report a problem
 
 Search [existing issues](https://github.com/StanleyJohnss/helix/issues) first. For a new report, [choose a template](https://github.com/StanleyJohnss/helix/issues/new/choose) and use sample data. Follow the [security policy](SECURITY.md) for sensitive reports.
@@ -77,6 +79,6 @@ A normal build from an installed checkout can stage an update for that Mac. Keep
 
 ## Before the first public release
 
-- **Source.** If the owner decides to make the repository public, review all branches, commit author and committer addresses, pull requests and issue attachments for private data. Confirm the distribution rights for the original artwork and check third-party notices. Keep the [Inter font license](assets/macos/Fonts/Inter-OFL.txt) with the fonts.
+- **Source.** If the owner decides to make the repository public, review all branches, commit author and committer addresses, pull requests and issue attachments for private data. Check distribution rights for new artwork and review third-party notices. Keep the [Inter font license](assets/macos/Fonts/Inter-OFL.txt) with the fonts.
 - **Mac app.** Build from a clean clone. For each downloadable build, provide the matching complete source and build scripts alongside the binary. Check that the bundle includes `Contents/Resources/LICENSE`. Verify [signing](desktop/README.md#signing-and-background-work), notarization, installation, [updates and rollback](crates/updater/README.md#isolated-verification) on the intended distribution channel. Record the hardware and account checks in the [verification log](docs/progress.md).
 - **GitHub.** Update the README with the verified download and supported macOS versions. When the repository is public, enable private vulnerability reporting, check the [reporting instructions](SECURITY.md) and use [this 1280 × 640 image](docs/images/social-preview.png) for the [GitHub social preview](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/customizing-your-repositorys-social-media-preview).
