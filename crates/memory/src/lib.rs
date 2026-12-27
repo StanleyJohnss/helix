@@ -18,6 +18,7 @@ pub use archive::{
     RecordSync, VideoPlan, collect, delete_project, delete_thread, reassign_thread, ripgrep,
 };
 pub use context::{Checkout, CheckoutEdit, CheckoutPlan, Excerpts, Fit, Oversize, request_budget};
+pub use plan::Calibration;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
@@ -73,6 +74,7 @@ pub struct Memory<'a> {
     project: &'a str,
     thread: &'a str,
     run: &'a str,
+    calibration: Calibration,
     defer_sync: bool,
     excerpts: Option<&'a Excerpts>,
     family: OnceCell<Option<String>>,
@@ -93,6 +95,7 @@ impl<'a> Memory<'a> {
             project,
             thread,
             run,
+            calibration: Calibration::default(),
             defer_sync: false,
             excerpts: None,
             family: OnceCell::new(),

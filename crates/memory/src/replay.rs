@@ -21,7 +21,7 @@ pub(super) struct Slot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<Output>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    media: Option<String>,
+    pub(super) media: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]

@@ -107,7 +107,9 @@ pub fn context_plan(
         let n = increases.len();
         increases[(n - 1) / 2].midpoint(increases[n / 2])
     });
-    r.history(db, root).plan(args, &last, growth)
+    r.history(db, root)
+        .with_calibration(context_samples::calibration(db, r)?)
+        .plan(args, &last, growth)
 }
 
 fn reminders(
@@ -708,7 +710,7 @@ pub async fn respond(
     let candidate = offer();
     tokio::pin!(candidate);
     let attempts = timing.attempts.insert(helix_provider::Attempts::default());
-    let size = std::sync::atomic::AtomicU64::new(0);
+    let size = std::sync::OnceLock::new();
     // Read the files off the database lock. The usual cancellation and request
     // accounting paths also cover a stop or revision change during the read.
     let response = async {
@@ -721,7 +723,7 @@ pub async fn respond(
         }
         // This is the payload as sent, with new messages and recalled text.
         let sent = fit::check(app, r, base, &request)?;
-        size.store(sent, std::sync::atomic::Ordering::Relaxed);
+        let _ = size.set(sent);
         timing.sending = Some(Instant::now());
         provider(
             app,
@@ -738,7 +740,7 @@ pub async fn respond(
             attempts.clone(),
         )
         .await
-        .map_err(|error| fit::refused(error, base, sent))
+        .map_err(|error| fit::refused(error, base, sent.tokens))
     };
     tokio::pin!(response);
     let mut stream = Stream {
@@ -851,7 +853,8 @@ pub async fn respond(
             let response = result.as_ref().unwrap_or(&Value::Null);
             let billed = input.filter(|_| app.fixture || usage["missing_input_tokens"] == 0);
             context_samples::reads::charge(db, app, r, turn, billed)?;
-            fit::answered(db, r, size.load(std::sync::atomic::Ordering::Relaxed), response, input.filter(|_| count == 1))?;
+            let measurement = *size.get().context("Missing request measurement")?;
+            fit::answered(db, r, measurement, (!app.fixture).then_some(turn), response, input.filter(|_| count == 1))?;
         }
         db.execute("UPDATE requests SET stage=NULL,duration_ms=?,status=?,input=?,output=?,cached=?,attempts=? WHERE id=?", params![elapsed, status, input, output, cached, count, turn])?;
         if let Some(route) = route {

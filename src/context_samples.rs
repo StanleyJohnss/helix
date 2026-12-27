@@ -16,6 +16,12 @@ pub fn init(db: &Connection) -> Result<()> {
             break_even_requests INTEGER
         );",
     )?;
+    if !db.column_exists(None, "context_samples", "text_bytes")? {
+        db.execute_batch(
+            "ALTER TABLE context_samples ADD COLUMN text_bytes INTEGER;
+             ALTER TABLE context_samples ADD COLUMN image_count INTEGER;",
+        )?;
+    }
     // Additive and transactional, like the context samples themselves. Older
     // requests (including fixtures) have no evidence of which route was used.
     if !db.column_exists(None, "requests", "transport")? {
@@ -65,6 +71,105 @@ impl Transport {
         ])?;
         Ok(())
     }
+}
+
+/// Adjacent requests in this run share an account, model and history.
+/// Keep gaps in the series so a retry, revision or search cannot become
+/// apparent token growth. Only the deltas remove fixed tool and prompt costs.
+pub fn calibration(db: &Connection, r: &Run) -> Result<helix_memory::Calibration> {
+    struct Sample {
+        revision: i64,
+        bytes: u64,
+        images: u64,
+        input: u64,
+        cached: Option<u64>,
+    }
+    let samples = db
+        .prepare_cached(
+            "SELECT c.revision,c.text_bytes,c.image_count,q.input,q.cached,
+                q.status='completed' AND q.attempts=1 AND coalesce(q.input,0)>0 AND
+                c.text_bytes IS NOT NULL AND c.image_count IS NOT NULL
+             FROM requests q LEFT JOIN context_samples c ON c.request_id=q.id
+             WHERE q.run=? AND q.revision=? AND q.kind='model' ORDER BY q.rowid DESC LIMIT 17",
+        )?
+        .query_map(params![r.id, r.revision], |row| {
+            if !row.get::<_, bool>(5)? {
+                return Ok(None);
+            }
+            Ok(Some(Sample {
+                revision: row.get(0)?,
+                bytes: row.get(1)?,
+                images: row.get(2)?,
+                input: row.get(3)?,
+                cached: row.get(4)?,
+            }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    let mut scale = helix_memory::Calibration::default();
+    if let Some((cold, warm, _)) = r.model.as_deref().and_then(usage::rates) {
+        scale.input_ratio = cold / warm;
+    }
+    let mut text = Vec::new();
+    let mut screenshots = Vec::new();
+    let (mut cached, mut available) = (0, 0);
+    for pair in samples.windows(2) {
+        let [Some(now), Some(prior)] = pair else {
+            continue;
+        };
+        if now.revision != prior.revision {
+            continue;
+        }
+        if let Some(n) = now.cached.filter(|&n| n <= now.input) {
+            // A cache can also include new items, beyond the previous input.
+            cached += n.min(prior.input);
+            available += prior.input;
+            scale.cache_pairs += 1;
+        }
+        let Some(bytes) = now.bytes.checked_sub(prior.bytes) else {
+            continue;
+        };
+        let Some(tokens) = now.input.checked_sub(prior.input).filter(|&n| n > 0) else {
+            continue;
+        };
+        if now.images == prior.images && bytes > 0 {
+            text.push((bytes as f64 / tokens as f64, bytes));
+        } else if now.images > prior.images {
+            screenshots.push((bytes, tokens, now.images - prior.images));
+        }
+    }
+    // Weight the median by bytes so small receipts and planning calls
+    // between large reports do not dominate the estimate.
+    scale.text_pairs = text.len();
+    if text.len() >= 3 {
+        text.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let middle = text.iter().map(|(_, bytes)| bytes).sum::<u64>().div_ceil(2);
+        let mut seen = 0;
+        for (ratio, bytes) in text {
+            seen += bytes;
+            if seen >= middle {
+                scale.bytes_per_token = ratio;
+                break;
+            }
+        }
+    }
+    let mut images: Vec<_> = screenshots
+        .into_iter()
+        .filter_map(|(bytes, tokens, count)| {
+            let residual =
+                tokens.saturating_sub((bytes as f64 / scale.bytes_per_token).round() as u64);
+            (residual > 0).then(|| residual.div_ceil(count))
+        })
+        .collect();
+    scale.image_pairs = images.len();
+    if images.len() >= 3 {
+        images.sort_unstable();
+        scale.tokens_per_image = images[(images.len() - 1) / 2].midpoint(images[images.len() / 2]);
+    }
+    if scale.cache_pairs >= 3 {
+        scale.prefix_reuse = cached as f64 / available as f64;
+    }
+    Ok(scale)
 }
 
 /// One historical observation after all results of the producing request.
@@ -124,7 +229,7 @@ pub fn change(
     }
     let previous = db
         .query_row(
-            "SELECT c.revision,q.input FROM requests q JOIN context_samples c ON c.request_id=q.id
+            "SELECT c.revision,CASE WHEN q.attempts=1 THEN q.input END FROM requests q JOIN context_samples c ON c.request_id=q.id
          WHERE q.run=? AND q.revision=? AND q.kind='model' AND q.status='completed'
          ORDER BY q.rowid DESC LIMIT 1",
             params![r.id, r.revision],
@@ -150,7 +255,10 @@ pub fn change(
         change.view = Some(projection(&old, input)?);
     }
     if revision == prior + 1 {
-        change.preview = memory.selection_estimate(prior, tokens).unwrap_or_default();
+        change.preview = memory
+            .with_calibration(calibration(db, r)?)
+            .selection_estimate(prior, tokens)
+            .unwrap_or_default();
     }
     Ok(change)
 }
@@ -200,4 +308,108 @@ pub fn record(db: &Connection, turn: &str, revision: i64, change: Change) -> Res
             plan["estimated_reprocessed_tokens"].as_i64(),plan["break_even_requests"].as_i64()],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn plan_calibrates_text_images_and_cache_loss_from_comparable_turns() -> Result<()> {
+        let (_tmp, app, r) = crate::tests::setup().await?;
+        let db = app.db.lock();
+        let memory = r.history(&db, &app.root);
+        for (call, bytes) in [("early", 1800), ("late", 12000)] {
+            memory.exchange(
+                call,
+                &[json!({"type":"function_call","name":"workspace","call_id":call})],
+                &[json!({"type":"function_call_output","call_id":call,"output":"x".repeat(bytes)})],
+            )?;
+        }
+        drop(db);
+        let args = json!({"op":"plan"});
+        let plan = || {
+            inference::context_plan(
+                &app.db.lock(),
+                &r,
+                &app.root,
+                &args,
+                &config::load(&app.root),
+            )
+        };
+        let fallback = plan()?;
+        let (mut tokens, mut bytes) = (20000i64, 60000usize);
+        for i in 0usize..9 {
+            let id = uuid();
+            let cached = tokens / 2;
+            // A numeric report costs 49k tokens. Three small receipts
+            // should not dominate its estimate. Each new image costs 1,800.
+            let (added, used) = match i {
+                1 => (126000, 49000),
+                5.. => (1800, 2500),
+                _ => (800, 100),
+            };
+            tokens += used;
+            bytes += added;
+            let images = i.saturating_sub(4);
+            let payload = json!({
+                "text":"x".repeat(bytes),
+                "images":vec![format!("data:image/png;base64,{}", "A".repeat(4096));images]
+            });
+            let measured = fit::check(&app, &r, 0, &payload)?;
+            let db = app.db.lock();
+            db.execute(
+                "INSERT INTO requests(id,run,revision,kind,started_ms,status,attempts,input,cached)
+                VALUES(?,?,?,'model',0,'completed',?,?,?)",
+                params![
+                    id,
+                    r.id,
+                    r.revision,
+                    if i == 8 { 2 } else { 1 },
+                    tokens,
+                    cached
+                ],
+            )?;
+            record(&db, &id, 0, Change::default())?;
+            fit::answered(&db, &r, measured, Some(&id), &json!({}), Some(tokens))?;
+        }
+        let measured = plan()?;
+        let scale = &measured["calibration"];
+        assert_eq!(scale["text_pairs"], 4);
+        assert_eq!(scale["image_pairs"], 3);
+        assert_eq!(scale["bytes_per_token"], 126.0 / 49.0);
+        assert_eq!(scale["tokens_per_image"], 1800);
+        assert_eq!(scale["prefix_reuse"], 0.5);
+        let saved = measured["preview"]["saved_bytes"].as_u64().unwrap();
+        assert_eq!(
+            fallback["preview"]["estimated_saved_tokens"],
+            saved.div_ceil(4)
+        );
+        assert_eq!(
+            measured["preview"]["estimated_saved_tokens"],
+            (saved * 49).div_ceil(126)
+        );
+        let early = measured["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["call_id"] == "early")
+            .unwrap();
+        let batch = inference::context_plan(
+            &app.db.lock(),
+            &r,
+            &app.root,
+            &json!({"op":"plan","hide":[early["id"]]}),
+            &config::load(&app.root),
+        )?;
+        let preview = &batch["preview"];
+        let cost = preview["estimated_reprocessed_tokens"].as_u64().unwrap();
+        let saving = preview["estimated_saved_tokens"].as_u64().unwrap();
+        assert_eq!(
+            preview["break_even_requests"],
+            (cost * 38).div_ceil(saving * 21)
+        );
+        assert!(cost > 2200 && cost < 2600);
+        Ok(())
+    }
 }
