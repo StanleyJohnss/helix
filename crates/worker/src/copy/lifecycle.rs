@@ -166,14 +166,14 @@ fn unlock(fd: &OwnedFd) {
     if let Ok(st) = stat_of(fd)
         && st.st_flags & locked != 0
     {
-        // SAFETY: valid descriptor; a failure shows up in the operation that
-        // needed the change.
+        // SAFETY: fd still owns the file whose flags we just read with fstat.
         unsafe { libc::fchflags(fd.as_raw_fd(), st.st_flags & !locked) };
     }
 }
 
 fn stat_of(fd: &OwnedFd) -> Result<libc::stat> {
-    // SAFETY: valid descriptor and output buffer.
+    // SAFETY: stat contains integer fields for which zero is valid. fd
+    // remains open and fstat writes into the aligned local before it is read.
     unsafe {
         let mut st: libc::stat = std::mem::zeroed();
         if libc::fstat(fd.as_raw_fd(), &mut st) != 0 {
@@ -186,7 +186,7 @@ fn stat_of(fd: &OwnedFd) -> Result<libc::stat> {
 /// Some tools keep read-only folders, which must be unlocked first.
 fn prepare_removal(path: &Path) -> Result<()> {
     let entry = cstr(path.as_os_str())?;
-    // SAFETY: valid path; a link is not followed.
+    // SAFETY: entry is NUL-terminated and AT_FDCWD resolves it against the current directory.
     unsafe {
         libc::fchmodat(
             libc::AT_FDCWD,
@@ -232,7 +232,7 @@ pub fn empty(root: &OwnedFd) -> Result<()> {
 
 fn make_writable(dir: &OwnedFd) {
     unlock(dir);
-    // SAFETY: valid descriptor.
+    // SAFETY: dir owns the open directory for the duration of fchmod.
     unsafe { libc::fchmod(dir.as_raw_fd(), 0o700) };
 }
 
@@ -248,7 +248,7 @@ fn delete_file_or_open(dir: &OwnedFd, name: &OsStr, device: i32) -> Result<Optio
         let sub = open_subdir(dir, name).or_else(|_| {
             let entry = cstr(name)?;
             let link = libc::AT_SYMLINK_NOFOLLOW;
-            // SAFETY: valid descriptor and name; links are not followed.
+            // SAFETY: dir stays open and entry is a live, NUL-terminated component.
             unsafe { libc::fchmodat(dir.as_raw_fd(), entry.as_ptr(), 0o700, link) };
             open_subdir(dir, name)
         })?;
@@ -261,7 +261,7 @@ fn delete_file_or_open(dir: &OwnedFd, name: &OsStr, device: i32) -> Result<Optio
         unlock(&file);
         let deleted = unlink_at(dir, name, 0);
         // The lock belongs to the file, which may have another name elsewhere.
-        // SAFETY: valid descriptor.
+        // SAFETY: the open file still names the original inode even after unlink.
         unsafe { libc::fchflags(file.as_raw_fd(), flags) };
         deleted?;
     }
@@ -270,7 +270,7 @@ fn delete_file_or_open(dir: &OwnedFd, name: &OsStr, device: i32) -> Result<Optio
 
 fn move_up(dir: &OwnedFd, name: &OsStr, root: &OwnedFd) -> Result<()> {
     let (from, to) = (cstr(name)?, cstr(&spare_name())?);
-    // SAFETY: valid descriptors and names.
+    // SAFETY: both parent descriptors and NUL-terminated names live through renameat.
     if unsafe {
         libc::renameat(
             dir.as_raw_fd(),

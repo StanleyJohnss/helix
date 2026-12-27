@@ -1301,6 +1301,7 @@ dependencies = [
  "helix-extensions",
  "helix-gmail",
  "helix-memory",
+ "helix-process",
  "helix-provider",
  "helix-updater",
  "helix-worker",
@@ -1372,6 +1373,7 @@ name = "helix-cli"
 version = "0.3.6"
 dependencies = [
  "anyhow",
+ "helix-process",
  "libc",
  "serde_json",
  "sha2 0.10.9",
@@ -1429,6 +1431,7 @@ dependencies = [
  "core-foundation",
  "flate2",
  "getrandom 0.4.4",
+ "helix-process",
  "helix-worker",
  "hyper-util",
  "jsonschema",
@@ -1482,6 +1485,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "helix-process"
+version = "0.3.6"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "helix-provider"
 version = "0.3.6"
 dependencies = [
@@ -1518,6 +1528,7 @@ dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "getrandom 0.4.4",
+ "helix-process",
  "libc",
  "parking_lot",
  "plist",
@@ -1539,6 +1550,7 @@ version = "0.3.6"
 dependencies = [
  "anyhow",
  "diffy",
+ "helix-process",
  "image",
  "libc",
  "rquickjs",

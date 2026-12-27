@@ -37,6 +37,7 @@ fn apfs(dir: &File) -> Result<bool> {
     if unsafe { libc::fstatfs(dir.as_raw_fd(), buf.as_mut_ptr()) } != 0 {
         return Err(io::Error::last_os_error().into());
     }
+    // SAFETY: the successful fstatfs initialized buf, including the name array.
     let name = unsafe { buf.assume_init() }.f_fstypename;
     Ok(name.map(|v| v as u8).starts_with(b"apfs\0"))
 }

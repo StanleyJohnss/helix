@@ -1,6 +1,8 @@
 //! Native process entry point. The service has a separate lifetime.
 use std::{os::unix::process::CommandExt, path::Path, process::Command};
 
+// SAFETY: Application.swift exports helix_main with the C ABI, no arguments
+// and an Int32 return value.
 unsafe extern "C" {
     fn helix_main() -> i32;
 }

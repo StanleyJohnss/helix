@@ -347,7 +347,7 @@ fn deep_folders_are_compared_and_deleted() {
     let mut dir = open_root(&l.work).unwrap();
     for _ in 0..280 {
         let name = OsStr::new("deep");
-        // SAFETY: valid descriptor and name.
+        // SAFETY: dir remains open and the component is a static C string.
         unsafe { libc::mkdirat(dir.as_raw_fd(), c"deep".as_ptr(), 0o755) };
         dir = open_subdir(&dir, name).unwrap();
     }

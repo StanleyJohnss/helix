@@ -43,7 +43,7 @@ pub(crate) fn bounded_write(path: &Path, bytes: &[u8]) -> Result<()> {
 pub(crate) fn private(dir: &Path) -> Result<()> {
     let meta = fs::symlink_metadata(dir)?;
     ensure!(
-        meta.is_dir() && meta.mode() & 0o077 == 0 && meta.uid() == unsafe { libc::geteuid() },
+        meta.is_dir() && meta.mode() & 0o077 == 0 && meta.uid() == helix_process::effective_uid(),
         "The Helix signing or update folder must belong to this user with mode 0700."
     );
     Ok(())
@@ -80,7 +80,7 @@ fn key(dir: &Path, init: bool) -> Result<SigningKey> {
         meta.len() == 32
             && meta.mode() & 0o077 == 0
             && meta.nlink() == 1
-            && meta.uid() == unsafe { libc::geteuid() },
+            && meta.uid() == helix_process::effective_uid(),
         "The update key must be a user-owned private file with mode 0600."
     );
     let mut bytes = Zeroizing::new([0u8; 32]);

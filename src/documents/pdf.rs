@@ -52,15 +52,7 @@ impl Group {
     /// Whether the helper has exited. It stays unreaped, so its id can't be
     /// given to another process before the group is signalled.
     fn exited(&self) -> std::io::Result<bool> {
-        // SAFETY: a zeroed siginfo_t is valid, and waitid only writes to it.
-        unsafe {
-            let mut info: libc::siginfo_t = std::mem::zeroed();
-            let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
-            if libc::waitid(libc::P_PID, self.child.id(), &mut info, flags) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(info.si_pid != 0)
-        }
+        helix_process::child_exited(self.child.id())
     }
 
     /// Kill the helper and whatever it started, then reap it.

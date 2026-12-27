@@ -46,7 +46,7 @@ impl Scratch {
             .open(private)?;
         let root_info = root.metadata()?;
         ensure!(
-            root_info.uid() == unsafe { libc::geteuid() } && root_info.mode() & 0o022 == 0,
+            root_info.uid() == helix_process::effective_uid() && root_info.mode() & 0o022 == 0,
             "Helix needs a private data folder"
         );
         let parent = child(&root, c"scratch", create, true)?;
@@ -114,6 +114,8 @@ fn child(parent: &File, name: &CStr, create: bool, reuse: bool) -> Result<File> 
             return Err(error.into());
         }
     }
+    // SAFETY: parent remains open and name is NUL-terminated. DIRECTORY
+    // does not include O_CREAT, so openat needs no mode argument.
     let fd = unsafe {
         libc::openat(
             parent.as_raw_fd(),
@@ -128,7 +130,7 @@ fn child(parent: &File, name: &CStr, create: bool, reuse: bool) -> Result<File> 
     let file = unsafe { File::from_raw_fd(fd) };
     let meta = file.metadata()?;
     ensure!(
-        meta.uid() == unsafe { libc::geteuid() }
+        meta.uid() == helix_process::effective_uid()
             && meta.mode() & 0o077 == 0
             && meta.dev() == parent.metadata()?.dev(),
         "Unsafe scratch folder"

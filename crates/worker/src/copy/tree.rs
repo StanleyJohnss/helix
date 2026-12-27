@@ -79,7 +79,8 @@ impl Tree {
     fn folder(&self, rel: &Path) -> Result<OwnedFd> {
         let path = cstr(rel.as_os_str())?;
         let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY | libc::O_CLOEXEC;
-        // SAFETY: valid descriptor and path; the result is checked.
+        // SAFETY: self keeps the directory open, path is NUL-terminated
+        // and the flags omit O_CREAT, so openat needs no mode argument.
         let fd = unsafe { libc::openat(self.root.as_raw_fd(), path.as_ptr(), flags) };
         if fd >= 0 {
             // SAFETY: fd is a fresh descriptor we own.

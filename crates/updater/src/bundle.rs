@@ -104,7 +104,7 @@ pub fn check_user_build(private: &Path, app: &Path) -> Result<String> {
         "Build a local release with scripts/build.sh --release before installing."
     );
     manifest::require_key(private, &info.public_key)?;
-    let uid = unsafe { libc::geteuid() };
+    let uid = helix_process::effective_uid();
     for entry in WalkDir::new(app).follow_links(false) {
         let meta = entry?.metadata()?;
         ensure!(
@@ -444,7 +444,7 @@ pub fn stage(private: &Path, app: &Path, feed: &Path) -> Result<()> {
         .open(feed.join(".stage.lock"))?;
     let meta = lease.metadata()?;
     ensure!(
-        meta.is_file() && meta.nlink() == 1 && meta.uid() == unsafe { libc::geteuid() },
+        meta.is_file() && meta.nlink() == 1 && meta.uid() == helix_process::effective_uid(),
         "Expected a user-owned update lock with no links."
     );
     lease

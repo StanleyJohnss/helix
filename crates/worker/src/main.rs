@@ -28,8 +28,8 @@ fn run() -> Result<u8> {
         .nth(2)
         .context("Missing supervisor")?
         .parse::<libc::pid_t>()?;
-    // SAFETY: these calls only inspect the supervisor and process group.
     ensure!(
+        // SAFETY: these calls only read the current process group and IDs.
         parent > 1 && unsafe { libc::getpgrp() == libc::getpid() && libc::getppid() == parent },
         "Run the worker under the Helix service"
     );
@@ -41,6 +41,7 @@ fn run() -> Result<u8> {
             // SAFETY: getppid observes this child's parent. The process is its
             // own group leader. Signal only processes still in this group.
             if unsafe { libc::getppid() } != parent {
+                // SAFETY: zero targets this worker's own group, established above.
                 unsafe { libc::kill(0, libc::SIGKILL) };
                 std::process::exit(1);
             }
@@ -49,6 +50,8 @@ fn run() -> Result<u8> {
 
     // Route textual output through one pipe, preserving write order. Image
     // jobs keep stderr separate for metadata and decode failures.
+    // SAFETY: the supervisor supplied both pipes. dup2 atomically replaces
+    // stderr before any user code runs, leaving both standard fds open.
     if op != "image" && unsafe { libc::dup2(libc::STDOUT_FILENO, libc::STDERR_FILENO) } < 0 {
         return Err(io::Error::last_os_error().into());
     }
@@ -58,12 +61,15 @@ fn run() -> Result<u8> {
         extern "C" fn defer_to_shell(_: libc::c_int) {}
         for signal in [libc::SIGINT, libc::SIGTERM] {
             let handler = defer_to_shell as *const () as libc::sighandler_t;
+            // SAFETY: the C handler has static lifetime and performs no work.
             if unsafe { libc::signal(signal, handler) } == libc::SIG_ERR {
                 return Err(io::Error::last_os_error().into());
             }
         }
         let status = bash().status().context("Starting Bash")?;
         if let Some(signal @ (libc::SIGINT | libc::SIGTERM)) = status.signal() {
+            // SAFETY: signal is INT or TERM. Restore the system disposition
+            // before raising the same signal on this process.
             unsafe {
                 libc::signal(signal, libc::SIG_DFL);
                 libc::raise(signal);

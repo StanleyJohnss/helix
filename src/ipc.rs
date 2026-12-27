@@ -1,11 +1,8 @@
 use crate::*;
 use std::fs::{self, File, OpenOptions};
-use std::os::{
-    fd::AsRawFd,
-    unix::{
-        ffi::OsStrExt,
-        fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
-    },
+use std::os::unix::{
+    ffi::OsStrExt,
+    fs::{FileTypeExt, MetadataExt, OpenOptionsExt},
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -14,7 +11,7 @@ fn private_dir(dir: &Path) -> Result<PathBuf> {
     fs::create_dir_all(dir)?;
     let meta = dir.symlink_metadata()?;
     ensure!(
-        meta.is_dir() && meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o077 == 0,
+        meta.is_dir() && meta.uid() == helix_process::effective_uid() && meta.mode() & 0o077 == 0,
         "Helix storage must be a private directory owned by this user (mode 0700)"
     );
     Ok(dir.canonicalize()?)
@@ -22,7 +19,7 @@ fn private_dir(dir: &Path) -> Result<PathBuf> {
 
 pub fn storage() -> Result<(PathBuf, bool)> {
     ensure!(
-        unsafe { libc::geteuid() } != 0,
+        helix_process::effective_uid() != 0,
         "Run Helix as your own login user"
     );
     #[cfg(feature = "fixture")]
@@ -99,14 +96,14 @@ pub fn listen(root: &Path) -> Result<Option<(UnixListener, Lease)>> {
     if path.as_os_str().len() > 103 {
         let dir = format!(
             "/private/tmp/helix-{}-{}",
-            unsafe { libc::getuid() },
+            helix_process::uid(),
             &digest(root.as_os_str().as_bytes())[..16]
         );
         path = private_dir(Path::new(&dir))?.join("control.sock");
     }
     if let Ok(m) = path.symlink_metadata() {
         ensure!(
-            m.file_type().is_socket() && m.uid() == unsafe { libc::geteuid() },
+            m.file_type().is_socket() && m.uid() == helix_process::effective_uid(),
             "Unexpected control file"
         );
         fs::remove_file(&path)?;
@@ -115,15 +112,8 @@ pub fn listen(root: &Path) -> Result<Option<(UnixListener, Lease)>> {
     Ok(Some((listener, Lease { _lock: lock, path })))
 }
 
-unsafe extern "C" {
-    fn proc_pidpath_audittoken(token: *mut [u32; 8], buf: *mut libc::c_void, size: u32) -> i32;
-}
-
 pub fn authorized(socket: &UnixStream, fixture: bool) -> bool {
-    let fd = socket.as_raw_fd();
-    let mut uid = 0;
-    let mut gid = 0;
-    if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) != 0 || uid != libc::geteuid() } {
+    if helix_process::peer_uid(socket) != Some(helix_process::effective_uid()) {
         return false;
     }
     if cfg!(feature = "eval") || cfg!(feature = "fixture") && fixture {
@@ -140,22 +130,12 @@ pub fn authorized(socket: &UnixStream, fixture: bool) -> bool {
             SERVICE.get_or_init(|| path)
         }
     };
-    let mut token = [0u32; 8];
-    let mut len = std::mem::size_of_val(&token) as u32;
-    let mut path = [0u8; 4096];
-    // LOCAL_PEERTOKEN from sys/un.h ties executable lookup to the actual connection, including PID version.
-    unsafe {
-        if libc::getsockopt(fd, 0, 6, token.as_mut_ptr().cast(), &mut len) != 0 || len != 32 {
-            return false;
-        }
-        if proc_pidpath_audittoken(&mut token, path.as_mut_ptr().cast(), path.len() as u32) <= 0 {
-            return false;
-        }
-    }
-    let peer = path.split(|b| *b == 0).next();
+    let Some(peer) = helix_process::peer_executable(socket) else {
+        return false;
+    };
     ["Helix", "helix-cli"]
         .iter()
-        .any(|name| peer == Some(service.with_file_name(name).as_os_str().as_bytes()))
+        .any(|name| peer == service.with_file_name(name).as_os_str())
 }
 
 async fn closed(socket: &UnixStream) {
@@ -186,22 +166,8 @@ pub async fn serve(app: App, mut socket: UnixStream) -> Result<()> {
     let cmd = required(&request, "cmd")?;
     ensure!(args.is_object(), "Expected an argument object");
     let result = if cmd == "update.healthy" {
-        let mut pid: libc::pid_t = 0;
-        let mut length = std::mem::size_of_val(&pid) as u32;
-        // LOCAL_PEERPID is read from the verified connection, never from the message.
-        ensure!(
-            unsafe {
-                libc::getsockopt(
-                    socket.as_raw_fd(),
-                    0,
-                    2,
-                    std::ptr::addr_of_mut!(pid).cast(),
-                    &mut length,
-                )
-            } == 0
-                && pid > 0,
-            "Lost interface process"
-        );
+        // Read LOCAL_PEERPID from the verified connection, never from the message.
+        let pid = helix_process::peer_pid(&socket).context("Lost interface process")?;
         app.updates.healthy(&app, pid as u32).map(|_| json!({}))
     } else if cmd != "snapshot" && !app.updates.wait_for_window(&app.shutdown).await {
         bail!("Helix stopped during startup");

@@ -10,6 +10,8 @@ use core_foundation::{
 use hyper_util::client::proxy::matcher::Matcher;
 use reqwest::{ClientBuilder, Proxy, Url};
 
+// SAFETY: CFProxySupport.h uses opaque CF references. Both Copy functions
+// return owned objects and the two exported constants are borrowed strings.
 #[link(name = "CFNetwork", kind = "framework")]
 unsafe extern "C" {
     fn CFNetworkCopySystemProxySettings() -> CFDictionaryRef;

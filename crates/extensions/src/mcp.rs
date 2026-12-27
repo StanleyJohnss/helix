@@ -39,22 +39,7 @@ impl ServerProcess {
     // stay reserved until we have stopped helpers in its process group.
     fn running(&self) -> bool {
         let Some(pid) = self.0.id() else { return false };
-        // SAFETY: waitid inspects our direct child. A zero-initialized
-        // siginfo_t has a zero PID if WNOHANG finds no exit to report.
-        unsafe {
-            let mut info: libc::siginfo_t = std::mem::zeroed();
-            let status = libc::waitid(
-                libc::P_PID,
-                pid,
-                &mut info,
-                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
-            );
-            if status == 0 {
-                info.si_pid() == 0
-            } else {
-                std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-            }
-        }
+        matches!(helix_process::child_exited(pid), Ok(false))
     }
 
     fn stop(&self) {

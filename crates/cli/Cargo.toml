@@ -4,10 +4,14 @@ version = "0.3.6"
 edition = "2024"
 license.workspace = true
 
+[lints]
+workspace = true
+
 [features]
 fixture = []
 
 [dependencies]
+helix-process = { path = "../process" }
 anyhow.workspace = true
 libc = "0.2"
 serde_json.workspace = true

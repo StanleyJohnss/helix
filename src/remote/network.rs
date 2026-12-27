@@ -4,7 +4,7 @@ use super::*;
 use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyPair, KeyUsagePurpose};
 use std::{
     ffi::CStr,
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv4Addr},
     sync::Weak,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -54,17 +54,54 @@ fn mode(name: &str, address: Ipv4Addr, tunnel: bool) -> Option<Mode> {
     }
 }
 
+/// # Safety
+/// addr must point into a live getifaddrs record with the byte length
+/// advertised by its first byte. Darwin does not promise Rust alignment.
+unsafe fn interface_ip(addr: *const libc::sockaddr) -> Option<IpAddr> {
+    // SAFETY: Darwin starts sockaddr with two single-byte fields. Check
+    // sa_len before reading the family and the full family-specific address.
+    // Copy just the IP bytes, never padding or an aligned struct reference.
+    unsafe {
+        let len = usize::from((*addr).sa_len);
+        if len < 2 {
+            return None;
+        }
+        match i32::from((*addr).sa_family) {
+            libc::AF_INET if len >= size_of::<libc::sockaddr_in>() => {
+                let ip = &raw const (*addr.cast::<libc::sockaddr_in>()).sin_addr.s_addr;
+                Some(IpAddr::from(ip.read_unaligned().to_ne_bytes()))
+            }
+            libc::AF_INET6 if len >= size_of::<libc::sockaddr_in6>() => {
+                let ip = &raw const (*addr.cast::<libc::sockaddr_in6>()).sin6_addr.s6_addr;
+                Some(IpAddr::from(ip.read_unaligned()))
+            }
+            _ => None,
+        }
+    }
+}
+
 pub(super) fn interfaces() -> Result<Vec<Interface>> {
+    struct Addresses(*mut libc::ifaddrs);
+    impl Drop for Addresses {
+        fn drop(&mut self) {
+            // SAFETY: the original successful list head is freed once,
+            // after all names and addresses have been copied.
+            unsafe { libc::freeifaddrs(self.0) };
+        }
+    }
+
     let mut result = Vec::new();
     let mut tailscale = std::collections::HashSet::new();
     let mut list = std::ptr::null_mut();
-    // getifaddrs supplies a linked list whose names and sockaddr pointers
-    // live until freeifaddrs. Copy only the IPv4 rows, including the names.
+    // SAFETY: getifaddrs receives a writable list pointer. On success all
+    // linked records, C names and sockaddr buffers remain valid until the
+    // Addresses guard drops. Check optional pointers before borrowing them.
     unsafe {
         if libc::getifaddrs(&mut list) != 0 {
             return Err(std::io::Error::last_os_error()).context("Could not list networks.");
         }
-        let mut next = list;
+        let list = Addresses(list);
+        let mut next = list.0;
         while let Some(row) = next.as_ref() {
             next = row.ifa_next;
             if row.ifa_flags & libc::IFF_UP as u32 == 0
@@ -73,41 +110,36 @@ pub(super) fn interfaces() -> Result<Vec<Interface>> {
             {
                 continue;
             }
+            let Some(ip) = interface_ip(row.ifa_addr) else {
+                continue;
+            };
             let name = CStr::from_ptr(row.ifa_name).to_string_lossy().into_owned();
-            match i32::from((*row.ifa_addr).sa_family) {
-                libc::AF_INET6 => {
+            match ip {
+                IpAddr::V6(addr) => {
                     // Other VPNs also use the carrier-grade NAT range. A
                     // Tailscale interface has this node prefix as well.
-                    let addr = (*row.ifa_addr.cast::<libc::sockaddr_in6>())
-                        .sin6_addr
-                        .s6_addr;
-                    if addr.starts_with(&[0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0]) {
+                    if addr
+                        .octets()
+                        .starts_with(&[0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0])
+                    {
                         tailscale.insert(name);
                     }
-                    continue;
                 }
-                libc::AF_INET => {}
-                _ => continue,
-            }
-            let address = Ipv4Addr::from(
-                (*row.ifa_addr.cast::<libc::sockaddr_in>())
-                    .sin_addr
-                    .s_addr
-                    .to_ne_bytes(),
-            );
-            if let Some(bind_mode) = mode(
-                &name,
-                address,
-                row.ifa_flags & libc::IFF_POINTOPOINT as u32 != 0,
-            ) {
-                result.push(Interface {
-                    bind_mode,
-                    address,
-                    interface: name,
-                });
+                IpAddr::V4(address) => {
+                    if let Some(bind_mode) = mode(
+                        &name,
+                        address,
+                        row.ifa_flags & libc::IFF_POINTOPOINT as u32 != 0,
+                    ) {
+                        result.push(Interface {
+                            bind_mode,
+                            address,
+                            interface: name,
+                        });
+                    }
+                }
             }
         }
-        libc::freeifaddrs(list);
     }
     result.retain(|i| i.bind_mode != Mode::Tailscale || tailscale.contains(&i.interface));
     result.sort_by_key(|i| (!i.interface.starts_with("en"), i.address));
@@ -220,9 +252,11 @@ pub(super) fn bind(app: &App, endpoint: Interface, port: u16) -> Result<Server> 
     if bind_mode == Mode::Tailscale {
         use std::{ffi::CString, os::fd::AsRawFd};
         let name = CString::new(interface)?;
-        // The index is a value, copied by setsockopt before it returns.
+        // SAFETY: name is a live, NUL-terminated interface name.
         let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
         ensure!(index != 0, "Reconnect Tailscale and try again.");
+        // SAFETY: socket remains open and IP_BOUND_IF copies the u32
+        // interface index before returning. The length matches its storage.
         if unsafe {
             libc::setsockopt(
                 socket.as_raw_fd(),
@@ -411,4 +445,40 @@ async fn lan_identity_is_private_stable_and_valid_for_the_selected_ip() -> Resul
     remote.read_exact(&mut data).await?;
     assert_eq!(&data, b"hello");
     Ok(())
+}
+
+#[test]
+fn darwin_interface_addresses_can_be_unaligned_or_short() {
+    // A byte offset into word-aligned storage, as in a packed address list.
+    #[repr(align(4))]
+    struct Buffer([u8; 1 + size_of::<libc::sockaddr_in6>()]);
+    let mut buf = Buffer([0; 1 + size_of::<libc::sockaddr_in6>()]);
+    let bytes = &mut buf.0[1..];
+    for (family, len, offset, ip) in [
+        (
+            libc::AF_INET,
+            size_of::<libc::sockaddr_in>(),
+            std::mem::offset_of!(libc::sockaddr_in, sin_addr),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        ),
+        (
+            libc::AF_INET6,
+            size_of::<libc::sockaddr_in6>(),
+            std::mem::offset_of!(libc::sockaddr_in6, sin6_addr),
+            IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        ),
+    ] {
+        bytes.fill(0);
+        bytes[0] = len as u8;
+        bytes[1] = family as u8;
+        match ip {
+            IpAddr::V4(addr) => bytes[offset..offset + 4].copy_from_slice(&addr.octets()),
+            IpAddr::V6(addr) => bytes[offset..offset + 16].copy_from_slice(&addr.octets()),
+        }
+        // SAFETY: the storage contains the full initialized Darwin record.
+        assert_eq!(unsafe { interface_ip(bytes.as_ptr().cast()) }, Some(ip));
+        bytes[0] = 2;
+        // SAFETY: the same storage now advertises just the length and family.
+        assert_eq!(unsafe { interface_ip(bytes.as_ptr().cast()) }, None);
+    }
 }

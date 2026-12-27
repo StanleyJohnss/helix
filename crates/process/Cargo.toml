@@ -1,0 +1,12 @@
+[package]
+name = "helix-process"
+version = "0.3.6"
+edition = "2024"
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+libc = "0.2"

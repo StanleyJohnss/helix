@@ -1,7 +1,11 @@
 //! A minimal binding to macOS file system events. It reports only that
 //! something below a folder changed.
 use core_foundation::{array::CFArray, base::TCFType, string::CFString};
-use std::ffi::{c_char, c_void};
+use std::{
+    ffi::{c_char, c_void},
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::Arc,
+};
 
 type Raw = *mut c_void;
 
@@ -9,20 +13,22 @@ type Raw = *mut c_void;
 struct Context {
     version: isize,
     info: *mut c_void,
-    retain: Option<extern "C" fn(*const c_void) -> *const c_void>,
-    release: Option<extern "C" fn(*const c_void)>,
-    describe: Option<extern "C" fn(*const c_void) -> *const c_void>,
+    retain: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
+    release: Option<unsafe extern "C" fn(*const c_void)>,
+    describe: Option<unsafe extern "C" fn(*const c_void) -> *const c_void>,
 }
 
 type Callback =
-    extern "C" fn(*const c_void, *mut c_void, usize, *mut c_void, *const u32, *const u64);
+    unsafe extern "C" fn(*const c_void, *mut c_void, usize, *mut c_void, *const u32, *const u64);
 
+// SAFETY: the declarations match FSEvents.h. Context has C layout,
+// CFIndex is pointer-sized, and Boolean and event IDs are u8 and u64.
 #[link(name = "CoreServices", kind = "framework")]
 unsafe extern "C" {
     fn FSEventStreamCreate(
         allocator: *const c_void,
         callback: Callback,
-        context: *const Context,
+        context: *mut Context,
         paths: *const c_void,
         since: u64,
         latency: f64,
@@ -35,6 +41,8 @@ unsafe extern "C" {
     fn FSEventStreamRelease(stream: Raw);
 }
 
+// SAFETY: dispatch queues and attributes are opaque pointers. The queue
+// label is a C string and dispatch_release consumes one retained object.
 unsafe extern "C" {
     fn dispatch_queue_create(label: *const c_char, attributes: *const c_void) -> Raw;
     fn dispatch_release(object: Raw);
@@ -44,18 +52,27 @@ const SINCE_NOW: u64 = u64::MAX;
 /// Also report when the folder itself is moved, deleted or created again.
 const WATCH_ROOT: u32 = 0x4;
 
-type Notice = Box<dyn Fn() + Send + Sync>;
-
 pub struct Stream {
     stream: Raw,
     queue: Raw,
+    started: bool,
 }
 
-// The stream is used only to stop it, and FSEvents allows that from any thread.
+// SAFETY: only Drop accesses these handles after construction. Dispatch
+// streams can be invalidated from another thread and the notice is Send + Sync.
 unsafe impl Send for Stream {}
-unsafe impl Sync for Stream {}
 
-extern "C" fn changed(
+// A callback or captured destructor must never unwind through CoreServices.
+// Even a custom panic payload can panic when dropped.
+fn callback(body: impl FnOnce()) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(body)) {
+        std::mem::forget(payload);
+    }
+}
+
+/// # Safety
+/// info must be the retained Arc<F> passed to the stream, live for this call.
+unsafe extern "C" fn changed<F: Fn()>(
     _: *const c_void,
     info: *mut c_void,
     _: usize,
@@ -63,60 +80,112 @@ extern "C" fn changed(
     _: *const u32,
     _: *const u64,
 ) {
-    // SAFETY: `info` is the boxed notice the stream owns until its release.
-    unsafe { (*info.cast::<Notice>())() }
+    // SAFETY: the stream retained this Arc<F> at creation and won't release
+    // it until all callbacks finish. Only a shared borrow crosses the call.
+    let notice = unsafe { &*info.cast::<F>() };
+    callback(notice);
 }
 
-extern "C" fn release(info: *const c_void) {
-    // SAFETY: FSEvents calls this once, when it frees the stream.
-    drop(unsafe { Box::from_raw(info.cast_mut().cast::<Notice>()) });
+/// # Safety
+/// info must come from Arc::into_raw for F and still have a strong owner.
+unsafe extern "C" fn retain<F>(info: *const c_void) -> *const c_void {
+    // SAFETY: new keeps the original Arc<F> count through stream creation.
+    unsafe { Arc::increment_strong_count(info.cast::<F>()) };
+    info
+}
+
+/// # Safety
+/// info must carry an outstanding retain for the same F.
+unsafe extern "C" fn release<F>(info: *const c_void) {
+    // SAFETY: release balances exactly one retain of this Arc<F> by FSEvents.
+    callback(|| unsafe { Arc::decrement_strong_count(info.cast::<F>()) });
 }
 
 impl Stream {
     /// None if macOS refuses. The periodic folder check still works then.
-    pub fn new(path: &str, notice: impl Fn() + Send + Sync + 'static) -> Option<Self> {
+    pub fn new<F: Fn() + Send + Sync + 'static>(path: &str, notice: F) -> Option<Self> {
         let paths = CFArray::from_CFTypes(&[CFString::new(path)]);
-        let info: *mut Notice = Box::into_raw(Box::new(Box::new(notice)));
-        let context = Context {
+        let info = Arc::into_raw(Arc::new(notice));
+        let mut context = Context {
             version: 0,
-            info: info.cast(),
-            retain: None,
-            release: Some(release),
+            info: info.cast_mut().cast(),
+            retain: Some(retain::<F>),
+            release: Some(release::<F>),
             describe: None,
         };
-        // SAFETY: the arguments outlive the call, which copies the context and
-        // retains the paths. `Stream` owns the stream and its queue.
+        // SAFETY: CoreServices copies the version-zero context and path
+        // array. All callbacks use the same concrete F. The stream acquires
+        // its own reference via retain, so our into_raw count is always
+        // ours to release, even if creation fails after retaining the notice.
         unsafe {
             let stream = FSEventStreamCreate(
                 std::ptr::null(),
-                changed,
-                &context,
+                changed::<F>,
+                &mut context,
                 paths.as_CFTypeRef(),
                 SINCE_NOW,
                 1.0,
                 WATCH_ROOT,
             );
+            drop(Arc::from_raw(info));
             if stream.is_null() {
-                drop(Box::from_raw(info));
                 return None;
             }
             let queue =
                 dispatch_queue_create(c"org.helix.service.folders".as_ptr(), std::ptr::null());
+            if queue.is_null() {
+                // An unscheduled stream must not be invalidated.
+                FSEventStreamRelease(stream);
+                return None;
+            }
             FSEventStreamSetDispatchQueue(stream, queue);
-            let stream = Self { stream, queue };
-            (FSEventStreamStart(stream.stream) != 0).then_some(stream)
+            let started = FSEventStreamStart(stream) != 0;
+            started.then_some(Self {
+                stream,
+                queue,
+                started,
+            })
         }
     }
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        // SAFETY: created in `new` and released only here.
+        // SAFETY: new scheduled this stream on the queue. Stop is valid
+        // only after a successful start. In both cases invalidate before
+        // releasing our sole ownership of the stream and queue.
         unsafe {
-            FSEventStreamStop(self.stream);
+            if self.started {
+                FSEventStreamStop(self.stream);
+            }
             FSEventStreamInvalidate(self.stream);
             FSEventStreamRelease(self.stream);
             dispatch_release(self.queue);
         }
     }
+}
+
+#[test]
+fn a_callback_panic_does_not_escape_or_release_the_creators_reference() {
+    fn simulate<F: Fn() + Send + Sync + 'static>(notice: F) {
+        let owner = Arc::new(notice);
+        let info = Arc::into_raw(owner.clone()).cast();
+        // SAFETY: simulate one retain/callback/release with the same Arc<F>.
+        // The event fields are unused. The original raw count is reclaimed last.
+        unsafe {
+            let retained = retain::<F>(info);
+            changed::<F>(
+                std::ptr::null(),
+                retained.cast_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+            release::<F>(retained);
+            drop(Arc::from_raw(info.cast::<F>()));
+        }
+        assert_eq!(Arc::strong_count(&owner), 1);
+    }
+    simulate(|| panic!("simulated notification failure"));
 }

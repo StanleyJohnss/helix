@@ -271,7 +271,8 @@ pub(super) fn local_command(cwd: &Path, executable: &Path) -> Command {
         .stderr(Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
-    // SAFETY: only mark descriptors close-on-exec in the child.
+    // SAFETY: seal_fds uses only stack storage and Darwin descriptor
+    // queries and flags in the child. It takes no locks and allocates nothing.
     unsafe { command.pre_exec(seal_fds) };
     command
 }
@@ -303,7 +304,9 @@ fn seal_fds() -> io::Result<()> {
 
     let mut fds = [MaybeUninit::<libc::proc_fdinfo>::uninit(); 4096];
     let size = size_of_val(&fds) as i32;
-    // SAFETY: kernel fills an array of proc_fdinfo. Read only complete entries.
+    // SAFETY: the aligned array provides size bytes for PROC_PIDLISTFDS.
+    // Use only complete records within the returned length. If the array
+    // fills, the fallback only reads the table size and calls fcntl.
     unsafe {
         let n = libc::proc_pidinfo(
             libc::getpid(),
@@ -312,7 +315,7 @@ fn seal_fds() -> io::Result<()> {
             fds.as_mut_ptr().cast(),
             size,
         );
-        if n <= 0 || n >= size {
+        if n <= 0 || n >= size || n % libc::PROC_PIDLISTFD_SIZE != 0 {
             // Avoid allocating after fork. Walk the system descriptor range
             // when the kernel cannot return a complete list in one pass.
             let end = libc::getdtablesize();

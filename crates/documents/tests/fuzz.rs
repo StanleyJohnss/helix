@@ -16,14 +16,23 @@ use std::{
 struct Counting;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+// SAFETY: all allocations belong to System. Accounting uses only
+// non-allocating, non-panicking atomic operations, including on failure.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let live = LIVE.fetch_add(layout.size(), SeqCst) + layout.size();
-        PEAK.fetch_max(live, SeqCst);
-        unsafe { System.alloc(layout) }
+        // SAFETY: forward the caller's valid nonzero layout unchanged.
+        let pointer = unsafe { System.alloc(layout) };
+        if !pointer.is_null() {
+            let live = LIVE
+                .fetch_add(layout.size(), SeqCst)
+                .saturating_add(layout.size());
+            PEAK.fetch_max(live, SeqCst);
+        }
+        pointer
     }
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
         LIVE.fetch_sub(layout.size(), SeqCst);
+        // SAFETY: this is the same System pointer and layout returned by alloc.
         unsafe { System.dealloc(pointer, layout) }
     }
 }

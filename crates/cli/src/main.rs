@@ -234,13 +234,7 @@ fn message(options: &Options) -> Result<String> {
     let piped = matches!(kind, Some(libc::S_IFIFO | libc::S_IFSOCK | libc::S_IFREG));
     // Editors and scripts often leave an unused pipe open. A task that already
     // has its text does not wait for one.
-    let mut ready = libc::pollfd {
-        fd: 0,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: one valid entry for the length of the call.
-    if piped && !text.is_empty() && unsafe { libc::poll(&mut ready, 1, 3000) } == 0 {
+    if piped && !text.is_empty() && !helix_process::readable(&stdin, Duration::from_secs(3))? {
         eprintln!("Nothing arrived on standard input. Starting without it.");
     } else if piped {
         let mut piped = String::new();

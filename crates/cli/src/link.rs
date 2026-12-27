@@ -7,12 +7,9 @@ use std::{
     ffi::{CString, OsString},
     fmt, fs,
     io::{ErrorKind, Read, Write},
-    os::{
-        fd::AsRawFd,
-        unix::{
-            ffi::{OsStrExt, OsStringExt},
-            net::UnixStream,
-        },
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        net::UnixStream,
     },
     path::{Path, PathBuf},
     ptr::null_mut,
@@ -85,8 +82,14 @@ impl Link {
             }
             ensure!(Instant::now() < end, "Helix Service did not start.");
             let starting = child.is_some_and(|(pid, at)| {
-                // SAFETY: the child is ours. A null status is allowed.
-                let running = unsafe { libc::waitpid(pid, null_mut(), libc::WNOHANG) } == 0;
+                // SAFETY: pid is the child this loop spawned. WNOHANG never
+                // blocks and waitpid accepts null when we need no exit status.
+                let result = unsafe { libc::waitpid(pid, null_mut(), libc::WNOHANG) };
+                // On a signal, probe again on the next iteration instead of
+                // launching a second service while the first is starting.
+                let running = result == 0
+                    || (result < 0
+                        && std::io::Error::last_os_error().kind() == ErrorKind::Interrupted);
                 running || at.elapsed() < Duration::from_secs(1)
             });
             if !starting {
@@ -130,14 +133,17 @@ impl Link {
     /// variables and open files, and answerable to macOS for its own
     /// permissions. It serves every later task, not just this command.
     fn launch(&self) -> Result<libc::pid_t> {
+        let home = std::env::home_dir().unwrap_or_else(|| "/".into());
+        self.launch_from(&home)
+    }
+
+    fn launch_from(&self, home: &Path) -> Result<libc::pid_t> {
+        // SAFETY: the Darwin responsibility setter takes the address of a
+        // spawn attribute handle and an int flag, returning an int status.
         unsafe extern "C" {
             fn responsibility_spawnattrs_setdisclaim(
                 attr: *mut libc::posix_spawnattr_t,
                 disclaim: libc::c_int,
-            ) -> libc::c_int;
-            fn posix_spawn_file_actions_addchdir_np(
-                actions: *mut libc::posix_spawn_file_actions_t,
-                path: *const libc::c_char,
             ) -> libc::c_int;
         }
         ensure!(
@@ -145,45 +151,45 @@ impl Link {
             "Run this command from an installed copy of Helix."
         );
         let program = CString::new(self.service.as_os_str().as_bytes())?;
-        let home = std::env::home_dir().unwrap_or_else(|| "/".into());
-        let home = CString::new(home.into_os_string().into_vec())?;
+        let home = CString::new(home.as_os_str().as_bytes())?;
         let vars = environment()?;
         let mut envp: Vec<_> = vars.iter().map(|var| var.as_ptr().cast_mut()).collect();
         envp.push(null_mut());
         let argv = [program.as_ptr().cast_mut(), null_mut()];
         let mut pid = 0;
-        // SAFETY: every pointer refers to a live local for the whole call, and
-        // both arrays end with null. The attributes are initialized first.
-        let code = unsafe {
-            let mut attr = std::mem::zeroed();
-            let mut actions = std::mem::zeroed();
-            libc::posix_spawnattr_init(&mut attr);
-            libc::posix_spawn_file_actions_init(&mut actions);
-            libc::posix_spawnattr_setflags(&mut attr, libc::POSIX_SPAWN_CLOEXEC_DEFAULT as _);
-            responsibility_spawnattrs_setdisclaim(&mut attr, 1);
+        let mut spawn = Spawn::new().context("Couldn't prepare Helix Service.")?;
+        // SAFETY: Spawn owns initialized attributes and file actions. All
+        // C strings live through posix_spawn, argv and envp end with null,
+        // and pid is writable. Each setup error stops before spawning.
+        unsafe {
+            check(libc::posix_spawnattr_setflags(
+                &mut spawn.attr,
+                libc::POSIX_SPAWN_CLOEXEC_DEFAULT as _,
+            ))?;
+            check(responsibility_spawnattrs_setdisclaim(&mut spawn.attr, 1))?;
             for fd in 0..3 {
-                libc::posix_spawn_file_actions_addopen(
-                    &mut actions,
+                check(libc::posix_spawn_file_actions_addopen(
+                    &mut spawn.actions,
                     fd,
                     c"/dev/null".as_ptr(),
                     libc::O_RDWR,
                     0,
-                );
+                ))?;
             }
-            posix_spawn_file_actions_addchdir_np(&mut actions, home.as_ptr());
-            let code = libc::posix_spawn(
+            check(libc::posix_spawn_file_actions_addchdir_np(
+                &mut spawn.actions,
+                home.as_ptr(),
+            ))?;
+            check(libc::posix_spawn(
                 &mut pid,
                 program.as_ptr(),
-                &actions,
-                &attr,
+                &spawn.actions,
+                &spawn.attr,
                 argv.as_ptr(),
                 envp.as_ptr(),
-            );
-            libc::posix_spawn_file_actions_destroy(&mut actions);
-            libc::posix_spawnattr_destroy(&mut attr);
-            code
-        };
-        ensure!(code == 0, "Couldn't start Helix Service.");
+            ))
+            .context("Couldn't start Helix Service.")?;
+        }
         Ok(pid)
     }
 
@@ -193,44 +199,60 @@ impl Link {
             return path;
         }
         let key = format!("{:x}", Sha256::digest(self.root.as_os_str().as_bytes()));
-        // SAFETY: getuid has no preconditions.
-        let uid = unsafe { libc::getuid() };
+        let uid = helix_process::uid();
         format!("/private/tmp/helix-{uid}-{}/control.sock", &key[..16]).into()
     }
 
     fn verify(&self, socket: &UnixStream) -> Result<()> {
-        unsafe extern "C" {
-            fn proc_pidpath_audittoken(
-                token: *mut [u32; 8],
-                buf: *mut libc::c_void,
-                size: u32,
-            ) -> i32;
-        }
-        let fd = socket.as_raw_fd();
-        let (mut uid, mut gid) = (0, 0);
-        let mut token = [0u32; 8];
-        let mut len = std::mem::size_of_val(&token) as u32;
-        let mut path = [0u8; 4096];
-        // SAFETY: every pointer refers to a live local of the stated size.
-        // Option 6 is LOCAL_PEERTOKEN from sys/un.h.
-        let answered = unsafe {
-            libc::getpeereid(fd, &mut uid, &mut gid) == 0
-                && libc::getsockopt(fd, 0, 6, token.as_mut_ptr().cast(), &mut len) == 0
-                && len == 32
-                && proc_pidpath_audittoken(&mut token, path.as_mut_ptr().cast(), path.len() as u32)
-                    > 0
-        };
-        // It ended right after it took the connection, as in a restart.
-        if !answered {
-            return Err(Lost.into());
-        }
-        // SAFETY: geteuid has no preconditions.
-        let owner = uid == unsafe { libc::geteuid() };
+        // It may have exited right after accepting the connection.
+        let uid = helix_process::peer_uid(socket).ok_or(Lost)?;
+        let peer = helix_process::peer_executable(socket).ok_or(Lost)?;
         ensure!(
-            owner && path.split(|b| *b == 0).next() == Some(self.service.as_os_str().as_bytes()),
+            uid == helix_process::effective_uid() && peer == self.service.as_os_str(),
             "Couldn't verify Helix Service. Check for another copy of Helix running on this Mac."
         );
         Ok(())
+    }
+}
+
+// The POSIX spawn functions return the error number directly.
+fn check(code: libc::c_int) -> std::io::Result<()> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::from_raw_os_error(code))
+    }
+}
+
+struct Spawn {
+    attr: libc::posix_spawnattr_t,
+    actions: libc::posix_spawn_file_actions_t,
+}
+
+impl Spawn {
+    fn new() -> std::io::Result<Self> {
+        let (mut attr, mut actions) = (null_mut(), null_mut());
+        // SAFETY: each initializer receives writable storage for one handle.
+        // If the second fails, only attr has been initialized and needs cleanup.
+        unsafe {
+            check(libc::posix_spawnattr_init(&mut attr))?;
+            if let Err(error) = check(libc::posix_spawn_file_actions_init(&mut actions)) {
+                libc::posix_spawnattr_destroy(&mut attr);
+                return Err(error);
+            }
+        }
+        Ok(Self { attr, actions })
+    }
+}
+
+impl Drop for Spawn {
+    fn drop(&mut self) {
+        // SAFETY: new returned both initialized handles. No other owner can
+        // destroy them and posix_spawn no longer borrows either one.
+        unsafe {
+            libc::posix_spawn_file_actions_destroy(&mut self.actions);
+            libc::posix_spawnattr_destroy(&mut self.attr);
+        }
     }
 }
 
@@ -270,4 +292,32 @@ fn root() -> Result<PathBuf> {
         .context("No login directory available")?
         .join("Library/Application Support/org.helix.desktop");
     fs::canonicalize(root).context("Open Helix once before using this command.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_invalid_launch_directory_must_not_start_the_service_elsewhere() {
+        let link = Link {
+            root: "/".into(),
+            service: "/usr/bin/true".into(),
+        };
+        let path = "/".repeat(libc::PATH_MAX as usize + 1);
+        let result = link.launch_from(Path::new(&path));
+        if let Ok(pid) = result {
+            // SAFETY: this is the direct child we just started. No status is needed.
+            unsafe { libc::waitpid(pid, null_mut(), 0) };
+            panic!("ignored a failed spawn file action");
+        }
+        assert_eq!(
+            result
+                .unwrap_err()
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .raw_os_error(),
+            Some(libc::ENAMETOOLONG)
+        );
+    }
 }
