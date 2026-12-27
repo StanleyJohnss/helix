@@ -192,6 +192,7 @@ fn claim(app: &App) -> Result<()> {
             }
             // Keep deletion from removing the run before its sessions are released.
             app.active.lock().remove(&id);
+            app.updates.recheck_deferred();
             app.dispatch.notify_one();
             app.schedule.notify_one();
         });
