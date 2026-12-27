@@ -757,13 +757,17 @@ private struct FormulaDrawing: NSViewRepresentable {
 struct MarkdownFormula: View {
     let source: String
     @Environment(\.helixType) private var type
+    @Environment(\.helixStreamingMarkdown) private var streaming
     @State private var layout: FormulaLayout?
 
     var body: some View {
         let key = FormulaKey(source: source, size: type.size + 3)
         let ink = Color.helixConversation
         Group {
-            if let layout, layout.key == key {
+            // Keep the measured prefix while the worker lays out the next
+            // terms. A one-line TeX preview would collapse a tall formula.
+            if let layout, layout.key.size == key.size,
+               layout.key.source == source || (streaming && source.utf8.starts(with: layout.key.source.utf8)) {
                 let formula = FormulaDrawing(layout: layout, ink: ink)
                     .frame(width: ceil(layout.box.width) + 4, height: ceil(layout.box.height) + 4)
                 ViewThatFits(in: .horizontal) {
@@ -771,7 +775,7 @@ struct MarkdownFormula: View {
                     ScrollView(.horizontal) { formula.padding(.bottom, 8) }.fixedSize(horizontal: false, vertical: true)
                 }
             } else {
-                Text(verbatim: source).lineLimit(1).foregroundStyle(ink)
+                Text(verbatim: streaming ? " " : source).lineLimit(1).foregroundStyle(ink)
             }
         }
         .padding(.vertical, 4)
