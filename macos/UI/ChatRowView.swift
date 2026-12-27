@@ -310,7 +310,6 @@ extension View {
 }
 
 private struct HelixUserMessage: View {
-    @Environment(\.helixType) private var type
     let item: HelixObject
     let transport: Transport
     private var text: String { item.string("text") }
@@ -323,9 +322,7 @@ private struct HelixUserMessage: View {
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 3) {
-            HelixSentContent(item: item, transport: transport)
-                .padding(.vertical, joined ? 7 : 9).padding(.horizontal, joined ? 12 : 14)
-                .background(Color.helixBubble, in: HelixShape(joined ? 14 : 18, .continuous))
+            HelixSentContent(item: item, transport: transport, joined: joined)
                 .contextMenu { actions }
             meta
         }
@@ -365,9 +362,6 @@ private struct HelixUserMessage: View {
             }
             if !text.isEmpty {
                 HelixCopyButton(text: text, label: "Copy message", visible: hover, size: 20)
-            }
-            if joined {
-                Text("Joined run").font(type.regular(11.5)).foregroundStyle(Color.helixMuted)
             }
             if at > 0 {
                 Text(Date(timeIntervalSince1970: Double(at)), style: .time)

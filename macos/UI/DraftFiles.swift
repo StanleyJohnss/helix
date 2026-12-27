@@ -27,7 +27,7 @@ struct HelixDraftFiles: View {
             .padding(.horizontal, 4)
         }
         .frame(height: screens.isEmpty ? 28 : 40)
-        .quickLookPreview($preview)
+        .quickLookPreview($preview, in: screens.compactMap { $0.path.map { URL(fileURLWithPath: $0) } })
     }
 }
 
@@ -119,12 +119,19 @@ private struct HelixDraftAttachment: View {
         guard values?.isRegularFile == true, image,
               let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
         else { return (false, nil) }
+        return (false, HelixAttachmentThumbnail.make(source, pixels: 224))
+    }
+}
+
+enum HelixAttachmentThumbnail {
+    static func make(_ source: CGImageSource?, pixels: Int) -> CGImage? {
+        guard let source else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 224,
+            kCGImageSourceThumbnailMaxPixelSize: pixels,
             kCGImageSourceShouldCacheImmediately: true
         ]
-        return (false, CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary))
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 }

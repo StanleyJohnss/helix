@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import SwiftUI
 
 /// Screen numbers are local to a message. The archive, in contrast, indexes
@@ -7,8 +8,30 @@ private struct SentScreen: Identifiable {
     let id: Int
     let number: Int
     let file: HelixSentFile
+    let run: String
+    let event: Int64
+    var key: String { "\(run):\(event):\(id)" }
     var title: String { "Screen \(number)" }
     var link: URL { URL(string: "helix-screen:\(id)")! }
+
+    @MainActor func data(_ transport: Transport) async throws -> Data {
+        let reply = try await transport.send("attachment.image", ["run": run, "event": event, "index": id])
+        let encoded = (reply as? HelixObject)?.string("data") ?? ""
+        try Task.checkCancellation()
+        guard !encoded.isEmpty, let bytes = await Task.detached(operation: { Data(base64Encoded: encoded) }).value
+        else { throw CocoaError(.fileReadCorruptFile) }
+        return bytes
+    }
+
+    @MainActor func galleryImage(_ transport: Transport) -> HelixGalleryImage {
+        var open: (@MainActor () -> Void)?
+        if let path = file.path, FileManager.default.fileExists(atPath: path) {
+            open = { HelixBrowserBroker.shared.openDocument(HelixDocumentAddress(path: path)) }
+        }
+        return HelixGalleryImage(title: title + " · " + file.name, openOriginal: open) {
+            try await data(transport)
+        }
+    }
 }
 
 /// Shared by the first message, follow-ups and the expanded run history.
@@ -16,7 +39,7 @@ struct HelixSentContent: View {
     @Environment(\.helixType) private var type
     let item: HelixObject
     let transport: Transport
-    @State private var preview: SentScreen?
+    let joined: Bool
 
     var body: some View {
         let text = item.string("text")
@@ -28,37 +51,51 @@ struct HelixSentContent: View {
             HelixDraft.Attachment.imageName(files[$0].name)
         }
         let screens = indices.filter { files.indices.contains($0) }.enumerated().map {
-            SentScreen(id: $1, number: $0 + 1, file: files[$1])
+            SentScreen(id: $1, number: $0 + 1, file: files[$1], run: item.string("run"), event: item.number("id"))
         }
         let tags = HelixScreenTags.matches(in: text, count: screens.count)
-        VStack(alignment: .leading, spacing: 7) {
-            ForEach(HelixSession.places(item)) { place in
-                HelixContextChip(item: place) { HelixBrowserBroker.shared.openPlace(place) }
-            }
-            ForEach(files.indices, id: \.self) { index in
-                if let screen = screens.first(where: { $0.id == index }) {
-                    // Old messages and images with a deleted marker still open.
-                    if !tags.contains(where: { $0.number == screen.number }) { chip(screen) }
-                } else {
-                    original(files[index], index: index)
+        let documents = files.indices.filter { !indices.contains($0) }
+        let places = HelixSession.places(item)
+        VStack(alignment: .trailing, spacing: 7) {
+            if !screens.isEmpty {
+                ScrollView(.horizontal) {
+                    LazyHStack(spacing: 6) {
+                        ForEach(screens) { screen in
+                            SentThumbnail(screen: screen, transport: transport) { show(screen, in: screens) }
+                        }
+                    }
                 }
+                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                .frame(maxWidth: CGFloat(screens.count) * (SentThumbnail.width + 6) - 6)
+                .frame(height: SentThumbnail.height)
             }
-            if !tags.isEmpty {
-                MarkdownNativeText(text: message(text, screens: screens, tags: tags), inlineActions: true)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .environment(\.openURL, OpenURLAction { url in
-                        guard let screen = screens.first(where: { $0.link == url }) else { return .discarded }
-                        preview = screen
-                        return .handled
-                    })
-            } else if !text.isEmpty {
-                Text(verbatim: text).font(type.body).lineSpacing(type.leading)
-                    .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+            if !places.isEmpty || !documents.isEmpty || !text.isEmpty {
+                VStack(alignment: .leading, spacing: 7) {
+                    ForEach(places) { place in
+                        HelixContextChip(item: place) { HelixBrowserBroker.shared.openPlace(place) }
+                    }
+                    ForEach(documents, id: \.self) { index in original(files[index], index: index) }
+                    if !tags.isEmpty {
+                        MarkdownNativeText(text: message(text, screens: screens, tags: tags), inlineActions: true)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .environment(\.openURL, OpenURLAction { url in
+                                guard let screen = screens.first(where: { $0.link == url }) else { return .discarded }
+                                show(screen, in: screens)
+                                return .handled
+                            })
+                    } else if !text.isEmpty {
+                        Text(verbatim: text).font(type.body).lineSpacing(type.leading)
+                            .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    }
+                }
+                .padding(.vertical, joined ? 7 : 9).padding(.horizontal, joined ? 12 : 14)
+                .background(Color.helixBubble, in: HelixShape(joined ? 14 : 18, .continuous))
             }
         }
-        .sheet(item: $preview) { screen in
-            SentScreenPreview(screen: screen, transport: transport, run: item.string("run"), event: item.number("id"))
-        }
+    }
+
+    private func show(_ screen: SentScreen, in screens: [SentScreen]) {
+        HelixImageGallery.show(screens.map { $0.galleryImage(transport) }, at: screen.number - 1)
     }
 
     /// Use the chat's selectable text view, but never parse user input as Markdown.
@@ -76,26 +113,6 @@ struct HelixSentContent: View {
                                 .backgroundColor: NSColor(Color.helixMint.opacity(0.18))], range: range)
         }
         return body
-    }
-
-    private func chip(_ screen: SentScreen) -> some View {
-        Button { preview = screen } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "photo").accessibilityHidden(true)
-                Text(verbatim: screen.title).fontWeight(.semibold).fixedSize()
-                Text(verbatim: screen.file.name).foregroundStyle(Color.helixOutput).lineLimit(1).truncationMode(.middle)
-                Image(systemName: "arrow.up.left.and.arrow.down.right").imageScale(.small).accessibilityHidden(true)
-            }
-            .font(type.regular(12)).foregroundStyle(Color.helixConversation)
-            .padding(.vertical, 5).padding(.horizontal, 8)
-            .background(Color.helixTint, in: HelixShape(8, .continuous))
-        }
-        .buttonStyle(.plain)
-        .help("Preview \(screen.file.name)")
-        .accessibilityIdentifier("helix.sent.screen.\(item.number("id")).\(screen.id)")
-        .accessibilityLabel("Preview " + screen.title)
-        .accessibilityValue(screen.file.name)
-        .accessibilityHint("Opens the saved image.")
     }
 
     private func original(_ file: HelixSentFile, index: Int) -> some View {
@@ -117,76 +134,62 @@ struct HelixSentContent: View {
     }
 }
 
-/// Read only on click: scrolling a conversation should never load full images.
-private struct SentScreenPreview: View {
-    @Environment(\.dismiss) private var dismiss
+/// Keep only downsampled pixels across transcript cell reuse. A changed or
+/// deleted original must not affect either the thumbnail or the gallery.
+private struct SentThumbnail: View {
+    static let width: CGFloat = 148
+    static let height: CGFloat = 104
+    private static let cache: NSCache<NSString, CGImage> = {
+        let cache = NSCache<NSString, CGImage>()
+        cache.totalCostLimit = 16 * 1024 * 1024
+        return cache
+    }()
     let screen: SentScreen
     let transport: Transport
-    let run: String
-    let event: Int64
-    @State private var image: NSImage?
+    let show: () -> Void
+    @State private var thumbnail: CGImage?
     @State private var failed = false
-    @State private var zoomed = false
 
     var body: some View {
-        let bounds = NSScreen.main?.visibleFrame.size ?? CGSize(width: 960, height: 700)
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Text(verbatim: screen.title).fontWeight(.semibold).fixedSize()
-                Text(verbatim: screen.file.name).foregroundStyle(Color.helixMuted).lineLimit(1).truncationMode(.middle)
-                Spacer()
-                if let path = screen.file.path, FileManager.default.fileExists(atPath: path) {
-                    Button("Open Original") {
-                        dismiss()
-                        HelixBrowserBroker.shared.openDocument(HelixDocumentAddress(path: path))
-                    }.help(path)
-                        .accessibilityIdentifier("helix.image.original")
-                }
-                if image != nil {
-                    Button(zoomed ? "Fit" : "Zoom In") { zoomed.toggle() }
-                        .accessibilityIdentifier("helix.image.zoom")
-                        .accessibilityValue(zoomed ? "Zoomed in" : "Fit to window")
-                }
-                Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
-                    .accessibilityIdentifier("helix.image.done")
-            }
-            .padding(14)
+        let shape = HelixShape(12, .continuous)
+        Button(action: show) {
             ZStack {
-                Color.helixCanvas
-                if let image {
-                    GeometryReader { area in
-                        let fit = min(area.size.width / image.size.width, area.size.height / image.size.height)
-                        let scale = zoomed ? max(1, fit * 2) : fit
-                        ScrollView([.horizontal, .vertical]) {
-                            Image(nsImage: image).resizable()
-                                .accessibilityLabel(screen.title + ", " + screen.file.name)
-                                .accessibilityIdentifier("helix.image.preview")
-                                .frame(width: image.size.width * scale, height: image.size.height * scale)
-                                .frame(minWidth: area.size.width, minHeight: area.size.height)
-                                .onTapGesture(count: 2) { zoomed.toggle() }
-                        }
-                    }
+                Color.helixTint
+                if let thumbnail {
+                    Image(decorative: thumbnail, scale: 1).resizable().scaledToFill()
                 } else if failed {
-                    ContentUnavailableView("Couldn’t open the sent image", systemImage: "photo")
+                    Label(screen.title, systemImage: "photo.badge.exclamationmark").font(.callout)
                 } else {
-                    ProgressView().helixStatus("image.loading", "Loading saved image").controlSize(.small)
+                    Image(systemName: "photo").foregroundStyle(Color.helixMuted)
                 }
             }
+            .frame(width: Self.width, height: Self.height)
+            .clipShape(shape)
+            .overlay(shape.strokeBorder(Color.helixLine))
+            .contentShape(shape)
         }
-        .frame(width: min(1100, bounds.width * 0.82), height: min(850, bounds.height * 0.8))
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("helix.dialog.image")
-        .accessibilityLabel("Sent image")
-        .accessibilityAddTraits(.isModal)
-        .task {
+        .buttonStyle(.plain)
+        .help(screen.title + " · " + screen.file.name)
+        .accessibilityIdentifier("helix.sent.screen.\(screen.event).\(screen.id)")
+        .accessibilityLabel("Preview " + screen.title)
+        .accessibilityValue(screen.file.name)
+        .accessibilityHint("Opens the saved image.")
+        .task(id: screen.key) {
+            let key = screen.key as NSString
+            failed = false
+            thumbnail = Self.cache.object(forKey: key)
+            guard thumbnail == nil else { return }
             do {
-                let reply = try await transport.send("attachment.image", ["run": run, "event": event, "index": screen.id])
-                let encoded = (reply as? HelixObject)?.string("data") ?? ""
-                let bytes = await Task.detached { Data(base64Encoded: encoded) }.value
-                guard !Task.isCancelled else { return }
-                if let bytes, let decoded = NSImage(data: bytes), decoded.isValid { image = decoded }
-                else { failed = true }
-            } catch { failed = true }
+                let bytes = try await screen.data(transport)
+                let result = await Task.detached(priority: .utility) {
+                    HelixAttachmentThumbnail.make(CGImageSourceCreateWithData(bytes as CFData, nil), pixels: 384)
+                }.value
+                try Task.checkCancellation()
+                if let result {
+                    Self.cache.setObject(result, forKey: key, cost: result.bytesPerRow * result.height)
+                    thumbnail = result
+                } else { failed = true }
+            } catch { if !Task.isCancelled { failed = true } }
         }
     }
 }
