@@ -81,7 +81,14 @@ import UniformTypeIdentifiers
             picker.addItems(withTitles: Format.allCases.map(\.title))
             picker.target = self
             picker.action = #selector(changed)
-            let row = NSStackView(views: [NSTextField(labelWithString: "Format:"), picker])
+            let label = NSTextField(labelWithString: "Format:")
+            label.setAccessibilityElement(false)
+            picker.setAccessibilityLabel("Export format")
+            picker.setAccessibilityIdentifier("helix.export.format")
+            picker.setAccessibilityHelp("Chooses Markdown or JSON for the saved chat.")
+            files.setAccessibilityIdentifier("helix.export.attachments")
+            files.setAccessibilityHelp("Saves copies in a folder next to the exported chat.")
+            let row = NSStackView(views: [label, picker])
             view.orientation = .vertical
             view.alignment = .leading
             view.edgeInsets = NSEdgeInsets(top: 12, left: 20, bottom: 12, right: 20)

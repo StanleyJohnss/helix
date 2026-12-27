@@ -155,12 +155,13 @@ enum HelixGitTarget: Hashable {
 
     var body: some View {
         ForEach(list.entries) { entry in
+            let details = [entry.author, entry.detail].filter { !$0.isEmpty }.joined(separator: " · ")
             Button { select(entry.target) } label: {
                 HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(verbatim: entry.target.label).font(type.medium(13)).lineLimit(3)
                             .fixedSize(horizontal: false, vertical: true)
-                        Text(verbatim: [entry.author, entry.detail].filter { !$0.isEmpty }.joined(separator: " · "))
+                        Text(verbatim: details)
                             .font(type.regular(11.5)).foregroundStyle(Color.helixMuted)
                             .lineLimit(2).truncationMode(.middle)
                     }
@@ -171,11 +172,17 @@ enum HelixGitTarget: Hashable {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain).help(entry.target.label)
+            .accessibilityIdentifier("helix.git.entry.\(entry.id)")
+            .accessibilityLabel(Text(verbatim: entry.target.label))
+            .accessibilityValue(Text(verbatim: details))
+            .accessibilityHint("Shows the changed files and their diffs.")
         }
         if let error = list.error {
             Text(verbatim: error).font(.callout).foregroundStyle(Color.helixBad).textSelection(.enabled)
         } else if list.loading {
-            ProgressView().helixStatus("git.history", "Loading commit history").controlSize(.small).frame(maxWidth: .infinity)
+            ProgressView()
+                .helixStatus("git.entries.progress", list.page == .history ? "Loading commit history" : "Loading pull requests")
+                .controlSize(.small).frame(maxWidth: .infinity)
         } else if list.entries.isEmpty {
             Text(list.page == .history ? "No commits yet." : "No open pull requests.")
                 .font(.callout).foregroundStyle(Color.helixMuted)
@@ -185,6 +192,7 @@ enum HelixGitTarget: Hashable {
                 Task { await list.fetch(model) }
             }
             .buttonStyle(.helixSoft).disabled(list.loading)
+            .accessibilityIdentifier("helix.git.entries.more")
         }
     }
 }

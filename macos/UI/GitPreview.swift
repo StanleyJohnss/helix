@@ -102,6 +102,8 @@ import SwiftUI
                 }
                 .labelsHidden().lineLimit(1).truncationMode(.middle)
                 .accessibilityLabel("Changed file")
+                .accessibilityIdentifier("helix.git.changedFile")
+                .accessibilityHint("Shows the diff for the selected file.")
                 if data.paths.count > 1 {
                     Text("\(index + 1)/\(data.paths.count)").font(.caption.monospacedDigit())
                         .foregroundStyle(Color.helixMuted)
