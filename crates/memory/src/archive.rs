@@ -6,6 +6,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -262,6 +263,16 @@ impl ReadPlan {
     /// Use a blocking worker. The caller checks the run revision before
     /// preparation and again immediately before handing off the result.
     pub fn execute(self, cancelled: impl Fn() -> bool) -> Result<ReadResult> {
+        self.execute_with_search_wait(cancelled, crate::search::check_again)
+    }
+
+    /// The service can wait for a search process, cancellation or the remaining
+    /// deadline. The caller must leave the child unreaped for group cleanup.
+    pub fn execute_with_search_wait(
+        self,
+        cancelled: impl Fn() -> bool,
+        wait: impl Fn(u32, Duration) -> io::Result<()>,
+    ) -> Result<ReadResult> {
         ensure!(!cancelled(), "Cancelled");
         let root = &self.owner.root;
         let mut digests = serde_json::Map::new();
@@ -282,8 +293,12 @@ impl ReadPlan {
                 regex,
                 next,
             } => {
+                let control = crate::search::Control {
+                    cancelled: &cancelled,
+                    wait: &wait,
+                };
                 let (value, count) =
-                    search(root, &staging, &blocks, &query, regex, next, &cancelled)?;
+                    search(root, &staging, &blocks, &query, regex, next, &control)?;
                 for block in blocks.into_iter().take(count) {
                     digests.insert(block.id, Value::String(block.digest));
                 }
@@ -1605,8 +1620,9 @@ fn search(
     query: &str,
     regex: bool,
     mut next: Option<i64>,
-    cancelled: &dyn Fn() -> bool,
+    control: &crate::search::Control<'_>,
 ) -> Result<(Value, usize)> {
+    let cancelled = control.cancelled;
     let mut unavailable = Vec::new();
     let mut hits = Vec::new();
     let mut scanned = 0;
@@ -1657,7 +1673,7 @@ fn search(
                     "--",
                 ])
                 .args(files.iter().map(|(name, _)| name));
-            let output = crate::search::capture(&mut command, query, cancelled)?;
+            let output = crate::search::capture(&mut command, query, control)?;
             for line in String::from_utf8_lossy(&output).lines() {
                 let mut parts = line.splitn(3, ':');
                 let id = parts.next().unwrap_or_default();

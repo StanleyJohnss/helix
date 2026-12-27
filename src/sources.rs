@@ -8,8 +8,21 @@ async fn read(
 ) -> Result<helix_memory::ReadResult> {
     let child = cancel.child_token();
     let _cancel_on_drop = child.clone().drop_guard();
-    let result =
-        tokio::task::spawn_blocking(move || plan.execute(|| child.is_cancelled())).await??;
+    let result = tokio::task::spawn_blocking(move || {
+        plan.execute_with_search_wait(
+            || child.is_cancelled(),
+            |pid, remaining| {
+                tokio::runtime::Handle::current().block_on(async {
+                    tokio::select! {
+                        _ = child.cancelled() => Ok(()),
+                        _ = tokio::time::sleep(remaining) => Ok(()),
+                        result = helix_worker::wait_for_exit(pid) => result,
+                    }
+                })
+            },
+        )
+    })
+    .await??;
     ensure!(!cancel.is_cancelled(), "Cancelled");
     Ok(result)
 }
