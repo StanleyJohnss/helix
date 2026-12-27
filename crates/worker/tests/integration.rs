@@ -56,6 +56,81 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn empty_searches_and_differences_do_not_cut_off_inspection() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("a"), "alpha\n")?;
+    fs::write(f.root.join("b"), "beta\n")?;
+    let setup = f
+        .call(
+            "prepare",
+            json!({"op":"bash","command":"git init -q; git add a b"}),
+        )
+        .await?;
+    assert_eq!(setup["ok"], true, "{setup}");
+    let result = f
+        .call(
+            "log",
+            json!({"op":"bash","command":r#"rg 'not;here|miss' a; grep "no match" b
+git grep absent; diff a b; cat b; rg missing a 2>/dev/null | head -1 # nothing"#}),
+        )
+        .await?;
+    assert_eq!(result["ok"], true, "{result}");
+    assert!(
+        result["preview"].as_str().unwrap().ends_with("beta\n"),
+        "{result}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn early_head_is_not_a_failed_code_mode_command() -> Result<()> {
+    let f = Fixture::new()?;
+    let result = f
+        .call(
+            "log",
+            json!({"op":"code","script":"return bash('yes sample | head -1; echo done')"}),
+        )
+        .await?;
+    assert_eq!(result["ok"], true, "{result}");
+    assert!(result["preview"].as_str().unwrap().contains("done"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn inspection_cannot_mask_other_errors_or_change_shell_conditions() -> Result<()> {
+    let f = Fixture::new()?;
+    fs::write(f.root.join("source"), "hello\n")?;
+    for (i, (command, status)) in [
+        ("grep '[' source; echo unexpected", 2),
+        ("cat missing | grep pattern | head; echo unexpected", 1),
+        ("git grep x; echo unexpected", 128),
+        ("git diff --no-index source /dev/null; echo unexpected", 1),
+        ("bash -c 'exit 141' | head; echo unexpected", 141),
+        ("awk 'BEGIN {exit 141}' | head; echo unexpected", 141),
+        ("bash -c 'exit 9' | grep pattern; echo unexpected", 1),
+        (
+            "if grep miss source; then echo unexpected; fi; grep miss source || exit 7",
+            7,
+        ),
+        ("grep miss source < missing; echo unexpected", 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let result = f
+            .call(&format!("check{i}"), json!({"op":"bash","command":command}))
+            .await?;
+        assert_eq!(result["exit_code"], status, "{command} {result}");
+        assert_eq!(result["ok"], false);
+        assert!(
+            !result["preview"].as_str().unwrap().contains("unexpected"),
+            "{command} {result}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn bash_uses_user_environment_and_project_files() -> Result<()> {
     let f = Fixture::new()?;
     fs::write(f.root.join(".env"), "token=example\n")?;
