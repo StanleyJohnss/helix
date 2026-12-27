@@ -35,6 +35,15 @@ With service `05b155ae`, the two agents in `connector-migration` completed 150 f
 
 The original canary run on that build passed all 64 final decision checks and the final count. It failed the direct Bash requirement because Astra used the Bash helper in Code Mode for 64 calls. The task now explicitly requires direct Bash so each large report goes through Helix’s preview selection. The original run also exposed a compression hint sent on text-only HTTP recovery. The provider refused the hint before work. A second request without it succeeded. The service now omits that hint when no image is present. This avoids the redundant attempt but cannot prevent a WebSocket disconnect.
 
+Two runs of the updated canary passed the same checker, including the correction to earlier approvals. On `5d880ffb`, the changed prompt caused the preview to keep the diagnostic but lose the report heading with the ticket. Astra made 35 archive reads. The following requests totaled 3,980,885 input tokens, an upper bound that includes the rest of the conversation. On `61d0464e`, Helix kept the heading with the diagnostic. Astra made no archive reads. All 68 continuations linked the preceding response, including the window crossing and steps 22, 42 and 62.
+
+| Service | Requests | Rereads | Total input | Uncached | Cache share | Seconds |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `5d880ffb` | 107 | 35 | 9,652,656 | 367,457 | 96.19% | 443.7 |
+| `61d0464e` | 69 | 0 | 5,151,128 | 194,785 | 96.22% | 251.0 |
+
+Uncached input fell 47% despite a nearly unchanged cache share. The first run overlapped a relay audit and recorded two WebSocket reconnects. The second ran alone. The comparison does not isolate the effect of the heading on time or token use.
+
 ### Working across windows
 
 The same `relay-audit` task (version `51cad28e9b99`) supplied twelve large numeric registers and changed the decision rule at the end. Both runs returned the full corrected list and boundary receipts. Neither used automatic compaction. The twelve large additions alone increased measured input by approximately 592,000 tokens in each run. A single request never exceeded the catalog window.
@@ -61,7 +70,9 @@ The [visual probe](../scripts/eval/README.md#screenshot-comparison) used live As
 
 All ordinary replies reported image compression enabled. Both explicit settings were refused and retried without the setting, so neither trial measures a forced compression mode. Helix leaves the setting to the provider on ordinary requests and retains images while they fit. When space is tight the model can use a single batched edit. Repeated rolling removal nearly doubled uncached input in this short trial. This does not predict performance on a long sequence of distinct screens or prove the cause of a cold steer successor.
 
-An independent storage fixture reduced `memory_blocks.items` for a 512 KiB upload and three 512 KiB screen appearances from 2,797,227 to 1,215 bytes while preserving the exact hydrated request. The figure excludes archive files, indexes and the WAL. Existing inline records are left intact.
+Repeating the two keep-all trials on `61d0464e` after switching to archive references gave 16/16 correct answers. Both trials linked all seven continuations. In the browser trial, `memory_blocks.items` fell from 1,736,900 to 6,540 bytes across eight screenshots. The updated user trial included the normal source label and used 5,068 bytes. The change in labeling prevents a direct token comparison for user attachments.
+
+An independent storage fixture reduced `memory_blocks.items` for a 512 KiB upload and three 512 KiB screen appearances from 2,797,227 to 1,215 bytes while preserving the exact hydrated request. These figures exclude archive files, indexes and the WAL. Existing inline records are left intact.
 
 ## Live measurements on 26 December 2026
 
