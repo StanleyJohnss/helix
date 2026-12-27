@@ -205,7 +205,7 @@ private struct HelixAgentRow: View {
                                 .background(Color.helixLine, in: HelixShape(5))
                         }
                         Spacer(minLength: 0)
-                        HelixStrand(state: agent.glyph, hue: agent.hue)
+                        HelixStrand(state: agent.glyph)
                         if agent.active && agent.record.number("started") > 0 {
                             HelixElapsed(started: agent.record.number("started"))
                         } else if let duration = agent.duration {
@@ -291,7 +291,7 @@ private struct HelixReturnRow: View {
                     Text(verbatim: agent.name).fontWeight(.semibold)
                 }
                 .foregroundStyle(Color.helixOutput)
-                HelixStrand(state: HelixState(status), hue: agent.hue)
+                HelixStrand(state: HelixState(status))
                 Text(verbatim: preview).foregroundStyle(Color.helixMuted)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 HelixGlyph(.chevr, size: 12).foregroundStyle(Color.helixMuted)

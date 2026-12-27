@@ -213,7 +213,7 @@ private struct HelixCountdown: View {
         HStack(spacing: 8) {
             Button { if open == nil { details.toggle() } else { toggle() } } label: {
                 HStack(spacing: 9) {
-                    HelixStrand(state: status.progress.glyph)
+                    HelixStrand(state: status.progress.glyph, animateRunning: true)
                     if let identity = status.awaited?.identity { HelixAgentEmblem(agent: identity, size: 14) }
                     Text(verbatim: status.progress.label).lineLimit(1).foregroundStyle(Color.helixOutput)
                     Group {
@@ -343,9 +343,9 @@ private struct HelixWorkChip: View {
         Button { open(item) } label: {
             HStack(spacing: item.kind == .command ? 7 : 4) {
                 if let identity = item.identity { HelixAgentEmblem(agent: identity, size: 14) }
-                else { HelixStrand(state: item.glyph, hue: item.hue) }
+                else { HelixStrand(state: item.glyph) }
                 if titled { Text(verbatim: item.name.count > 24 ? item.name.prefix(23) + "…" : item.name).fixedSize() }
-                if item.kind == .subagent { HelixStrand(state: item.glyph, hue: item.hue) }
+                if item.kind == .subagent { HelixStrand(state: item.glyph) }
             }
             .font(type.regular(12.5))
             .foregroundStyle(hover ? Color.helixConversation : .helixOutput)

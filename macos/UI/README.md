@@ -10,18 +10,18 @@ Choose a [theme and accent](../../docs/design/themes/README.md) in **Settings �
 
 | Symbol | State |
 |---|---|
-| Speech bubble with three dots | Thinking |
-| Turning arc for the chat, dashed circle for agents and commands | Working or writing |
+| Gray Helix coil | Thinking |
+| Gray crossed orbits | Working or writing |
 | Moon with Zs | Waiting |
 | Two bars | Paused |
-| Checkmark | Done |
+| Green checkered flag | Done |
 | Square inside a circle | Stopped |
 | Amber slashed circle | Interrupted |
 | Red warning triangle | Failed |
 | Three dots | Queued or reconnecting |
 | Amber dot | Needs an answer |
 
-The toolbar and individual agents use still symbols. Reduce Motion replaces the moving arc with a dashed circle. The sidebar and side panel run edge to edge and are set off from the canvas by a line. The logo is Coil, a spring in four colors in the app icon and empty chat, and in one color in the menu bar.
+The orbits turn in the chat status and sidebar. They stay still for agents, commands, the toolbar and anyone using Reduce Motion. The sidebar and side panel run edge to edge and are set off from the canvas by a line. The logo is Coil, a spring in four colors in the app icon and empty chat, and in one color in the menu bar.
 
 Choose **View → Daily Card** to show a fact, a number, a tip or a phrase to copy in empty chats. New installations start with the card hidden. Updates preserve your choice. Every launch and every new chat opens a random page, and none repeats until you have seen them all. The arrow turns to the next one, **×** hides the pad and **View → Daily Card** brings it back. News from other chats stays above it, and a small window drops the card first. The cards ship with the app in `DailyCards.swift`, each fact and tip with the source it was checked against. They use no network or model requests. If you turn on **Settings → Appearance → Daily tip from your chats**, Astra adds one page a day about your recent work, and **Why this tip?** lists the chats behind it. A source opens in your browser when you click it. See the [design](../../docs/design/daily-card/DESIGN.md) for what the tip sends and for the proposed news.
 
@@ -101,7 +101,7 @@ The names are part of each request in a chat’s lead agent, and descriptions ar
 
 Scroll up even slightly to pause automatic scrolling and keep your place while the reply grows. **Jump to latest** appears centered above the message field without changing the height of the conversation. Click it or scroll all the way to the bottom to follow new output again.
 
-The line at the start of a turn shows its state. Elapsed time appears after the first full second, just as it does for agents and commands. A shorter turn ends with **Worked**, **Failed**, **Interrupted** or **Stopped**. **Thinking** covers request preparation, reasoning and the wait for the model’s next text or action. **Working** means a tool, web search, command or agent is running. A chevron means you can click the line to show or hide the steps. Use its shortcut menu for **Show Task Status**. When the line has no chevron, click it for task status. Open a command to see the actual input and result. Public reasoning summaries from the provider appear as expandable headings. Progress updates use the same text color as your messages. Select text to copy it. Steps keep Astra’s labels after they finish. A group shows the last named action and the step count. If any steps failed, the count appears on the right, for example `1 failed`. If Astra didn’t name the action, Helix uses a public reasoning heading or the types of work, such as Git and file searches. The time below a finished reply uses your Mac’s time zone. Hover over it for the date and seconds. Older replies use the recorded message time. New text fades in as the reply arrives. With Reduce Motion or VoiceOver enabled, each update appears immediately. Reduce Motion also stops the activity ring.
+The line at the start of a turn shows its state. Elapsed time appears after the first full second, just as it does for agents and commands. A shorter turn ends with **Worked**, **Failed**, **Interrupted** or **Stopped**. **Thinking** covers request preparation, reasoning and the wait for the model’s next text or action. **Working** means a tool, web search, command or agent is running. A chevron means you can click the line to show or hide the steps. Use its shortcut menu for **Show Task Status**. When the line has no chevron, click it for task status. Open a command to see the actual input and result. Public reasoning summaries from the provider appear as expandable headings. Progress updates use the same text color as your messages. Select text to copy it. Steps keep Astra’s labels after they finish. A group shows the last named action and the step count. If any steps failed, the count appears on the right, for example `1 failed`. If Astra didn’t name the action, Helix uses a public reasoning heading or the types of work, such as Git and file searches. The time below a finished reply uses your Mac’s time zone. Hover over it for the date and seconds. Older replies use the recorded message time. New text fades in as the reply arrives. With Reduce Motion or VoiceOver enabled, each update appears immediately. Reduce Motion also stops the orbit animation.
 
 During a timed pause, **Sleeping** shows hours and minutes, then minutes and seconds below one hour. The last minute counts down in seconds. When Helix waits for a command or agent, the indicator above the composer shows the reason and any time limit. The chat shows groups of steps and any note from Astra. Click the indicator for details, running work and **Wake**. **Wake & Send** resumes the same task with your message. Either action ends the wait early and leaves background commands running. If the original deadline still applies, Helix tells Astra to set a new wait. Stopping the task also stops ongoing work. In-chat timers do not wake sleeping hardware. Check [Scheduled Tasks](../Planner/README.md) to request a Mac wake.
 

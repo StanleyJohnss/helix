@@ -185,10 +185,9 @@ struct HelixActivityItem: Identifiable {
         } label: {
             HStack(spacing: 7) {
                 if count > 0 {
-                    let agents = session.snapshot.rows("subagents").contains(where: HelixActivityItem.isActive)
                     // Keep the count live without a second animation that expands
                     // the bounds of each frame’s changes from the row to the toolbar.
-                    HelixStrand(state: .run, hue: agents ? .mint : .machine, animateRunning: false)
+                    HelixStrand(state: .run)
                     Text(String(count)).font(.system(size: 12, weight: .medium)).monospacedDigit()
                 }
                 Image(systemName: "sidebar.right").accessibilityHidden(true)
@@ -398,11 +397,11 @@ struct HelixActivityItem: Identifiable {
                 if let identity = item.identity {
                     HelixAgentEmblem(agent: identity, badge: true)
                 } else {
-                    HelixStrand(state: item.glyph, hue: item.hue)
+                    HelixStrand(state: item.glyph)
                 }
                 labels(detail)
                 Spacer(minLength: 0)
-                if item.kind == .subagent { HelixStrand(state: item.glyph, hue: item.hue) }
+                if item.kind == .subagent { HelixStrand(state: item.glyph) }
                 times.frame(minWidth: stoppable ? 26 : nil, alignment: .trailing)
                     .opacity(stoppable && showStop ? 0 : 1)
             }

@@ -6,11 +6,11 @@ Each subagent has a name and a 16-point emblem. In the default theme, Astra uses
 
 | Symbol | State |
 |---|---|
-| Speech bubble with three dots | Thinking |
-| Turning arc for the chat, dashed circle for agents and commands | Working or writing |
+| Gray Helix coil | Thinking |
+| Gray crossed orbits | Working or writing |
 | Moon with Zs | Waiting |
 | Two bars | Paused |
-| Checkmark | Done |
+| Green checkered flag | Done |
 | Square inside a circle | Stopped |
 | Amber slashed circle | Interrupted |
 | Red warning triangle | Failed |
@@ -116,7 +116,7 @@ Questions and the wake control appear above the composer. **Sleeping** shows hou
 
 Click the indicator for details and **Wake**. **Wake & Send** resumes the same task with a new message. Background commands keep running. The wake reason stays in the history.
 
-The status line at the start of a turn shows elapsed time from the first full second. Shorter turns end with **Worked**, **Failed**, **Interrupted** or **Stopped**. Agent and command rows also omit durations under one second. **Thinking** covers request preparation, waiting for the model and its reasoning, also while something runs in the background. **Working** covers a tool call, search, command or subagent. **Writing a reply** and **Writing an update** cover streaming text. The turn’s steps start closed under the line. Click the line if it has a chevron to open the steps. Once Astra posts a progress update, the chat groups steps between updates. Each step stays in the same group from start to finish. Expand the group to follow a running command. A turn too long to load at once still shows your messages, its replies, errors and views; **Show earlier activity** loads the rest. Click the line to see task status when it has no chevron. Otherwise use the line’s shortcut menu. Reduce Motion stops the activity ring.
+The status line at the start of a turn shows elapsed time from the first full second. Shorter turns end with **Worked**, **Failed**, **Interrupted** or **Stopped**. Agent and command rows also omit durations under one second. **Thinking** covers request preparation, waiting for the model and its reasoning, also while something runs in the background. **Working** covers a tool call, search, command or subagent. **Writing a reply** and **Writing an update** cover streaming text. The turn’s steps start closed under the line. Click the line if it has a chevron to open the steps. Once Astra posts a progress update, the chat groups steps between updates. Each step stays in the same group from start to finish. Expand the group to follow a running command. A turn too long to load at once still shows your messages, its replies, errors and views; **Show earlier activity** loads the rest. Click the line to see task status when it has no chevron. Otherwise use the line’s shortcut menu. Reduce Motion stops the orbit animation.
 
 Progress updates use the same text color as your messages and have equal spacing above and below. The timestamp and copy button appear only under the final reply. A public reasoning summary can appear inside a group of steps. Click its heading to read it. Private reasoning never reaches the interface.
 
