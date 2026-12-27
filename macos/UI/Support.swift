@@ -45,9 +45,9 @@ enum HelixFormat {
         return url
     }
 
-    @MainActor static func manageUsage() {
-        NSWorkspace.shared.open(URL(string: "https://chatgpt.com/settings/usage")!)
-    }
+    static let usageURL = URL(string: "https://chatgpt.com/settings/usage")!
+
+    @MainActor static func manageUsage() { NSWorkspace.shared.open(usageURL) }
 
     @MainActor static func copy(_ string: String) {
         NSPasteboard.general.clearContents()

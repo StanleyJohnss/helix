@@ -204,7 +204,11 @@ enum HelixRestartError: LocalizedError {
         setUpStatusItem()
         if Bundle.main.bundleIdentifier != nil {
             UNUserNotificationCenter.current().delegate = self
-            noticeStatus = HelixNotices.shared.$status.sink { [weak self] in self?.updateNotificationState($0) }
+            noticeStatus = HelixNotices.shared.$status.sink { [weak self] status in
+                self?.updateNotificationState(status)
+                // Let the first check use the Mac's current notification permission.
+                if status != nil { ResetMonitor.shared.start() }
+            }
             HelixNotices.shared.refresh()
         }
         HelixQuickKeys.shared.action = { [weak self] in self?.quickEntry.toggle() }
@@ -752,13 +756,14 @@ enum HelixRestartError: LocalizedError {
         if !NSApp.isActive { HelixNotices.shared.ended(thread) }
     }
 
-    /// macOS stays silent for the app in front. Settings cover the chats, so a
-    /// question that arrives behind them still needs a banner.
+    /// A reset is usually hidden in the Usage popover. Questions need a
+    /// foreground banner only while Settings covers the chat.
     nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter, willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        Task { @MainActor in completionHandler(self.session.settingsOpen ? [.banner, .list] : []) }
+        let reset = notification.request.content.userInfo["reset"] != nil
+        Task { @MainActor in completionHandler(reset || self.session.settingsOpen ? [.banner, .list] : []) }
     }
 
     nonisolated func userNotificationCenter(
@@ -766,7 +771,12 @@ enum HelixRestartError: LocalizedError {
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         let info = response.notification.request.content.userInfo
-        if let thread = info["thread"] as? String, let question = info["question"] as? String {
+        if info["reset"] != nil {
+            #if !HELIX_UI_TESTING
+            let link = (info["announcement"] as? String).flatMap(HelixFormat.webURL)
+            Task { @MainActor in NSWorkspace.shared.open(link ?? HelixFormat.usageURL) }
+            #endif
+        } else if let thread = info["thread"] as? String, let question = info["question"] as? String {
             Task { @MainActor in self.session.showQuestion(question, in: thread) }
         } else if let thread = info["thread"] as? String {
             Task { @MainActor in self.session.show(.chat(thread)) }

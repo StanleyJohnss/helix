@@ -3,6 +3,7 @@ import UserNotifications
 
 struct NoticesPanel: View {
     @ObservedObject private var notices = HelixNotices.shared
+    @ObservedObject private var resets = ResetMonitor.shared
     @State private var failure: String?
 
     private let running = "Helix must be running, but its window can be closed."
@@ -17,14 +18,23 @@ struct NoticesPanel: View {
 
     var body: some View {
         SettingsGroup("Notifications") {
-            SettingsRow("Notify me", detail: detail) {
-                Picker("Notify me", selection: $notices.mode) {
+            SettingsRow("Chat notifications", detail: detail) {
+                Picker("Chat notifications", selection: $notices.mode) {
                     ForEach(HelixNotices.Mode.allCases, id: \.self) { Text($0.title).tag($0) }
                 }
                 .labelsHidden()
                 .fixedSize()
             }
-            if notices.mode != .off {
+            Divider()
+            SettingsRow("Unscheduled limit resets",
+                        detail: "Get alerts when a usage reset or banked reset credit is announced.") {
+                Toggle("Notify about unscheduled limit resets", isOn: Binding(
+                    get: { resets.enabled }, set: resets.setEnabled
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+            }
+            if notices.mode != .off || resets.enabled {
                 switch notices.status {
                 case .notDetermined: permission("macOS will ask for permission.", "Allow…")
                 case .denied: permission("Notifications from Helix are turned off in macOS.", "Open System Settings…")
