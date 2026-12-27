@@ -88,6 +88,7 @@ private struct TranscriptHost: NSViewRepresentable {
         var record: HelixObject = [:], other: HelixObject = [:]
         var parts: [TranscriptPart] = []
         var pieces: MarkdownPieces?
+        var parsing: DispatchWorkItem?
         /// Reads an answer into its parts.
         var read: (() -> Void)?
     }
@@ -550,10 +551,13 @@ private struct TranscriptHost: NSViewRepresentable {
                 }
             }
             if let old, old.read == nil, source != nil {
-                // It is on screen and goes on. Its new text is read aside.
+                // The row contains the whole reply so far. Skip queued parses
+                // of older prefixes and reject an obsolete result already in flight.
+                old.parsing?.cancel()
                 made.parts = old.parts
-                pieces.read(text, citations: citations, streaming: streaming) { [weak memory, weak made] blocks in
+                made.parsing = pieces.read(text, citations: citations, streaming: streaming) { [weak memory, weak made] blocks in
                     guard let memory, let made, memory.rows[row.id] === made else { return }
+                    made.parsing = nil
                     let parts = cut(blocks)
                     // Another chat may be open by now. This one still has to be complete.
                     if let owner = memory.owner, owner.memory === memory { owner.show(parts, for: made, row: row.id) } else { made.parts = parts }

@@ -158,12 +158,15 @@ private struct MarkdownAnswer: View, Equatable {
         { streaming ? stream.blocks(text, sources: sources, streaming: true) : HelixMarkdown.parse(text, sources: sources) }
     }
 
-    func read(_ text: String, citations: [HelixObject], streaming: Bool, then done: @escaping @MainActor ([MarkdownBlock]) -> Void) {
+    func read(_ text: String, citations: [HelixObject], streaming: Bool,
+              then done: @escaping @MainActor ([MarkdownBlock]) -> Void) -> DispatchWorkItem {
         let read = Self.reader(stream, text, citations.enumerated().compactMap(MarkdownSource.init), streaming: streaming)
-        Self.queue.async {
+        let item = DispatchWorkItem {
             let blocks = read()
             DispatchQueue.main.async { MainActor.assumeIsolated { done(blocks) } }
         }
+        Self.queue.async(execute: item)
+        return item
     }
 
     func make(_ text: String, citations: [HelixObject], commentary: Bool, streaming: Bool, answeredAt: Int64,
