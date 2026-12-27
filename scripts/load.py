@@ -167,10 +167,10 @@ def workload(home, threads):
     wait_for(lambda: reached("cancelled"), "Cancellation failed")
 
 
-def launch(home, name, **extra):
+def launch(home, name, *, arguments=(), **extra):
     env = dict(HELIX_HOME=str(home), HELIX_FIXTURE="1", HOME=str(home),
                PATH="/usr/bin:/bin:/usr/sbin:/sbin", LANG="en_US.UTF-8", **extra)
-    args = [(BINARIES or BUNDLE / "Contents/MacOS") / name]
+    args = [(BINARIES or BUNDLE / "Contents/MacOS") / name, *arguments]
     if name == "Helix" and extra.get("HELIX_UI_CHECK_AX") == "1":
         # AppKit can prompt to reopen a crashed fixture's windows even with a
         # fresh HOME. The UI check restores its own per-test checkpoint.
