@@ -770,9 +770,27 @@ fn parameters(all: &[(Token, Range<usize>)]) -> HashSet<usize> {
 }
 
 pub fn for_people(source: &str) -> String {
-    ["_xlfn.", "_xlws.", "_xlpm."]
-        .iter()
-        .fold(source.to_owned(), |text, mark| text.replace(mark, ""))
+    if !source.contains("_xl") {
+        return source.to_owned();
+    }
+    let Ok(all) = tokens(source) else {
+        return source.to_owned();
+    };
+    // The displayed formula can be typed back. Prefixes in a quoted string,
+    // sheet name or table column are part of the user's data.
+    let mut out = String::with_capacity(source.len());
+    for (token, span) in all {
+        let mut text = &source[span];
+        if matches!(token, Token::Func(_)) {
+            text = text.strip_prefix("_xlfn.").unwrap_or(text);
+            text = text.strip_prefix("_xlws.").unwrap_or(text);
+        }
+        if matches!(token, Token::Func(_) | Token::Name(None, _)) {
+            text = text.strip_prefix("_xlpm.").unwrap_or(text);
+        }
+        out.push_str(text);
+    }
+    out
 }
 
 pub fn function_name(name: &str) -> String {

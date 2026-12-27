@@ -2221,8 +2221,11 @@ private struct Failure: LocalizedError {
             try await wait("words moved from page \(page) in a PDF") { printed.position == "Page 5 of 5" }
         }
 
-        let sheet = try await run(web, "return ['cells=R&D!B2', 'cells=R%26D!B2'].map(at => V.parse(at).sheet + V.parse(at).area?.r1).join()") as? String
-        try require(sheet == "R&D2,R&D2", "sheet name \(sheet ?? "")")
+        let sheets = try await run(web, """
+            return ['cells=R&D!B2', 'cells=R%26D!B2', "cells=O''Neil!B2", "cells='O''Neil'!B2"]
+                .map(at => V.parse(at).sheet + V.parse(at).area?.r1)
+            """) as? [String]
+        try require(sheets == ["R&D2", "R&D2", "O''Neil2", "O'Neil2"], "sheet names \(sheets ?? [])")
     }
 
     /// Rows read for the sheet as it was do not enter the sheet as it is.

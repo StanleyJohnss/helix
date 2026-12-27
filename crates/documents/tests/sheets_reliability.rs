@@ -139,6 +139,98 @@ fn dates_as_text_follow_the_workbook_and_reject_negatives() {
 }
 
 #[test]
+fn undo_targets_the_same_sheet_when_its_name_contains_two_apostrophes() {
+    let path = Path::new("a.xlsx");
+    let before = made(
+        "a.xlsx",
+        json!({"sheets":[
+            {"name":"Дані О'Ніл", "rows":[[11]]},
+            {"name":"Дані О''Ніл", "rows":[[4],[5]]},
+            {"name":"Итоги", "rows":[["=SUM('дані О''''Ніл'!$A$1:A2)"]]}
+        ]}),
+    );
+    let edited = edit(
+        path,
+        &before,
+        &[change(json!({"at":"cells='Дані О''''Ніл'!A2","value":8}))],
+    )
+    .unwrap();
+    assert_eq!(
+        cells(path, &edited, "Итоги", 1, 1).unwrap()["cells"]["A1"]["v"],
+        12
+    );
+    let undo: Vec<_> = compare(path, &before, &edited)
+        .unwrap()
+        .into_iter()
+        .filter_map(|d| d.revert)
+        .collect();
+    let back = edit(path, &edited, &undo).unwrap();
+    let remaining = compare(path, &before, &back).unwrap();
+    assert!(remaining.is_empty(), "{remaining:?}");
+}
+
+#[test]
+fn typing_the_displayed_formula_keeps_quoted_names_and_string_literals() {
+    let path = Path::new("a.xlsx");
+    let formula = r#"=IFNA('_xlfn.売上'!A1,"_xlpm.price")"#;
+    let bytes = made(
+        "a.xlsx",
+        json!({"sheets":[
+            {"name":"_xlfn.売上","rows":[["=NA()"]]},
+            {"name":"Summary","rows":[[formula]]}
+        ]}),
+    );
+    let shown = cells(path, &bytes, "Summary", 1, 1).unwrap();
+    let cell = &shown["cells"]["A1"];
+    assert_eq!(cell["f"], formula);
+    let out = edit(
+        path,
+        &bytes,
+        &[change(json!({"at":"cells=Summary!A1","formula":cell["f"]}))],
+    )
+    .unwrap();
+    assert_eq!(
+        cells(path, &out, "Summary", 1, 1).unwrap()["cells"]["A1"]["v"],
+        "_xlpm.price"
+    );
+}
+
+#[test]
+fn breaking_a_cross_sheet_cycle_refreshes_its_dependents() {
+    let path = Path::new("a.xlsx");
+    let bytes = made(
+        "a.xlsx",
+        json!({"sheets":[
+            {"name":"План","rows":[[3, "=Итого!A1*2", "=IF(FALSE,A1,9)"]]},
+            {"name":"Итого","rows":[["=План!A1+1", "=SUM(A1:A2)"],[8]]}
+        ]}),
+    );
+    let looped = edit(
+        path,
+        &bytes,
+        &[change(json!({"at":"cells=План!A1","formula":"=Итого!A1"}))],
+    )
+    .unwrap();
+    let shown = open(path, &looped).unwrap().model;
+    for sheet in shown["sheets"].as_array().unwrap() {
+        for at in ["A1", "B1"] {
+            assert_eq!(sheet["cells"][at]["stale"], true);
+            assert!(sheet["cells"][at]["v"].is_null());
+        }
+    }
+    assert_eq!(shown["sheets"][0]["cells"]["C1"]["v"], 9);
+    let repaired = edit(
+        path,
+        &looped,
+        &[change(json!({"at":"cells=План!A1","value":6}))],
+    )
+    .unwrap();
+    let shown = open(path, &repaired).unwrap().model;
+    assert_eq!(shown["sheets"][0]["cells"]["B1"]["v"], 14);
+    assert_eq!(shown["sheets"][1]["cells"]["B1"]["v"], 15);
+}
+
+#[test]
 fn shared_formulas_keep_external_and_3d_references_moving() {
     let bytes = made("a.xlsx", json!({"sheets":[{"rows":[[0],[0],[0]]}]}));
     let bytes = with_part(&bytes, "xl/worksheets/sheet1.xml", |x| {
