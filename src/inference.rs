@@ -360,6 +360,8 @@ async fn provider(
 struct Stream {
     commentary: std::collections::HashSet<i64>,
     pending: std::collections::BTreeMap<i64, String>,
+    // Output index -> SQLite event and the UTF-8 prefix already journaled.
+    written: HashMap<i64, (i64, usize)>,
     stage: Option<&'static str>,
     public: bool,
     summaries: std::collections::BTreeMap<i64, u64>,
@@ -369,7 +371,7 @@ struct Stream {
 // Each acknowledged delta reaches the WAL exactly once. The temporary tail
 // serves live readers. Fold it into the base at geometrically growing sizes
 // so a long response never rewrites its entire prefix every 50 ms.
-fn append(db: &Connection, r: &Run, source: &str, kind: &str, delta: &str) -> Result<()> {
+fn append(db: &Connection, r: &Run, source: &str, kind: &str, delta: &str) -> Result<(i64, usize)> {
     let previous = db
         .prepare_cached(
             "SELECT e.id,length(CAST(e.text AS BLOB)),coalesce(length(CAST(o.tail AS BLOB)),0)
@@ -384,14 +386,16 @@ fn append(db: &Connection, r: &Run, source: &str, kind: &str, delta: &str) -> Re
         })
         .optional()?;
     let Some((id, base, tail)) = previous else {
-        return event_once(
+        event_once(
             db,
             &r.id,
             kind,
             delta,
             json!({"streaming":true}),
             Some(source),
-        );
+        )?;
+        ensure!(db.changes() == 1, "Lost streaming event");
+        return Ok((db.last_insert_rowid(), delta.len()));
     };
     if tail + delta.len() >= base.max(32 * 1024) {
         db.execute(
@@ -407,7 +411,7 @@ fn append(db: &Connection, r: &Run, source: &str, kind: &str, delta: &str) -> Re
         )?
         .execute([id])?;
     }
-    Ok(())
+    Ok((id, base + tail + delta.len()))
 }
 
 // Preserve the first fragment's time and revision when replacing it.
@@ -468,6 +472,7 @@ impl Stream {
     fn receive(&mut self, app: &Service, r: &Run, turn: &str, event: &Value) -> Result<()> {
         let kind = s(&event["type"]);
         let item = &event["item"];
+        let index = event["output_index"].as_i64().unwrap_or_default();
         let stage = match (kind, s(&item["type"])) {
             ("response.output_item.added", "reasoning")
             | ("response.reasoning_summary_text.delta", _)
@@ -491,8 +496,20 @@ impl Stream {
                 "response.output_item.added" | "response.output_item.done"
             );
         if !search {
+            let start = self.pending.get(&index).map_or(0, String::len);
             self.push(event);
-            if self.stage == stage {
+            let mut first = false;
+            if let Some(text) = self.pending.get(&index)
+                && text.len() > start
+            {
+                if let Some(&(id, bytes)) = self.written.get(&index) {
+                    // This includes the separators between public summary parts.
+                    app.push.delta(r, id, bytes + start, &text[start..]);
+                } else {
+                    first = true;
+                }
+            }
+            if self.stage == stage && !first {
                 return Ok(());
             }
         }
@@ -504,11 +521,10 @@ impl Stream {
                 )?;
                 self.stage = stage;
             }
+            // The first fragment needs a stable event ID. Commit it with the
+            // stage change, and always put preceding text ahead of search links.
+            self.write_pending(app, db, r, turn)?;
             if search {
-                // Publish links with the stage change, after any preceding text. A
-                // waiting window must not wake up to another empty search row.
-                self.write_pending(db, r, turn)?;
-                let index = event["output_index"].as_i64().unwrap_or_default();
                 let source = format!("{turn}:{index}");
                 let mut search = item.clone();
                 if kind == "response.output_item.added" {
@@ -532,10 +548,26 @@ impl Stream {
         if self.pending.is_empty() {
             return Ok(());
         }
-        app.transaction(|db| self.write_pending(db, r, turn))
+        // Only a pure append to an existing root event can skip a snapshot.
+        // A child can also change the activity summary in its parent's chat.
+        let checkpoint =
+            if self.pending.len() == 1 && self.ready_summaries.is_empty() && r.parent.is_none() {
+                self.pending.first_key_value().and_then(|(index, text)| {
+                    self.written
+                        .get(index)
+                        .map(|&(event, bytes)| push::Checkpoint {
+                            thread: r.thread.clone(),
+                            event,
+                            bytes: bytes + text.len(),
+                        })
+                })
+            } else {
+                None
+            };
+        app.commit(checkpoint, |db| self.write_pending(app, db, r, turn))
     }
 
-    fn write_pending(&mut self, db: &Connection, r: &Run, turn: &str) -> Result<()> {
+    fn write_pending(&mut self, app: &Service, db: &Connection, r: &Run, turn: &str) -> Result<()> {
         for (index, text) in std::mem::take(&mut self.pending) {
             let source = format!("{turn}:{index}");
             if let Some(full) = self.ready_summaries.remove(&index) {
@@ -560,7 +592,12 @@ impl Stream {
                 } else {
                     "assistant"
                 };
-                append(db, r, &source, kind, &text)?;
+                let (id, bytes) = append(db, r, &source, kind, &text)?;
+                if self.written.insert(index, (id, bytes)).is_none() {
+                    // Publish as soon as SQLite allocates the ID, before the WAL
+                    // commit. Only the later cursor can acknowledge durability.
+                    app.push.delta(r, id, bytes - text.len(), &text);
+                }
             }
         }
         Ok(())
@@ -719,15 +756,20 @@ pub async fn respond(
         public,
         ..Default::default()
     };
-    let mut interval = tokio::time::interval(Duration::from_millis(50));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut flush_at = None;
     let mut closed = false;
     let mut first_event = true;
     let mut result = loop {
+        // Arm one journal deadline per burst. No timer runs between bursts.
+        if stream.pending.is_empty() {
+            flush_at = None;
+        } else if flush_at.is_none() {
+            flush_at = Some(tokio::time::Instant::now() + Duration::from_millis(50));
+        }
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break Err(anyhow::anyhow!("Cancelled")),
-            _ = interval.tick(), if !stream.pending.is_empty() => {
+            _ = tokio::time::sleep_until(flush_at.unwrap_or_else(tokio::time::Instant::now)), if flush_at.is_some() => {
                 stream.flush(app, r, turn)?;
             }
             prepared = &mut candidate, if delivery.listening => {
@@ -763,9 +805,9 @@ pub async fn respond(
         delivery.event(&mut stream, &item)?;
     }
     delivery.settle(&mut result)?;
-    if result.is_err() || !stream.summaries.is_empty() {
-        stream.flush(app, r, turn)?;
-    }
+    // Completion can race the last item notification. Drain the tail even
+    // when a successful response omitted its final output_item.done.
+    stream.flush(app, r, turn)?;
     // A failed or incomplete turn may still have usage. The meter belongs to
     // this one call, so concurrent agents never charge the same counter twice.
     let usage = attempts.snapshot();
@@ -990,6 +1032,69 @@ fn record_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_preview_precedes_the_journal_and_a_reconnected_reader_recovers_the_gap() -> Result<()>
+    {
+        use crate::ipc::tests::{frame, request};
+        let (_tmp, app, run) = crate::tests::setup().await?;
+        let mut client = request(&app, "snapshot.subscribe", &run.thread).await?;
+        assert_eq!(frame(&mut client).await?["type"], "ready");
+        let mut stream = Stream::default();
+        let delta = |text: &str| json!({"type":"response.output_text.delta", "delta":text});
+        stream.receive(&app, &run, "turn", &delta("A"))?;
+        let first = frame(&mut client).await?;
+        assert_eq!(first["text"], "A");
+        assert_eq!(first["offset"], 0);
+        let id = first["event"].as_i64().unwrap();
+        let initial = frame(&mut client).await?;
+        assert_eq!(initial["type"], "changed");
+        let large = format!("{}🌍", "ü".repeat(4095));
+        stream.receive(&app, &run, "turn", &delta(&large))?;
+        let mut shown = String::from("A");
+        for _ in 0..2 {
+            let part = frame(&mut client).await?;
+            assert_eq!(part["event"], id);
+            assert_eq!(part["run"], run.id);
+            assert_eq!(part["offset"], shown.len());
+            shown.push_str(required(&part, "text")?);
+        }
+        assert_eq!(shown, format!("A{large}"));
+        assert_eq!(
+            find(
+                &app.db.lock(),
+                "SELECT text FROM live_events WHERE id=?",
+                [id]
+            )?
+            .as_deref(),
+            Some("A")
+        );
+        drop(client);
+        let mut client = request(&app, "snapshot.subscribe", &run.thread).await?;
+        assert_eq!(frame(&mut client).await?["cursor"], initial["cursor"]);
+        stream.receive(&app, &run, "turn", &delta("!"))?;
+        let next = frame(&mut client).await?;
+        assert_eq!(next["offset"], shown.len());
+        assert_eq!(next["text"], "!");
+        stream.flush(&app, &run, "turn")?;
+        let checkpoint = frame(&mut client).await?;
+        shown.push('!');
+        assert_eq!(checkpoint["type"], "checkpoint");
+        assert_eq!(checkpoint["bytes"], shown.len());
+        let fresh = snapshot::read(&app, json!({"thread":run.thread,"windowed":true})).await?;
+        assert_eq!(fresh["cursor"], checkpoint["cursor"]);
+        let events = fresh["events"].as_array().unwrap();
+        let row = events.iter().find(|row| row["id"] == id).unwrap();
+        assert_eq!(row["text"], shown);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|row| row["kind"] == "assistant")
+                .count(),
+            1
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn acknowledged_tail_survives_restart_as_interrupted_commentary() -> Result<()> {

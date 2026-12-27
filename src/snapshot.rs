@@ -338,7 +338,7 @@ fn build(
     })?;
     let bytes: i64 = db.query_row("SELECT bytes FROM archive_size", [], |r| r.get(0))?;
     let profiles = app.profiles.lock();
-    let mut reply = json!({"cursor":cursor,"update":app.updates.state(),"events_after":after,
+    let mut reply = json!({"instance":app.instance,"cursor":cursor,"update":app.updates.state(),"events_after":after,
         "runs_after":runs_after,"lists_after":lists_after,"page_events":history::MAX_EVENTS,"has_earlier":after.is_none().then_some(page.earlier),
         "thread":thread,"wake":*app.wake.lock(),"provider":profiles["provider"],
         "gmail":profiles["gmail"],"bytes":bytes,"fixture":app.fixture});

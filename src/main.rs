@@ -52,6 +52,7 @@ mod policy;
 #[path = "../macos/System/power.rs"]
 mod power;
 mod prompts;
+mod push;
 mod remote;
 mod research;
 mod rewind;
@@ -113,6 +114,7 @@ struct Service {
     db: diagnostics::Database,
     diagnostics: Arc<diagnostics::Diagnostics>,
     cursor: AtomicI64,
+    push: push::Hub,
     /// Signalled after each cursor step.
     moved: Notify,
     #[cfg(test)]
@@ -218,6 +220,7 @@ impl Service {
             db: diagnostics::Database::new(db, diagnostics.clone()),
             diagnostics,
             cursor: AtomicI64::new(instance),
+            push: push::Hub::default(),
             moved: Notify::new(),
             #[cfg(test)]
             retrying_storage: Notify::new(),
@@ -286,11 +289,22 @@ impl Service {
         Ok(app)
     }
     fn changed(&self) {
-        self.cursor.fetch_add(1, Ordering::Release);
+        self.publish(None);
+    }
+    fn publish(&self, checkpoint: Option<push::Checkpoint>) {
+        self.push.advance(&self.cursor, checkpoint);
         self.moved.notify_waiters();
     }
     #[track_caller]
     fn transaction<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        self.commit(None, f)
+    }
+    #[track_caller]
+    fn commit<T>(
+        &self,
+        checkpoint: Option<push::Checkpoint>,
+        f: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
         let mut db = self.db.lock();
         let _timer = self.diagnostics.transaction();
         let before = db.total_changes();
@@ -319,7 +333,7 @@ impl Service {
             self.record_sync.notify_one();
         }
         if before != db.total_changes() {
-            self.changed();
+            self.publish(checkpoint);
             for signal in signals {
                 signal.notify_waiters();
             }
