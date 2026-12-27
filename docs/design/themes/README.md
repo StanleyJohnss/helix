@@ -38,7 +38,7 @@ What is the work written on? Each theme gives a different answer. Across all of 
 - A theme with one mode sets the window appearance itself. The picker says `dark only` or `light only` and keeps the stored System, Light or Dark choice for the other themes.
 - Chat font keeps two choices. The first is the theme's face, or Inter where a theme names none. System overrides it.
 
-The code is in `macos/UI`. `Theme.swift` defines values, `Surfaces.swift` draws shapes, textures, titles and frame marks, and `Appearance.swift` stores the choice. `Tests/check-theme.sh` checks contrast, agent color separation, persistence and the full Russian alphabet in each named font family. It checks the font's own glyphs so system fallback cannot hide a missing letter.
+The code is in `macos/UI`. `Theme.swift` defines the style and color types. `BuiltInThemes.swift` holds the presets and `ThemeFile.swift` reads and writes theme files. `Surfaces.swift` draws shapes, textures, titles and frame marks. `Appearance.swift` stores the choice. `Tests/check-theme.sh` checks contrast, agent color separation, persistence and the full Russian alphabet in each named font family. It checks the font's own glyphs so system fallback cannot hide a missing letter.
 
 ## Where the app differs from the mockup
 

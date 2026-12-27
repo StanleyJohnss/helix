@@ -1,0 +1,121 @@
+import AppKit
+import ImageIO
+import QuickLook
+import SwiftUI
+
+/// The files of an unsent message, in one row.
+struct HelixDraftFiles: View {
+    @ObservedObject var draft: HelixDraft
+    let remove: (String) -> Void
+    @State private var preview: URL?
+
+    var body: some View {
+        let screens = draft.screens
+        ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(spacing: 7) {
+                ForEach(draft.attachments) { item in
+                    if let path = item.path {
+                        let number = screens.firstIndex { $0.id == item.id }.map { $0 + 1 }
+                        HelixDraftAttachment(path: path, number: number, preview: $preview) { remove(path) }
+                    }
+                }
+                if draft.pendingPaste > 0 {
+                    ProgressView().controlSize(.small).accessibilityLabel("Attaching image")
+                }
+            }
+            .padding(.horizontal, 4)
+        }
+        .frame(height: screens.isEmpty ? 28 : 40)
+        .quickLookPreview($preview)
+    }
+}
+
+private struct HelixDraftAttachment: View {
+    let path: String
+    let number: Int?
+    @Binding var preview: URL?
+    let remove: () -> Void
+    @State private var thumbnail: CGImage?
+    @State private var folder = false
+
+    private var name: String { (path as NSString).lastPathComponent }
+
+    var body: some View {
+        Group {
+            if let number, !folder {
+                let label = "Screen \(number)"
+                HStack(spacing: 3) {
+                    Button { preview = URL(fileURLWithPath: path) } label: {
+                        HStack(spacing: 7) {
+                            Group {
+                                if let thumbnail {
+                                    Image(decorative: thumbnail, scale: 1).resizable().scaledToFill()
+                                } else {
+                                    Image(systemName: "photo").foregroundStyle(Color.helixControl)
+                                }
+                            }
+                            .frame(width: 42, height: 32)
+                            .clipShape(HelixShape(6))
+                            Text(verbatim: label).font(.callout.weight(.medium)).foregroundStyle(Color.helixConversation)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Preview " + label)
+                    .contextMenu {
+                        Button("Open in Helix") { HelixBrowserBroker.shared.openDocument(HelixDocumentAddress(path: path)) }
+                    }
+                    HelixIconButton("xmark", "Remove " + label, size: 24, action: remove)
+                }
+                .padding(4)
+                .background(Color.helixTint, in: HelixShape(10))
+            } else {
+                HStack(spacing: 6) {
+                    Button {
+                        if folder { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
+                        else { HelixBrowserBroker.shared.openDocument(HelixDocumentAddress(path: path)) }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: folder ? "folder" : "doc")
+                            Text(verbatim: name)
+                                .lineLimit(1).truncationMode(.middle).frame(maxWidth: 180)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Open " + name)
+                    HelixIconButton("xmark", "Remove " + name, size: 24, action: remove)
+                }
+                .font(.callout)
+                .padding(.leading, 9).padding(.trailing, 2).frame(height: 28)
+                .background(Color.helixTint, in: HelixShape(8))
+            }
+        }
+        .help(path)
+        .task(id: path) {
+            let path = path
+            let image = number != nil
+            let result = await Task.detached(priority: .utility) { Self.preview(path, image: image) }.value
+            guard !Task.isCancelled else { return }
+            folder = result.folder
+            thumbnail = result.thumbnail
+        }
+    }
+
+    // Query metadata and downsample outside the main actor. A large image
+    // never needs a full-size decoded bitmap just to draw a draft thumbnail.
+    private nonisolated static func preview(_ path: String, image: Bool) -> (folder: Bool, thumbnail: CGImage?) {
+        let url = URL(filePath: path, directoryHint: .inferFromPath)
+        let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey])
+        if values?.isDirectory == true { return (true, nil) }
+        guard values?.isRegularFile == true, image,
+              let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
+        else { return (false, nil) }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 224,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        return (false, CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary))
+    }
+}
