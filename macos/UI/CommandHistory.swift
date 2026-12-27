@@ -186,16 +186,14 @@ struct HelixOperationGroup {
     let count: String
     var title: String { heading + count }
     let failures: Int
-    var failed: Bool { failures > 0 }
     let running: Bool
     let open: Bool
 
     @MainActor init(first: HelixOperation, operations: [HelixOperation], choice: (String) -> Bool?) {
         id = "group-" + first.id
-        let current = operations.last { $0.status == "running" }
-        kind = current?.kind ?? first.kind
+        kind = first.kind
         failures = operations.lazy.filter { $0.status == "failed" }.count
-        running = current != nil
+        running = operations.contains { $0.status == "running" }
         open = choice(id) ?? operations.contains { choice($0.id) == true }
         count = operations.count > 1 ? " · \(operations.count) steps" : ""
         if operations.count == 1 {
@@ -209,10 +207,6 @@ struct HelixOperationGroup {
         }
         if let summary = operations.last(where: { $0.activity == "summary" }) {
             heading = summary.label
-            return
-        }
-        if let current {
-            heading = current.label
             return
         }
         var seen = Set<String>()
@@ -240,9 +234,8 @@ struct HelixOperationGroup {
 
 extension HelixOperationGroup {
     @MainActor func button(prefix: String = "", toggle: @escaping () -> Void) -> some View {
-        HelixLogButton(kind: kind, title: prefix + heading, open: open, failed: failed,
-                       active: running && !open, count: count,
-                       time: failed ? "\(failures) failed" : "", toggle: toggle)
+        HelixLogButton(kind: kind, title: prefix + heading, open: open, active: running && !open,
+                       count: count, groupFailures: failures, toggle: toggle)
     }
 }
 
@@ -253,11 +246,12 @@ struct HelixLogButton: View {
     let kind: HelixStepKind
     let title: String
     let open: Bool
-    let failed: Bool
+    var failed = false
     var active = false
     var succeeded = false
     var command = false
     var count = ""
+    var groupFailures = 0
     var detail = ""
     var time = ""
     var started: Int64 = 0
@@ -274,7 +268,7 @@ struct HelixLogButton: View {
             .onHover { hover = $0 }
             .onDisappear { hover = false }
             .accessibilityLabel(accessibilityTitle)
-            .accessibilityValue((open ? "Expanded" : "Collapsed") + (active ? ", running" : "") + (failed ? ", " + failure : ""))
+            .accessibilityValue((open ? "Expanded" : "Collapsed") + (active ? ", running" : "") + (failed || groupFailures > 0 ? ", " + failure : ""))
             .accessibilityHint(open ? "Collapse details" : "Expand details")
     }
 
@@ -320,7 +314,10 @@ struct HelixLogButton: View {
         }
     }
 
-    private var failure: String { time.isEmpty ? "failed" : time }
+    private var failure: String {
+        if groupFailures > 0 { return "\(groupFailures) failed" }
+        return time.isEmpty ? "failed" : time
+    }
 
     @ViewBuilder private var outcome: some View {
         if failed {
@@ -328,9 +325,10 @@ struct HelixLogButton: View {
                 .foregroundStyle(Color.helixBad)
                 .padding(.horizontal, 6).padding(.vertical, 2)
                 .background(Color.helixBad.opacity(0.09), in: HelixShape(5))
-        } else if time == "stopped" || hover || focused || open {
+        } else if groupFailures > 0 || time == "stopped" || hover || focused || open {
             Group {
-                if !time.isEmpty { Text(time).monospacedDigit().fixedSize() }
+                if groupFailures > 0 { Text(failure).monospacedDigit().fixedSize() }
+                else if !time.isEmpty { Text(time).monospacedDigit().fixedSize() }
                 else if active && started > 0 { HelixElapsed(started: started) }
             }
             .font(type.regular(12))

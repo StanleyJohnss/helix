@@ -407,7 +407,7 @@ import SwiftUI
         }
         let deep = String(repeating: "\\sqrt{x+", count: 11) + String(repeating: "}", count: 11)
         guard case .root = MarkdownMath.parse(deep) else { fail("A formula of ordinary depth was given up.") }
-        guard let formula = ImageRenderer(content: MarkdownFormula(source: deep, commentary: false).frame(width: 600)).nsImage, formula.size.height > 0 else { fail("A deep formula did not draw.") }
+        guard let formula = ImageRenderer(content: MarkdownFormula(source: deep).frame(width: 600)).nsImage, formula.size.height > 0 else { fail("A deep formula did not draw.") }
         _ = HelixMarkdown.parse(String(repeating: "<b>x ", count: 2_000))
         checkBudget("Hostile Markdown", since: hostile, seconds: 3)
     }

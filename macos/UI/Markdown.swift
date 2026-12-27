@@ -65,10 +65,8 @@ private struct MarkdownAnswer: View, Equatable {
                     group.sections[0].equatable()
                 }
             }
-            let canCopy = showsCopyButton && !blocks.isEmpty && !streaming
-            let time = streaming || blocks.isEmpty ? 0 : answeredAt
-            if canCopy || time > 0 {
-                MarkdownActions(text: canCopy ? MarkdownCitations.clean(text).text : nil, hover: hover, answeredAt: time, commentary: commentary)
+            if !commentary && !streaming && !blocks.isEmpty && (showsCopyButton || answeredAt > 0) {
+                MarkdownActions(text: showsCopyButton ? MarkdownCitations.clean(text).text : nil, hover: hover, answeredAt: answeredAt)
                     .padding(.top, 4)
             }
         }
@@ -92,14 +90,14 @@ private struct MarkdownAnswer: View, Equatable {
     private func groups(_ blocks: [MarkdownBlock], parsed: MarkdownParsed?) -> [SectionGroup] {
         // VoiceOver keeps the SwiftUI text, one element for each block.
         if nativeText && !voiceOver {
-            let segments = parsed?.segments(type: type, commentary: commentary, memo: memo)
-                ?? memo.segments(blocks, type: type, commentary: commentary)
+            let segments = parsed?.segments(type: type, memo: memo)
+                ?? memo.segments(blocks, type: type)
             return segments.map { segment in
                 let index = segment.blocks.lowerBound
                 if segment.text != nil { return SectionGroup(id: index, hosted: false, sections: [], native: segment) }
                 let drawn = !streaming || index < blocks.count - 1
                 let section = MarkdownSection(block: blocks[index], previous: index > 0 ? blocks[index - 1] : nil,
-                                              type: type, commentary: commentary, drawn: drawn, reveals: [])
+                                              type: type, drawn: drawn, reveals: [])
                 return SectionGroup(id: index, hosted: false, sections: [section])
             }
         }
@@ -110,7 +108,7 @@ private struct MarkdownAnswer: View, Equatable {
             let previous = index > 0 ? blocks[index - 1] : nil
             // A diagram appears once its source is complete.
             let drawn = !streaming || index < blocks.count - 1
-            let section = MarkdownSection(block: block, previous: previous, type: type, commentary: commentary, drawn: drawn,
+            let section = MarkdownSection(block: block, previous: previous, type: type, drawn: drawn,
                                           reveals: animate ? reveals[index] ?? [] : [])
             let hosted: Bool
             switch block.kind {
@@ -174,8 +172,8 @@ private struct MarkdownAnswer: View, Equatable {
         let blocks = parsed?.blocks ?? known ?? HelixPerf.time("parse", bytes: text.utf8.count) {
             Self.queue.sync(execute: Self.reader(stream, text, sources, streaming: true))
         }
-        let segments = parsed?.segments(type: type, commentary: commentary, memo: memo)
-            ?? memo.segments(blocks, type: type, commentary: commentary)
+        let segments = parsed?.segments(type: type, memo: memo)
+            ?? memo.segments(blocks, type: type)
         var kept: [Int: MarkdownCode] = [:], keptGrids: [Int: MarkdownGrid] = [:]
         defer { (codes, grids) = (kept, keptGrids) }
         var pieces = segments.map { segment -> Piece in
@@ -186,7 +184,7 @@ private struct MarkdownAnswer: View, Equatable {
             // A diagram appears once its source is complete.
             let drawn = !streaming || index < blocks.count - 1
             let section = MarkdownSection(block: blocks[index], previous: index > 0 ? blocks[index - 1] : nil,
-                                          type: type, commentary: commentary, drawn: drawn, reveals: [])
+                                          type: type, drawn: drawn, reveals: [])
             var hasher = Hasher()
             hasher.combine(segment.content)
             let block = blocks[index], nesting = block.nesting
@@ -229,14 +227,11 @@ private struct MarkdownAnswer: View, Equatable {
                              return AnyView(section.equatable().textSelection(.enabled))
                          })
         }
-        let canCopy = !blocks.isEmpty && !streaming
-        let time = streaming || blocks.isEmpty ? 0 : answeredAt
-        if canCopy || time > 0 {
+        if !commentary && !streaming && !blocks.isEmpty {
             var hasher = Hasher()
-            hasher.combine(canCopy ? text : nil)
-            hasher.combine(commentary)
-            hasher.combine(time)
-            let actions = MarkdownActions(text: canCopy ? MarkdownCitations.clean(text).text : nil, hover: hover, answeredAt: time, commentary: commentary)
+            hasher.combine(text)
+            hasher.combine(answeredAt)
+            let actions = MarkdownActions(text: MarkdownCitations.clean(text).text, hover: hover, answeredAt: answeredAt)
             pieces.append(Piece(id: "actions", gap: 4, content: hasher.finalize(), height: 24,
                                 shown: .hosted {
                                     HelixPerf.hosting("actions")
@@ -311,18 +306,16 @@ private struct MarkdownSegmentText: View {
 private struct MarkdownSection: View, Equatable {
     let block: MarkdownBlock
     let type: HelixTypography
-    let commentary: Bool
     let drawn: Bool
     let reveals: [MarkdownReveal]
     fileprivate let gap: CGFloat
     let continuedQuotes: Int
 
-    init(block: MarkdownBlock, previous: MarkdownBlock?, type: HelixTypography, commentary: Bool, drawn: Bool,
+    init(block: MarkdownBlock, previous: MarkdownBlock?, type: HelixTypography, drawn: Bool,
          reveals: [MarkdownReveal]) {
         self.block = block
         self.reveals = reveals
         self.type = type
-        self.commentary = commentary
         self.drawn = drawn
         gap = block.gap(after: previous, type: type)
         continuedQuotes = block.continuedQuotes(from: previous)
@@ -372,23 +365,19 @@ private struct MarkdownSection: View, Equatable {
         }
     }
 
-    private var ink: Color {
-        commentary ? .helixOutput : .helixConversation
-    }
-
     @ViewBuilder private var content: some View {
         switch block.kind {
         case .paragraph:
-            let color: Color = commentary || block.nesting.quoteIDs.isEmpty || block.nesting.callout != nil ? ink : .helixOutput
+            let color: Color = block.nesting.quoteIDs.isEmpty || block.nesting.callout != nil ? .helixConversation : .helixOutput
             MarkdownInk(content: type.styled(block.content, at: type.size), ink: color, reveals: reveals)
                 .font(type.body).lineSpacing(type.leading)
                 .foregroundStyle(color)
                 .fixedSize(horizontal: false, vertical: true)
         case .heading(let level):
             let size = type.size + [6, 4, 2, 1, 0, 0][min(5, max(0, level - 1))]
-            MarkdownInk(content: type.styled(block.content, at: size), ink: ink, reveals: reveals)
+            MarkdownInk(content: type.styled(block.content, at: size), ink: .helixConversation, reveals: reveals)
                 .font(type.heading(size)).lineSpacing(3)
-                .foregroundStyle(ink)
+                .foregroundStyle(Color.helixConversation)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
         case .table(let table):
@@ -398,12 +387,12 @@ private struct MarkdownSection: View, Equatable {
                 .accessibilityHidden(true)
         case .code(let language):
             if drawn, let diagram = MarkdownFigure.diagram(language, block.text) {
-                MarkdownFigure(diagram: diagram, source: block.text, commentary: commentary)
+                MarkdownFigure(diagram: diagram, source: block.text)
             } else {
                 HelixCodeBlock(language: language, source: block.text, reveals: reveals)
             }
         case .formula(let source):
-            MarkdownFormula(source: source, commentary: commentary)
+            MarkdownFormula(source: source)
         }
     }
 }
@@ -412,8 +401,6 @@ private struct MarkdownActions: View {
     let text: String?
     let hover: MarkdownHover
     let answeredAt: Int64
-    let commentary: Bool
-    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
 
     var body: some View {
         HStack(spacing: 8) {
@@ -423,12 +410,11 @@ private struct MarkdownActions: View {
                     .font(.system(size: 11.5)).monospacedDigit()
                     .foregroundStyle(Color.helixMuted)
                     .textSelection(.disabled)
-                    .opacity(!commentary || hover.inside || voiceOver ? 1 : 0)
                     .help(HelixFormat.date(answeredAt))
             }
             if let text {
                 // The glyph, not its hover box, lines up with the text.
-                HelixCopyButton(text: text, label: commentary ? "Copy update" : "Copy response", visible: hover.inside)
+                HelixCopyButton(text: text, label: "Copy response", visible: hover.inside)
                     .padding(.leading, answeredAt == 0 ? -5 : 0)
             }
         }

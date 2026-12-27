@@ -297,14 +297,9 @@ struct HelixRow: Identifiable {
                 if let operation = HelixOperation(event, runStatus: isRoot ? run.string("status") : session.run(id: runID)?.string("status") ?? "") {
                     disclosure = true
                     if !visible { continue }
-                    // Leave running commands at their own positions until their receipts arrive.
-                    if inline && operation.status == "running" {
-                        flushActions()
-                        addOperation(operation, nested: false)
-                    } else {
-                        if let previous = bundle.last, previous.event.string("run") != runID { flushActions() }
-                        bundle.append(operation)
-                    }
+                    // Keep the same group row when a running step receives its result.
+                    if let previous = bundle.last, previous.event.string("run") != runID { flushActions() }
+                    bundle.append(operation)
                     continue
                 }
                 flushActions()

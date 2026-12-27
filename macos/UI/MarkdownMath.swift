@@ -756,13 +756,12 @@ private struct FormulaDrawing: NSViewRepresentable {
 /// One formula on its own line. A wide one scrolls sideways.
 struct MarkdownFormula: View {
     let source: String
-    let commentary: Bool
     @Environment(\.helixType) private var type
     @State private var layout: FormulaLayout?
 
     var body: some View {
         let key = FormulaKey(source: source, size: type.size + 3)
-        let ink = commentary ? Color.helixOutput : .helixConversation
+        let ink = Color.helixConversation
         Group {
             if let layout, layout.key == key {
                 let formula = FormulaDrawing(layout: layout, ink: ink)

@@ -511,8 +511,9 @@ private struct TranscriptHost: NSViewRepresentable {
         case .note, .answer:
             let item = row.record, data = item.object("data")
             let commentary = item.string("kind") == "commentary", streaming = data.flag("streaming")
+            let actionsHeight: CGFloat = commentary || streaming ? 0 : 28
             if voiceOver || !native {
-                estimate = MarkdownBlock.height(item.string("text")) + (streaming ? 0 : 28) + (commentary ? 0 : 4)
+                estimate = MarkdownBlock.height(item.string("text")) + actionsHeight + (commentary ? 0 : 4)
                 break
             }
             let pieces = made.pieces ?? MarkdownPieces()
@@ -552,7 +553,7 @@ private struct TranscriptHost: NSViewRepresentable {
                     made?.parts = cut(nil)
                 }
                 let entry = TranscriptEntry(id: row.id, row: row.id, gap: commentary ? 13 : 17, content: Self.next(),
-                                            estimate: MarkdownBlock.height(item.string("text")) + (streaming ? 0 : 28), folded: true)
+                                            estimate: MarkdownBlock.height(item.string("text")) + actionsHeight, folded: true)
                 made.parts = [TranscriptPart(entry: entry, inset: row.inset, at: at, content: .folded { [weak made] in
                     made?.read?()
                     return made?.parts ?? []

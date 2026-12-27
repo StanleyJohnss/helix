@@ -578,7 +578,7 @@ def compact_steps(home, project):
 
 
 def live_update(home, project):
-    """A live update separates completed steps and leaves the running command in view."""
+    """A running command stays in its group across completion and is accessible when expanded."""
     thread = call(home, "thread.create", project=project["id"], title="Live update")["id"]
 
     def command(text):
@@ -602,12 +602,14 @@ def live_update(home, project):
                               {"cmd": "history", "level": "turn", "align": False}, view, group, view,
                               {"cmd": "history", "level": "command", "align": False, "open": False}])
     live, first, second, expanded = result[1:5]
-    assert live["row_kinds"] == ["user", "tail", "group", "note", "group", "command"], live["row_kinds"]
-    assert [first["summary"], second["summary"]] == ["Check stored totals · 3 steps", "exit 1"], (first, second)
+    assert live["row_kinds"] == ["user", "tail", "group", "note", "group"], live["row_kinds"]
+    assert first["summary"] == "Check stored totals · 3 steps" and second["summary"].endswith(" · 2 steps"), (first, second)
     assert expanded["row_kinds"].count("command") == 4, expanded["row_kinds"]
     done, history, details = result[7:12:2]
     assert done["row_kinds"] == ["user", "header", "answer"], done["row_kinds"]
     assert history["row_kinds"] == ["user", "header", "group", "note", "group", "answer"], history["row_kinds"]
+    assert [row for row in live["list"]["rows"] if row.startswith("group-")] == [first["id"], second["id"]]
+    assert [row for row in history["list"]["rows"] if row.startswith("group-")] == [first["id"], second["id"]]
     assert result[10]["summary"] == first["summary"]
     assert details["row_kinds"].count("command") == 2, details["row_kinds"]
     assert result[-2]["summary"] == "Calculate total", result[-2]
@@ -676,6 +678,9 @@ def agent_history(home, project):
     [height] = [height for name, _, height in expanded["list"]["shown"] if name.startswith("return-")]
     assert height <= 26, height
     assert detail.get("activity_id") == agent["id"] and "activity_id" not in activity
+    assert "Back to activity" in detail["labels"]
+    # The chat toolbar also has a panel toggle.
+    assert detail["labels"].count("Hide panel") + 1 == activity["labels"].count("Hide panel")
     assert [row["tab"] for row in (activity, changes, memory)] == ["activity", "changes", "memory"]
     assert escaped["tab"] == "activity" and "activity_id" not in escaped
     assert "Run timeline" not in activity["labels"]
@@ -738,8 +743,8 @@ def job_history(home, project):
     operation = {"cmd": "history", "level": "command", "index": 1}
     pending = interface(home, [show, {"cmd": "wait", "status": "waiting"}, {"cmd": "inspect"}, group, operation])
     waiting = next(row for row in pending if "row_kinds" in row)
-    assert waiting["row_kinds"] == ["user", "group", "command"], waiting["row_kinds"]
-    assert pending[-3]["summary"] == "exit 23"
+    assert waiting["row_kinds"] == ["user", "group"], waiting["row_kinds"]
+    assert pending[-3]["summary"] == "Checking the job history · 2 steps"
     assert pending[-2]["status"] == "running"
     assert not pending[-2]["time"], "The launch receipt must not replace the live clock"
     [live] = call(home, "snapshot", thread=thread)["background_commands"]

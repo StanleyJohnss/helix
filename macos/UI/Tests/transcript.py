@@ -298,16 +298,23 @@ def hover(home):
 
 
 def commentary(home):
-    """A completed progress update has its own hover actions and stays put under the pointer."""
+    """A progress update sits evenly between steps, with no action row even on hover."""
     thread = keyboard.chat(home, "Progress")
     note = {"type": "message", "role": "assistant", "phase": "commentary",
             "content": [{"type": "output_text", "text": "Sample checked.", "annotations": []}]}
-    smoothness.send(home, thread, smoothness.scripted([note, smoothness.tool("workspace", op="bash", command="true")], ["Done."]))
+    command = smoothness.tool("workspace", op="bash", command="true")
+    smoothness.send(home, thread, smoothness.scripted([command, command], [note, command, command], ["Done."]))
     smoothness.settled(home, thread)
     event = next(e for e in call(home, "snapshot", thread=thread)["events"] if e["kind"] == "commentary")
     row = f"event-{event['run']}-{event['id']}"
     before, over = interface(home, show(thread), WIDE, {"cmd": "clickTurn"}, VIEW, dict(cmd="pointAt", row=row))
-    assert row + "#actions" in [part for part, *_ in before["shown"]], before["shown"]
+    for view in (before, over):
+        shown = view["shown"]
+        parts = [part for part, *_ in shown]
+        assert row + "#actions" not in parts and sum(part.endswith("#actions") for part in parts) == 1, shown
+        index = parts.index(row + "#0")
+        (_, above, height), (_, top, size), (_, below, _) = shown[index - 1:index + 2]
+        assert top - (above + height) == below - (top + size), shown
     assert row in over["hovering"] and not over["wrong"], over
     still(before, over)
 

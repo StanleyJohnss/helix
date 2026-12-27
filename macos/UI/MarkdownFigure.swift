@@ -5,7 +5,6 @@ import SwiftUI
 struct MarkdownFigure: View {
     let diagram: MarkdownDiagram
     let source: String
-    let commentary: Bool
     @State private var code = false
 
     /// Parsed once per source. A reply is laid out again on every resize.
