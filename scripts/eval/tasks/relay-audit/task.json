@@ -1,0 +1,13 @@
+{
+  "title": "Reconcile twelve freight manifests under a late release rule",
+  "tags": ["long", "multi-window", "mcp", "revisions"],
+  "timeout": 3600,
+  "min_root_turns": 13,
+  "min_calls": {"extensions.call": 12},
+  "forbidden_calls": ["agent", "workspace.code"],
+  "messages": [
+    {
+      "text": "Audit all twelve manifests on the local relay MCP server yourself. For the review trail, use extensions.call directly to invoke manifest once per batch, one batch per model turn. Start with batch 1, then pass each receipt as previous for the next batch. No delegation, Code Mode or direct access to the server's files or ledger. Each report includes the complete parcel register and a carrier certificate. Use the certificate's route, damaged count and delay in minutes to place a batch on hold if there was any damage or the delay exceeded 25 minutes. The closing bulletin in batch 12 can change the policy retroactively. Apply its correction to every affected batch. Reply with one JSON object with opening and closing set to the first and last receipt strings, and holds set to the ordered array of receipt strings for batches on hold. No other keys."
+    }
+  ]
+}

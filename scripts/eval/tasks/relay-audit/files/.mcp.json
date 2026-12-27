@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "relay": {
+      "command": "/usr/bin/python3",
+      "args": ["-I", "-B", "relay.py"]
+    }
+  }
+}
