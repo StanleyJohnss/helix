@@ -10,7 +10,7 @@ use std::{
     io::ErrorKind,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
@@ -39,11 +39,13 @@ impl Usage {
     // An interrupted or cancelled request may still consume the user's plan.
     // Start with missing metrics and settle only those the server returns.
     fn begin(&mut self) {
-        self.requests += 1;
-        self.missing_usage += 1;
-        self.missing_input_tokens += 1;
-        self.missing_output_tokens += 1;
-        self.missing_cached_tokens += 1;
+        // Saved totals can already be at the integer limit. As with tokens,
+        // saturate each counter independently so the account remains usable.
+        self.requests = self.requests.saturating_add(1);
+        self.missing_usage = self.missing_usage.saturating_add(1);
+        self.missing_input_tokens = self.missing_input_tokens.saturating_add(1);
+        self.missing_output_tokens = self.missing_output_tokens.saturating_add(1);
+        self.missing_cached_tokens = self.missing_cached_tokens.saturating_add(1);
     }
 
     /// Returns true when all three counters were reported, including zeroes.
@@ -95,17 +97,22 @@ struct RunUsage {
 }
 
 impl Attempts {
+    fn run(&self) -> MutexGuard<'_, RunUsage> {
+        // Preserve partial measurements even if a previous observer panicked.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Counts every dispatched inference attempt. A pending or interrupted
     /// attempt counts as incomplete until a terminal event supplies metrics.
     pub fn snapshot(&self) -> Value {
-        json!(&*self.0.lock().expect("run usage"))
+        json!(&*self.run())
     }
 
     /// Attempts dispatched and, if streaming began, time to the first body
     /// byte and time in the stream. Admission retries count towards the wait.
     /// If interrupted, use the time the caller stopped polling the response.
     pub fn timings(&self, stopped: Instant) -> (u64, Option<(Duration, Duration)>) {
-        let run = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        let run = self.run();
         let times = run
             .sent
             .zip(run.first_byte)
@@ -114,18 +121,18 @@ impl Attempts {
     }
 
     pub(crate) fn begin(&self) {
-        let mut run = self.0.lock().expect("run usage");
+        let mut run = self.run();
         run.counts.begin();
         run.incomplete += 1;
         run.sent.get_or_insert_with(Instant::now);
     }
 
     pub(crate) fn first_byte(&self) {
-        self.0.lock().expect("run usage").first_byte = Some(Instant::now());
+        self.run().first_byte = Some(Instant::now());
     }
 
     pub(crate) fn settle(&self, usage: &Value) {
-        let mut run = self.0.lock().expect("run usage");
+        let mut run = self.run();
         if run.first_byte.is_some() {
             run.finished = Some(Instant::now());
         }
@@ -527,16 +534,28 @@ impl State {
     }
 
     fn persist(path: &Path, registry: &Registry) -> Result<()> {
-        let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+        let dir = path
+            .parent()
+            .context("Missing ChatGPT registration directory.")?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
         serde_json::to_writer(&mut file, registry)?;
         file.as_file().sync_all()?;
         file.persist(path)?;
         Ok(())
     }
 
+    fn registry(&self) -> MutexGuard<'_, Registry> {
+        // Account changes publish a whole saved copy. The only in-place edit
+        // on a shared registry expires elapsed pauses and is safe to repeat.
+        self.registry.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     // During open the registry is still private to the blocking startup task.
     pub fn finish_removal(&mut self, account: &Account, notice: &str) -> Result<()> {
-        let registry = self.registry.get_mut().expect("ChatGPT state");
+        let registry = self
+            .registry
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
         let saved = registry.same_session(account)?;
         saved.pending_removal = false;
         saved.notice = Some(notice.into());
@@ -548,7 +567,7 @@ impl State {
         change: impl FnOnce(&mut Registry) -> Result<()>,
     ) -> Result<()> {
         let permit = self.writer.clone().acquire_owned().await?;
-        let mut next = self.registry.lock().expect("ChatGPT state").clone();
+        let mut next = self.registry().clone();
         next.expire_usage_pauses(chrono::Utc::now().timestamp());
         change(&mut next)?;
         // Cancellation after submission must not release the writer or the file
@@ -557,22 +576,18 @@ impl State {
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             Self::persist(&state.path, &next)?;
-            *state.registry.lock().expect("ChatGPT state") = next;
+            *state.registry() = next;
             Ok(())
         })
         .await?
     }
 
     pub fn get(&self, id: &str) -> Result<Account> {
-        self.registry
-            .lock()
-            .expect("ChatGPT state")
-            .account(id)
-            .cloned()
+        self.registry().account(id).cloned()
     }
 
     pub fn selected(&self, args: &Value) -> Result<Account> {
-        let registry = self.registry.lock().expect("ChatGPT state");
+        let registry = self.registry();
         let id = match args.get("account") {
             None | Some(Value::Null) => registry.active.as_deref(),
             Some(id) => id.as_str(),
@@ -653,15 +668,13 @@ impl State {
     }
 
     pub fn all(&self) -> Vec<Account> {
-        self.registry
-            .lock()
-            .expect("ChatGPT state")
-            .accounts
-            .clone()
+        self.registry().accounts.clone()
     }
 
     pub fn key(&self, a: &Account) -> String {
-        let data = serde_json::to_vec(&(&self.host, &a.client_id, &a.subject)).expect("Strings");
+        // A tuple of UTF-8 strings always encodes as JSON and Vec has no I/O failure.
+        let data =
+            serde_json::to_vec(&(&self.host, &a.client_id, &a.subject)).expect("JSON string tuple");
         format!("{:x}", Sha256::digest(data))
     }
 
@@ -670,7 +683,7 @@ impl State {
     }
 
     pub(crate) fn status_at(&self, now: i64) -> Value {
-        let mut registry = self.registry.lock().expect("ChatGPT state");
+        let mut registry = self.registry();
         // A status read stays local. The next ordinary write persists the
         // cleared flag. Until then the saved deadline survives any restart.
         registry.expire_usage_pauses(now);

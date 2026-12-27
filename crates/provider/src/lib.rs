@@ -25,7 +25,7 @@ pub use state::Attempts;
 use state::{Account, Credentials, Keychain, State, Vault};
 use std::{
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
@@ -98,7 +98,7 @@ impl Provider {
                     Some(id) => Some(state.get(id.as_str().context("Invalid ChatGPT account.")?)?),
                 };
                 let cancel = CancellationToken::new();
-                *self.0.pending.lock().expect("sign-in") = Some(cancel.clone());
+                *self.pending_login() = Some(cancel.clone());
                 let result = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => Err(anyhow!("ChatGPT sign-in cancelled.")),
@@ -106,7 +106,7 @@ impl Provider {
                         result.context("ChatGPT sign-in timed out. Try again.").and_then(|r|r)
                     },
                 };
-                self.0.pending.lock().expect("sign-in").take();
+                self.pending_login().take();
                 let (account, credentials) = result?;
                 let account = self.connect(account, credentials).await?;
                 drop(_guard);
@@ -219,8 +219,17 @@ impl Provider {
             .await
     }
 
+    fn pending_login(&self) -> MutexGuard<'_, Option<CancellationToken>> {
+        // The slot holds only a cancellation token. A failed wake must not
+        // prevent another cancellation or the next sign-in.
+        self.0
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn cancel_login(&self) {
-        if let Some(token) = self.0.pending.lock().expect("sign-in").as_ref() {
+        if let Some(token) = self.pending_login().as_ref() {
             token.cancel();
         }
     }

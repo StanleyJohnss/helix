@@ -5,7 +5,10 @@ use chrono::Utc;
 use reqwest::header::HeaderMap;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{
+    collections::BTreeMap,
+    sync::{Mutex, MutexGuard, PoisonError},
+};
 
 const FRESH_FOR: i64 = 15 * 60;
 const MAX_MINUTES: i64 = 366 * 24 * 60;
@@ -96,6 +99,12 @@ impl Window {
 pub(crate) struct PlanLimits(Mutex<BTreeMap<&'static str, Window>>);
 
 impl PlanLimits {
+    fn windows(&self) -> MutexGuard<'_, BTreeMap<&'static str, Window>> {
+        // Each window is validated before insertion. A partial cache is
+        // still useful and missing windows remain unknown.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn observe(
         &self,
         slot: &'static str,
@@ -130,7 +139,7 @@ impl PlanLimits {
             resets_at,
             observed_at: now,
         };
-        let mut windows = self.0.lock().expect("plan limits");
+        let mut windows = self.windows();
         // An additional meter can be useful on its own, but must not overwrite
         // a current plan or selected-model balance for the same slot or period.
         if !plan_or_model
@@ -244,7 +253,7 @@ impl PlanLimits {
     /// Called only after an explicit plan-usage refusal. A nonempty window
     /// cannot identify the reset time of the limit that blocked the request.
     pub fn exhausted_until(&self, now: i64) -> Option<i64> {
-        let windows = self.0.lock().expect("plan limits");
+        let windows = self.windows();
         let mut latest = None;
         for w in windows.values().filter(|w| {
             w.plan_or_model
@@ -259,7 +268,7 @@ impl PlanLimits {
     }
 
     pub fn snapshot(&self, account: &str, now: i64) -> Value {
-        let mut windows = self.0.lock().expect("plan limits");
+        let mut windows = self.windows();
         // After 15 minutes only a dated, explicitly historical reading is
         // useful. Preserve its original timestamp until the reported reset.
         windows.retain(|_, w| now < w.expires_at());
