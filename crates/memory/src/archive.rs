@@ -1613,27 +1613,41 @@ fn search(
     for page in blocks.chunks(PAGE) {
         let mut files = Vec::new();
         let mut pending = Vec::new();
+        let mut needs_rg = regex;
         for block in page {
             ensure!(!cancelled(), "Cancelled");
             scanned += 1;
+            let mut verify = |out: &mut dyn Write| {
+                block.verify_chunks(root, cancelled, |chunk| {
+                    // A literal miss rules out a source only if the entire text
+                    // fits this read. Let rg handle split matches and other encodings.
+                    if !needs_rg {
+                        needs_rg = chunk.len() as u64 != block.bytes
+                            || std::str::from_utf8(chunk).map_or(true, |text| text.contains(query));
+                    }
+                    Ok(out.write_all(chunk)?)
+                })
+            };
             if block.pending.is_some() {
                 // rg needs paths. A pending row may have been deleted since
                 // planning, so use a private, crash-reclaimable scratch copy.
                 let (active, ticket, mut temp) = Writing::start(root, staging)?;
-                if block.verify(root, cancelled, &mut temp).is_ok() {
+                if verify(&mut temp).is_ok() {
                     files.push((active.0.clone(), block));
                     pending.push((temp, ticket, active));
                 } else {
                     unavailable.push(block.id.clone());
                 }
-            } else if block.verify(root, cancelled, io::sink()).is_ok() {
+            } else if verify(&mut io::sink()).is_ok() {
                 files.push((block.id.clone(), block));
             } else {
                 unavailable.push(block.id.clone());
             }
         }
-        if !files.is_empty() {
-            let mut command = Command::new(ripgrep()?);
+        // Still report a missing executable even on a page with no matches.
+        let rg = (!files.is_empty()).then(ripgrep).transpose()?;
+        if let Some(rg) = rg.filter(|_| needs_rg) {
+            let mut command = Command::new(rg);
             if !regex {
                 command.arg("--fixed-strings");
             }
