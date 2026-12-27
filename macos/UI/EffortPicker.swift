@@ -427,12 +427,14 @@ struct HelixEffortPicker: View {
 
     private func track(_ scale: EffortScale, point: EffortScale.Point) -> some View {
         HelixWindingTrack(x: point.x - EffortScale.start, stop: point.value, stretch: drag == nil ? 0 : point.stretch,
-                       held: enabled && drag != nil, size: CGSize(width: EffortScale.span, height: 20), knob: EffortScale.knob,
+                       held: enabled && drag != nil, focused: focused,
+                       size: CGSize(width: EffortScale.span, height: 20), knob: EffortScale.knob,
                        night: point.value == "persistent" ? 1 : point.stretch)
         .frame(width: EffortScale.width, height: EffortScale.height, alignment: .center)
         .contentShape(Rectangle())
         .focusable(enabled)
         .focused($focused)
+        .focusEffectDisabled()
         .gesture(DragGesture(minimumDistance: 0)
             .updating($drag) { event, state, _ in
                 state = scale.position(event, stretched: state?.value == "persistent")
