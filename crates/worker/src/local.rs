@@ -1,3 +1,4 @@
+use crate::events::Events;
 use anyhow::{Context, Result, ensure};
 use diffy::{Line, Patch};
 use image::{ImageFormat, ImageReader, Limits};
@@ -6,8 +7,7 @@ use std::{
     fs::{self, File, Metadata, OpenOptions},
     io::{self, Cursor, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::{Component, Path},
-    thread,
+    path::{Component, Path, PathBuf},
     time::Duration,
 };
 
@@ -54,28 +54,146 @@ fn version(meta: &Metadata) -> (u64, u64, i64, i64, i64, i64) {
     )
 }
 
+const MOVED: u32 = libc::NOTE_RENAME | libc::NOTE_DELETE | libc::NOTE_REVOKE;
+const CHANGED: u32 = MOVED | libc::NOTE_WRITE | libc::NOTE_EXTEND | libc::NOTE_ATTRIB;
+
+fn same_file(left: &Metadata, right: &Metadata) -> bool {
+    left.dev() == right.dev() && left.ino() == right.ino()
+}
+
+struct Missing {
+    entry: PathBuf,
+    // Closing a descriptor also removes its kqueue registration.
+    _nodes: Vec<File>,
+}
+
+impl Missing {
+    fn wait(self, events: &Events) -> io::Result<()> {
+        // Check after arming to cover creation during registration, then
+        // keep the same watches on unrelated sibling writes.
+        while let Err(error) = self.entry.symlink_metadata() {
+            if error.kind() != io::ErrorKind::NotFound {
+                return Err(error);
+            }
+            if events.wait(None)?.is_some_and(|notes| notes & MOVED != 0) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+// Waiting for a known name only needs search access to its directory.
+fn watch_directory(path: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_EVTONLY | libc::O_SEARCH)
+        .open(path)
+}
+
+// A vnode follows an inode across renames. Watch moves along the path too,
+// including the link itself when its target has not been created yet. Only
+// the nearest existing directory needs notifications about new entries.
+fn watch_missing(events: &Events, path: &Path) -> io::Result<Option<Missing>> {
+    let mut nodes = Vec::new();
+    let mut prefix = PathBuf::from(".");
+    let mut remaining = path.to_owned();
+    'resolve: loop {
+        let mut parts = remaining.components();
+        while let Some(part) = parts.next() {
+            prefix.push(part);
+            let node = match File::options()
+                .read(true)
+                .custom_flags(libc::O_EVTONLY | libc::O_SYMLINK | libc::O_NONBLOCK)
+                .open(&prefix)
+            {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => watch_directory(&prefix)?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let parent = watch_directory(prefix.parent().unwrap_or(Path::new(".")))?;
+                    events.vnode(&parent, MOVED | libc::NOTE_WRITE)?;
+                    nodes.push(parent);
+                    return Ok(Some(Missing {
+                        entry: prefix,
+                        _nodes: nodes,
+                    }));
+                }
+                Err(e) => return Err(e),
+            };
+            events.vnode(&node, MOVED)?;
+            let opened = node.metadata()?;
+            let current = prefix.symlink_metadata()?;
+            if !same_file(&opened, &current) {
+                return Ok(None);
+            }
+            nodes.push(node);
+            if opened.is_symlink() {
+                let target = match fs::read_link(&prefix) {
+                    Ok(target) => target,
+                    // A regular entry replaced the link after we opened it.
+                    Err(e) if e.kind() == io::ErrorKind::InvalidInput => return Ok(None),
+                    Err(e) => return Err(e),
+                };
+                remaining = target.join(parts.as_path());
+                prefix.pop();
+                continue 'resolve;
+            }
+        }
+        return Ok(None);
+    }
+}
+
+// Keep the advertised 250 ms quiet period so a partial write does not
+// report readiness. The caller reopens the path to verify the settled version.
+fn settled(events: &Events, path: &Path, mut metadata: Metadata) -> io::Result<Option<Metadata>> {
+    while let Some(notes) = events.wait(Some(Duration::from_millis(250)))? {
+        if notes & MOVED != 0 {
+            return Ok(None);
+        }
+        // A link or ancestor may now point elsewhere while the writer
+        // continues to update the old inode.
+        metadata = match path.metadata() {
+            Ok(current) if same_file(&metadata, &current) => current,
+            Ok(_) => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+    }
+    Ok(Some(metadata))
+}
+
 pub fn wait_file(name: &str) -> Result<()> {
     let path = Path::new(name);
-    let mut previous = None;
+    let events = Events::new()?;
+    let mut previous: Option<Metadata> = None;
     loop {
-        // The file or its containing directory can appear after registration.
         match input_file(path) {
             Ok(file) => {
+                events.vnode(&file, CHANGED)?;
                 let metadata = file.metadata()?;
-                let current = version(&metadata);
-                if previous == Some(current) {
+                if previous.as_ref().is_some_and(|old| {
+                    same_file(old, &metadata) && version(old) == version(&metadata)
+                }) {
                     println!(
                         "{}",
                         json!({"path": name, "bytes": metadata.len(), "modified": metadata.mtime()})
                     );
                     return Ok(());
                 }
-                previous = Some(current);
+                previous = settled(&events, path, metadata)?;
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => previous = None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                previous = None;
+                match watch_missing(&events, path) {
+                    Ok(Some(missing)) => missing.wait(&events)?,
+                    Ok(None) => (),
+                    // An ancestor moved while the watch was being installed.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e.into()),
+                }
+            }
             Err(e) => return Err(e.into()),
         }
-        thread::sleep(Duration::from_millis(250));
     }
 }
 
@@ -211,4 +329,69 @@ pub fn patch(source: &str) -> Result<String> {
     );
     next.persist(path)?;
     Ok(format!("Updated {name}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn wait_file_watches_missing_link_targets_and_replaced_parents() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let link = root.join("latest");
+        let stage = root.join("stage");
+        let file = stage.join("data/report");
+        symlink("stage/data/report", &link)?;
+        let events = Events::new()?;
+        let changed = || -> Result<()> {
+            ensure!(events.wait(Some(Duration::from_secs(2)))?.is_some());
+            Ok(())
+        };
+        let watch = watch_missing(&events, &link)?.unwrap();
+        fs::create_dir_all(file.parent().unwrap())?;
+        changed()?;
+        drop(watch);
+
+        // A drop folder can allow name lookup without a directory listing.
+        let parent = file.parent().unwrap();
+        let permissions = parent.metadata()?.permissions();
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o311))?;
+        let registration = watch_missing(&events, &link);
+        fs::set_permissions(parent, permissions)?;
+        let watch = registration?.unwrap();
+        fs::rename(&stage, root.join("old"))?;
+        changed()?;
+        drop(watch);
+
+        let watch = watch_missing(&events, &link)?.unwrap();
+        fs::rename(root.join("old"), &stage)?;
+        fs::write(&file, "complete")?;
+        changed()?;
+        drop(watch);
+        // An entry created during registration must not need a second write.
+        assert!(watch_missing(&events, &link)?.is_none());
+        assert_eq!(input_file(&link)?.metadata()?.len(), 8);
+        Ok(())
+    }
+
+    #[test]
+    fn wait_file_rechecks_a_retargeted_link_while_the_old_file_is_busy() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let old = temp.path().join("old");
+        let link = temp.path().join("latest");
+        fs::write(&old, "in progress")?;
+        fs::write(temp.path().join("new"), "complete")?;
+        symlink("old", &link)?;
+        let events = Events::new()?;
+        let file = input_file(&link)?;
+        events.vnode(&file, CHANGED)?;
+        let initial = file.metadata()?;
+        fs::remove_file(&link)?;
+        symlink("new", &link)?;
+        fs::write(&old, "still writing")?;
+        assert!(settled(&events, &link, initial)?.is_none());
+        Ok(())
+    }
 }
