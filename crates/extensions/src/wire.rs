@@ -451,7 +451,7 @@ impl Wire {
     }
 }
 
-async fn expired(deadline: Option<Instant>) {
+pub(super) async fn expired(deadline: Option<Instant>) {
     match deadline {
         Some(at) => sleep_until(at).await,
         None => pending().await,
