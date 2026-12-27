@@ -49,7 +49,8 @@ private struct TranscriptJump: View {
                 // The list and the symmetrically padded composer share the
                 // center of the chat column, even with either sidebar open.
                 let bounds = area.frame(in: .local)
-                let side: CGFloat = (bounds.width - TranscriptView.column) / 2 >= 44 ? 30 : 24
+                let margin = max(TranscriptView.margin, (bounds.width - TranscriptView.column) / 2)
+                let side: CGFloat = margin >= 44 ? 30 : 24
                 HelixIconButton("arrow.down", "Jump to latest", size: side, circular: true) { state.jump() }
                     .background(Color.helixSurface, in: Circle())
                     .overlay(Circle().strokeBorder(Color.helixComposerLine))
