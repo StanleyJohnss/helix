@@ -155,7 +155,6 @@ def send_options(home):
     timer = "fixture:" + json.dumps([[{"name": "wait", "args": {"seconds": 3600, "for": "timer"}}], ["Done."]])
     start = [{"cmd": "compose", "text": timer}, {"cmd": "wait", "status": "waiting"}]
     view, done = {"cmd": "inspect"}, {"cmd": "wait", "status": "completed"}
-    (home / "sample.txt").write_text("New information")
     rows = interface(home, {"cmd": "show", "thread": thread}, WIDE, *start, view,
                      {"cmd": "editor", "text": "Later", "focus": True}, view,
                      {"cmd": "sendOption", "title": "Queue After Current Task"}, {"cmd": "editor", "expect": ""},
@@ -163,12 +162,12 @@ def send_options(home):
                      {"cmd": "editor", "text": "Now", "focus": True}, keys("return"), done,
                      *start, {"cmd": "editor", "text": "Also now", "focus": True},
                      {"cmd": "sendOption", "title": "Send at Best Moment"}, done,
-                     *start, {"cmd": "compose", "text": "", "attach": True, "draft": True}, view,
+                     *start, {"cmd": "pasteImage"}, view,
                      {"cmd": "sendOption", "title": "Interrupt and Send"}, done, accessibility=True)
     empty, text, file = [row for row in rows if "labels" in row]
-    assert "Send options" not in empty["labels"]
+    assert not empty["send_options"]
     for state in (text, file):
-        assert {"Send options", "Stop task", "Wake and send"} <= set(state["labels"]), state["labels"]
+        assert state["send_options"] and {"Stop task", "Wake and send"} <= set(state["labels"]), state["labels"]
     queued, = [row for row in rows if isinstance(row.get("followups"), list)]
     assert queued["runs"][-1]["status"] == "waiting"
     message, = queued["followups"]
@@ -177,7 +176,7 @@ def send_options(home):
     sent = [event for event in events if event["kind"] == "user"]
     assert {"Now", "Also now"} <= {event["text"] for event in sent if event["data"].get("followup_id")}
     interrupted, = [event for event in sent if event["data"].get("correction")]
-    assert interrupted["data"]["files"] == ["sample.txt"], interrupted
+    assert interrupted["data"]["files"] == ["Pasted image.png"], interrupted
 
 
 def narrow_sidebar(home):
