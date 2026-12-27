@@ -1317,6 +1317,23 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupted_cache_update_does_not_break_later_builds() -> Result<()> {
+        let cache = Cache::default();
+        let model = Model::parse(&source(json!({"op":"box", "size":[20, 30, 4]})))?;
+        // Simulate a part unwinding while updating the document's shared cache.
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = cache.kept.lock().unwrap();
+            panic!("interrupted geometry update");
+        });
+        assert!(cache.kept.is_poisoned());
+        let built = model.build(&cache)?;
+        close(built[0].mesh.solid().volume, 2400.0);
+        model.build(&cache)?;
+        assert_eq!(cache.reused.load(Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    #[test]
     fn rebuilds_only_what_changed() {
         let shape = json!({"op": "union", "of": [
             {"op": "fillet", "r": 1, "of": {"op": "box", "size": [20, 20, 20]}},
