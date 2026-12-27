@@ -919,7 +919,12 @@ import WebKit
     // Send only to the isolated offscreen window. No global events or cursor changes.
     /// Drives the Git view of the first project's Changes panel.
     private static func git(_ session: HelixSession, _ step: HelixObject) async throws -> HelixObject {
-        UserDefaults.standard.set("git", forKey: "HelixChangesView")
+        // A fresh HOME can still share the fixture's saved AppKit preferences.
+        // Select Git only for this process and keep its other launch arguments.
+        let defaults = UserDefaults.standard
+        var arguments = defaults.volatileDomain(forName: UserDefaults.argumentDomain)
+        arguments["HelixChangesView"] = "git"
+        defaults.setVolatileDomain(arguments, forName: UserDefaults.argumentDomain)
         session.inspector = .changes(session.projects.first?.recordID ?? "")
         func ready() -> Bool {
             guard let model = HelixGitModel.shown else { return false }

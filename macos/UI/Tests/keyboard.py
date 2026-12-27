@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 
@@ -25,10 +26,11 @@ def click(x, y):
     return {"cmd": "click", "x": x, "y": y}
 
 
-def interface(home, *steps, accessibility=False):
+def interface(home, *steps, accessibility=False, arguments=()):
     script = home / "smoke.json"
     script.write_text(json.dumps([*steps, {"cmd": "quit"}]))
-    ui = launch(home, "Helix", HELIX_UI_SMOKE=str(script), HELIX_UI_CHECK_AX="1" if accessibility else "0")
+    ui = launch(home, "Helix", arguments=arguments, HELIX_UI_SMOKE=str(script),
+                HELIX_UI_CHECK_AX="1" if accessibility else "0")
     try:
         status = ui.wait(timeout=60)
     finally:
@@ -102,6 +104,26 @@ def accessible_navigation(home):
     assert all(item["id"].startswith("helix.quickOpen") for item in rows[8]["ax"]), rows[8]["ax"]
     expect(control(rows[-1], "inspector.close"), label="Hide panel")
     assert not any(item["id"].startswith("helix.composer.") for item in rows[-1]["ax"]), [item["id"] for item in rows[-1]["ax"]]
+
+
+def git_review(home):
+    """Open Git from Review, inspect a diff through accessibility and return without staging the file."""
+    with tempfile.TemporaryDirectory(prefix="helix-review-", dir="/tmp") as directory:
+        path = Path(directory).resolve()
+        subprocess.run(["git", "init", "-q", str(path)], check=True)
+        (path / "report.md").write_text("# Notes\n")
+        project = call(home, "project.create", name="Report", path=str(path))["id"]
+        thread = call(home, "thread.create", project=project, title="Review")["id"]
+        call(home, "project.trust", project=project, trusted=False)
+        rows = interface(home, WIDE, {"cmd": "show", "thread": thread}, {"cmd": "git", "op": "status"}, AX,
+                         press("git.review.false.report.md"), AX, press("git.back"), AX,
+                         accessibility=True, arguments=("-HelixChangesView", "review"))
+        expect(control(rows[3], "changes.tab.git"), selected="1")
+        expect(control(rows[3], "git.message"), label="Commit message")
+        expect(control(rows[5], "git.back"), label="Back to Files")
+        expect(control(rows[7], "git.stage.false.report.md"), label="Stage report.md")
+        expect(control(rows[7], "git.commit"), enabled="0")
+        assert not subprocess.check_output(["git", "diff", "--cached", "--name-only"], cwd=path)
 
 
 def accessible_question(home):
@@ -502,7 +524,7 @@ def browser_resize(home):
 
 
 CHECKS = {item.__name__: item for item in (
-    accessible_editor, accessible_navigation, accessible_question, quick_open, overlay_focus, quick_draft,
+    accessible_editor, accessible_navigation, git_review, accessible_question, quick_open, overlay_focus, quick_draft,
     question_focus, composer_traversal, model_popover, sheet_traversal, composition, project_sheet,
     meter_focus, usage_sheet, prompt_fields, prompt_text, prompt_sent, prompt_edit, schedule_sheet,
     schedule_navigation, schedule_zone, settings_controls, theme_sheet, theme_editor, send_options, question_escape, question_search, question_write,
