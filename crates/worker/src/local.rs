@@ -128,6 +128,9 @@ fn watch_missing(events: &Events, path: &Path) -> io::Result<Option<Missing>> {
             }
             nodes.push(node);
             if opened.is_symlink() {
+                // A link can become cyclic after input_file. Let macOS
+                // report ELOOP before following the target ourselves.
+                prefix.try_exists()?;
                 let target = match fs::read_link(&prefix) {
                     Ok(target) => target,
                     // A regular entry replaced the link after we opened it.
@@ -163,6 +166,7 @@ fn settled(events: &Events, path: &Path, mut metadata: Metadata) -> io::Result<O
 }
 
 pub fn wait_file(name: &str) -> Result<()> {
+    ensure!(!name.is_empty(), "Missing path");
     let path = Path::new(name);
     let events = Events::new()?;
     let mut previous: Option<Metadata> = None;
@@ -392,6 +396,23 @@ mod tests {
         symlink("new", &link)?;
         fs::write(&old, "still writing")?;
         assert!(settled(&events, &link, initial)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn wait_file_reports_a_link_cycle_created_during_registration() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let link = temp.path().join("latest");
+        symlink("missing", &link)?;
+        assert_eq!(
+            input_file(&link).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        fs::remove_file(&link)?;
+        fs::create_dir(temp.path().join("stage"))?;
+        symlink("stage/../latest", &link)?;
+        let error = watch_missing(&Events::new()?, &link).err().unwrap();
+        assert_eq!(error.raw_os_error(), Some(libc::ELOOP));
         Ok(())
     }
 }
