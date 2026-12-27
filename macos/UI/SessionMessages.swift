@@ -2,7 +2,21 @@ import AppKit
 import SwiftUI
 
 enum HelixDelivery: String {
-    case nextSafe = "next_safe", afterTurn = "after_turn", interrupt
+    case nextSafe = "next_safe", afterTurn = "after_turn"
+
+    static let preferenceKey = "HelixFollowUpDelivery"
+
+    // Review notes can reach the same queue without going through the composer.
+    static var preferred: Self {
+        UserDefaults.standard.string(forKey: preferenceKey).flatMap(Self.init(rawValue:)) ?? .nextSafe
+    }
+
+    var title: String {
+        switch self {
+        case .nextSafe: "Send at Best Moment"
+        case .afterTurn: "Queue After Current Task"
+        }
+    }
 }
 
 extension HelixSession {
@@ -169,7 +183,7 @@ extension HelixSession {
 
     /// `places` sends draft comments on their own and leaves the typed message alone.
     @discardableResult
-    func submit(_ id: String, to target: HelixObject? = nil, delivery: HelixDelivery = .nextSafe,
+    func submit(_ id: String, to target: HelixObject? = nil, delivery: HelixDelivery = .preferred,
                 places: [HelixContext]? = nil) async throws -> Bool {
         let draft = draft(id)
         let text = places == nil ? draft.text : ""
@@ -178,30 +192,15 @@ extension HelixSession {
         guard !draft.sending, draft.pendingPaste == 0, !assigningProject,
               !files.isEmpty || !context.isEmpty || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               current, threadID == id, connected else { return false }
-        // The task can finish or change while its shortcut menu is open.
-        if delivery == .interrupt {
-            guard let target, let active, active.recordID == target.recordID,
-                  active.number("revision") == target.number("revision"),
-                  active.string("account") == target.string("account") else {
-                failure = "The task changed or ended. Your message is still in the editor."
-                return false
-            }
-        }
         draft.sending = true
         defer { draft.sending = false }
         if let run = target ?? active {
             var args: HelixObject = [
                 "run": run.recordID, "text": text, "files": files, "revision": run.number("revision"),
-                "account": run.string("account")
+                "account": run.string("account"), "thread": id, "delivery": delivery.rawValue
             ]
             if !context.isEmpty { args["context"] = context.map(\.wire) }
-            if delivery == .interrupt {
-                _ = try await transport.send("steer", args)
-            } else {
-                args["thread"] = id
-                args["delivery"] = delivery.rawValue
-                _ = try await transport.send("followup.queue", args)
-            }
+            _ = try await transport.send("followup.queue", args)
         } else {
             guard canStart else {
                 if needsModelSelection { failure = "Choose an available model next to the message field." }

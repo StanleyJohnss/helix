@@ -107,7 +107,7 @@ In **Settings → Appearance**, choose Instrument (the default), Gouache, Cyberp
 
 ## A single turn
 
-While a task runs, type a follow-up or add an attachment to reveal the menu beside Send. Return chooses **Send at Best Moment**. Choose **Queue After Current Task** with ⇧⌘Return or **Interrupt and Send** from the menu. **Stop** stays available.
+During a task, Return and the send button use **Send at Best Moment** by default. Choose **Queue After Current Task** in **Settings → Overview → Chat** or press ⇧⌘Return to queue one message. **Stop** stays available beside the send button.
 
 Questions and the wake control appear above the composer. **Sleeping** shows hours and minutes remaining, then minutes and seconds below one hour, then seconds alone in the final minute. When a task waits for a command or agent, the indicator shows the reason and a countdown if there is a deadline. While the indicator is above the composer, it replaces the status line in the chat. Groups of steps and any note about the next action stay in the chat.
 

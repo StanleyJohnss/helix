@@ -40,7 +40,7 @@ import WebKit
                 // transparent fixture behind the user even when they switch Spaces.
                 window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
             }
-            if steps.contains(where: { $0.flag("accessibility") || ["pressQuestion", "pressAX", "sendOption", "shortcut", "escape",
+            if steps.contains(where: { $0.flag("accessibility") || ["pressQuestion", "pressAX", "shortcut", "escape",
                                                         "controls", "quickOpen", "keys", "click"].contains($0.string("cmd")) }) {
                 // AppKit needs a window number for local events and the AX window list.
                 window.orderBack(nil)
@@ -786,27 +786,6 @@ import WebKit
                     }
                 case "pressQuestion":
                     try await press(step.string("control"), in: window)
-                case "sendOption":
-                    // Select from the native menu without moving the pointer.
-                    let choice = step.string("title")
-                    let center = NotificationCenter.default
-                    let observer = center.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: .main) { note in
-                        MainActor.assumeIsolated {
-                            guard let menu = note.object as? NSMenu else { return }
-                            // The notification precedes AppKit's tracking loop. Cancelling
-                            // synchronously leaves that loop waiting for another click.
-                            RunLoop.main.perform(inModes: [.eventTracking]) {
-                                MainActor.assumeIsolated {
-                                    menu.cancelTrackingWithoutAnimation()
-                                    let index = menu.indexOfItem(withTitle: choice)
-                                    if index >= 0 { menu.performActionForItem(at: index) }
-                                }
-                            }
-                        }
-                    }
-                    defer { center.removeObserver(observer) }
-                    try await press("send-options", in: window)
-                    try await Task.sleep(for: .milliseconds(250))
                 case "answerFirst":
                     guard let question = session.pendingQuestions.first
                     else { throw Failure("Expected a question in this chat.") }
@@ -1074,7 +1053,6 @@ import WebKit
             "mac_controls": CommandLine.arguments.contains("--reopen-mac-controls"),
             "interface_pid": getpid(),
             "healthy_ms": session.healthyAt, "observed_ms": Int64(Date.now.timeIntervalSince1970 * 1000),
-            "send_options": controlProbes["send-options"]?.contains { $0.view?.window === window } == true,
             "labels": accessibility.labels, "menus": menus, "notices": HelixNotices.shared.recorded, "editor": editor != nil,
                                    "row": draft?.visibleRow ?? "", "pinned": draft?.pinned ?? false]
         if controls { report["ax"] = accessibility.controls }

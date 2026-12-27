@@ -34,6 +34,7 @@ extension HelixUsageControl {
 @MainActor
 struct HelixComposer: View {
     @Environment(\.helixType) private var type
+    @AppStorage(HelixDelivery.preferenceKey) private var followUpDelivery = HelixDelivery.nextSafe
     @ObservedObject var session: HelixSession
     let threadID: String
     @ObservedObject var draft: HelixDraft
@@ -113,7 +114,8 @@ struct HelixComposer: View {
     private var placeholder: String {
         guard let active else { return "Describe a task…" }
         if session.selectedQuestion != nil { return "Add a separate message…" }
-        if active.string("status") == "waiting" { return "Write to wake Helix…" }
+        if followUpDelivery == .afterTurn { return "Queue a follow-up…" }
+        if HelixWait.isResting(active) { return "Write to wake Helix…" }
         return "Add to this run…"
     }
 
@@ -142,10 +144,6 @@ struct HelixComposer: View {
                 }
         }
         .onChange(of: showModel) { _, open in if open { session.refreshModels() } }
-    }
-
-    private var sendingWakesRun: Bool {
-        active.map(HelixWait.isResting) ?? false
     }
 
     private var accountStatus: String {
@@ -468,20 +466,6 @@ struct HelixComposer: View {
                 .questionControl("stop", in: "composer")
                 .padding(.trailing, 7)
                 .transition(.opacity)
-
-                if hasMessage {
-                    Menu { sendOptions(run) } label: {
-                        HelixGlyph("chevron.down", size: 13)
-                            .frame(width: 24, height: 30)
-                            .contentShape(Rectangle())
-                    }
-                    .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
-                    .disabled(!canSend)
-                    .help("Choose when to send")
-                    .accessibilityLabel("Send options")
-                    .accessibilityHint("Choose whether to queue, interrupt or send at the next opportunity.")
-                    .questionControl("send-options", in: "composer")
-                }
             }
             if active != nil || !stopButton { mainButton(stops: stopButton) }
         }
@@ -493,17 +477,30 @@ struct HelixComposer: View {
     /// One button. The arrow folds into the stop square when a run owns it.
     private func mainButton(stops: Bool) -> some View {
         let enabled = stops ? session.connected && !session.working.contains("control-" + (active?.recordID ?? "")) : canSend
+        let queues = !stops && active != nil && followUpDelivery == .afterTurn
+        let wakes = !stops && !queues && (active.map(HelixWait.isResting) ?? false)
         let title = stops ? "Stop task" : active == nil ? "Send message"
-            : sendingWakesRun ? "Wake and send" : "Send at Best Moment"
+            : wakes ? "Wake and send" : followUpDelivery.title
+        let hint = if stops {
+            "Stops the current task and its subagents."
+        } else if queues {
+            "Return queues your message until the final reply or the end of a wait."
+        } else if wakes {
+            "Return wakes this task and sends your message. Running commands keep going."
+        } else if active != nil {
+            "Return sends at the next safe moment without stopping work."
+        } else {
+            "Return to send. Shift-Return for a new line."
+        }
         return Button {
             if stops { if let active { session.stopTask(active) } } else { submit() }
         } label: {
             ZStack {
                 if draft.sending && active == nil {
                     HelixStrand(state: .queue).frame(width: 30)
-                } else if sendingWakesRun && !stops {
+                } else if wakes || queues {
                     ViewThatFits(in: .horizontal) {
-                        Text("Wake & Send").font(type.medium(12)).fixedSize().padding(.horizontal, 10)
+                        Text(queues ? "Queue" : "Wake & Send").font(type.medium(12)).fixedSize().padding(.horizontal, 10)
                         HelixGlyph(.send).frame(width: 30)
                     }
                 } else {
@@ -523,32 +520,16 @@ struct HelixComposer: View {
         .helixMotion(HelixMotion.spring, value: stops)
         .disabled(!enabled)
         .accessibilityLabel(draft.sending && active == nil ? "Starting" : title)
-        .help(stops ? "Stop task" : active == nil ? "Return to send. Shift-Return for a new line." : sendingWakesRun
-              ? "Return wakes this task and sends your message. Running commands keep going."
-              : "Return sends at the next safe moment without stopping work.")
-        .accessibilityHint(stops ? "Stops the current task and its subagents." : active == nil ? "Press Return to send."
-                           : sendingWakesRun ? "Resumes the waiting task with this message." : "Sends at the next safe moment.")
+        .help(stops ? "Stop task" : hint)
+        .accessibilityHint(hint)
         .questionControl(stops ? "stop" : "send", in: "composer")
-        .contextMenu {
-            if !stops, let run = active { sendOptions(run) }
-        }
         .background {
-            if !stops, enabled, let run = active {
-                QueueShortcut(controller: slash) { submit(.afterTurn, to: run) }
+            if !stops, enabled, active != nil {
+                QueueShortcut(controller: slash) { submit(.afterTurn) }
             }
         }
     }
 
-    @ViewBuilder private func sendOptions(_ run: HelixObject) -> some View {
-        Button("Send at Best Moment") { submit(.nextSafe, to: run) }
-        Button("Queue After Current Task") { submit(.afterTurn, to: run) }
-            .keyboardShortcut(.return, modifiers: [.command, .shift])
-        Divider()
-        Text("Stops current work and all subagents")
-        Button("Interrupt and Send", role: .destructive) { submit(.interrupt, to: run) }
-    }
-
-    /// A shortcut in a closed context menu needs its own key equivalent.
     /// Only the message editor can queue a draft, including during a wait.
     private struct QueueShortcut: NSViewRepresentable {
         let controller: HelixSlashController
@@ -637,9 +618,10 @@ struct HelixComposer: View {
         }
     }
 
-    private func submit(_ delivery: HelixDelivery = .nextSafe, to run: HelixObject? = nil) {
+    private func submit(_ override: HelixDelivery? = nil) {
         guard canSend else { return }
-        let target = run ?? active
+        let target = active
+        let delivery = override ?? followUpDelivery
         Task {
             do { try await session.submit(threadID, to: target, delivery: delivery) }
             catch { session.failure = error.localizedDescription }

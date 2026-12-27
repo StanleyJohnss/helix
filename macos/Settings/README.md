@@ -6,6 +6,8 @@ Your selected model and its subagents have tools by default in chats and schedul
 
 Settings open in the main window, in place of the chat. Press ⌘, or click your name at the bottom of the sidebar and choose **Settings**. **Back** or Esc returns to the chat. Unsaved instructions and a sign-in in progress stay until you quit the interface.
 
+In **Settings → Overview → Chat**, choose when to [send follow-ups](../UI/README.md#sending-during-a-task) on this Mac. **Send at Best Moment** is the default. **Queue After Current Task** holds new messages until the final reply or the end of a wait. Changing this setting leaves messages already in the queue alone.
+
 Choose a [theme](../../docs/design/themes/README.md) in **Settings → Appearance** or **View → Theme**, or press ⇧⌘K and type its name, such as `Washi`. Helix starts in Instrument and follows macOS. Choose **Light** or **Dark** to override the system mode. Zine is always light. Cyberpunk, Night Shift and Phosphor are always dark. Your mode choice returns when you pick a theme that supports both.
 
 To use different themes during the day and at night, select **System** and turn on **Match System with Separate Themes**. Pick the light and dark themes independently. Helix switches when your Mac does. Choosing **Light** or **Dark** keeps that side of the pair until you return to **System**. Choosing a theme directly turns matching off and keeps the pair for next time.

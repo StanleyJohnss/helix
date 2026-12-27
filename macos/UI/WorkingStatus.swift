@@ -309,8 +309,8 @@ private struct HelixCountdown: View {
                     if wait.forAnswer {
                         Text("Reply in the question card. A separate message leaves the question open.")
                     } else if wait.canWake {
-                        Text(wait.wake == nil ? "Wake or send a message to continue sooner. Running commands keep going."
-                             : "Wake or send a message to end this timer and continue now. Running commands keep going.")
+                        Text(wait.wake == nil ? "Choose Wake to continue sooner. Running commands keep going."
+                             : "Choose Wake to end this timer and continue now. Running commands keep going.")
                     }
                 }
                 .font(type.regular(12)).foregroundStyle(.secondary)
