@@ -1,5 +1,11 @@
 # Context evaluation
 
+## Transport regression checks
+
+Run `cargo test --locked -p helix-provider steering` and `cargo test --locked -p helix --all-features replay_boundary`. Two concurrent simulated child streams make 28 requests each, with 27 linked continuations per stream. The service test produces the turn-20 budget reminder, the 116,571-token crossing for a 272,000-token window and a real archive excerpt together. Separate tests advance the idle clock ten minutes, exercise close detection and check handoff after history changes.
+
+These tests measure frames on private Unix sockets. The automatic successor to an accepted image steer starts before the next client request. Local serialization of the image and the replay agreed in the fixture, so a cold successor alone cannot identify a provider cause. Helix queues screenshots for the next ordinary request. Compare that request’s reported cached input with the preceding input to measure the effect on a live plan. A matched local prefix does not guarantee a cache hit.
+
 ## End-to-end comparison
 
 Run both versions of the [evaluation service](../scripts/eval/README.md#measure-astra) with the same tasks and helpers. Use the same version of the runner and task files, even if the earlier build predates the new task. Run this command once per build, changing the output filename for the second run.
