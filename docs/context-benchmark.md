@@ -29,6 +29,23 @@ Use `compare` on two independent runs of the same task versions. A fall in repor
 
 These are single runs on the owner’s separate evaluation profile on 28 December 2026. The catalog reported 272,000 tokens for GPT-6.3 Astra. The long tasks used medium effort and release builds. The service revisions below identify the actual binaries. The original runner stamped its checkout at report time, which sometimes differed from the binary. The runner now records it at launch.
 
+### Where the role instructions go
+
+A separate plan experiment used the lead instructions from `76715d8c` and the same synthetic table in each trial. One pair asked four lookup questions per trial. A second pair reversed the order and used six local tool calls plus a final receipt per trial. The adapter kept the model identity in `instructions`. Moving the role text to the first `developer` message left the adapter's short default instruction alongside the identity.
+
+| Lookup | Role location | Uncached tokens per linked request | Linked cache share | Cache share including first request |
+| --- | --- | ---: | ---: | ---: |
+| Direct | Top-level instructions | 846 | 85.49% | 64.29% |
+| Direct | First developer message | 84 | 98.56% | 74.12% |
+| With tool | Top-level instructions | 852 | 85.63% | 73.63% |
+| With tool | First developer message | 90 | 98.48% | 84.68% |
+
+All 22 responses and eight additional controls were correct. All 24 continuations linked the previous response. Moving the role added nine tokens to the first request and reduced reported uncached input by 762 tokens on each continuation. Extending only the tool description by 560 tokens left the direct control's uncached input unchanged at 84 tokens per continuation.
+
+The service now uses the developer placement. These were short trials with the earlier role text. They do not measure the revised wording, subscription charges or the effect on a full engineering task.
+
+An offline comparison captured the fixture service’s full request bodies before and after the change across `memory-handoff`, `parallel-report`, `archive-recall`, `dispatch-code` and `dispatch-bash`. All 39 revised bodies contained one leading developer message. The lead’s role text fell from 3,892 to 2,241 UTF-8 bytes, excluding the adapter’s identity and default instruction. The local function names and order stayed the same for leads and children. The fixture does not report real cache usage.
+
 ### Concurrent agents and follow-ups
 
 With service `05b155ae`, the two agents in `connector-migration` completed 150 file migrations with the late zero-override rule. The checker passed in 299.4 seconds, including 162 model requests across the task. The children made 153 requests on two distinct lanes. Their first two requests were full creates and all 151 subsequent requests linked the previous response. This includes steps 22, 42 and 62 on each lane. The provider reported 1,831,306 cached of 1,991,350 input tokens for the children (91.96%). The lead’s share was 76.64%. This run has no matched HTTP control.
