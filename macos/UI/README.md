@@ -156,6 +156,8 @@ Choose **Git** at the top of **Changes** to commit, push and open a pull request
 - ⌘1 returns to the chat, ⌘2 opens **Schedules**, ⌘3 jumps to the next chat waiting for an answer, even if **Needs You** is hidden, and ⌘4 toggles **Archived Chats**.
 - ⌘B toggles the left sidebar and ⇧⌘B toggles the browser. With your browser panel focused, ⌘W closes the selected tab. In Astra’s Browser, ⌘W hides the window. Native notification permission is requested only when you choose **Enable Notifications…** in the Helix menu or **Allow…** in **Settings → Background**. That page also chooses what Helix reports: questions and tasks over a minute that finish or fail while another app is in front, only what needs you, or nothing. A click opens the chat. Stopped tasks, subagents and tasks that ended while the interface was not running are not reported. The app sends the notifications, so it must be running; its window can be closed.
 
+[Unscheduled limit resets](../Settings/README.md#unscheduled-limit-resets) have a separate switch in **Settings → Background**. They’re off by default and work even with **Chat notifications** set to **Off**. Click a reset alert to open the announcement or ChatGPT Usage.
+
 ## Updates
 
 **Helix → Check for Updates…** checks the configured source. A local-only build looks for signed packages prepared on this Mac. When a verified update is ready, an up arrow appears beside your name or in the title bar if the sidebar is hidden. Click it to update and restart Helix. If work is active, Helix waits until it can pause safely. You can cancel the queued restart until the installer takes over.
