@@ -1,6 +1,6 @@
 # Helix implementation log
 
-Helix 0.3.3 is the current version of the [Rust service](../Cargo.toml) and the [Mac app](../macos/Info.plist). The checks below refer to the builds named in each entry.
+Helix 0.3.4 is the current version of the [Rust service](../Cargo.toml) and the [Mac app](../macos/Info.plist). The checks below refer to the builds named in each entry.
 
 20 December 2026 · Apple silicon · macOS 27.0.1 · Rust 1.98.0 · Swift 6.4 in Swift 5 language mode for the app.
 
@@ -14,7 +14,7 @@ The separate evaluation registration could not authorize Keychain access without
 
 ## Helix 0.2.0, 25 December 2026
 
-[The integration report](https://github.com/StanleyJohnss/helix/pull/81) covers the 65 pull requests since 0.1.0. The [versioned build](https://github.com/StanleyJohnss/helix/commit/7a7554cbd71e42f67708cc20a875f4d20de9c077) was checked separately on Apple silicon with macOS 27.3.1, Xcode 27.1 and Rust 1.98.0.
+The integration covered 65 pull requests since 0.1.0. The 0.2.0 build was checked separately on Apple silicon with macOS 27.3.1, Xcode 27.1 and Rust 1.98.0.
 
 - Rust formatting passed. The release workspace suite passed 853 tests, with five ignored. Two filtered child runs also passed and are excluded from that count.
 - A clean `scripts/build.sh --fixture --release` passed ad hoc signature and interface checks. The bundle included the GPL and third-party notices. The staged fixture update had a higher build number and reported 0.2.0 in both the manifest and the archived app.
@@ -24,7 +24,7 @@ These release checks used isolated data. They did not exercise a personal instal
 
 ## Navigation and scheduling update, 24 December 2026
 
-On Apple silicon, the [navigation and scheduling changes](https://github.com/StanleyJohnss/helix/commit/76c33f11aa9795960c648280597e112223962e74) passed formatting, 426 Rust tests, the planner check and 14 scripted UI scenarios. The UI ran against a clean release fixture with a simulated provider. The planner check exercised schedule identity and Persistent eligibility.
+On Apple silicon, the navigation and scheduling changes (`Remove Now and use Command-3 to visit chats waiting for input`) passed formatting, 426 Rust tests, the planner check and 14 scripted UI scenarios. The UI ran against a clean release fixture with a simulated provider. The planner check exercised schedule identity and Persistent eligibility.
 
 On the same Mac, the installed app updated from the old Now page through **Update & Restart**. The replacement app and service launched, the bundle passed signature and interface checks, and SQLite returned `ok` from `PRAGMA quick_check`. This used the local signing channel. Public distribution and notarization remain unverified.
 

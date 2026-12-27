@@ -135,6 +135,7 @@ import SwiftUI
         verifyBreaks()
         verifyTaskMarkers()
         verifyCitationBoundary()
+        verifyProviderCitation()
         verifyPartialLink()
         verifyStreamReplacement()
         verifyReplyFlow()
@@ -244,6 +245,29 @@ import SwiftUI
         guard pending?.text == ready?.text, pending?.content.runs.allSatisfy({ $0.link == nil }) == true,
               ready?.content.runs.last?.link?.path == "/report" else {
             fail("A streaming reply exposed an incomplete URL or jumped when the link closed.")
+        }
+    }
+
+    static func verifyProviderCitation() {
+        let marker = "\u{E200}cite\u{E202}turn316847search3\u{E202}turn810706view0\u{E201}"
+        let prefix = "Скорость **1,5×**."
+        let text = prefix + " " + marker
+        let url = "https://example.org/speed"
+        let link: HelixObject = ["url": url, "start_index": prefix.unicodeScalars.count + 1,
+                                 "end_index": text.unicodeScalars.count]
+        let blocks = HelixMarkdown.parse(text + " Подробнее.", sources: [link].enumerated().compactMap(MarkdownSource.init))
+        guard blocks.first?.text == "Скорость 1,5×.\u{202f}[1] Подробнее.",
+              blocks.first?.content.runs.compactMap({ $0.link?.absoluteString }) == [url] else {
+            fail("A provider citation leaked into the reply or lost its link.")
+        }
+        let stream = MarkdownStream()
+        for length in 1...marker.count {
+            let preview = stream.blocks(prefix + " " + marker.prefix(length), sources: [], streaming: true)
+            guard preview.first?.text == "Скорость 1,5×." else { fail("A partial citation flashed while streaming.") }
+        }
+        let sample = "turn316847search3 `\(marker)`\n\n```\n\(marker)\n```"
+        guard HelixMarkdown.parse(sample).map(\.text) == ["turn316847search3 " + marker, marker] else {
+            fail("A literal reference or code sample changed.")
         }
     }
 

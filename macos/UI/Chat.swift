@@ -18,6 +18,11 @@ struct HelixRow: Identifiable {
     let record: HelixObject
     let owner: String
     var nested = false
+    // Keep row IDs stable for scrolling. Reviewing a finished answer starts
+    // with fresh disclosures, even if the chat was away when the run ended.
+    var expansionPrefix = ""
+    var turnKey: String { expansionPrefix + owner }
+    private var detailKey: String { expansionPrefix + id }
 
     var inset: CGFloat {
         if nested { return 34 }
@@ -30,9 +35,9 @@ struct HelixRow: Identifiable {
     /// Whether the reader has opened what this row discloses.
     func isOpen(_ expanded: [String: Bool]) -> Bool {
         switch kind {
-        case .header, .tail: expanded[owner] == true
+        case .header, .tail: expanded[turnKey] == true
         case .group(let group): group.open
-        default: expanded[id] == true
+        default: expanded[detailKey] == true
         }
     }
 
@@ -47,16 +52,16 @@ struct HelixRow: Identifiable {
         let newState: Bool
         switch kind {
         case .header, .tail:
-            newState = open ?? (draft.expanded[owner] != true)
-            draft.expanded[owner] = newState
+            newState = open ?? (draft.expanded[turnKey] != true)
+            draft.expanded[turnKey] = newState
         case .group(let group):
             newState = open ?? !group.open
-            draft.expanded[owner] = true
-            draft.expanded[id] = newState
+            draft.expanded[turnKey] = true
+            draft.expanded[detailKey] = newState
         case .command, .step, .summary:
-            newState = open ?? !(draft.expanded[id] == true)
-            draft.expanded[owner] = true
-            draft.expanded[id] = newState
+            newState = open ?? !(draft.expanded[detailKey] == true)
+            draft.expanded[turnKey] = true
+            draft.expanded[detailKey] = newState
         default:
             return
         }
@@ -206,10 +211,16 @@ struct HelixRow: Identifiable {
             let run = runs[index]
             let id = run.recordID
             if passage || session.hasEarlier && !run.isActive, events[id] == nil && artifacts[id] == nil { continue }
-            // Steps stay under the turn's line until the reader opens them,
-            // while it works and after it ends.
-            let visible = expanded[id] == true
             let history = activity(events[id] ?? [])
+            // The composer owns the wait control. A live update belongs between
+            // the steps it describes, without opening the entire turn.
+            let waitingAtComposer = HelixWait.showsCountdown(run, in: session) && session.active?.recordID == id
+            let inline = waitingAtComposer || (run.string("status") == "running" && history.contains {
+                $0.string("kind") == "commentary" && $0.string("run") == id &&
+                    !$0.string("text").isEmpty && !$0.object("data").flag("public_research")
+            })
+            let prefix = run.string("status") == "completed" ? "review-" : ""
+            let visible = inline || expanded[prefix + id] == true
             // A page can begin inside a task. A follow-up or a correction in it
             // is not the message that began the task.
             let first = history.first {
@@ -228,7 +239,9 @@ struct HelixRow: Identifiable {
                     disclosure = true
                     if !visible { return }
                 }
-                if placed.insert(key).inserted { rows.append(HelixRow(id: key, kind: kind, record: record, owner: id, nested: nested)) }
+                if placed.insert(key).inserted {
+                    rows.append(HelixRow(id: key, kind: kind, record: record, owner: id, nested: nested, expansionPrefix: prefix))
+                }
             }
             // Keep the pair at the prompt, or at the answer when a page starts between them.
             let answers = questions[id] ?? []
@@ -240,21 +253,22 @@ struct HelixRow: Identifiable {
             // A compact wake control leaves the note in the transcript.
             let waitShownInStatus = HelixWait.isResting(run) ? 0 : run.number("wait_id")
             var bundle: [HelixOperation] = []
+            func addOperation(_ operation: HelixOperation, nested: Bool) {
+                let kind: Kind
+                if operation.activity == "summary" { kind = .summary }
+                else { kind = operation.usesToolRow ? .step : .command(operation) }
+                add(kind, operation.id, operation.event, nested: nested)
+            }
             func flushActions() {
                 guard let first = bundle.first else { return }
                 defer { bundle.removeAll(keepingCapacity: true) }
-                let nested = bundle.count > 1
+                let nested = inline || bundle.count > 1
                 if nested {
-                    let group = HelixOperationGroup(first: first, operations: bundle, choices: expanded)
+                    let group = HelixOperationGroup(first: first, operations: bundle, inline: inline) { expanded[prefix + $0] }
                     add(.group(group), group.id, first.event)
                     if !group.open { return }
                 }
-                for operation in bundle {
-                    let kind: Kind
-                    if operation.activity == "summary" { kind = .summary }
-                    else { kind = operation.usesToolRow ? .step : .command(operation) }
-                    add(kind, operation.id, operation.event, nested: nested)
-                }
+                for operation in bundle { addOperation(operation, nested: nested) }
             }
             for event in history {
                 let runID = event.string("run")
@@ -283,8 +297,14 @@ struct HelixRow: Identifiable {
                 if let operation = HelixOperation(event, runStatus: isRoot ? run.string("status") : session.run(id: runID)?.string("status") ?? "") {
                     disclosure = true
                     if !visible { continue }
-                    if let previous = bundle.last, previous.event.string("run") != runID { flushActions() }
-                    bundle.append(operation)
+                    // Leave running commands at their own positions until their receipts arrive.
+                    if inline && operation.status == "running" {
+                        flushActions()
+                        addOperation(operation, nested: false)
+                    } else {
+                        if let previous = bundle.last, previous.event.string("run") != runID { flushActions() }
+                        bundle.append(operation)
+                    }
                     continue
                 }
                 flushActions()
@@ -335,10 +355,11 @@ struct HelixRow: Identifiable {
                 add(.error, "failure-" + id, ["text": run.string("error")])
             }
             if run.isActive {
-                if passage { continue }
-                rows.insert(HelixRow(id: "run-" + id, kind: .tail(disclosure: disclosure), record: run, owner: id), at: start)
+                if passage || waitingAtComposer { continue }
+                rows.insert(HelixRow(id: "run-" + id, kind: .tail(disclosure: disclosure && !inline), record: run, owner: id), at: start)
             } else if disclosure || !history.isEmpty || ["failed", "cancelled"].contains(run.string("status")) {
-                rows.insert(HelixRow(id: "run-" + id, kind: .header(disclosure: disclosure), record: run, owner: id), at: start)
+                rows.insert(HelixRow(id: "run-" + id, kind: .header(disclosure: disclosure), record: run,
+                                     owner: id, expansionPrefix: prefix), at: start)
             }
         }
         return rows
@@ -512,14 +533,14 @@ struct HelixRow: Identifiable {
             HelixUserMessage(item: item, transport: session.transport, at: HelixChat.sentAt(item), joined: true)
         case .returned(let agent):
             HelixReturnRow(agent: agent, result: item.object("data")) {
-                draft.expanded[row.owner] = true
+                draft.expanded[row.turnKey] = true
                 session.showActivity(agent)
             }
         case .wake:
             HelixWakeEvent(event: item)
         case .agent(let agent):
             HelixAgentRow(agent: agent) {
-                draft.expanded[row.owner] = true
+                draft.expanded[row.turnKey] = true
                 session.showActivity(agent)
             }
         case .group(let group):
@@ -550,7 +571,7 @@ struct HelixRow: Identifiable {
             DisclosureGroup {
                 HelixMarkdown(text: item.string("text"), citations: links).padding(.top, 8)
             } label: {
-                Label(links.count == 1 ? "Web research · 1 source" : "Web research · \(links.count) sources", systemImage: "globe")
+                Label("Web research", systemImage: "globe")
                     .foregroundStyle(.secondary)
             }
         case .question:

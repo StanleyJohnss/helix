@@ -1052,9 +1052,6 @@ import WebKit
         report["stage"] = session.active?.string("stage") ?? ""
         report["settings"] = session.settingsOpen ? session.settings.pane.rawValue : ""
         report["activity"] = session.activityPresented
-        if let summary = controlProbes["activity-summary"]?.last(where: { $0.view?.window === window })?.view {
-            report["summary_height"] = summary.bounds.height
-        }
         report["inspector"] = session.shownPanel != nil
         report["run_status"] = rows.compactMap { row -> String? in
             switch row.kind {
@@ -1074,7 +1071,7 @@ import WebKit
                     "copy": !row.record.string("text").isEmpty]
         }
         report["inline_details"] = rows.compactMap { row -> String? in
-            guard case .step = row.kind, draft?.expanded[row.id] == true else { return nil }
+            guard case .step = row.kind, row.isOpen(draft?.expanded ?? [:]) else { return nil }
             return row.id
         }
         if case let .activity(item) = session.activityPanel { report["activity_id"] = item.id }

@@ -159,7 +159,7 @@ private struct TranscriptHost: NSViewRepresentable {
                       let row = self.rows.last(where: { $0.id.hasPrefix("run-") }) else { return }
                 click.place = { [weak self] in self?.view.position(of: row.id) }
                 click.before = click.place()
-                click.open = self.draft?.expanded[row.owner] == true
+                click.open = row.isOpen(self.draft?.expanded ?? [:])
                 self.toggle(row)
             }
         }
@@ -286,7 +286,8 @@ private struct TranscriptHost: NSViewRepresentable {
             }
             guard old.string("kind") == record.string("kind"), old.string("run") == record.string("run"), !record.string("text").isEmpty,
                   !record.object("data").flag("public_research"), memory.rows[rows[index].id]?.pieces != nil else { return false }
-            rows[index] = HelixRow(id: rows[index].id, kind: rows[index].kind, record: record, owner: rows[index].owner, nested: rows[index].nested)
+            rows[index] = HelixRow(id: rows[index].id, kind: rows[index].kind, record: record, owner: rows[index].owner,
+                                   nested: rows[index].nested, expansionPrefix: rows[index].expansionPrefix)
             changed.append(index)
         }
         self.source = next
@@ -531,8 +532,7 @@ private struct TranscriptHost: NSViewRepresentable {
                     case .table(let grid, let gap, let lead): .table(grid, gap: gap, lead: lead)
                     case .hosted(let view): .hosted(view)
                     }
-                    return TranscriptPart(entry: entry, inset: commentary ? HelixCommentary.inset : row.inset,
-                                          commentary: commentary, at: at, content: content)
+                    return TranscriptPart(entry: entry, inset: row.inset, at: at, content: content)
                 }
             }
             if let old, old.read == nil, source != nil {

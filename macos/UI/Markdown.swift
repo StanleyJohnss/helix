@@ -1,13 +1,6 @@
 import AppKit
 import SwiftUI
 
-/// Shared by the SwiftUI answer and the native list of its parts.
-enum HelixCommentary {
-    static let inset: CGFloat = 12
-    static let width: CGFloat = 2
-    static var accent: Color { .helixMint.opacity(0.55) }
-}
-
 /// The same renderer is used for a live answer and a reopened agent result.
 struct HelixMarkdown: View {
     @Environment(\.helixType) private var type
@@ -25,13 +18,6 @@ struct HelixMarkdown: View {
                        commentary: commentary, streaming: streaming, showsCopyButton: showsCopyButton,
                        answeredAt: answeredAt, type: type)
             .equatable()
-            .padding(.leading, commentary ? HelixCommentary.inset : 0)
-            .overlay(alignment: .leading) {
-                if commentary {
-                    Rectangle().fill(HelixCommentary.accent).frame(width: HelixCommentary.width)
-                        .allowsHitTesting(false).accessibilityHidden(true)
-                }
-            }
     }
 }
 
@@ -81,8 +67,8 @@ private struct MarkdownAnswer: View, Equatable {
             }
             let canCopy = showsCopyButton && !blocks.isEmpty && !commentary && !streaming
             let time = streaming || commentary || blocks.isEmpty ? 0 : answeredAt
-            if canCopy || !sources.isEmpty || time > 0 {
-                MarkdownActions(text: canCopy ? text : nil, sources: sources, hover: hover, answeredAt: time)
+            if canCopy || time > 0 {
+                MarkdownActions(text: canCopy ? MarkdownCitations.clean(text).text : nil, hover: hover, answeredAt: time)
                     .padding(.top, 4)
             }
         }
@@ -245,13 +231,12 @@ private struct MarkdownAnswer: View, Equatable {
         }
         let canCopy = !blocks.isEmpty && !commentary && !streaming
         let time = streaming || commentary || blocks.isEmpty ? 0 : answeredAt
-        if canCopy || !sources.isEmpty || time > 0 {
+        if canCopy || time > 0 {
             var hasher = Hasher()
             hasher.combine(canCopy ? text : nil)
             hasher.combine(commentary)
             hasher.combine(time)
-            for source in sources { hasher.combine(source.url); hasher.combine(source.title); hasher.combine(source.number) }
-            let actions = MarkdownActions(text: canCopy ? text : nil, sources: sources, hover: hover, answeredAt: time)
+            let actions = MarkdownActions(text: canCopy ? MarkdownCitations.clean(text).text : nil, hover: hover, answeredAt: time)
             pieces.append(Piece(id: "actions", gap: 4, content: hasher.finalize(), height: 24,
                                 shown: .hosted {
                                     HelixPerf.hosting("actions")
@@ -425,63 +410,23 @@ private struct MarkdownSection: View, Equatable {
 
 private struct MarkdownActions: View {
     let text: String?
-    let sources: [MarkdownSource]
     let hover: MarkdownHover
     let answeredAt: Int64
-    @State private var expanded = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                if !sources.isEmpty {
-                    Button { expanded.toggle() } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "globe")
-                            Text(sources.count == 1 ? "1 source" : "\(sources.count) sources")
-                            Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                                .font(.system(size: 9, weight: .medium))
-                        }
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Color.helixOutput)
-                        .frame(minHeight: 24).contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityHint(expanded ? "Hide sources" : "Show sources")
-                }
-                if answeredAt > 0 {
-                    let date = Date(timeIntervalSince1970: Double(answeredAt))
-                    Text(date, style: .time)
-                        .font(.system(size: 11.5)).monospacedDigit()
-                        .foregroundStyle(Color.helixMuted)
-                        .textSelection(.disabled)
-                        .help(HelixFormat.date(answeredAt))
-                }
-                if let text {
-                    // The glyph, not its hover box, lines up with the text.
-                    HelixCopyButton(text: text, label: "Copy response", visible: hover.inside)
-                        .padding(.leading, sources.isEmpty && answeredAt == 0 ? -5 : 0)
-                }
+        HStack(spacing: 8) {
+            if answeredAt > 0 {
+                let date = Date(timeIntervalSince1970: Double(answeredAt))
+                Text(date, style: .time)
+                    .font(.system(size: 11.5)).monospacedDigit()
+                    .foregroundStyle(Color.helixMuted)
+                    .textSelection(.disabled)
+                    .help(HelixFormat.date(answeredAt))
             }
-            if expanded {
-                ForEach(sources, id: \.number) { source in
-                    Link(destination: source.url) {
-                        HStack(spacing: 7) {
-                            Text("\(source.number)").monospacedDigit()
-                                .foregroundStyle(Color.helixOutput).frame(minWidth: 20)
-                            Text(verbatim: source.title).lineLimit(2).multilineTextAlignment(.leading)
-                            if let host = source.url.host, host != source.title {
-                                Text(verbatim: host).lineLimit(1).foregroundStyle(Color.helixOutput)
-                            }
-                            Image(systemName: "arrow.up.right").font(.caption)
-                        }
-                        .font(.callout).frame(minHeight: 22)
-                    }
-                    .help(source.url.absoluteString)
-                    .contextMenu {
-                        Button("Copy Link") { HelixFormat.copy(source.url.absoluteString) }
-                        Button("Open in Default Browser") { NSWorkspace.shared.open(source.url) }
-                    }
-                }
+            if let text {
+                // The glyph, not its hover box, lines up with the text.
+                HelixCopyButton(text: text, label: "Copy response", visible: hover.inside)
+                    .padding(.leading, answeredAt == 0 ? -5 : 0)
             }
         }
     }

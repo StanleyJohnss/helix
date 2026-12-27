@@ -361,7 +361,7 @@ struct MarkdownSegment {
     /// `blocks` is what the text was read into already, on another thread.
     static func of(_ text: String, sources: [MarkdownSource], blocks: [MarkdownBlock]? = nil) -> MarkdownParsed {
         var key = text
-        for source in sources { key += "\u{0}\(source.url.absoluteString) \(source.start) \(source.end) \(source.title)" }
+        for source in sources { key += "\u{0}\(source.url.absoluteString) \(source.start) \(source.end) \(source.number)" }
         if let known = cache.object(forKey: key as NSString) { return known }
         let parsed = MarkdownParsed(blocks ?? HelixPerf.time("parse", bytes: text.utf8.count) {
             HelixMarkdown.parse(text, sources: sources)

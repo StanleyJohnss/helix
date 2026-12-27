@@ -332,6 +332,7 @@ def scenario(home):
     paging_out_beside_a_view(home, first[0])
     closing_while_output_arrives(home, first[0])
     compact_steps(home, first[0])
+    live_update(home, first[0])
     agent_error(home, first[0])
     job_history(home, first[0])
     agent_history(home, first[0])
@@ -432,10 +433,10 @@ def turn_line(home, project):
             kinds = seen["row_kinds"]
             assert kinds[:2] in (["user", "tail"], ["user", "header"]), kinds
             steps_shown = {"summary", "command", "group"} & set(kinds)
-            assert bool(steps_shown) == (opened and seen is not thinking), (opened, kinds)
+            assert bool(steps_shown) == (opened and seen is not thinking and seen is not done), (opened, kinds)
         assert "answer" in writing["row_kinds"] and "answer" in done["row_kinds"]
         assert done["run_status"] == ["header"]
-    print("Passed Thinking, Working, Writing a reply and Worked for on one line, with steps kept closed or open")
+    print("Passed Thinking, Working, Writing a reply and Worked for on one line, with steps folded on completion")
 
 
 def long_turn(home, project):
@@ -445,9 +446,11 @@ def long_turn(home, project):
 
     notes = {"type": "message", "role": "assistant", "phase": "commentary", "repeat": 400,
              "content": [{"type": "output_text", "text": "Sample.", "annotations": []}]}
-    wait = {"name": "wait", "args": {"seconds": 3600, "for": "timer"}}
+    # Wait on a question so the turn keeps its disclosure while we page through it.
+    ask = {"name": "ask", "args": {"questions": [{"id": "range", "title": "Which days?"}]}}
+    wait = {"name": "wait", "args": {"for": "answer"}}
     script = [[command("while test ! -f steer; do sleep 0.1; done")],
-              [notes, command("true")], [notes, command("true")], [notes, wait]]
+              [notes, command("true")], [notes, command("true")], [notes, ask, wait]]
     go = Path(project["path"]) / "steer"
     go.unlink(missing_ok=True)
     thread = call(home, "thread.create", project=project["id"], title="Long turn")["id"]
@@ -571,6 +574,38 @@ def compact_steps(home, project):
     print("Passed mixed steps, commentary and a one-line failed command")
 
 
+def live_update(home, project):
+    """A live update separates completed steps and leaves the running command in view."""
+    thread = call(home, "thread.create", project=project["id"], title="Live update")["id"]
+
+    def command(text):
+        return {"name": "workspace", "args": {"op": "bash", "command": text, "timeout_secs": 60}}
+
+    update = {"type": "message", "role": "assistant", "phase": "commentary",
+              "content": [{"type": "output_text", "text": "I found the files.", "annotations": []}]}
+    script = [[command("true"), command("true")], [update, command("exit 1"),
+               command("while test ! -f checked; do sleep 0.1; done")], ["Done."]]
+    call(home, "send", thread=thread, text="fixture:" + json.dumps(script))
+    wait_for(lambda: any("test ! -f checked" in e["data"].get("command", "")
+                         for e in call(home, "snapshot", thread=thread)["events"] if e["kind"] == "tool"),
+             "The last command did not start")
+    show, view = {"cmd": "show", "thread": thread}, {"cmd": "inspect"}
+    group = {"cmd": "history", "level": "group", "align": False}
+    result = interface(home, [show, view, group, dict(group, index=1), view,
+                              {"cmd": "touch", "path": str(Path(project["path"]) / "checked")},
+                              {"cmd": "wait", "status": "completed"}, view,
+                              {"cmd": "history", "level": "turn", "align": False}, view, group, view])
+    live, first, second, expanded = result[1:5]
+    assert live["row_kinds"] == ["user", "tail", "group", "note", "group", "command"], live["row_kinds"]
+    assert [first["summary"], second["summary"]] == ["2 steps", "1 step"]
+    assert expanded["row_kinds"].count("command") == 4, expanded["row_kinds"]
+    done, history, details = result[7:12:2]
+    assert done["row_kinds"] == ["user", "header", "answer"], done["row_kinds"]
+    assert history["row_kinds"] == ["user", "header", "group", "note", "group", "answer"], history["row_kinds"]
+    assert details["row_kinds"].count("command") == 2, details["row_kinds"]
+    print("Passed live progress, automatic collapse on completion and reopening one group")
+
+
 def agent_error(home, project):
     """An agent's error shows while the turn works, and is a step of it afterwards."""
     wait = {"name": "wait", "args": {"seconds": 3600, "for": "timer"}}
@@ -636,8 +671,7 @@ def agent_history(home, project):
     assert [row["tab"] for row in (activity, changes, memory)] == ["activity", "changes", "memory"]
     assert escaped["tab"] == "activity" and "activity_id" not in escaped
     assert "Run timeline" not in activity["labels"]
-    assert 0 < activity["summary_height"] <= 30, activity["summary_height"]
-    print("Passed one-line return, agent detail, Back to the activity summary, Changes and Memory")
+    print("Passed one-line return, agent detail, Back to the activity list, Changes and Memory")
 
 
 def job_history(home, project):
@@ -656,11 +690,10 @@ def job_history(home, project):
     show = {"cmd": "show", "thread": thread}
     group = {"cmd": "history", "level": "group"}
     operation = {"cmd": "history", "level": "command", "index": 1}
-    turn = {"cmd": "history", "level": "turn", "align": False}
-    pending = interface(home, [show, {"cmd": "wait", "status": "waiting"}, {"cmd": "inspect"}, turn, group, operation])
-    closed = next(row for row in pending if "row_kinds" in row)
-    assert closed["row_kinds"] == ["user", "tail"], closed["row_kinds"]
-    assert pending[-3]["summary"] == "Checking the job history"
+    pending = interface(home, [show, {"cmd": "wait", "status": "waiting"}, {"cmd": "inspect"}, group, operation])
+    waiting = next(row for row in pending if "row_kinds" in row)
+    assert waiting["row_kinds"] == ["user", "group", "command"], waiting["row_kinds"]
+    assert pending[-3]["summary"] == "1 step"
     assert pending[-2]["status"] == "running"
     assert not pending[-2]["time"], "The launch receipt must not replace the live clock"
     [live] = call(home, "snapshot", thread=thread)["background_commands"]
