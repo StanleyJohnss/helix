@@ -2,7 +2,7 @@
 //! The file is plain JSON. Any number may be an expression over parameters.
 use crate::{
     expr,
-    fields::{Fields, Scope},
+    fields::{Fields, REACH, Scope},
     mesh::{Pose, V, norm, unit},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -317,7 +317,7 @@ pub fn materials() -> BTreeMap<&'static str, Material> {
 }
 
 /// Parameter order matters to the reader and `serde_json::Value` drops it.
-fn order(source: &str) -> Vec<String> {
+fn order(source: &str) -> Result<Vec<String>> {
     struct Names(Vec<String>);
     impl<'de> serde::Deserialize<'de> for Names {
         fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
@@ -345,10 +345,9 @@ fn order(source: &str) -> Vec<String> {
     struct Outer {
         params: Option<Names>,
     }
-    serde_json::from_str::<Outer>(source)
-        .ok()
-        .and_then(|o| o.params)
-        .map_or(vec![], |p| p.0)
+    // A duplicate params object is ambiguous. Value kept only the last one.
+    let outer: Outer = serde_json::from_str(source).context("model.params")?;
+    Ok(outer.params.map_or_else(Vec::new, |p| p.0))
 }
 
 impl Model {
@@ -374,7 +373,7 @@ impl Model {
         }
         let title = top.try_text("title")?.unwrap_or("Untitled").to_owned();
         let description = top.try_text("description")?.unwrap_or_default().to_owned();
-        let (params, values) = params(top.get("params"), order(source), set)?;
+        let (params, values) = params(top.get("params"), order(source)?, set)?;
         let shapes = match top.get("shapes") {
             None => BTreeMap::new(),
             Some(v) => v
@@ -399,7 +398,7 @@ impl Model {
         let (stress, motion) = simulation(top.get("simulation"), &scope, &parts)?;
         top.get("tolerance");
         top.finish()?;
-        Ok(Self {
+        let model = Self {
             title,
             description,
             tolerance,
@@ -409,7 +408,22 @@ impl Model {
             stress,
             motion,
             scope,
-        })
+        };
+        // Ordinary coordinates are bounded by REACH. Slides can travel farther,
+        // and finite distances may overflow when several of them add up.
+        if model
+            .joints
+            .iter()
+            .any(|j| j.kind == JointKind::Prismatic && j.value.abs() > REACH)
+        {
+            for (i, pose) in model.poses().iter().enumerate() {
+                ensure!(
+                    pose.0.iter().all(|row| row[3].is_finite()),
+                    "model.parts[{i}]: the combined joint position must be finite."
+                );
+            }
+        }
+        Ok(model)
     }
 
     pub fn part(&self, id: &str) -> Result<usize> {
@@ -656,7 +670,9 @@ fn custom(source: Option<&Value>, scope: &Scope) -> Result<BTreeMap<String, Mate
 }
 
 fn hex(color: &str) -> Option<[f64; 3]> {
-    let digits = color.strip_prefix('#').filter(|d| d.len() == 6)?;
+    let digits = color
+        .strip_prefix('#')
+        .filter(|d| d.len() == 6 && d.bytes().all(|b| b.is_ascii_hexdigit()))?;
     let n = u32::from_str_radix(digits, 16).ok()?;
     Some([16, 8, 0].map(|s| f64::from(n >> s & 255) / 255.0))
 }
@@ -821,6 +837,10 @@ fn assembly(
         ensure!(
             own[at].1.is_none(),
             "{path}.follows: these joints follow each other in a circle."
+        );
+        ensure!(
+            ratio.is_finite() && value.is_finite(),
+            "{path}.follows: the combined ratio and joint value must be finite."
         );
         if let Some([low, high]) = joints[i].limits.filter(|_| own[i].1.is_some()) {
             ensure!(

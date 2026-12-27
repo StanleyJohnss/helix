@@ -85,26 +85,26 @@ fn shown(p: &Param) -> String {
 }
 
 /// The operations of a part, with the shared shapes they use.
-fn tree(shape: &Value, shapes: &BTreeMap<String, Value>) -> Vec<Value> {
-    fn collect(at: &Value, shapes: &BTreeMap<String, Value>, seen: &mut BTreeMap<String, Value>) {
+fn tree<'a>(model: &'a Model, id: &str) -> Option<Vec<&'a Value>> {
+    let root = &model.parts.iter().find(|part| part.id == id)?.shape;
+    // A shallow JSON file can link thousands of shapes, including cycles.
+    let mut pending = vec![root];
+    let mut seen = BTreeMap::new();
+    while let Some(at) = pending.pop() {
         if at["op"] == "use"
             && let Some(name) = at["shape"].as_str()
-            && let Some(shape) = shapes.get(name)
-            && seen.insert(name.to_owned(), shape.clone()).is_none()
+            && let Some(shape) = model.scope.shapes.get(name)
+            && seen.insert(name, shape).is_none()
         {
-            collect(shape, shapes, seen);
+            pending.push(shape);
         }
         match at {
-            Value::Array(list) => list.iter().for_each(|v| collect(v, shapes, seen)),
-            Value::Object(map) => map.values().for_each(|v| collect(v, shapes, seen)),
+            Value::Array(list) => pending.extend(list),
+            Value::Object(map) => pending.extend(map.values()),
             _ => {}
         }
     }
-    let mut seen = BTreeMap::new();
-    collect(shape, shapes, &mut seen);
-    std::iter::once(shape.clone())
-        .chain(seen.into_values())
-        .collect()
+    Some(std::iter::once(root).chain(seen.into_values()).collect())
 }
 
 /// Joints, stress cases and the motion setup as they are written, so that a
@@ -196,7 +196,15 @@ pub fn compare_with(
                 let sizes = built
                     .and_then(|values| values.get(i))
                     .map_or("", String::as_str);
-                let place = [0, 1, 2].map(|i| number((pose.0[i][3] * 100.0).round() / 100.0));
+                let place = pose.0.map(|row| {
+                    let coordinate = row[3];
+                    // Scaling an already integral coordinate can overflow.
+                    if coordinate.fract() == 0.0 {
+                        number(coordinate)
+                    } else {
+                        number((coordinate * 100.0).round() / 100.0)
+                    }
+                });
                 let text = format!("{sizes}{}, at {}", part.material.name, place.join(", "));
                 (part.id.clone(), part.name.clone(), text)
             })
@@ -206,11 +214,7 @@ pub fn compare_with(
         let (old, new) = (summary(&old, olds), summary(&new, news));
         for (id, name, text) in &new {
             let was = old.iter().find(|o| o.0 == *id);
-            let shape = |model: &Model| {
-                let part = model.parts.iter().find(|p| p.id == *id)?;
-                Some(tree(&part.shape, &model.scope.shapes))
-            };
-            let reshaped = was.is_some() && shape(from) != shape(to);
+            let reshaped = was.is_some() && tree(from, id) != tree(to, id);
             if !reshaped && was.is_some_and(|o| o.2 == *text) {
                 continue;
             }

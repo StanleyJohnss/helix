@@ -17,7 +17,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use manifold_rust::types::OpType;
 use serde_json::Value;
 use std::{
-    collections::{HashMap, hash_map::DefaultHasher},
+    collections::{HashMap, HashSet, hash_map::DefaultHasher},
     hash::{Hash, Hasher},
     sync::{
         Mutex,
@@ -367,42 +367,44 @@ impl Hasher for Twice {
 
 impl Eval<'_> {
     fn key(&self, kind: u8, scope: &Scope, value: &Value, name: Option<&str>) -> [u64; 2] {
-        fn walk(v: &Value, scope: &Scope, h: &mut Twice, shapes: &mut Vec<String>) {
-            match v {
-                Value::Null => 0u8.hash(h),
-                Value::Bool(b) => (1u8, b).hash(h),
-                Value::Number(n) => (2u8, n.as_f64().map(f64::to_bits)).hash(h),
-                Value::String(s) => {
-                    (3u8, s).hash(h);
-                    for word in expr::names(s) {
-                        if let Some(v) = scope.values.get(word) {
-                            v.to_bits().hash(h);
-                        }
-                    }
-                    if !shapes.contains(s)
-                        && let Some(shape) = scope.shapes.get(s)
-                    {
-                        shapes.push(s.clone());
-                        walk(shape, scope, h, shapes);
-                    }
-                }
-                Value::Array(l) => {
-                    (4u8, l.len()).hash(h);
-                    l.iter().for_each(|v| walk(v, scope, h, shapes));
-                }
-                Value::Object(m) => {
-                    (5u8, m.len()).hash(h);
-                    for (k, v) in m {
-                        k.hash(h);
-                        walk(v, scope, h, shapes);
-                    }
-                }
-            }
-        }
         let mut h = Twice([DefaultHasher::new(), DefaultHasher::new()]);
         h.0[1].write_u8(1);
         (kind, self.tolerance.to_bits(), name).hash(&mut h);
-        walk(value, scope, &mut h, &mut vec![]);
+        // Named shapes can form long chains before the evaluator checks depth.
+        // Visit each definition once and hash each key just before its value.
+        let mut shapes = HashSet::new();
+        let mut pending = vec![(None::<&str>, value)];
+        while let Some((key, v)) = pending.pop() {
+            if let Some(key) = key {
+                key.hash(&mut h);
+            }
+            match v {
+                Value::Null => 0u8.hash(&mut h),
+                Value::Bool(b) => (1u8, b).hash(&mut h),
+                Value::Number(n) => (2u8, n.as_f64().map(f64::to_bits)).hash(&mut h),
+                Value::String(s) => {
+                    (3u8, s).hash(&mut h);
+                    for word in expr::names(s) {
+                        if let Some(v) = scope.values.get(word) {
+                            v.to_bits().hash(&mut h);
+                        }
+                    }
+                    if let Some(shape) = scope.shapes.get(s)
+                        && shapes.insert(s)
+                    {
+                        pending.push((None, shape));
+                    }
+                }
+                Value::Array(l) => {
+                    (4u8, l.len()).hash(&mut h);
+                    pending.extend(l.iter().rev().map(|v| (None, v)));
+                }
+                Value::Object(m) => {
+                    (5u8, m.len()).hash(&mut h);
+                    pending.extend(m.iter().rev().map(|(k, v)| (Some(k.as_str()), v)));
+                }
+            }
+        }
         [h.0[0].finish(), h.0[1].finish()]
     }
 
@@ -1317,6 +1319,33 @@ mod tests {
         // Both boxes less their inside, 1 mm in from every wall.
         let inside = (18.0 * 8.0 * 2.0 - 64.0) * 9.0;
         assert!((left - (3000.0 - inside)).abs() < 25.0, "{left}");
+    }
+
+    #[test]
+    fn linked_shapes_reach_the_geometry_depth_check() -> Result<()> {
+        let mut model = Model::parse(&source(json!({"op": "use", "shape": "s0"})))?;
+        let shapes = std::sync::Arc::make_mut(&mut model.scope.shapes);
+        for i in 0..8192 {
+            shapes.insert(
+                format!("s{i}"),
+                json!({"op": "use", "shape": format!("s{}", i + 1)}),
+            );
+        }
+        shapes.insert("s8192".into(), json!({"op": "sphere", "r": "hole"}));
+        let cache = Cache::default();
+        let eval = Eval {
+            tolerance: model.tolerance,
+            cache: &cache,
+            nodes: AtomicUsize::new(0),
+            until: Instant::now() + PATIENCE,
+        };
+        let root = &model.parts[0].shape;
+        let before = eval.key(0, &model.scope, root, None);
+        model.scope.values.insert("hole".into(), 7.0);
+        assert_ne!(before, eval.key(0, &model.scope, root, None));
+        let error = model.build(&cache).err().expect("excessive depth");
+        assert!(format!("{error:#}").contains("operations are nested"));
+        Ok(())
     }
 
     #[test]
