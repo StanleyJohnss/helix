@@ -69,8 +69,6 @@ final class HelixMediaScheme: NSObject, WKURLSchemeHandler {
 @MainActor enum HelixViewerTheme {
     static func values(dark: Bool, contrast: Bool, reduceMotion: Bool, size: CGFloat,
                        style: HelixStyle = .current) -> [String: Any] {
-        let name: NSAppearance.Name = dark ? (contrast ? .accessibilityHighContrastDarkAqua : .darkAqua)
-            : (contrast ? .accessibilityHighContrastAqua : .aqua)
         var result: [String: Any] = ["dark": dark, "contrast": contrast, "reduceMotion": reduceMotion, "size": Double(size)]
         // Setting the empty string clears an old family on a reused web view.
         func family(_ face: String?) -> String {
@@ -80,8 +78,8 @@ final class HelixMediaScheme: NSObject, WKURLSchemeHandler {
         }
         result["textFace"] = family(style.textFace)
         result["monoFace"] = family(style.monoFace)
-        let colors = style.colors
-        let table: [(String, Color)] = [
+        let colors = style.palette
+        let table: [(String, HelixTone)] = [
             ("canvas", colors.canvas), ("sidebar", colors.sidebar), ("surface", colors.surface), ("ink", colors.ink),
             ("well", colors.well), ("frame", colors.frame),
             ("output", colors.output), ("muted", colors.muted), ("faint", colors.faint), ("line", colors.line),
@@ -91,13 +89,10 @@ final class HelixMediaScheme: NSObject, WKURLSchemeHandler {
             ("syntaxString", colors.syntaxString), ("syntaxLiteral", colors.syntaxLiteral),
             ("syntaxKeyword", colors.syntaxKeyword), ("syntaxName", colors.syntaxName), ("syntaxRemoved", colors.syntaxRemoved)
         ]
-        NSAppearance(named: name)?.performAsCurrentDrawingAppearance {
-            for (key, color) in table {
-                guard let tone = NSColor(color).usingColorSpace(.sRGB) else { continue }
-                result[key] = String(format: "rgba(%d,%d,%d,%.3f)", Int((tone.redComponent * 255).rounded()),
-                                     Int((tone.greenComponent * 255).rounded()),
-                                     Int((tone.blueComponent * 255).rounded()), tone.alphaComponent)
-            }
+        for (key, color) in table {
+            let tone = color.sample(dark, contrast: contrast)
+            result[key] = String(format: "rgba(%d,%d,%d,%.3f)", tone.hex >> 16, tone.hex >> 8 & 255,
+                                 tone.hex & 255, tone.alpha)
         }
         return result
     }

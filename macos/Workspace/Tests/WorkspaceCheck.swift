@@ -692,6 +692,8 @@ private struct Failure: LocalizedError {
         try require(ink?.hasPrefix("rgba(") == true, "theme colors")
         // A background tab can receive a save and a theme switch in one update.
         // Keep its editor, apply the new theme and clear both faces on switching back.
+        let increased = HelixViewerTheme.values(dark: true, contrast: true, reduceMotion: true, size: 14, style: .instrument)
+        try require(increased["ink"] as? String == "rgba(255,255,255,1.000)", "viewer missed Increase Contrast")
         let ledger = HelixViewerTheme.values(dark: false, contrast: false, reduceMotion: true, size: 14, style: .ledger)
         let themed = try await web.callAsyncJavaScript("""
             const before = V.theme, field = document.querySelector('textarea');

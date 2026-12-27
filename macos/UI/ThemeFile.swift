@@ -47,7 +47,7 @@ struct HelixThemeFile: Codable {
         var extra: [String: String]?
         var twist: [String]?
 
-        typealias ColorPath = WritableKeyPath<HelixColors, Color> & Sendable
+        typealias ColorPath = WritableKeyPath<HelixColors, HelixTone> & Sendable
         static let fields: [(String, WritableKeyPath<Self, String?> & Sendable, ColorPath)] = [
             ("canvas", \.canvas, \.canvas), ("side", \.side, \.sidebar), ("surface", \.surface, \.surface),
             ("well", \.well, \.well), ("ink", \.ink, \.ink), ("output", \.output, \.output), ("muted", \.muted, \.muted),
@@ -68,8 +68,8 @@ struct HelixThemeFile: Codable {
         ]
 
         func swatch(_ dark: Bool) throws -> HelixSwatch {
-            func value(_ text: String?, _ fallback: Color) throws -> Int {
-                try text.map(hex) ?? rgba(fallback, dark).hex
+            func value(_ text: String?, _ fallback: HelixTone) throws -> Int {
+                try text.map(hex) ?? fallback.sample(dark).hex
             }
             let c = HelixColors.instrument
             var result = try HelixSwatch(
@@ -97,21 +97,14 @@ struct HelixThemeFile: Codable {
         return value
     }
 
-    private struct RGBA {
-        var hex: Int
-        var alpha: CGFloat
-        var text: String { String(format: "#%06X", hex) }
-    }
-
-    private static func rgba(_ color: Color, _ dark: Bool, contrast: Bool = false) -> RGBA {
-        let name: NSAppearance.Name = dark ? (contrast ? .accessibilityHighContrastDarkAqua : .darkAqua)
-            : (contrast ? .accessibilityHighContrastAqua : .aqua)
-        var result = RGBA(hex: 0, alpha: 1)
+    /// Decorative offsets and the effort strand have no separate contrast setting.
+    private static func rgba(_ color: Color, _ dark: Bool) -> HelixTone.Sample {
+        let name: NSAppearance.Name = dark ? .darkAqua : .aqua
+        var result = HelixTone.Sample(hex: 0, alpha: 1)
         NSAppearance(named: name)?.performAsCurrentDrawingAppearance {
             guard let value = NSColor(color).usingColorSpace(.sRGB) else { return }
             let bytes = [value.redComponent, value.greenComponent, value.blueComponent].map { Int(($0 * 255).rounded()) }
-            result.hex = bytes[0] << 16 | bytes[1] << 8 | bytes[2]
-            result.alpha = value.alphaComponent
+            result = HelixTone.Sample(hex: bytes[0] << 16 | bytes[1] << 8 | bytes[2], alpha: value.alphaComponent)
         }
         return result
     }
@@ -123,11 +116,11 @@ struct HelixThemeFile: Codable {
     }
 
     private static func palette(_ style: HelixStyle, dark: Bool) -> Palette {
-        let colors = style.colors
+        let colors = style.palette
         var palette = Palette()
         var alpha: [String: CGFloat] = [:], contrast: [String: String] = [:]
-        func swatch(_ key: String, _ color: Color) -> String {
-            let normal = rgba(color, dark), high = rgba(color, dark, contrast: true)
+        func swatch(_ key: String, _ color: HelixTone) -> String {
+            let normal = color.sample(dark), high = color.sample(dark, contrast: true)
             if normal.alpha != 1 { alpha[key] = normal.alpha }
             // Equal colors can be an explicit override of the raised ink.
             if normal.hex != high.hex || normal.alpha != high.alpha || ["output", "muted", "line", "frame"].contains(key) {
@@ -136,7 +129,7 @@ struct HelixThemeFile: Codable {
             return normal.text
         }
         for (name, field, color) in Palette.fields { palette[keyPath: field] = swatch(name, colors[keyPath: color]) }
-        palette.syntax = Palette.code.mapValues { rgba(colors[keyPath: $0], dark).text }
+        palette.syntax = Palette.code.mapValues { colors[keyPath: $0].sample(dark).text }
         // Only write extended roles when normal swatch derivation would differ.
         if let base = try? palette.swatch(dark) {
             let derived = HelixColors(light: base, dark: base)
@@ -144,8 +137,7 @@ struct HelixThemeFile: Codable {
             for (name, field) in Palette.additional {
                 let actual = colors[keyPath: field], standard = derived[keyPath: field]
                 if [false, true].contains(where: { high in
-                    let a = rgba(actual, dark, contrast: high), b = rgba(standard, dark, contrast: high)
-                    return a.hex != b.hex || a.alpha != b.alpha
+                    actual.sample(dark, contrast: high) != standard.sample(dark, contrast: high)
                 }) { extra[name] = swatch(name, actual) }
             }
             if !extra.isEmpty { palette.extra = extra }
@@ -198,27 +190,27 @@ struct HelixThemeFile: Codable {
 
     private static func colors(_ l: Palette, _ d: Palette) throws -> HelixColors {
         var result = try HelixColors(light: l.swatch(false), dark: d.swatch(true))
-        func override(_ key: String, _ field: WritableKeyPath<HelixColors, Color>,
+        func override(_ key: String, _ field: WritableKeyPath<HelixColors, HelixTone>,
                       defaultLight: Bool = false, defaultDark: Bool = false) throws {
             let custom = result[keyPath: field], inherited = HelixColors.instrument[keyPath: field]
-            let light = rgba(defaultLight ? inherited : custom, false)
-            let dark = rgba(defaultDark ? inherited : custom, true)
+            let light = (defaultLight ? inherited : custom).sample(false)
+            let dark = (defaultDark ? inherited : custom).sample(true)
             let day = try l.extra?[key].map(hex) ?? light.hex
             let night = try d.extra?[key].map(hex) ?? dark.hex
-            result[keyPath: field] = try HelixTone.tone(day, night,
+            result[keyPath: field] = try HelixTone(day, night,
                 opacity(l.alpha?[key] ?? light.alpha), opacity(d.alpha?[key] ?? dark.alpha),
                 contrast: d.contrast?[key].map(hex), lightContrast: l.contrast?[key].map(hex))
         }
         for (name, input, field) in Palette.fields {
             // A missing Instrument overlay inherits its transparency too.
             var lightAlpha = l.alpha?[name], darkAlpha = d.alpha?[name]
-            if l[keyPath: input] == nil { lightAlpha = lightAlpha ?? rgba(HelixColors.instrument[keyPath: field], false).alpha }
-            if d[keyPath: input] == nil { darkAlpha = darkAlpha ?? rgba(HelixColors.instrument[keyPath: field], true).alpha }
+            if l[keyPath: input] == nil { lightAlpha = lightAlpha ?? HelixColors.instrument[keyPath: field].sample(false).alpha }
+            if d[keyPath: input] == nil { darkAlpha = darkAlpha ?? HelixColors.instrument[keyPath: field].sample(true).alpha }
             if lightAlpha != nil || darkAlpha != nil || l.contrast?[name] != nil || d.contrast?[name] != nil {
                 let color = result[keyPath: field]
-                let day = rgba(color, false), night = rgba(color, true)
-                let highDay = rgba(color, false, contrast: true), highNight = rgba(color, true, contrast: true)
-                result[keyPath: field] = try HelixTone.tone(day.hex, night.hex, opacity(lightAlpha), opacity(darkAlpha),
+                let day = color.sample(false), night = color.sample(true)
+                let highDay = color.sample(false, contrast: true), highNight = color.sample(true, contrast: true)
+                result[keyPath: field] = try HelixTone(day.hex, night.hex, opacity(lightAlpha), opacity(darkAlpha),
                     contrast: d.contrast?[name].map(hex) ?? (night.hex == highNight.hex ? nil : highNight.hex),
                     lightContrast: l.contrast?[name].map(hex) ?? (day.hex == highDay.hex ? nil : highDay.hex))
             }
@@ -346,12 +338,12 @@ struct HelixThemeFile: Codable {
             let day = day ?? first, night = night ?? first
             guard !day.isEmpty, day.count == night.count
             else { throw Problem("Use the same number of twist colors in both modes.") }
-            style.twist = try zip(day, night).map { try HelixTone.tone(Self.hex($0), Self.hex($1)) }
+            style.twist = try zip(day, night).map { try HelixTone(Self.hex($0), Self.hex($1)).color }
         }
         func color(_ offset: Offset) throws -> Color {
             guard abs(offset.x) <= 10_000, abs(offset.y) <= 10_000 else { throw Problem("Check the shadow offsets.") }
-            return try HelixTone.tone(Self.hex(offset.color), Self.hex(offset.darkColor ?? offset.color),
-                                      Self.opacity(offset.alpha), Self.opacity(offset.darkAlpha ?? offset.alpha))
+            return try HelixTone(Self.hex(offset.color), Self.hex(offset.darkColor ?? offset.color),
+                                      Self.opacity(offset.alpha), Self.opacity(offset.darkAlpha ?? offset.alpha)).color
         }
         style.lift = try lift.map { HelixLift(color: try color($0), x: $0.x, y: $0.y) }
         if let echo {
@@ -363,11 +355,11 @@ struct HelixThemeFile: Codable {
 }
 
 extension HelixStyle {
-    /// Diagnose the same text, code and selection pairs as the built-in checks.
+    /// Warn about the main text, code and selection pairs in imported files.
     /// The owner can still choose a deliberately low-contrast theme.
     fileprivate var readabilityWarnings: [String] {
         typealias RGB = [Double]
-        let c = colors
+        let c = palette
         let texts = [("ink", c.ink), ("output", c.output), ("muted", c.muted), ("mint", c.mint),
                      ("azure", c.azure), ("iris", c.iris), ("rose", c.rose), ("moss", c.moss),
                      ("accent", c.accentText), ("bad", c.bad), ("amber", c.amber)]
@@ -377,39 +369,35 @@ extension HelixStyle {
         for dark in [false, true] where modes == .both || (modes == .dark) == dark {
             var worst = 4.5, pair = ""
             for high in [false, true] {
-                let name: NSAppearance.Name = dark ? (high ? .accessibilityHighContrastDarkAqua : .darkAqua)
-                    : (high ? .accessibilityHighContrastAqua : .aqua)
-                NSAppearance(named: name)?.performAsCurrentDrawingAppearance {
-                    func rgba(_ color: Color) -> RGB {
-                        guard let value = NSColor(color).usingColorSpace(.sRGB) else { return [0, 0, 0, 1] }
-                        return [value.redComponent, value.greenComponent, value.blueComponent, value.alphaComponent].map(Double.init)
-                    }
-                    func over(_ paint: RGB, _ base: RGB) -> RGB {
-                        (0..<3).map { paint[$0] * paint[3] + base[$0] * (1 - paint[3]) }
-                    }
-                    func luminance(_ color: RGB) -> Double {
-                        let linear = color.prefix(3).map { $0 <= 0.04045 ? $0 / 12.92 : pow(($0 + 0.055) / 1.055, 2.4) }
-                        return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
-                    }
-                    func check(_ text: RGB, _ base: RGB, _ label: String) {
-                        let top = luminance(over(text, base)), bottom = luminance(base)
-                        let ratio = (max(top, bottom) + 0.05) / (min(top, bottom) + 0.05)
-                        if ratio < worst { worst = ratio; pair = label + (high ? " with Increase Contrast" : "") }
-                    }
-                    let canvas = rgba(c.canvas), side = over(rgba(c.sidebar), canvas)
-                    let surface = over(rgba(c.surface), canvas), well = over(rgba(c.well), canvas)
-                    let backgrounds = [("canvas", canvas), ("side", side), ("surface", surface), ("well", well)]
-                    for (key, color) in texts {
-                        let text = rgba(color)
-                        for (target, background) in backgrounds { check(text, background, "\(key) on \(target)") }
-                    }
-                    for (key, color) in syntax { check(rgba(color), well, "syntax.\(key) on well") }
-                    let row = over(rgba(c.rowSelection), side)
-                    check(rgba(c.rowSelectionInk), row, "selected text")
-                    check(rgba(c.rowSelectionMark), row, "selected icons")
-                    check(rgba(c.sendInk), over(rgba(c.send), surface), "Send button")
-                    check(rgba(c.ink), over(rgba(c.bubble), canvas), "message bubble")
+                func rgba(_ color: HelixTone) -> RGB {
+                    let value = color.sample(dark, contrast: high).color
+                    return [value.redComponent, value.greenComponent, value.blueComponent, value.alphaComponent].map(Double.init)
                 }
+                func over(_ paint: RGB, _ base: RGB) -> RGB {
+                    (0..<3).map { paint[$0] * paint[3] + base[$0] * (1 - paint[3]) }
+                }
+                func luminance(_ color: RGB) -> Double {
+                    let linear = color.prefix(3).map { $0 <= 0.04045 ? $0 / 12.92 : pow(($0 + 0.055) / 1.055, 2.4) }
+                    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+                }
+                func check(_ text: RGB, _ base: RGB, _ label: String) {
+                    let top = luminance(over(text, base)), bottom = luminance(base)
+                    let ratio = (max(top, bottom) + 0.05) / (min(top, bottom) + 0.05)
+                    if ratio < worst { worst = ratio; pair = label + (high ? " with Increase Contrast" : "") }
+                }
+                let canvas = rgba(c.canvas), side = over(rgba(c.sidebar), canvas)
+                let surface = over(rgba(c.surface), canvas), well = over(rgba(c.well), canvas)
+                let backgrounds = [("canvas", canvas), ("side", side), ("surface", surface), ("well", well)]
+                for (key, color) in texts {
+                    let text = rgba(color)
+                    for (target, background) in backgrounds { check(text, background, "\(key) on \(target)") }
+                }
+                for (key, color) in syntax { check(rgba(color), well, "syntax.\(key) on well") }
+                let row = over(rgba(c.rowSelection), side)
+                check(rgba(c.rowSelectionInk), row, "selected text")
+                check(rgba(c.rowSelectionMark), row, "selected icons")
+                check(rgba(c.sendInk), over(rgba(c.send), surface), "Send button")
+                check(rgba(c.ink), over(rgba(c.bubble), canvas), "message bubble")
             }
             if !pair.isEmpty {
                 let ratio = String(format: "%.2f", worst)

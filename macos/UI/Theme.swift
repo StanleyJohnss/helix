@@ -21,7 +21,8 @@ struct HelixStyle: Identifiable, Equatable {
     private(set) var revision: String?
     var renderID: String { revision ?? id }
     var modes = Modes.both
-    var colors: HelixColors
+    let palette: HelixColors
+    var colors: HelixColors.Display { .init(palette: palette) }
     /// Display names for section colors whose saved keys predate this palette.
     var sectionColorNames: [String: String] = [:]
     /// Faces that macOS ships. `nil` means Inter, or the system font.
@@ -59,8 +60,8 @@ struct HelixStyle: Identifiable, Equatable {
         self.revision = revision
         self.id = id
         self.name = name
-        self.colors = colors
-        twist = [colors.mint, colors.azure, colors.iris]
+        palette = colors
+        twist = [colors.mint.color, colors.azure.color, colors.iris.color]
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id && lhs.revision == rhs.revision }
@@ -101,41 +102,79 @@ struct HelixEcho: Equatable {
 /// The semantic colors of one theme, each already aware of light, dark and
 /// Increase Contrast.
 struct HelixColors {
-    var canvas, sidebar, surface, popover, well: Color
-    var ink, output, muted, faint: Color
-    var line, frame, composerLine: Color
-    var hover, press, selection, tint: Color
-    var rowSelection, rowSelectionInk, rowSelectionMark, bubble, send, sendInk, knob: Color
-    var mint, azure, iris, rose, moss, machine: Color
-    var bad, amber, accentText, toggle: Color
-    var syntaxString, syntaxLiteral, syntaxKeyword, syntaxName, syntaxRemoved: Color
+    var canvas, sidebar, surface, popover, well: HelixTone
+    var ink, output, muted, faint: HelixTone
+    var line, frame, composerLine: HelixTone
+    var hover, press, selection, tint: HelixTone
+    var rowSelection, rowSelectionInk, rowSelectionMark, bubble, send, sendInk, knob: HelixTone
+    var mint, azure, iris, rose, moss, machine: HelixTone
+    var bad, amber, accentText, toggle: HelixTone
+    var syntaxString, syntaxLiteral, syntaxKeyword, syntaxName, syntaxRemoved: HelixTone
+
+    /// Views read dynamic colors by role. Each role owns one cached Color.
+    @dynamicMemberLookup
+    struct Display {
+        let palette: HelixColors
+        subscript(dynamicMember role: KeyPath<HelixColors, HelixTone>) -> Color {
+            palette[keyPath: role].color
+        }
+    }
 }
 
-/// Explicit sRGB with standard 1.0 headroom, so XDR displays never show
-/// brightness seams between SwiftUI layers and AppKit backing views.
-enum HelixTone {
+/// AppKit uses high-contrast appearance names for matching. Constructing an
+/// NSAppearance from one can return ordinary Aqua or nil. Keep the sRGB
+/// samples for exports, the WebKit viewer and checks on any display.
+final class HelixTone: Sendable {
+    struct Sample: Equatable, Sendable {
+        let hex: Int
+        let alpha: CGFloat
+
+        var color: NSColor { HelixTone.srgb(hex, alpha: alpha) }
+        var text: String { String(format: "#%06X", hex) }
+    }
+
+    private struct Variants: Sendable {
+        let light, dark: Sample
+        let highLight, highDark: Int?
+
+        func sample(_ night: Bool, contrast: Bool) -> Sample {
+            if contrast, let high = night ? highDark : highLight { return Sample(hex: high, alpha: 1) }
+            return night ? dark : light
+        }
+
+        func sample(_ name: NSAppearance.Name) -> Sample {
+            let night = name == .darkAqua || name == .accessibilityHighContrastDarkAqua
+            let high = name == .accessibilityHighContrastAqua || name == .accessibilityHighContrastDarkAqua
+            return sample(night, contrast: high)
+        }
+    }
+
+    private let variants: Variants
+    let color: Color
+
+    init(_ light: Int, _ dark: Int, _ lightAlpha: CGFloat = 1, _ darkAlpha: CGFloat = 1,
+         contrast: Int? = nil, lightContrast: Int? = nil) {
+        let values = Variants(light: Sample(hex: light, alpha: lightAlpha), dark: Sample(hex: dark, alpha: darkAlpha),
+                              highLight: lightContrast, highDark: contrast)
+        variants = values
+        color = Color(nsColor: NSColor(name: nil) { appearance in
+            let match = appearance.bestMatch(from: [.accessibilityHighContrastDarkAqua, .accessibilityHighContrastAqua,
+                                                    .darkAqua, .aqua])
+            return values.sample(match ?? .aqua).color
+        })
+    }
+
+    func sample(_ dark: Bool, contrast: Bool = false) -> Sample {
+        variants.sample(dark, contrast: contrast)
+    }
+
+    func sample(_ name: NSAppearance.Name) -> Sample { variants.sample(name) }
+
+    /// Standard headroom keeps SwiftUI and AppKit layers consistent on XDR displays.
     static func srgb(_ hex: Int, alpha: CGFloat = 1) -> NSColor {
         NSColor(srgbRed: CGFloat((hex >> 16) & 255) / 255,
                 green: CGFloat((hex >> 8) & 255) / 255,
                 blue: CGFloat(hex & 255) / 255, alpha: alpha)
-    }
-
-    static func tone(_ light: Int, _ dark: Int, _ lightAlpha: CGFloat = 1, _ darkAlpha: CGFloat = 1,
-                     contrast: Int? = nil, lightContrast: Int? = nil) -> Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
-            let match = appearance.bestMatch(from: [.accessibilityHighContrastDarkAqua, .accessibilityHighContrastAqua,
-                                                    .darkAqua, .aqua])
-            switch match {
-            case .accessibilityHighContrastAqua:
-                if let lightContrast { return srgb(lightContrast) }
-                fallthrough
-            case .aqua: return srgb(light, alpha: lightAlpha)
-            case .accessibilityHighContrastDarkAqua:
-                if let contrast { return srgb(contrast) }
-                fallthrough
-            default: return srgb(dark, alpha: darkAlpha)
-            }
-        })
     }
 }
 
@@ -162,13 +201,13 @@ extension HelixColors {
     /// A theme with one mode passes the same swatch twice. Increase Contrast
     /// pushes secondary text and lines toward the ink.
     init(light l: HelixSwatch, dark d: HelixSwatch) {
-        func c(_ key: KeyPath<HelixSwatch, Int>) -> Color { HelixTone.tone(l[keyPath: key], d[keyPath: key]) }
-        func raised(_ key: KeyPath<HelixSwatch, Int>, to target: KeyPath<HelixSwatch, Int>) -> Color {
-            HelixTone.tone(l[keyPath: key], d[keyPath: key],
+        func c(_ key: KeyPath<HelixSwatch, Int>) -> HelixTone { HelixTone(l[keyPath: key], d[keyPath: key]) }
+        func raised(_ key: KeyPath<HelixSwatch, Int>, to target: KeyPath<HelixSwatch, Int>) -> HelixTone {
+            HelixTone(l[keyPath: key], d[keyPath: key],
                            contrast: d[keyPath: target], lightContrast: l[keyPath: target])
         }
-        func wash(_ alphaLight: CGFloat, _ alphaDark: CGFloat) -> Color {
-            HelixTone.tone(l.ink, d.ink, alphaLight, alphaDark)
+        func wash(_ alphaLight: CGFloat, _ alphaDark: CGFloat) -> HelixTone {
+            HelixTone(l.ink, d.ink, alphaLight, alphaDark)
         }
         canvas = c(\.canvas); sidebar = c(\.side); surface = c(\.surface); popover = c(\.surface); well = c(\.well)
         ink = c(\.ink); output = raised(\.output, to: \.ink); muted = raised(\.muted, to: \.output)
@@ -181,18 +220,17 @@ extension HelixColors {
         mint = c(\.mint); azure = c(\.azure); iris = c(\.iris); rose = c(\.rose); moss = c(\.moss)
         machine = c(\.muted); bad = c(\.bad); amber = c(\.amber); accentText = c(\.mint); toggle = c(\.azure)
         let day = l.code, night = d.code
-        syntaxString = HelixTone.tone(day.string, night.string)
-        syntaxLiteral = HelixTone.tone(day.literal, night.literal)
-        syntaxKeyword = HelixTone.tone(day.keyword, night.keyword)
-        syntaxName = HelixTone.tone(day.name, night.name)
-        syntaxRemoved = HelixTone.tone(day.removed, night.removed)
+        syntaxString = HelixTone(day.string, night.string)
+        syntaxLiteral = HelixTone(day.literal, night.literal)
+        syntaxKeyword = HelixTone(day.keyword, night.keyword)
+        syntaxName = HelixTone(day.name, night.name)
+        syntaxRemoved = HelixTone(day.removed, night.removed)
     }
 
     static let instrument: HelixColors = {
-        let tone = HelixTone.tone
         func t(_ light: Int, _ dark: Int, _ lightAlpha: CGFloat = 1, _ darkAlpha: CGFloat = 1,
-               contrast: Int? = nil) -> Color {
-            tone(light, dark, lightAlpha, darkAlpha, contrast, nil)
+               contrast: Int? = nil) -> HelixTone {
+            HelixTone(light, dark, lightAlpha, darkAlpha, contrast: contrast)
         }
         // Surfaces: one cool neutral ramp.
         let canvas = t(0xFFFFFF, 0x131417), sidebar = t(0xF5F6F8, 0x1B1D21), surface = t(0xFFFFFF, 0x212328)
@@ -201,13 +239,13 @@ extension HelixColors {
         let output = t(0x4A4E57, 0xB4B7BF, contrast: 0xE2E4E9)
         let muted = t(0x656A74, 0x9195A0, contrast: 0xC4C7D0)
         // Hover must stay weaker than a selection.
-        let line = t(0x141A28, 0xFFFFFF, 0.08, 0.07, contrast: 0x6B6F79)
+        let line = HelixTone(0x141A28, 0xFFFFFF, 0.08, 0.07, contrast: 0x6B6F79, lightContrast: 0x808591)
         let selection = t(0x141A28, 0xFFFFFF, 0.085, 0.11)
         let tint = t(0x141A28, 0xFFFFFF, 0.05, 0.06)
         let skyBlue = t(0x00749B, 0x54D4FF)
         let cobalt = t(0x275DE1, 0x639BFF)
         let iris = t(0x6552DC, 0xAA9DFF)
-        func ink2(_ light: Int, _ dark: Int) -> Color { t(light, dark) }
+        func ink2(_ light: Int, _ dark: Int) -> HelixTone { t(light, dark) }
         return HelixColors(
             canvas: canvas, sidebar: sidebar, surface: surface, popover: t(0xFDFDFE, 0x25272D),
             well: t(0xEEF0F3, 0x0E0F11),

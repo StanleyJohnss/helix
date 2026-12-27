@@ -31,7 +31,7 @@ extension HelixStyle {
         style.twist = [style.colors.mint, style.colors.amber, style.colors.rose]
         style.texture = .grain
         style.decor = .swatches
-        style.lift = HelixLift(color: HelixTone.tone(0x5A4628, 0x000000, 0.26, 0.4), x: 4, y: 5)
+        style.lift = HelixLift(color: HelixTone(0x5A4628, 0x000000, 0.26, 0.4).color, x: 4, y: 5)
         style.underline = true
         style.inks = true
         return style
@@ -293,7 +293,7 @@ extension HelixStyle {
         style.frame = 1.5
         style.strand = 2
         style.twist = [style.colors.mint, style.colors.rowSelection, style.colors.send]
-        style.lift = HelixLift(color: HelixTone.tone(0x202124, 0x426CD6), x: 4, y: 4)
+        style.lift = HelixLift(color: HelixTone(0x202124, 0x426CD6).color, x: 4, y: 4)
         style.mark = .bar
         style.inks = true
         return style
