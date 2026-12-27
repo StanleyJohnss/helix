@@ -245,6 +245,15 @@ class Runs(unittest.TestCase):
         self.assertTrue(found["passed"], found)
         self.assertEqual(found["requests"], 4)
 
+    def test_mid_run_followup_requires_delivery_to_the_original_run(self):
+        messages = [{"text": "Go"}, {"text": "More", "after": {"file": "signal", "delivery": "next_safe"}}]
+        found = self.play(["touch done"], messages=messages)
+        self.assertIn("missed", found["problems"][0])
+        found = self.play(["touch done signal", dict(name="wait", args={"for": "timer", "seconds": 3})],
+                          messages=messages, min_root_turns=4, min_turns=4)
+        self.assertEqual(found["problems"], ["Expected at least 4 completed model turns",
+                                             "Expected at least 4 completed root turns"])
+
     def test_an_error_keeps_the_finished_attempts(self):
         def task(name, **values):
             folder = Path(tempfile.mkdtemp(dir=self.home))

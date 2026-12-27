@@ -252,8 +252,9 @@ def attempt(service, task, project, options, solution=None):
         raise reason
 
     skipped = set()
+    queued = set()
     problem = None
-    note_problem = None
+    requirement_problem = None
     while True:
         if service.stop.wait(0.5 if service.live else 0.1):
             stop(RuntimeError("Stopped"))
@@ -266,14 +267,30 @@ def attempt(service, task, project, options, solution=None):
             number = len(task["messages"]) - len(messages)
             required = task["messages"][number - 1].get("note_contains")
             if required and not note_contains(service, thread, root, required):
-                note_problem = note_problem or f"Working note after message {number} lacks a required identifier"
+                requirement_problem = requirement_problem or f"Working note after message {number} lacks a required identifier"
         if messages and problem is None:
-            after = messages[0].get("after", {}).get("file")
-            if over and runs[root]["status"] == "completed":
+            trigger = messages[0].get("after", {})
+            after = trigger.get("file")
+            if trigger.get("delivery") == "next_safe":
+                current = runs[root]
+                if current["status"] in ENDED:
+                    if current["status"] == "completed":
+                        requirement_problem = requirement_problem or "Follow-up missed the active run"
+                    messages.clear()
+                elif after and (project / after).exists():
+                    reply = service.call("followup.queue", thread=thread, run=root,
+                                         account=current["account"], revision=current["revision"],
+                                         delivery="next_safe", text=messages.pop(0)["text"])
+                    # A race with completion can create a new run. Track that run
+                    # through shutdown, but it cannot satisfy a mid-run trigger.
+                    queued.add((root, reply["id"]))
+                    root = reply.get("run", root)
+                    continue
+            elif over and runs[root]["status"] == "completed":
                 # Work that ended early gets the message as a new turn.
                 root = send(messages.pop(0))
                 continue
-            if after and not over and (project / after).exists():
+            elif after and not over and (project / after).exists():
                 if service.call_open("steer", "already ended", run=root,
                                      text=messages[0]["text"]):
                     messages.pop(0)
@@ -298,6 +315,10 @@ def attempt(service, task, project, options, solution=None):
     seconds = time.monotonic() - started
     if problem is None and runs[root]["status"] != "completed":
         problem = f"The run ended as {runs[root]['status']}: {runs[root]['error'] or 'no detail'}"
+    delivered = {(event["run"], event["data"].get("followup_id")) for event in state["events"]
+                 if event["kind"] == "user" and event["data"].get("status") == "included"}
+    if queued - delivered:
+        problem = problem or "Follow-up missed the active run"
     answers = [event["text"] for event in state["events"]
                if event["run"] == root and event["kind"] == "assistant"]
     usage = {key: sum(run["usage"][key] or 0 for run in runs.values()) for key in COUNTS}
@@ -312,7 +333,7 @@ def attempt(service, task, project, options, solution=None):
                 tool_calls=calls, completed_calls=completed, model_turns=turns,
                 peak_agents=peak_agents(state["events"]),
                 agents=sum(run["parent"] is not None for run in runs.values())), \
-        answers[-1] if answers else "", problem or note_problem
+        answers[-1] if answers else "", problem or requirement_problem
 
 
 def judge(service, task, work, options, solution=None):
@@ -333,6 +354,11 @@ def judge(service, task, work, options, solution=None):
             for tool, maximum in task.get("max_calls", {}).items():
                 if result["tool_calls"].get(tool, 0) > maximum:
                     problems.append(f"Expected at most {maximum} calls to {tool}")
+            turns = [turn for turn in result.get("model_turns", []) if turn["status"] == "completed"]
+            if len(turns) < task.get("min_turns", 0):
+                problems.append(f"Expected at least {task['min_turns']} completed model turns")
+            if sum(not turn["child"] for turn in turns) < task.get("min_root_turns", 0):
+                problems.append(f"Expected at least {task['min_root_turns']} completed root turns")
             if task.get("parallel_agents", 0) > result.get("peak_agents", 0):
                 problems.append("The requested agents did not run in parallel")
             for tool in task.get("forbidden_calls", []):

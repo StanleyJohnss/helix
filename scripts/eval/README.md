@@ -62,6 +62,8 @@ A result holds, per attempt and in total, passes, requests, input, cached and ou
 Create a folder in `tasks` with:
 
 - Give `task.json` a `title`, `tags`, a `timeout` in seconds and `messages`. A later message is sent when the previous work ends, or as soon as the file in `after` exists.
+- Set `"after": {"file": "progress/12", "delivery": "next_safe"}` to exercise a queued follow-up while work continues. The original run must record the included user message. A late delivery in another run fails the task. A file trigger without this option retains the interrupting `steer` behavior.
+- Set `min_root_turns` or `min_turns` on a task only when the prompt requires separate decisions. These count completed model turns on the lead or on all agents together. Several tools or retries in one request still count as one turn.
 - A message can require specific identifiers in the working note with `note_contains`, a list of case-sensitive strings. The runner checks the saved note when a turn completes, before sending another message. Use separate turns for this check. Steering a running task skips that boundary. The report records a failure without copying the note.
 - `files/` for the starting files, and `setup.py` for generated ones. It runs in the new project and must give the same result each time.
 - `check.py` with `check(project, original, answer)`, which yields a sentence per problem. [checker.py](checker.py) lists the helpers. Check the result and accept every reasonable solution. When the prompt explicitly requires a tool or forbids one, use `min_calls` for successful calls, `max_calls` for total calls, `parallel_agents` for overlapping children or `forbidden_calls` for attempts in `task.json`.
