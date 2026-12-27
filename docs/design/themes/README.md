@@ -8,6 +8,14 @@ Open **View → Theme** or press ⇧⌘K and type a name such as `Night Shift`. 
 
 To switch when macOS does, choose **System** and turn on **Match System with Separate Themes**. Pick a theme for each mode, such as Washi in daylight and Night Shift after dark. Each list includes only themes that support that mode. Choose **Light** or **Dark** to stay on one side of the pair. A direct choice from the grid, Quick Open or View turns off matching and saves the pair for later.
 
+## Accent color
+
+In **Settings → Appearance**, **Theme Default** keeps the colors that come with each theme. Choose **System** to follow the Mac accent, or select Blue, Purple, Pink, Red, Orange, Yellow, Green or Teal. For another color, select **Custom**, use the color well or enter a `#RRGGBB` value, then click **Apply**.
+
+Helix adapts the shade for readability in each mode and with Increase Contrast. Your saved color stays the same. The accent applies to Astra, links, switches, focus highlights and the first strand of the effort control. Code, errors, warnings and subagent colors keep their own palettes.
+
+Turn on **Tint Send button with accent** to use the accent for Send in the composer and Quick Entry. Helix chooses a contrasting arrow. With **Theme Default**, this uses the theme’s Astra color. Leave the switch off to keep the original Send colors. Your accent applies across themes. The editor, gallery and exported files keep each theme’s original colors.
+
 ## Surfaces and type
 
 What is the work written on? Each theme gives a different answer. Across all of them, color identifies the agent and shape shows its state.
@@ -54,7 +62,19 @@ The code is in `macos/UI`. `Theme.swift` defines values, `Surfaces.swift` draws 
 
 ## Custom themes
 
-In **Settings → Appearance**, choose **Duplicate as Custom Theme…** to reveal an editable JSON copy of the active theme in Finder. Select the copy in the gallery, then save edits in your text editor to see them in Helix. **Open Themes Folder** shows all the files in `~/.helix/themes/`. The **…** menu imports and exports theme files. Adding a file leaves your current choice and any saved pairing alone.
+In **Settings → Appearance**, choose **New Custom Theme…**. Name your theme, choose a base and select the modes it supports.
+
+- Use **Light** and **Dark** to edit the two palettes independently. The preview updates as you adjust the surfaces, text, Astra, message bubbles, Send button and code colors. The WCAG indicator shows the lowest contrast ratio for the previewed mode, including Increase Contrast. Aim for at least 4.5:1. You can still save a lower-contrast theme.
+- Choose **Style** to change corners, the radius multiplier, texture, frame mark and fonts for chat, headings and code. Returning to a base theme restores its edits while the sheet stays open.
+- Click **Save and Use** to add the theme to `~/.helix/themes/` and select it. To revise a custom theme, select it and choose **Edit…**. **Save** keeps the file’s ID and name on disk even if you change the display name. If the file changed elsewhere, copy your draft before reopening it.
+
+### Share a theme
+
+**Copy Theme JSON** copies the selected theme or the draft in the editor. To try a theme someone sent you, copy the JSON object without Markdown fences and click **Paste Theme JSON** in Appearance. Helix checks it, saves it as a new file and selects it. If the ID or filename is taken, Helix makes a separate copy. An invalid paste leaves the files and your selection alone. Creating or pasting a theme turns off system matching and remembers the pair.
+
+The **…** menu offers **Export…**, **Import Theme…**, **Duplicate as Custom Theme…** and **Open Themes Folder**. Importing and duplicating leave your selection alone. For a selected custom theme, **Open JSON** opens its file in your default app and **Delete…** asks before moving it to the Trash. Saving external edits updates Helix automatically.
+
+### JSON fields
 
 Each `.json` file describes one theme. You can start with just a few fields. For example, save the following as `tide.json`.
 
@@ -74,7 +94,7 @@ Each `.json` file describes one theme. You can start with just a few fields. For
 
 Use a unique `id` so your theme remains selected after a rename. If omitted, the ID comes from the filename. Built-in IDs are reserved. If two files share an ID, Helix leaves both out of the gallery until you give them distinct IDs. A selected theme with a conflicting ID falls back to Instrument. A theme with just a `dark` or `light` palette uses that mode only. Set `modes` to `both` to support both modes even if you only customize one. Custom themes appear in **View → Theme**, Quick Open and the corresponding light or dark choices for system matching.
 
-- Each palette takes `#RRGGBB` values. Missing colors come from Instrument. The `syntax` object accepts `string`, `literal`, `keyword`, `name` and `removed`. A complete copy includes the surface, text, agent, selection and button colors. It also includes `twist` for the effort gradient and, where needed, `alpha`, `contrast` and `extra` for translucent layers, Increase Contrast and additional control colors.
+- Each palette takes `#RRGGBB` values. The sidebar uses `side`, the composer uses `surface` and Astra uses `mint`. Missing colors come from Instrument. The `syntax` object accepts `string`, `literal`, `keyword`, `name` and `removed`. A complete copy includes the surface, text, agent, selection and button colors. It also includes `twist` for the effort gradient and, where needed, `alpha`, `contrast` and `extra` for translucent layers, Increase Contrast and additional control colors.
 - `textFace`, `headFace` and `monoFace` take font family names. Set `capitals`, `headScale` and `underline` for headings. Set `corner` to `round`, `cut` or `painted`. A `radius` of zero gives square corners. `frame` and `strand` are in points, `strandDash` is an array of dash and gap lengths, and `turn` is in seconds.
 - For `texture`, choose `none`, `grain`, `scanlines`, `grid`, `halftone`, `dots`, `fiber` or `fineGrain`. For `decor`, choose `none`, `swatches`, `glow` or `vignette`. For `mark`, choose `none`, `stripe`, `ticks`, `brackets`, `doubleRule` or `bar`.
 - `lift` takes a shadow such as `{"color":"#161C27","alpha":0.3,"x":3,"y":4}`. `echo` takes up to two such offsets for headings. Each can also set `darkColor` and `darkAlpha`.

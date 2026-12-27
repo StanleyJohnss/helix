@@ -8,10 +8,10 @@ import SwiftUI
 /// is the default look: change its values to change the default.
 struct HelixStyle: Identifiable, Equatable {
     enum Modes: String { case both, light, dark }
-    enum Corner: String { case round, painted, cut }
-    enum Texture: String { case none, grain, scanlines, grid, halftone, dots, fiber, fineGrain }
+    enum Corner: String, CaseIterable { case round, painted, cut }
+    enum Texture: String, CaseIterable { case none, grain, scanlines, grid, halftone, dots, fiber, fineGrain }
     /// What marks the composer and code blocks.
-    enum Mark: String { case none, stripe, ticks, brackets, doubleRule, bar }
+    enum Mark: String, CaseIterable { case none, stripe, ticks, brackets, doubleRule, bar }
     /// Paint or light laid over the canvas, away from text.
     enum Decor: String { case none, swatches, glow, vignette }
 
@@ -636,10 +636,12 @@ struct HelixThemeFile: Codable {
     }
     var id, name, modes: String?
     private var light, dark: Palette?
-    private var textFace, headFace, monoFace: String?
+    var textFace, headFace, monoFace: String?
     private var capitals: Bool?
-    private var headScale, radius, frame, strand: CGFloat?
-    private var corner, texture, decor, mark: String?
+    var radius: CGFloat?
+    var corner, texture, mark: String?
+    private var headScale, frame, strand: CGFloat?
+    private var decor: String?
     private var strandDash: [CGFloat]?
     private var twist: [String]?
     private var turn: Double?
@@ -710,28 +712,42 @@ struct HelixThemeFile: Codable {
     }
 
     private static func hex(_ text: String) throws -> Int {
-        guard text.utf8.count == 7, text.first == "#", text.dropFirst().allSatisfy(\.isHexDigit),
-              let value = Int(text.dropFirst(), radix: 16) else { throw Problem("Use #RRGGBB for colors.") }
+        guard let value = HelixTone.hex(text) else { throw Problem("Use #RRGGBB for colors.") }
         return value
     }
 
-    private struct RGBA {
-        var hex: Int
-        var alpha: CGFloat
-        var text: String { String(format: "#%06X", hex) }
-    }
-
-    private static func rgba(_ color: Color, _ dark: Bool, contrast: Bool = false) -> RGBA {
+    private static func rgba(_ color: Color, _ dark: Bool, contrast: Bool = false) -> HelixRGB {
         let name: NSAppearance.Name = dark ? (contrast ? .accessibilityHighContrastDarkAqua : .darkAqua)
             : (contrast ? .accessibilityHighContrastAqua : .aqua)
-        var result = RGBA(hex: 0, alpha: 1)
-        NSAppearance(named: name)?.performAsCurrentDrawingAppearance {
-            guard let value = NSColor(color).usingColorSpace(.sRGB) else { return }
-            let bytes = [value.redComponent, value.greenComponent, value.blueComponent].map { Int(($0 * 255).rounded()) }
-            result.hex = bytes[0] << 16 | bytes[1] << 8 | bytes[2]
-            result.alpha = value.alphaComponent
+        guard let appearance = NSAppearance(named: name) else { return HelixRGB(color) }
+        var result: HelixRGB?
+        appearance.performAsCurrentDrawingAppearance { result = HelixRGB(color) }
+        return result ?? HelixRGB(color)
+    }
+
+    /// Color wells show the palette being edited, independent of the host window's appearance.
+    static func swatch(_ key: String, in style: HelixStyle, dark: Bool) -> Color {
+        guard let field = Palette.code[key] ?? Palette.fields.first(where: { $0.0 == key })?.2 else { return .clear }
+        let value = rgba(style.colors[keyPath: field], dark)
+        return Color(nsColor: HelixTone.srgb(value.hex, alpha: value.alpha))
+    }
+
+    mutating func setSwatch(_ color: Color, key: String, dark night: Bool) {
+        var palette = (night ? dark : light) ?? Palette()
+        let value = HelixRGB(color)
+        if let field = Palette.fields.first(where: { $0.0 == key })?.1 {
+            palette[keyPath: field] = value.text
+            if value.alpha < 1 || palette.alpha?[key] != nil {
+                var alpha = palette.alpha ?? [:]
+                alpha[key] = value.alpha
+                palette.alpha = alpha
+            }
+        } else if Palette.code[key] != nil {
+            var syntax = palette.syntax ?? [:]
+            syntax[key] = value.text
+            palette.syntax = syntax
         }
-        return result
+        if night { dark = palette } else { light = palette }
     }
 
     private static func opacity(_ alpha: CGFloat?) throws -> CGFloat {
@@ -814,6 +830,32 @@ struct HelixThemeFile: Codable {
         return data
     }
 
+    /// Only replace fields the editor changed. An older Helix must leave newer
+    /// JSON keys intact, including inside syntax dictionaries and shadow arrays.
+    func data(updating source: Data, from original: Self) throws -> Data {
+        typealias Object = [String: Any]
+        func object(_ data: Data) throws -> Object {
+            guard let value = try JSONSerialization.jsonObject(with: data) as? Object
+            else { throw Problem("Expected one theme object in JSON format.") }
+            return value
+        }
+        func apply(_ after: Object, from before: Object, to source: Object) -> Object {
+            var result = source
+            for key in Set(before.keys).union(after.keys) {
+                if let old = before[key] as? Object, let new = after[key] as? Object {
+                    result[key] = apply(new, from: old, to: source[key] as? Object ?? [:])
+                } else if (before[key] as? NSObject)?.isEqual(after[key]) != true {
+                    result[key] = after[key]
+                }
+            }
+            return result
+        }
+        let updated = try apply(object(data()), from: object(original.data()), to: object(source))
+        var bytes = try JSONSerialization.data(withJSONObject: updated, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        bytes.append(10)
+        return bytes
+    }
+
     private static func colors(_ l: Palette, _ d: Palette) throws -> HelixColors {
         var result = try HelixColors(light: l.swatch(false), dark: d.swatch(true))
         func override(_ key: String, _ field: WritableKeyPath<HelixColors, Color>,
@@ -853,9 +895,13 @@ struct HelixThemeFile: Codable {
         return result
     }
 
-    static func read(_ data: Data, filename: String) throws -> (style: HelixStyle, warnings: [String]) {
-        guard var object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { throw Problem("Expected one theme object in the JSON file.") }
+    static func read(_ data: Data, filename: String, requireThemeFields: Bool = false) throws
+        -> (file: Self, style: HelixStyle, warnings: [String]) {
+        guard var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { throw Problem("Expected one theme object in JSON format.") }
+        if requireThemeFields, !object.contains(where: { CodingKeys(rawValue: $0.key) != nil && !($0.value is NSNull) }) {
+            throw Problem("The clipboard JSON has no theme fields. Include a name or a light or dark palette.")
+        }
         let ignored = unknownFields(&object)
         var warnings: [String] = []
         if !ignored.isEmpty { warnings.append("Ignored \(ignored.sorted().joined(separator: ", ")).") }
@@ -868,7 +914,7 @@ struct HelixThemeFile: Codable {
             throw Problem("Check the value of \(field).")
         } catch { throw Problem("Check the JSON format.") }
         let style = try file.resolve(filename: filename, warnings: &warnings)
-        return (style, warnings + style.readabilityWarnings)
+        return (file, style, warnings + style.readabilityWarnings)
     }
 
     private static func unknownFields(_ object: inout [String: Any]) -> [String] {
@@ -904,7 +950,7 @@ struct HelixThemeFile: Codable {
         return skipped
     }
 
-    private func resolve(filename: String, warnings: inout [String]) throws -> HelixStyle {
+    func resolve(filename: String, warnings: inout [String]) throws -> HelixStyle {
         func option<T: RawRepresentable>(_ key: String, _ value: String?, _ fallback: T) -> T where T.RawValue == String {
             guard let value else { return fallback }
             if let result = T(rawValue: value) { return result }
@@ -984,56 +1030,46 @@ extension HelixStyle {
     /// Diagnose the same text, code and selection pairs as the built-in checks.
     /// The owner can still choose a deliberately low-contrast theme.
     fileprivate var readabilityWarnings: [String] {
-        typealias RGB = [Double]
+        [false, true].compactMap { dark in
+            guard modes == .both || (modes == .dark) == dark else { return nil }
+            let weakest = minimumContrast(dark: dark)
+            guard weakest.ratio < 4.5 else { return nil }
+            let ratio = String(format: "%.2f", weakest.ratio)
+            return "\(dark ? "Dark" : "Light") contrast is \(ratio):1 for \(weakest.pair). Aim for 4.5:1."
+        }
+    }
+
+    func minimumContrast(dark: Bool) -> (ratio: Double, pair: String) {
         let c = colors
-        let texts = [("ink", c.ink), ("output", c.output), ("muted", c.muted), ("mint", c.mint),
+        let texts = [("ink", c.ink), ("output", c.output), ("muted text", c.muted), ("Astra", c.mint),
                      ("azure", c.azure), ("iris", c.iris), ("rose", c.rose), ("moss", c.moss),
-                     ("accent", c.accentText), ("bad", c.bad), ("amber", c.amber)]
+                     ("links", c.accentText), ("error text", c.bad), ("warning text", c.amber)]
         let syntax = [("string", c.syntaxString), ("literal", c.syntaxLiteral), ("keyword", c.syntaxKeyword),
                       ("name", c.syntaxName), ("removed", c.syntaxRemoved)]
-        var warnings: [String] = []
-        for dark in [false, true] where modes == .both || (modes == .dark) == dark {
-            var worst = 4.5, pair = ""
-            for high in [false, true] {
-                let name: NSAppearance.Name = dark ? (high ? .accessibilityHighContrastDarkAqua : .darkAqua)
-                    : (high ? .accessibilityHighContrastAqua : .aqua)
-                NSAppearance(named: name)?.performAsCurrentDrawingAppearance {
-                    func rgba(_ color: Color) -> RGB {
-                        guard let value = NSColor(color).usingColorSpace(.sRGB) else { return [0, 0, 0, 1] }
-                        return [value.redComponent, value.greenComponent, value.blueComponent, value.alphaComponent].map(Double.init)
-                    }
-                    func over(_ paint: RGB, _ base: RGB) -> RGB {
-                        (0..<3).map { paint[$0] * paint[3] + base[$0] * (1 - paint[3]) }
-                    }
-                    func luminance(_ color: RGB) -> Double {
-                        let linear = color.prefix(3).map { $0 <= 0.04045 ? $0 / 12.92 : pow(($0 + 0.055) / 1.055, 2.4) }
-                        return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
-                    }
-                    func check(_ text: RGB, _ base: RGB, _ label: String) {
-                        let top = luminance(over(text, base)), bottom = luminance(base)
-                        let ratio = (max(top, bottom) + 0.05) / (min(top, bottom) + 0.05)
-                        if ratio < worst { worst = ratio; pair = label + (high ? " with Increase Contrast" : "") }
-                    }
-                    let canvas = rgba(c.canvas), side = over(rgba(c.sidebar), canvas)
-                    let surface = over(rgba(c.surface), canvas), well = over(rgba(c.well), canvas)
-                    let backgrounds = [("canvas", canvas), ("side", side), ("surface", surface), ("well", well)]
-                    for (key, color) in texts {
-                        let text = rgba(color)
-                        for (target, background) in backgrounds { check(text, background, "\(key) on \(target)") }
-                    }
-                    for (key, color) in syntax { check(rgba(color), well, "syntax.\(key) on well") }
-                    let row = over(rgba(c.rowSelection), side)
-                    check(rgba(c.rowSelectionInk), row, "selected text")
-                    check(rgba(c.rowSelectionMark), row, "selected icons")
-                    check(rgba(c.sendInk), over(rgba(c.send), surface), "Send button")
-                    check(rgba(c.ink), over(rgba(c.bubble), canvas), "message bubble")
+        var worst = Double.infinity, pair = ""
+        for high in [false, true] {
+            let name: NSAppearance.Name = dark ? (high ? .accessibilityHighContrastDarkAqua : .darkAqua)
+                : (high ? .accessibilityHighContrastAqua : .aqua)
+            NSAppearance(named: name)?.performAsCurrentDrawingAppearance {
+                func check(_ text: HelixRGB, _ base: HelixRGB, _ label: String) {
+                    let ratio = text.contrast(on: base)
+                    if ratio < worst { worst = ratio; pair = label + (high ? " with Increase Contrast" : "") }
                 }
-            }
-            if !pair.isEmpty {
-                let ratio = String(format: "%.2f", worst)
-                warnings.append("\(dark ? "Dark" : "Light") contrast is \(ratio):1 for \(pair). Aim for 4.5:1.")
+                let canvas = HelixRGB(c.canvas), side = HelixRGB(c.sidebar).over(canvas)
+                let surface = HelixRGB(c.surface).over(canvas), well = HelixRGB(c.well).over(canvas)
+                let backgrounds = [("canvas", canvas), ("sidebar", side), ("composer", surface), ("code well", well)]
+                for (key, color) in texts {
+                    let text = HelixRGB(color)
+                    for (target, background) in backgrounds { check(text, background, "\(key) on \(target)") }
+                }
+                for (key, color) in syntax { check(HelixRGB(color), well, "\(key) on code well") }
+                let row = HelixRGB(c.rowSelection).over(side)
+                check(HelixRGB(c.rowSelectionInk), row, "selected text")
+                check(HelixRGB(c.rowSelectionMark), row, "selected icons")
+                check(HelixRGB(c.sendInk), HelixRGB(c.send).over(surface), "Send button")
+                check(HelixRGB(c.ink), HelixRGB(c.bubble).over(canvas), "message bubble")
             }
         }
-        return warnings
+        return (worst, pair)
     }
 }

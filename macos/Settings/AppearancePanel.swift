@@ -142,18 +142,41 @@ struct AppearancePanel: View {
 /// the active theme or switches off a saved day/night pair.
 @MainActor private struct CustomThemeFiles: View {
     @ObservedObject var appearance: HelixAppearance
+    @Environment(\.colorScheme) private var scheme
+    @State private var editor: Editor?
+    @State private var deletion: HelixAppearance.ThemeSource?
     @State private var message = ""
+    @State private var failed = false
     @State private var expanded = false
+
+    private struct Editor: Identifiable {
+        let id = UUID()
+        let source: HelixAppearance.ThemeSource?
+    }
+
+    private var custom: Bool { appearance.selection.style.revision != nil }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 10) { actions }
-                VStack(alignment: .leading, spacing: 8) { actions }
+                HStack(spacing: 8) {
+                    editActions
+                    Spacer(minLength: 8)
+                    shareActions
+                    menu
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) { editActions; menu }
+                    HStack(spacing: 8) { shareActions }
+                }
+                VStack(alignment: .leading, spacing: 8) { editActions; shareActions; menu }
             }
             if !message.isEmpty {
-                Text(message).font(.callout).foregroundStyle(Color.helixOutput)
+                Label(message, systemImage: failed ? "exclamationmark.triangle" : "checkmark.circle")
+                    .font(.callout).foregroundStyle(failed ? Color.helixBad : Color.helixOutput)
                     .fixedSize(horizontal: false, vertical: true)
+            } else if custom {
+                Text("Using \(appearance.selection.style.name)").font(.callout).foregroundStyle(Color.helixMuted)
             }
             if let first = appearance.themeNotes.first {
                 DisclosureGroup(isExpanded: $expanded) {
@@ -178,38 +201,104 @@ struct AppearancePanel: View {
             }
         }
         .onAppear { appearance.reloadThemes() }
+        .sheet(item: $editor) { item in
+            ThemeEditorSheet(appearance: appearance, source: item.source, dark: scheme == .dark)
+        }
+        .alert("Delete this theme?", isPresented: Binding(
+            get: { deletion != nil }, set: { if !$0 { deletion = nil } }), presenting: deletion
+        ) { source in
+            Button("Cancel", role: .cancel) {}
+            Button("Delete", role: .destructive) {
+                perform {
+                    try appearance.deleteTheme(source)
+                    return "Moved \(source.url.lastPathComponent) to the Trash."
+                }
+            }
+        } message: { source in
+            Text("Helix will move \(source.url.lastPathComponent) to the Trash. Instrument will replace “\(source.style.name)” wherever it’s selected.")
+        }
     }
 
-    @ViewBuilder private var actions: some View {
-        Button("Duplicate as Custom Theme…") {
-            perform {
-                let file = try appearance.duplicateTheme()
-                NSWorkspace.shared.activateFileViewerSelecting([file])
-                return "Choose the copy below to see your edits as you save."
-            }
+    @ViewBuilder private var editActions: some View {
+        Button("New Custom Theme…") {
+            message = ""
+            editor = Editor(source: nil)
         }
-        Button("Open Themes Folder") {
-            perform {
-                guard NSWorkspace.shared.open(try appearance.themesDirectory()) else {
-                    throw HelixThemeFile.Problem("Finder couldn’t open the themes folder.")
+        if custom {
+            Button("Edit…") {
+                perform {
+                    editor = Editor(source: try appearance.currentThemeSource())
+                    return ""
                 }
-                return ""
             }
+            .help("Edit \(appearance.selection.style.name)")
         }
+    }
+
+    @ViewBuilder private var shareActions: some View {
+        Button("Copy Theme JSON") { perform { try ThemeTransfer.copy(appearance.exportedTheme()) } }
+        Button("Paste Theme JSON") { perform { try ThemeTransfer.paste(into: appearance) } }
+    }
+
+    private var menu: some View {
         Menu {
+            if custom {
+                Button("Open JSON") {
+                    perform {
+                        guard NSWorkspace.shared.open(try appearance.currentThemeSource().url) else {
+                            throw HelixThemeFile.Problem("Couldn’t open the theme file.")
+                        }
+                        return ""
+                    }
+                }
+            }
+            Button("Duplicate as Custom Theme…") {
+                perform {
+                    let file = try appearance.duplicateTheme()
+                    NSWorkspace.shared.activateFileViewerSelecting([file])
+                    return "Choose the copy below to see your edits as you save."
+                }
+            }
+            Button("Open Themes Folder") {
+                perform {
+                    guard NSWorkspace.shared.open(try appearance.themesDirectory()) else {
+                        throw HelixThemeFile.Problem("Finder couldn’t open the themes folder.")
+                    }
+                    return ""
+                }
+            }
+            Divider()
             Button("Import Theme…", action: importFile)
-            Button("Export Theme…", action: exportFile)
+            Button("Export…") {
+                perform {
+                    try ThemeTransfer.export(appearance.exportedTheme(), name: appearance.selection.style.id)
+                }
+            }
+            if custom {
+                Divider()
+                Button("Delete…", role: .destructive) {
+                    perform {
+                        deletion = try appearance.currentThemeSource()
+                        return ""
+                    }
+                }
+            }
         } label: {
-            Label("Import or export a theme", systemImage: "ellipsis")
+            Label("More theme actions", systemImage: "ellipsis")
                 .labelStyle(.iconOnly)
         }
         .menuStyle(.borderlessButton).menuIndicator(.hidden)
-        .fixedSize().help("Import or export a theme")
+        .fixedSize().help("More theme actions")
     }
 
     private func perform(_ operation: () throws -> String) {
-        do { message = try operation() }
-        catch { message = error.localizedDescription }
+        do {
+            message = try operation()
+            failed = false
+        } catch {
+            message = error.localizedDescription
+            failed = true
+        }
     }
 
     private func importFile() {
@@ -221,18 +310,6 @@ struct AppearancePanel: View {
         perform {
             try appearance.importTheme(from: file)
             return "Theme imported. Choose it below to use it."
-        }
-    }
-
-    private func exportFile() {
-        let panel = NSSavePanel()
-        panel.title = "Export Theme"
-        panel.allowedContentTypes = [.json]
-        panel.nameFieldStringValue = appearance.style.id + ".json"
-        guard panel.runModal() == .OK, let file = panel.url else { return }
-        perform {
-            try appearance.exportedTheme().write(to: file, options: .atomic)
-            return "Saved \(file.lastPathComponent)."
         }
     }
 }
