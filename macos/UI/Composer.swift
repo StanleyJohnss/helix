@@ -325,7 +325,8 @@ struct HelixComposer: View {
                         x: lift?.x ?? 0, y: lift?.y ?? 2)
         }
         .overlay {
-            border.strokeBorder(hoveringFiles ? Color.helixMint : focused && !answering ? .helixConversation.opacity(0.25) : .helixComposerLine,
+            let focus = HelixStyle.current.overridesAccent ? Color.helixMint : .helixConversation.opacity(0.25)
+            border.strokeBorder(hoveringFiles ? Color.helixMint : focused && !answering ? focus : .helixComposerLine,
                                 lineWidth: hoveringFiles ? 2 : max(1, HelixStyle.current.frame))
                 .helixMotion(HelixMotion.quick, value: focused)
                 .allowsHitTesting(false)

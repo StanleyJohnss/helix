@@ -248,7 +248,8 @@ struct HelixQuickEntryView: View {
                 HelixBackdrop(color: .helixComposer).clipShape(border)
             }
             .overlay {
-                border.strokeBorder(hoveringFiles ? Color.helixMint : .helixComposerLine,
+                let accent = hoveringFiles || (focused && HelixStyle.current.overridesAccent)
+                border.strokeBorder(accent ? Color.helixMint : .helixComposerLine,
                                     lineWidth: hoveringFiles ? 2 : max(1, HelixStyle.current.frame))
                     .allowsHitTesting(false)
             }

@@ -1,6 +1,12 @@
 import AppKit
 import SwiftUI
 
+private extension NSColor {
+    static var helixLink: NSColor {
+        HelixStyle.current.overridesAccent ? NSColor(Color.helixAccentText) : .linkColor
+    }
+}
+
 /// Prose and code as AppKit text (TextKit 2), laid out like the SwiftUI blocks,
 /// which VoiceOver still gets. `Tests/check-native-markdown.sh` compares them.
 extension MarkdownBlock {
@@ -264,7 +270,7 @@ struct MarkdownSegment {
         result.addAttribute(.paragraphStyle, value: style, range: all)
         // Without a text view nothing else gives a link its color.
         result.enumerateAttribute(.link, in: all) { link, range, _ in
-            if link != nil { result.addAttribute(.foregroundColor, value: NSColor.linkColor, range: range) }
+            if link != nil { result.addAttribute(.foregroundColor, value: NSColor.helixLink, range: range) }
         }
         return result
     }
@@ -426,7 +432,7 @@ final class MarkdownTextView: NSTextView, NSTextViewDelegate {
         view.isVerticallyResizable = false
         view.isHorizontallyResizable = false
         // What SwiftUI text shows for a link in the chat.
-        view.linkTextAttributes = [.foregroundColor: NSColor.linkColor, .cursor: NSCursor.pointingHand]
+        view.linkTextAttributes = [.foregroundColor: NSColor.helixLink, .cursor: NSCursor.pointingHand]
         return view
     }
 
@@ -642,7 +648,7 @@ struct MarkdownNativeText: NSViewRepresentable {
 
     func updateNSView(_ view: MarkdownTextView, context: Context) {
         view.open = context.environment.openURL
-        let ink = inlineActions ? NSColor(Color.helixAccentText) : NSColor.linkColor
+        let ink = inlineActions ? NSColor(Color.helixAccentText) : NSColor.helixLink
         if view.linkTextAttributes?[.foregroundColor] as? NSColor != ink {
             view.linkTextAttributes = [.foregroundColor: ink, .cursor: NSCursor.pointingHand]
         }

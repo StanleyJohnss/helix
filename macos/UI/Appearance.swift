@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 /// Only the presence of an unsaved inline edit crosses the view boundary.
@@ -50,6 +51,8 @@ final class HelixAppearance: ObservableObject {
     static let themeKey = "HelixTheme"
     static let iconKey = "HelixDockIcon"
     static let styleKey = "HelixStyle"
+    static let accentKey = "HelixAccent"
+    static let accentSendKey = "HelixAccentSend"
     static let pairKey = "HelixMatchSystemThemes"
     static let lightKey = "HelixLightStyle"
     static let darkKey = "HelixDarkStyle"
@@ -58,6 +61,8 @@ final class HelixAppearance: ObservableObject {
     /// pair intact for the next time the user turns matching on.
     struct Selection: Equatable {
         var mode = HelixTheme.system
+        var accent = HelixAccent.theme
+        var accentSend = false
         var single = HelixStyle.instrument.id
         var paired = false
         var light = HelixStyle.instrument.id
@@ -82,6 +87,8 @@ final class HelixAppearance: ObservableObject {
 
         @MainActor func save(to defaults: UserDefaults) {
             defaults.set(mode.rawValue, forKey: HelixAppearance.themeKey)
+            defaults.set(accent.rawValue, forKey: HelixAppearance.accentKey)
+            defaults.set(accentSend, forKey: HelixAppearance.accentSendKey)
             defaults.set(single, forKey: HelixAppearance.styleKey)
             defaults.set(paired, forKey: HelixAppearance.pairKey)
             defaults.set(light, forKey: HelixAppearance.lightKey)
@@ -91,6 +98,7 @@ final class HelixAppearance: ObservableObject {
 
     /// Freeze the style itself. The catalog can change while an editor is open.
     struct Display: Equatable {
+        var source = HelixStyle.instrument
         var style = HelixStyle.instrument
         var mode = HelixTheme.system
         var paired = false
@@ -116,13 +124,25 @@ final class HelixAppearance: ObservableObject {
         didSet { if !unsavedForm { resumeIfNeeded() } }
     }
     private var pending = false
+    private var systemColors: AnyCancellable?
+
+    init() {
+        systemColors = NotificationCenter.default.publisher(for: NSColor.systemColorsDidChangeNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, self.selection.accent == .system else { return }
+                self.applySelection()
+            }
+    }
 
     func resumeIfNeeded() {
         if pending { applySelection() }
     }
 
     private func applySelection() {
-        let next = Display(style: selection.style, mode: selection.mode, paired: selection.paired)
+        let source = selection.style
+        let next = Display(source: source, style: source.accented(selection.accent, tintSend: selection.accentSend),
+                           mode: selection.mode, paired: selection.paired)
         // A new style rebuilds the AppKit views. Keep the old one mounted
         // while a sheet or input method owns text, and apply only the last choice.
         pending = next.style != displayed.style && (unsavedForm || editing())
@@ -136,7 +156,7 @@ final class HelixAppearance: ObservableObject {
         set { selection.mode = newValue }
     }
     var style: HelixStyle {
-        get { displayed.style }
+        get { displayed.source }
         set { selection.choose(newValue) }
     }
     var availableModes: HelixStyle.Modes { selection.paired ? .both : style.modes }
@@ -153,6 +173,8 @@ final class HelixAppearance: ObservableObject {
         let dark = HelixStyle.named(defaults.string(forKey: Self.darkKey) ?? single.id)
         selection = Selection(
             mode: HelixTheme(rawValue: defaults.string(forKey: Self.themeKey) ?? "") ?? .system,
+            accent: HelixAccent(rawValue: defaults.string(forKey: Self.accentKey) ?? "") ?? .theme,
+            accentSend: defaults.bool(forKey: Self.accentSendKey),
             single: single.id, paired: defaults.bool(forKey: Self.pairKey),
             light: light.modes == .dark ? HelixStyle.instrument.id : light.id,
             dark: dark.modes == .light ? HelixStyle.instrument.id : dark.id,

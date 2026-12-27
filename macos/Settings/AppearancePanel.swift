@@ -18,6 +18,8 @@ struct AppearancePanel: View {
     var body: some View {
         let type = preview
         let style = appearance.style
+        AccentControls(appearance: appearance)
+
         VStack(alignment: .leading, spacing: 10) {
             Text("Theme").font(.headline).accessibilityAddTraits(.isHeader)
             if appearance.theme == .system || appearance.selection.paired || style.modes != .both {
@@ -422,5 +424,124 @@ private struct StyleChoice: View {
 
     private func face(_ name: String?, _ size: CGFloat) -> Font {
         name.map { .custom($0, fixedSize: size) } ?? .system(size: size, weight: .medium)
+    }
+}
+
+@MainActor private struct AccentControls: View {
+    @ObservedObject var appearance: HelixAppearance
+    @State private var editing = false
+    @State private var draft = ""
+
+    private var selection: HelixAccent { appearance.selection.accent }
+    private var hex: Int? { HelixTone.hex(draft.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    private var custom: Bool {
+        if case .custom = selection { return true }
+        return false
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Accent color").font(.headline).accessibilityAddTraits(.isHeader)
+                Spacer()
+                Toggle("Tint Send button with accent", isOn: $appearance.selection.accentSend)
+                    .toggleStyle(.switch).controlSize(.small).tint(.helixSwitch)
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) { defaults; presets; customButton }.fixedSize()
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 12) { defaults; customButton }
+                    presets
+                }
+            }
+            if editing { editor }
+        }
+        .preference(key: HelixUnsavedForm.self, value: editing)
+    }
+
+    private var defaults: some View {
+        HStack(spacing: 8) {
+            option("Theme Default", color: appearance.style.colors.mint, selected: selection == .theme) {
+                choose(.theme)
+            }
+            option("System", color: Color(nsColor: .controlAccentColor), selected: selection == .system) {
+                choose(.system)
+            }
+        }
+    }
+
+    private var presets: some View {
+        HStack(spacing: 5) {
+            ForEach(HelixAccent.Preset.allCases, id: \.self) { preset in
+                let selected = selection == .preset(preset)
+                Button { choose(.preset(preset)) } label: {
+                    Circle().fill(preset.color).padding(4)
+                        .overlay(Circle().strokeBorder(selected ? Color.helixConversation : .clear, lineWidth: 2))
+                        .frame(width: 28, height: 28).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(preset.rawValue.capitalized)
+                .accessibilityLabel(preset.rawValue.capitalized + " accent")
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+    }
+
+    private var customButton: some View {
+        option("Custom", color: custom ? selection.color : nil, selected: custom) {
+            guard !editing else { return }
+            draft = custom ? selection.rawValue : HelixRGB(.helixMint).text
+            editing = true
+        }
+        .help(custom ? selection.rawValue : "Choose a custom color")
+    }
+
+    private func option(_ title: String, color: Color?, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if let color {
+                    Circle().fill(color).frame(width: 13, height: 13)
+                        .overlay(Circle().strokeBorder(Color.helixLine))
+                } else {
+                    Image(systemName: "eyedropper")
+                }
+                Text(title).fontWeight(selected ? .medium : .regular)
+            }
+            .padding(.horizontal, 10).frame(height: 28)
+            .background(Color.helixPanel, in: HelixShape(8))
+            .overlay(HelixShape(8).strokeBorder(selected ? Color.helixMint : .clear, lineWidth: 1.5))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    /// Applying an accent rebuilds the native views. Keep the color well
+    /// mounted throughout a drag and commit a single choice to the service.
+    private var editor: some View {
+        HStack(spacing: 10) {
+            ColorPicker("Custom accent", selection: Binding(
+                get: { hex.map { Color(nsColor: HelixTone.srgb($0)) } ?? .helixMint },
+                set: { draft = HelixRGB($0).text }), supportsOpacity: false)
+                .labelsHidden()
+            TextField("#RRGGBB", text: $draft)
+                .font(.system(.body, design: .monospaced))
+                .frame(width: 96).accessibilityLabel("Custom accent hex")
+                .onSubmit(apply)
+            if hex == nil { Text("Use #RRGGBB.").foregroundStyle(Color.helixBad) }
+            Spacer()
+            Button("Cancel") { editing = false }
+            Button("Apply", action: apply).disabled(hex == nil)
+        }
+    }
+
+    private func apply() {
+        if let hex { choose(.custom(hex)) }
+    }
+
+    private func choose(_ accent: HelixAccent) {
+        editing = false
+        appearance.selection.accent = accent
     }
 }

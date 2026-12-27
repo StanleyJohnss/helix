@@ -44,6 +44,95 @@ struct ThemeCheck {
                "\(style.id): \(face) is missing Cyrillic glyphs")
     }
 
+    @MainActor static func accents(_ defaults: UserDefaults) throws -> Int {
+        let choices: [HelixAccent] = [.theme, .system] + HelixAccent.Preset.allCases.map(HelixAccent.preset)
+            + [0xFFFFFF, 0x000000, 0xFFFF00, 0x757575, 0xB4076D].map(HelixAccent.custom)
+        let modes: [NSAppearance.Name] = [.aqua, .darkAqua, .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua]
+        var checked = 0
+        func fixed(_ c: HelixColors) -> [Color] {
+            [c.syntaxString, c.syntaxLiteral, c.syntaxKeyword, c.syntaxName, c.syntaxRemoved,
+             c.bad, c.amber, c.azure, c.iris, c.rose, c.moss, c.machine]
+        }
+        for accent in choices {
+            let appearance = HelixAppearance()
+            appearance.selection.accent = accent
+            appearance.selection.accentSend = true
+            appearance.save(to: defaults)
+            let restored = HelixAppearance()
+            restored.load(from: defaults)
+            expect(restored.selection.accent == accent && restored.selection.accentSend, "\(accent) did not persist")
+            for source in HelixStyle.builtIn {
+                let tag = "\(source.id) \(accent.rawValue)"
+                let plain = source.accented(accent, tintSend: false)
+                let tinted = source.accented(accent, tintSend: true)
+                let c = tinted.colors
+                expect(plain.colors.send == source.colors.send && plain.colors.sendInk == source.colors.sendInk,
+                       "\(tag) changed Send without permission")
+                expect(tinted.primary.fill == source.colors.send && tinted.primary.ink == source.colors.sendInk,
+                       "\(tag) tinted other primary actions")
+                expect(fixed(c) == fixed(source.colors) && tinted.twist.dropFirst() == source.twist.dropFirst(),
+                       "\(tag) altered syntax, status, agent or other effort colors")
+                expect(c.send == c.mint && plain.renderID != tinted.renderID, "\(tag) did not repaint Send")
+                if accent == .theme {
+                    expect(plain == source && c.mint == source.colors.mint && tinted.twist == source.twist,
+                           "\(tag) replaced the authored accent")
+                } else {
+                    expect(c.toggle == c.mint && c.accentText == c.mint && tinted.twist[0] == c.mint,
+                           "\(tag) missed an accent token")
+                }
+                for name in modes {
+                    let mode = NSAppearance(named: name)!
+                    func value(_ color: Color) -> [Double] { rgba(color, mode) }
+                    let canvas = value(c.canvas), surface = over(value(c.surface), canvas)
+                    let send = over(value(c.send), surface)
+                    expect(ratio(over(value(c.sendInk), send), send) >= 4.5, "\(tag) \(name) unreadable Send")
+                    checked += 1
+                    if accent == .theme { continue }
+                    for base in [canvas, over(value(c.sidebar), canvas), surface, over(value(c.well), canvas)] {
+                        expect(ratio(over(value(c.accentText), base), base) >= 4.5, "\(tag) \(name) unreadable accent")
+                        checked += 1
+                    }
+                }
+            }
+        }
+        let custom = try HelixThemeFile.read(Data(##"""
+            {"light":{"canvas":"#F6F6F6","side":"#DCDCDC","surface":"#DFDFDF","well":"#111111",
+                      "alpha":{"side":0.7,"surface":0.5},"contrast":{"surface":"#CECECE"}}}
+            """##.utf8), filename: "opposite-well").style
+        let palette = custom.accented(.custom(0xFFFF00), tintSend: true).colors
+        for name in [NSAppearance.Name.aqua, .accessibilityHighContrastAqua] {
+            let mode = NSAppearance(named: name)!
+            let canvas = rgba(palette.canvas, mode)
+            let backgrounds = [canvas, over(rgba(palette.surface, mode), canvas), over(rgba(palette.sidebar, mode), canvas)]
+            for base in backgrounds {
+                expect(ratio(rgba(palette.accentText, mode), base) >= 4.5, "an opposite-mode well weakened link contrast")
+                checked += 1
+            }
+        }
+
+        let held = HelixAppearance()
+        held.style = .gouache
+        held.editing = { true }
+        held.selection.accent = .preset(.purple)
+        held.selection.accentSend = true
+        expect(HelixStyle.current == .gouache, "an accent change dismissed an active sheet")
+        held.unsavedForm = true
+        held.editing = { false }
+        held.selection.accent = .custom(0xFEDCBA)
+        expect(HelixStyle.current == .gouache, "an accent change discarded an unsaved edit")
+        held.unsavedForm = false
+        expect(HelixStyle.current == HelixStyle.gouache.accented(.custom(0xFEDCBA), tintSend: true),
+               "the latest accent did not apply after the edit")
+        expect(held.style == .gouache && held.style.colors.send == HelixStyle.gouache.colors.send,
+               "accent overrides leaked into the authored theme")
+        defaults.set("#FF0", forKey: HelixAppearance.accentKey)
+        held.load(from: defaults)
+        expect(held.selection.accent == .theme, "an invalid accent must fall back to Theme Default")
+        defaults.removeObject(forKey: HelixAppearance.accentSendKey)
+        defaults.removeObject(forKey: HelixAppearance.accentKey)
+        return checked
+    }
+
     @MainActor static func files(_ defaults: UserDefaults) throws {
         let fm = FileManager.default
         let root = fm.temporaryDirectory.appendingPathComponent("helix-themes-\(UUID().uuidString)")
@@ -239,6 +328,8 @@ struct ThemeCheck {
         fresh.load(from: defaults)
         expect(fresh.theme == .system && fresh.style.id == "instrument", "empty defaults give the default look")
         expect(!fresh.selection.paired, "separate themes must be opt-in")
+        expect(fresh.selection.accent == .theme && !fresh.selection.accentSend, "accent overrides must be opt-in")
+        checked += try accents(defaults)
         for style in HelixStyle.all {
             let saved = HelixAppearance()
             saved.theme = .dark

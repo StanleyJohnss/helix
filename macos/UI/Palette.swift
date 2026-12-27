@@ -15,7 +15,7 @@ struct HelixRGB {
     let alpha: CGFloat
 
     init(_ color: Color) {
-        let value = NSColor(color).usingColorSpace(.sRGB) ?? .black
+        let value = NSColor(color).usingColorSpace(.sRGB) ?? HelixTone.srgb(0)
         red = max(0, min(1, Double(value.redComponent)))
         green = max(0, min(1, Double(value.greenComponent)))
         blue = max(0, min(1, Double(value.blueComponent)))
@@ -50,9 +50,89 @@ struct HelixRGB {
         return 0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue)
     }
 
+    private static func contrast(_ a: Double, _ b: Double) -> Double {
+        (max(a, b) + 0.05) / (min(a, b) + 0.05)
+    }
+
     func contrast(on background: Self) -> Double {
-        let a = over(background).luminance, b = background.luminance
-        return (max(a, b) + 0.05) / (min(a, b) + 0.05)
+        Self.contrast(over(background).luminance, background.luminance)
+    }
+
+    /// Find the nearest tint or shade that works on the whole palette.
+    /// Check quantized channels so rounding to sRGB cannot undo a pass.
+    func legible(on surfaces: [Self], increased: Bool) -> Self {
+        let backgrounds = surfaces.map(\.luminance)
+        let target = increased ? 7.0 : 4.5
+        var best = self, score = 0.0
+        for step in 0...255 {
+            let weight = Double(step) / 255
+            for end in [0.0, 1.0] {
+                func channel(_ value: Double) -> Double {
+                    ((value + (end - value) * weight) * 255).rounded() / 255
+                }
+                let color = Self(channel(red), channel(green), channel(blue))
+                let a = color.luminance
+                let minimum = backgrounds.reduce(21.0) { min($0, Self.contrast(a, $1)) }
+                if minimum >= target { return color }
+                if minimum > score { best = color; score = minimum }
+            }
+        }
+        // A custom theme may mix light and dark backgrounds that cannot
+        // share a 4.5:1 foreground. Preserve the best attainable contrast.
+        return best
+    }
+
+    var contrastingInk: Int {
+        let value = luminance
+        return Self.contrast(value, 0) >= Self.contrast(value, 1) ? 0x000000 : 0xFFFFFF
+    }
+}
+
+/// The same compact identifier is used in defaults and by the service.
+enum HelixAccent: RawRepresentable, Hashable {
+    case theme, system, preset(Preset), custom(Int)
+
+    enum Preset: String, CaseIterable {
+        case blue, purple, pink, red, orange, yellow, green, teal
+
+        var color: Color {
+            switch self {
+            case .blue:   HelixTone.tone(0x1063CB, 0x78B7FF, contrast: 0xADD4FF, lightContrast: 0x003D91)
+            case .purple: HelixTone.tone(0x7540C5, 0xC09BFF, contrast: 0xDEC9FF, lightContrast: 0x512396)
+            case .pink:   HelixTone.tone(0xBC246F, 0xFF8DC8, contrast: 0xFFC4E1, lightContrast: 0x88104F)
+            case .red:    HelixTone.tone(0xC12F37, 0xFF8C87, contrast: 0xFFBDBA, lightContrast: 0x8F141B)
+            case .orange: HelixTone.tone(0xAB4800, 0xFFA768, contrast: 0xFFD0A9, lightContrast: 0x7F3000)
+            case .yellow: HelixTone.tone(0x886600, 0xFCD456, contrast: 0xFFEA97, lightContrast: 0x5D4400)
+            case .green:  HelixTone.tone(0x18733D, 0x6CDE91, contrast: 0xA8F4BE, lightContrast: 0x005027)
+            case .teal:   HelixTone.tone(0x007371, 0x5AD8CF, contrast: 0xA2F4EB, lightContrast: 0x00514F)
+            }
+        }
+    }
+
+    init?(rawValue: String) {
+        if rawValue == "theme" { self = .theme }
+        else if rawValue == "system" { self = .system }
+        else if let preset = Preset(rawValue: rawValue) { self = .preset(preset) }
+        else if let hex = HelixTone.hex(rawValue) { self = .custom(hex) }
+        else { return nil }
+    }
+
+    var rawValue: String {
+        switch self {
+        case .theme: "theme"
+        case .system: "system"
+        case .preset(let preset): preset.rawValue
+        case .custom(let hex): String(format: "#%06X", hex)
+        }
+    }
+
+    var color: Color? {
+        switch self {
+        case .theme: nil
+        case .system: Color(nsColor: .controlAccentColor)
+        case .preset(let preset): preset.color
+        case .custom(let hex): Color(nsColor: HelixTone.srgb(hex))
+        }
     }
 }
 

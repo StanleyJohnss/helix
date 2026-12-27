@@ -20,7 +20,13 @@ struct HelixStyle: Identifiable, Equatable {
     /// Preferences use the stable ID. A file edit also invalidates native views
     /// and text layout caches, even if its ID hasn't changed.
     fileprivate(set) var revision: String?
-    var renderID: String { revision ?? id }
+    private var accentID = ""
+    var renderID: String { (revision ?? id) + accentID }
+    private(set) var overridesAccent = false
+    /// Primary actions and decorative marks keep the theme's original pair
+    /// even when the owner tints Send in the composer and Quick Entry.
+    private var originalSend: (fill: Color, ink: Color)?
+    var primary: (fill: Color, ink: Color) { originalSend ?? (colors.send, colors.sendInk) }
     var modes = Modes.both
     var colors: HelixColors
     /// Display names for section colors whose saved keys predate this palette.
@@ -63,7 +69,39 @@ struct HelixStyle: Identifiable, Equatable {
         twist = [colors.mint, colors.azure, colors.iris]
     }
 
-    static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id && lhs.revision == rhs.revision }
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id && lhs.revision == rhs.revision && lhs.accentID == rhs.accentID
+    }
+
+    /// Install a display-only override. The catalog and on-disk palettes
+    /// remain the source for the editor, exports and Theme Default.
+    func accented(_ accent: HelixAccent, tintSend: Bool) -> Self {
+        guard accent != .theme || tintSend else { return self }
+        let tint = accent.color
+        let day = colors.accent(tint, in: .aqua)
+        let night = colors.accent(tint, in: .darkAqua)
+        let highDay = colors.accent(tint, in: .accessibilityHighContrastAqua)
+        let highNight = colors.accent(tint, in: .accessibilityHighContrastDarkAqua)
+        var result = self
+        result.accentID = ":\(accent.rawValue):\(tintSend)"
+        if accent == .system {
+            result.accentID += ":\(day.hex):\(night.hex):\(highDay.hex):\(highNight.hex)"
+        }
+        if tint != nil {
+            let color = HelixTone.tone(day.hex, night.hex, contrast: highNight.hex, lightContrast: highDay.hex)
+            result.overridesAccent = true
+            result.colors.mint = color
+            result.colors.accentText = color
+            result.colors.toggle = color
+            result.twist[0] = color
+        }
+        if tintSend {
+            result.originalSend = (colors.send, colors.sendInk)
+            result.colors.send = result.colors.mint
+            result.colors.sendInk = HelixTone.tone(day.ink, night.ink, contrast: highNight.ink, lightContrast: highDay.ink)
+        }
+        return result
+    }
 
     /// The appearance a one-mode theme forces, whatever the stored choice is.
     var forced: NSAppearance.Name? {
@@ -109,6 +147,27 @@ struct HelixColors {
     var mint, azure, iris, rose, moss, machine: Color
     var bad, amber, accentText, toggle: Color
     var syntaxString, syntaxLiteral, syntaxKeyword, syntaxName, syntaxRemoved: Color
+
+    fileprivate func accent(_ tint: Color?, in mode: NSAppearance.Name) -> (hex: Int, ink: Int) {
+        var result = (0, 0xFFFFFF)
+        NSAppearance(named: mode)?.performAsCurrentDrawingAppearance {
+            let base = HelixRGB(canvas), composer = HelixRGB(surface).over(base)
+            let color: HelixRGB
+            if let tint {
+                let high = mode == .accessibilityHighContrastAqua || mode == .accessibilityHighContrastDarkAqua
+                let surfaces = [base, HelixRGB(sidebar).over(base), composer]
+                let source = HelixRGB(tint)
+                let all = source.legible(on: surfaces + [HelixRGB(well).over(base)], increased: high)
+                // A custom code well may be dark on a light page, or vice versa.
+                color = surfaces.allSatisfy { all.contrast(on: $0) >= 4.5 }
+                    ? all : source.legible(on: surfaces, increased: high)
+            } else {
+                color = HelixRGB(mint).over(composer)
+            }
+            result = (color.hex, color.contrastingInk)
+        }
+        return result
+    }
 }
 
 /// Explicit sRGB with standard 1.0 headroom, so XDR displays never show
