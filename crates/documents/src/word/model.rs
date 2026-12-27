@@ -4,7 +4,10 @@ use crate::package::{Node, Package, Rel, points, round};
 use crate::word::para::{Dialect, Kind, Para, symbol};
 use anyhow::Result;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 #[derive(Default)]
 pub struct Theme {
@@ -562,7 +565,7 @@ pub fn number(value: i64, format: &str) -> String {
 /// Builds the blocks of one part.
 pub struct Builder<'a, 'd> {
     pub doc: &'d Doc<'a>,
-    pub rels: Vec<Rel>,
+    pub rels: Cow<'d, [Rel]>,
     pub numbering: Numbering,
     pub media: BTreeMap<String, Vec<u8>>,
     /// Package part to media name.
@@ -574,7 +577,7 @@ impl<'a, 'd> Builder<'a, 'd> {
     pub fn new(doc: &'d Doc<'a>, numbering: Numbering) -> Self {
         Builder {
             doc,
-            rels: Vec::new(),
+            rels: Cow::Borrowed(&doc.rels),
             numbering,
             media: BTreeMap::new(),
             names: BTreeMap::new(),

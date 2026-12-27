@@ -1031,6 +1031,27 @@ fn slides(count: usize) -> Vec<u8> {
     create(Path::new("a.pptx"), &json!({"slides": slides}), &no_images).unwrap()
 }
 
+#[test]
+fn adjacent_slides_share_layout_but_keep_their_own_color_mapping() {
+    let deck = slides(3);
+    let second = "ppt/slides/slide2.xml";
+    let third = "ppt/slides/slide3.xml";
+    let background = |name| {
+        part(&deck, name).replace(
+            "<p:cSld>",
+            r#"<p:cSld><p:bg><p:bgPr><a:solidFill><a:schemeClr val="bg1"/></a:solidFill></p:bgPr></p:bg>"#,
+        )
+    };
+    let blue = background(second).replace(
+        "<a:masterClrMapping/>",
+        r#"<a:overrideClrMapping bg1="accent1"/>"#,
+    );
+    let edited = with(&deck, &[(second, &blue), (third, &background(third))]);
+    let model = open(Path::new("a.pptx"), &edited).unwrap().model;
+    assert_eq!(model["slides"][1]["fill"], "#2563eb");
+    assert_eq!(model["slides"][2]["fill"], "#ffffff");
+}
+
 fn relationship(bytes: &[u8], rels: &str) -> String {
     part(bytes, rels).replace(
         "</Relationships>",

@@ -1,6 +1,6 @@
 //! Word documents. `p=N` counts the paragraphs and tables of the body, with
 //! content controls and tracked insertions transparent.
-use crate::package::{Node, Package, Xml, points};
+use crate::package::{Node, Package, Rel, Xml, points};
 use crate::{Change, Difference, Excerpt, Location, Match, Opened};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -21,6 +21,8 @@ use para::{Dialect, Para};
 pub struct Doc<'a> {
     pub pkg: Package<'a>,
     pub part: String,
+    /// The main document relationships as loaded, before any edits.
+    rels: Vec<Rel>,
     pub xml: Xml,
     pub styles: Styles,
     pub theme: Theme,
@@ -34,8 +36,9 @@ impl<'a> Doc<'a> {
         let part = pkg.main()?;
         let xml = pkg.xml(&part)?;
         ensure!(xml.root.tag == "w:document", "This isn't a Word document.");
-        let styles = Styles::read(&pkg, related(&pkg, &part, "styles")?.as_deref())?;
-        let theme = Theme::read(&pkg, related(&pkg, &part, "theme")?.as_deref());
+        let rels = pkg.rels(&part)?;
+        let styles = Styles::read(&pkg, target(&pkg, &rels, "styles"))?;
+        let theme = Theme::read(&pkg, target(&pkg, &rels, "theme"));
         let mut references = Vec::new();
         collect_references(&xml.root, &mut references);
         let mut notes = BTreeMap::new();
@@ -46,6 +49,7 @@ impl<'a> Doc<'a> {
         Ok(Doc {
             pkg,
             part,
+            rels,
             xml,
             styles,
             theme,
@@ -64,9 +68,12 @@ impl<'a> Doc<'a> {
         Ok(cell_blocks(self.body()?))
     }
 
+    fn related(&self, kind: &str) -> Option<&str> {
+        target(&self.pkg, &self.rels, kind)
+    }
+
     pub fn numbering(&self) -> Result<Numbering> {
-        let part = related(&self.pkg, &self.part, "numbering")?;
-        Numbering::read(&self.pkg, part.as_deref(), &self.styles)
+        Numbering::read(&self.pkg, self.related("numbering"), &self.styles)
     }
 
     pub fn note_number(&self, node: &Node) -> Option<usize> {
@@ -146,12 +153,15 @@ pub fn label_marker(node: &Node) -> String {
     }
 }
 
-pub fn related(pkg: &Package, part: &str, kind: &str) -> Result<Option<String>> {
-    Ok(pkg
-        .rels(part)?
-        .into_iter()
+fn target<'a>(pkg: &Package, rels: &'a [Rel], kind: &str) -> Option<&'a str> {
+    rels.iter()
         .find(|r| r.kind == kind && !r.external && pkg.has(&r.target))
-        .map(|r| r.target))
+        .map(|r| r.target.as_str())
+}
+
+/// Writers need the current relationships after adding package parts.
+fn related(pkg: &Package, part: &str, kind: &str) -> Result<Option<String>> {
+    Ok(target(pkg, &pkg.rels(part)?, kind).map(str::to_owned))
 }
 
 fn collect_references(node: &Node, out: &mut Vec<(String, String)>) {
@@ -295,7 +305,6 @@ pub fn open(bytes: &[u8]) -> Result<Opened> {
     let doc = Doc::load(bytes)?;
     let body = doc.body()?;
     let mut builder = Builder::new(&doc, doc.numbering()?);
-    builder.rels = doc.pkg.rels(&doc.part)?;
     let mut blocks = Vec::new();
     for (n, node) in doc.blocks()?.into_iter().enumerate() {
         builder.block(node, Some(n + 1), &mut blocks);
@@ -345,19 +354,14 @@ pub fn open(bytes: &[u8]) -> Result<Opened> {
                 .find(|r| r.attr("w:type") == Some("default"))
                 .and_then(|r| r.attr("r:id"))
         });
-        let part = id.and_then(|id| {
-            doc.pkg
-                .rels(&doc.part)
-                .ok()?
-                .into_iter()
-                .find(|r| r.id == id)
-                .map(|r| r.target)
-        });
+        let part = id
+            .and_then(|id| doc.rels.iter().find(|r| r.id == id))
+            .map(|r| r.target.as_str());
         let Some(part) = part.filter(|p| doc.pkg.has(p)) else {
             continue;
         };
-        let xml = doc.pkg.xml(&part)?;
-        builder.rels = doc.pkg.rels(&part)?;
+        let xml = doc.pkg.xml(part)?;
+        builder.rels = doc.pkg.rels(part)?.into();
         let mut out = Vec::new();
         for (n, node) in cell_blocks(&xml.root).into_iter().enumerate() {
             builder.block(node, Some(n + 1), &mut out);
@@ -371,11 +375,11 @@ pub fn open(bytes: &[u8]) -> Result<Opened> {
 
     let mut notes: Vec<(usize, Value)> = Vec::new();
     for (element, kind) in [("w:footnote", "footnotes"), ("w:endnote", "endnotes")] {
-        let Some(part) = related(&doc.pkg, &doc.part, kind)? else {
+        let Some(part) = doc.related(kind) else {
             continue;
         };
-        let xml = doc.pkg.xml(&part)?;
-        builder.rels = doc.pkg.rels(&part)?;
+        let xml = doc.pkg.xml(part)?;
+        builder.rels = doc.pkg.rels(part)?.into();
         for note in xml.root.all(element) {
             let key = note
                 .attr("w:id")
