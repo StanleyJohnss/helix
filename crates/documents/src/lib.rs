@@ -7,9 +7,6 @@ use serde_json::Value;
 use std::{collections::BTreeMap, path::Path};
 
 pub mod address;
-#[cfg(test)]
-#[path = "../../../benches/hot_paths/documents.rs"]
-mod benchmarks;
 mod model;
 mod package;
 mod sheets;

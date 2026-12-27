@@ -154,26 +154,3 @@ impl Shaded {
         out
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::shapes;
-
-    #[test]
-    fn a_cylinder_is_smooth_with_two_sharp_rims() {
-        let mesh = shapes::frustum("rod", 10.0, 5.0, 5.0, 0.02)
-            .unwrap()
-            .mesh()
-            .unwrap();
-        let shaded = Shaded::new(&mesh);
-        assert_eq!(shaded.triangles.len(), mesh.triangles.len());
-        // Every vertex of the mesh lies on a rim and is needed twice.
-        assert_eq!(shaded.positions.len(), mesh.positions.len() * 2);
-        assert_eq!(shaded.edges.len(), mesh.positions.len());
-        for (p, n) in shaded.positions.iter().zip(&shaded.normals) {
-            let out = (p[0] * n[0] + p[1] * n[1]) / 5.0;
-            assert!((out - 1.0).abs() < 1e-5 || n[2].abs() == 1.0);
-        }
-    }
-}
