@@ -310,7 +310,6 @@ extension View {
 }
 
 private struct HelixUserMessage: View {
-    @Environment(\.helixType) private var type
     let item: HelixObject
     let transport: Transport
     private var text: String { item.string("text") }
@@ -318,16 +317,13 @@ private struct HelixUserMessage: View {
     var joined = false
     var rewind: (() -> Void)?
     @State private var hover = false
+    @FocusState private var menuFocused: Bool
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 3) {
-            HelixSentContent(item: item, transport: transport)
-                .padding(.vertical, joined ? 7 : 9).padding(.horizontal, joined ? 12 : 14)
-                .background(Color.helixBubble, in: HelixShape(joined ? 14 : 18, .continuous))
-                .contextMenu {
-                    if !text.isEmpty { Button("Copy Message") { HelixFormat.copy(text) } }
-                    if let rewind { Button("Rewind…", action: rewind) }
-                }
+            HelixSentContent(item: item, transport: transport, joined: joined)
+                .contextMenu { actions }
             meta
         }
         .foregroundStyle(Color.helixConversation)
@@ -340,16 +336,32 @@ private struct HelixUserMessage: View {
         .padding(.top, joined ? 2 : 12).padding(.bottom, joined ? 0 : 4)
     }
 
+    @ViewBuilder private var actions: some View {
+        if !text.isEmpty { Button("Copy Message") { HelixFormat.copy(text) } }
+        if let rewind {
+            Button("Rewind…", action: rewind)
+                .accessibilityIdentifier("helix.chat.rewind")
+                .accessibilityHint("Opens a preview before you rewind.")
+        }
+    }
+
     /// The actions keep their places while hidden, so nothing moves on hover.
     /// The time stays flush with the bubble's edge.
     private var meta: some View {
         HStack(spacing: 8) {
-            if let rewind { HelixRewindButton(visible: hover, action: rewind) }
+            if rewind != nil {
+                Menu { actions } label: {
+                    HelixGlyph("ellipsis", size: 14).frame(width: 20, height: 20).contentShape(Rectangle())
+                }
+                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                .focused($menuFocused)
+                .opacity(hover || menuFocused || voiceOver ? 1 : 0)
+                .help("Message actions")
+                .accessibilityLabel("Message actions")
+                .accessibilityIdentifier("helix.chat.messageActions")
+            }
             if !text.isEmpty {
                 HelixCopyButton(text: text, label: "Copy message", visible: hover, size: 20)
-            }
-            if joined {
-                Text("Joined run").font(type.regular(11.5)).foregroundStyle(Color.helixMuted)
             }
             if at > 0 {
                 Text(Date(timeIntervalSince1970: Double(at)), style: .time)

@@ -142,6 +142,7 @@ struct MarkdownBlock: Equatable {
 
     enum Kind: Equatable {
         case paragraph
+        case image(URL)
         case heading(Int)
         case code(String)
         case divider
@@ -159,6 +160,7 @@ struct MarkdownBlock: Equatable {
     var height: CGFloat {
         switch kind {
         case .paragraph: Self.height(text) + 10
+        case .image: 240
         case .heading: 52
         case .code: CGFloat(text.utf8.count { $0 == 10 }) * 19 + 80
         case .table(let table): CGFloat(table.rows.count) * 38 + 16
@@ -186,6 +188,7 @@ struct MarkdownBlock: Equatable {
         hasher.combine(nesting.callout.map { "\($0)" })
         switch kind {
         case .paragraph, .divider: break
+        case .image(let url): hasher.combine(url)
         case .heading(let level): hasher.combine(level)
         case .code(let language): hasher.combine(language)
         case .formula(let source): hasher.combine(source)
@@ -320,6 +323,7 @@ extension HelixMarkdown {
                     let definition = MarkdownBlock.Table(columns: columns.map(\.alignment))
                     table = (tableID, nesting, definition)
                 }
+                inline.imageURL = nil
                 table?.data.place(inline, row: row, column: column)
                 continue
             }
@@ -337,7 +341,33 @@ extension HelixMarkdown {
                     inline.characters.removeFirst(4)
                 }
             }
-            result.append(MarkdownBlock(kind: kind, content: inline, nesting: nesting))
+            // Keep URLs out of attributed text. A preview is a separate hosted
+            // block, not an attachment loaded by the system text renderer.
+            if case .paragraph = kind, inline.runs.contains(where: { $0.imageURL != nil }) {
+                var start = inline.startIndex
+                func prose(until end: AttributedString.Index) {
+                    var text = AttributedString(inline[start..<end])
+                    text.imageURL = nil
+                    while text.characters.first?.isWhitespace == true { text.characters.removeFirst() }
+                    while text.characters.last?.isWhitespace == true { text.characters.removeLast() }
+                    guard !text.characters.isEmpty else { return }
+                    result.append(MarkdownBlock(kind: .paragraph, content: text, nesting: nesting))
+                    nesting.marker = nil
+                }
+                for (url, range) in inline.runs[\.imageURL] {
+                    guard let url, let local = HelixDocumentAddress.markdown(url) else { continue }
+                    prose(until: range.lowerBound)
+                    let alt = String(inline[range].characters)
+                    let title = alt == "\u{fffc}" ? local.lastPathComponent : alt
+                    result.append(MarkdownBlock(kind: .image(local), content: AttributedString(title), nesting: nesting))
+                    nesting.marker = nil
+                    start = range.upperBound
+                }
+                prose(until: inline.endIndex)
+            } else {
+                inline.imageURL = nil
+                result.append(MarkdownBlock(kind: kind, content: inline, nesting: nesting))
+            }
         }
         finishTable()
         // Resolve just the last safe boundary. Recounting the scalars before
@@ -456,12 +486,8 @@ private struct MarkdownReferences {
                 start = run.range.upperBound
             }
         }
-        if start == inline.startIndex {
-            inline.imageURL = nil
-            return inline
-        }
+        if start == inline.startIndex { return inline }
         result.append(tags.apply(to: AttributedString(inline[start..<inline.endIndex])))
-        result.imageURL = nil
         return result
     }
 
