@@ -37,6 +37,63 @@ private struct Failure: LocalizedError {
         throw Failure(errorDescription: "Line \(line): \(message)")
     }
 
+    /// WKWebView's native Copy and Paste actions use the general pasteboard.
+    /// Read each representation before the first write invalidates the old items.
+    @MainActor struct SavedClipboard {
+        private let board: NSPasteboard
+        private let items: [NSPasteboardItem]
+
+        init(_ board: NSPasteboard) throws {
+            self.board = board
+            let original = board.changeCount
+            let previous = board.pasteboardItems ?? []
+            try require(!previous.isEmpty || (board.types ?? []).isEmpty, "unavailable clipboard items")
+            items = try previous.map { source in
+                let item = NSPasteboardItem()
+                for type in source.types {
+                    guard let data = source.data(forType: type), item.setData(data, forType: type) else {
+                        throw Failure(errorDescription: "Could not preserve a clipboard representation.")
+                    }
+                }
+                return item
+            }
+            try require(original == board.changeCount, "clipboard changed during capture")
+        }
+
+        func restore(after version: Int, matching text: String?) throws {
+            guard version == board.changeCount, board.string(forType: .string) == text else { return }
+            board.clearContents()
+            if !items.isEmpty { try require(board.writeObjects(items), "restore clipboard items") }
+        }
+    }
+
+    static func clipboardPreservation() throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let first = NSPasteboardItem(), second = NSPasteboardItem()
+        let extra = NSPasteboard.PasteboardType("org.helix.fixture")
+        first.setString("first", forType: .string)
+        first.setData(Data([1, 2]), forType: extra)
+        second.setString("second", forType: .string)
+        board.clearContents()
+        try require(board.writeObjects([first, second]), "create clipboard fixture")
+        let saved = try SavedClipboard(board)
+        board.clearContents()
+        board.setString("fixture", forType: .string)
+        try saved.restore(after: board.changeCount, matching: "fixture")
+        let items = board.pasteboardItems ?? []
+        try require(items.count == 2 && items[0].data(forType: extra) == Data([1, 2])
+                    && items[1].string(forType: .string) == "second", "lost a clipboard item or representation")
+        let old = try SavedClipboard(board)
+        board.clearContents()
+        board.setString("fixture", forType: .string)
+        let version = board.changeCount
+        board.clearContents()
+        board.setString("new copy", forType: .string)
+        try old.restore(after: version, matching: "fixture")
+        try require(board.string(forType: .string) == "new copy", "overwrote a newer clipboard change")
+    }
+
     static func main() {
         NSApplication.shared.setActivationPolicy(.accessory)
         Task {
@@ -51,6 +108,7 @@ private struct Failure: LocalizedError {
                     print("Reliability checks passed")
                     exit(0)
                 }
+                try clipboardPreservation()
                 try addresses()
                 try rules()
                 try await model(folder)
@@ -800,13 +858,6 @@ private struct Failure: LocalizedError {
                     && service.changes.first?["value"] as? Int == 15, "cell \(service.changes)")
         try await wait("reload") { tab.version == "2" }
         try await Task.sleep(for: .milliseconds(300))
-        let board = NSPasteboard.general
-        let previous = board.string(forType: .string)
-        defer {
-            board.clearContents()
-            if let previous { board.setString(previous, forType: .string) }
-        }
-        board.clearContents()
         window.makeFirstResponder(web)
         try require(try await run(web, "return document.activeElement.className") as? String == "grid", "saving took the grid's focus")
         // A newer load waits while a cell is being typed.
@@ -822,14 +873,32 @@ private struct Failure: LocalizedError {
             return open && [...document.querySelectorAll('.cell')].some(n => n.textContent === 'later')
                 && document.activeElement.className === 'grid'
             """) as? Bool == true, "a load interrupted an open cell")
-        NSApp.sendAction(#selector(NSText.copy(_:)), to: web, from: nil)
-        try await wait("copy") { board.string(forType: .string)?.isEmpty == false }
-        board.clearContents()
-        board.setString("1\t2\n3\t4", forType: .string)
-        let before = service.changes.count
-        NSApp.sendAction(#selector(NSText.paste(_:)), to: web, from: nil)
-        try await wait("paste") { service.changes.count > before }
-        try require((service.changes.last?["values"] as? [[Any]])?.count == 2, "pasted \(String(describing: service.changes.last))")
+        let board = NSPasteboard.general
+        let expected = try await run(web, "return V.view.table(V.view.sheet.state.area, 20000)") as? String
+        guard let expected, !expected.isEmpty else { throw Failure(errorDescription: "Missing test cell.") }
+        let saved = try SavedClipboard(board)
+        // A failed Copy must not pass just because the clipboard already holds the same text.
+        var version = board.clearContents()
+        var temporary: String?
+        do {
+            NSApp.sendAction(#selector(NSText.copy(_:)), to: web, from: nil)
+            try await wait("copy") { board.string(forType: .string) == expected }
+            // Only replace the fixture's copy.
+            try require(board.string(forType: .string) == expected, "clipboard changed before paste")
+            version = board.clearContents()
+            let paste = "1\t2\n3\t4"
+            try require(board.setString(paste, forType: .string), "prepare the test paste")
+            temporary = paste
+            version = board.changeCount
+            let before = service.changes.count
+            NSApp.sendAction(#selector(NSText.paste(_:)), to: web, from: nil)
+            try await wait("paste") { service.changes.count > before }
+            try require((service.changes.last?["values"] as? [[Any]])?.count == 2, "expected two pasted rows")
+        } catch {
+            try saved.restore(after: version, matching: temporary)
+            throw error
+        }
+        try saved.restore(after: version, matching: temporary)
         window.close()
         tab.stop()
 
