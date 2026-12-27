@@ -1,6 +1,6 @@
 //! One sample per model or research request, including failed and cancelled
 //! requests. The runtime adds tool time to the same turn after dispatch.
-use crate::context_samples::Transport;
+use crate::context_samples::{Transport, reads::Counts};
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -29,6 +29,7 @@ struct Turn {
     retries: u64,
     #[serde(flatten)]
     route: Option<Transport>,
+    reads: Counts,
     tool_count: u64,
     tool_ms: u64,
     tool_errors: u64,
@@ -87,6 +88,10 @@ impl Turns {
         self.update(turn, |row| {
             row.retries += u64::from(row.provider_ms.is_some())
         });
+    }
+
+    pub(crate) fn reads(&self, turn: &str, counts: Counts) {
+        self.update(turn, |row| row.reads = counts);
     }
 
     pub(crate) fn tool(&self, turn: &str, elapsed: Duration, error: bool) {
@@ -153,6 +158,7 @@ impl Drop for Request<'_> {
                 .attempts
                 .as_ref()
                 .and_then(|meter| Transport::read(meter.transport(), self.memory_edit)),
+            reads: Counts::default(),
             tool_count: 0,
             tool_ms: 0,
             tool_errors: 0,

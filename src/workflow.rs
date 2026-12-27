@@ -12,6 +12,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 
 mod shape;
+pub(crate) use shape::read_paths;
 
 const FILE: &str = "workflow.json";
 /// The card appears after this many finished chats, or after this many commands

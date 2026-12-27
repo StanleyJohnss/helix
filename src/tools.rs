@@ -178,7 +178,16 @@ pub async fn execute_with_preview(
                 "read" | "bytes" | "image" | "search" | "recall"
             ) =>
         {
-            sources::tool(app, r, &a, cancel).await
+            let data = sources::tool(app, r, &a, cancel).await?;
+            let op = s(&a["op"]);
+            if matches!(op, "read" | "recall")
+                && let Some(source) = data["source"]["id"].as_str()
+            {
+                app.transaction(|db| {
+                    crate::context_samples::reads::memory(db, app, r, id, op, source)
+                })?;
+            }
+            Ok(data)
         }
         "memory" if matches!(s(&a["op"]), "stats" | "plan") => {
             let (_publication, settings) = config::snapshot(&app.root);

@@ -3,7 +3,10 @@ use crate::*;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
+pub mod reads;
+
 pub fn init(db: &Connection) -> Result<()> {
+    reads::init(db)?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS context_samples(
             request_id TEXT PRIMARY KEY REFERENCES requests(id) ON DELETE CASCADE,

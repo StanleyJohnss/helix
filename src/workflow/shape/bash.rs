@@ -572,3 +572,67 @@ impl Shapes {
         clipped(out)
     }
 }
+
+/// Estimate file operands without running a shell or walking the project.
+/// The scanner already skips comments, redirections, quoted text and heredocs.
+/// Never use this approximation to execute a command or decide its outcome.
+pub(crate) fn read_paths(command: &str, cwd: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let (tokens, _) = scan(command);
+    let mut paths = Vec::new();
+    let mut dir = cwd.to_owned();
+    for segment in tokens.split(|t| matches!(t, Token::Join(_))) {
+        let [Token::Word(program), args @ ..] = segment else {
+            continue;
+        };
+        let program = program.rsplit('/').next().unwrap_or_default();
+        let mut pattern = match program {
+            "cd" => {
+                let [Token::Word(path)] = args else { break };
+                if path.contains(['$', '~', '*', '?', '[']) || path.starts_with('-') {
+                    break;
+                }
+                dir.push(path);
+                continue;
+            }
+            "cat" | "nl" | "head" | "tail" | "wc" => false,
+            "sed" | "awk" | "grep" | "rg" => true,
+            _ => continue,
+        };
+        let mut rest = args.iter();
+        while let Some(arg) = rest.next() {
+            if let Token::Word(flag) = arg
+                && flag.starts_with('-')
+            {
+                match (program, flag.as_str()) {
+                    ("head" | "tail", "-n" | "-c" | "--lines" | "--bytes")
+                    | ("rg" | "grep", "-A" | "-B" | "-C" | "-m" | "-t" | "-g")
+                    | ("awk", "-F" | "-v") => {
+                        rest.next();
+                    }
+                    ("sed" | "rg" | "grep", "-e" | "-f") => {
+                        rest.next();
+                        pattern = false;
+                    }
+                    ("sed", opt) if opt.starts_with("-i") => break,
+                    _ => {}
+                }
+                continue;
+            }
+            if std::mem::take(&mut pattern) {
+                continue;
+            }
+            let Token::Word(file) = arg else { continue };
+            if file.contains(['$', '~', '*', '?', '[']) || file.ends_with('/') {
+                continue;
+            }
+            let path = dir.join(file);
+            // Search tools also accept directory roots. Avoid treating "rg ... src"
+            // and "rg ... ." as reads of a single file.
+            if matches!(program, "rg" | "grep") && path.extension().is_none() {
+                continue;
+            }
+            paths.push(path.components().collect());
+        }
+    }
+    paths
+}

@@ -186,7 +186,7 @@ pub(super) async fn work(
     auth: Authorized,
     cancel: &CancellationToken,
     background: bool,
-    selected: Option<&mut String>,
+    mut selected: Option<&mut String>,
 ) -> Result<Value> {
     let args = auth.into_args();
     // Nested callbacks return their text directly to the calling script.
@@ -243,6 +243,7 @@ pub(super) async fn work(
     fs::create_dir_all(&spool)?;
     let path = spool.join(id);
     let op = s(&args["op"]).to_owned();
+    let reads = crate::context_samples::reads::Command::inspect(r, &args);
     // Keep only a short search key when handing ownership of the call to the worker.
     let command = selected
         .as_ref()
@@ -260,7 +261,17 @@ pub(super) async fn work(
     }
     let image = op == "image" && data["ok"] == true;
     let output = if path.is_file() {
-        Some(sources::spool(app, r, &path, image, &mut data, command.zip(selected)).await?)
+        Some(
+            sources::spool(
+                app,
+                r,
+                &path,
+                image,
+                &mut data,
+                command.zip(selected.as_deref_mut()),
+            )
+            .await?,
+        )
     } else {
         None
     };
@@ -290,6 +301,16 @@ pub(super) async fn work(
         if let Some(file) = output {
             let label = if image { "Image" } else { &op };
             data["source_id"] = json!(file.finish(&history, id, label, !image && !r.scheduled)?);
+        }
+        if matches!(op.as_str(), "bash" | "code") {
+            reads.record(
+                db,
+                app,
+                r,
+                id,
+                &data,
+                selected.is_some_and(|text| !text.is_empty()),
+            )?;
         }
         if let Some(edits) = edits
             && !cancel.is_cancelled()
