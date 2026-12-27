@@ -348,7 +348,7 @@ private struct HelixQuickItem: Identifiable {
             HStack(spacing: 10) {
                 Group {
                     if let agent = item.activity?.identity { HelixAgentEmblem(agent: agent) }
-                    else if let work = item.activity { HelixStrand(state: work.glyph, hue: work.hue) }
+                    else if let work = item.activity { HelixStrand(state: work.glyph) }
                     else { HelixGlyph(item.icon, size: 15).foregroundStyle(secondary) }
                 }
                 .frame(width: 18)
@@ -360,7 +360,7 @@ private struct HelixQuickItem: Identifiable {
                 }
                 Spacer(minLength: 8)
                 if let work = item.activity, work.kind == .subagent {
-                    HelixStrand(state: work.glyph, hue: work.hue)
+                    HelixStrand(state: work.glyph)
                 }
                 if !item.detail.isEmpty {
                     Text(verbatim: item.detail).font(.system(size: 11.5)).foregroundStyle(secondary).lineLimit(1)

@@ -89,7 +89,7 @@ import SwiftUI
     /// scanned for work. Never color a waiting chat as if it were busy.
     @ViewBuilder private var mark: some View {
         if presentation.question || thread.isActive {
-            HelixStrand(state: presentation.question ? .ask : HelixState(presentation.status))
+            HelixStrand(state: presentation.question ? .ask : HelixState(presentation.status), animateRunning: true)
         } else if presentation.unread {
             Circle().fill(presentation.selected && HelixStyle.current.inks ? Color.helixRowSelectionMark : .helixSidebarMint)
                 .frame(width: 7, height: 7)

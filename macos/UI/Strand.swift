@@ -52,21 +52,6 @@ enum HelixState {
         case .ask: "Needs an answer"
         }
     }
-
-    var symbol: String {
-        switch self {
-        case .think: "ellipsis.bubble"
-        case .run: "circle.dashed"
-        case .wait: "moon.zzz"
-        case .pause: "pause.fill"
-        case .done: "checkmark"
-        case .fail: "exclamationmark.triangle"
-        case .stop: "stop.circle"
-        case .interrupted: "slash.circle"
-        case .queue: "ellipsis"
-        case .ask: "circle.fill"
-        }
-    }
 }
 
 private struct HelixOnSelectionKey: EnvironmentKey {
@@ -81,36 +66,68 @@ extension EnvironmentValues {
     }
 }
 
-/// The running ring and the static marks share an 18 × 12 layout slot.
+/// The same pair of ellipses at rest and on the compositor.
+private enum HelixOrbits {
+    static let size = CGSize(width: 16, height: 16)
+    static let path: Path = {
+        let orbit = CGRect(x: -7.8, y: -3.5, width: 15.6, height: 7)
+        var path = Path()
+        for angle in [-42.0, 42.0] {
+            let transform = CGAffineTransform(translationX: 8, y: 8).rotated(by: angle * .pi / 180)
+            path.addEllipse(in: orbit, transform: transform)
+        }
+        return path
+    }()
+
+    static var stroke: StrokeStyle {
+        let style = HelixStyle.current
+        return StrokeStyle(lineWidth: min(1.8, max(1.2, style.strand * 0.9)), dash: style.strandDash)
+    }
+}
+
+/// Keep the status in one slot as a task changes stage.
 struct HelixStrand: View {
     let state: HelixState
-    var hue = HelixHue.mint
     var large = false
-    var animateRunning = true
+    var animateRunning = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.helixOnSelection) private var onSelection
-    @Environment(\.helixLocalAccent) private var localAccent
 
     private var color: Color {
         if let onSelection { return onSelection }
         switch state {
         case .fail: return .helixBad
         case .ask, .interrupted: return .helixAmber
-        case .think, .run, .done:
-            return hue == .mint ? localAccent ?? hue.color : .helixOutput
-        case .stop, .wait, .pause, .queue: return .helixMuted
+        case .done: return HelixAccent.Preset.green.color
+        case .think, .run, .stop, .wait, .pause, .queue: return .helixMuted
+        }
+    }
+
+    @ViewBuilder private var mark: some View {
+        switch state {
+        case .think: HelixCoil().fill().frame(width: 17, height: 17)
+        case .run:
+            HelixOrbits.path.stroke(style: HelixOrbits.stroke)
+                .frame(width: HelixOrbits.size.width, height: HelixOrbits.size.height)
+        case .wait: Image(systemName: "moon.zzz")
+        case .pause: Image(systemName: "pause.fill")
+        case .done: Image(systemName: "flag.checkered")
+        case .fail: Image(systemName: "exclamationmark.triangle")
+        case .stop: Image(systemName: "stop.circle")
+        case .interrupted: Image(systemName: "slash.circle")
+        case .queue: Image(systemName: "ellipsis")
+        case .ask: Image(systemName: "circle.fill")
         }
     }
 
     var body: some View {
-        // The emblem identifies an agent. Only the overall activity ring turns.
         Group {
-            if state == .run && hue == .mint && animateRunning && !reduceMotion {
+            if state == .run && animateRunning && !reduceMotion {
                 HelixVisibleMotion { visible in
                     HelixTurning(tone: color, moving: visible)
                 }
             } else {
-                Image(systemName: state.symbol)
+                mark
                     .font(.system(size: state == .ask ? 6 : 12, weight: .medium))
                     .foregroundStyle(color)
                     .shadow(color: HelixStyle.current.glow ? color : .clear, radius: 2)
@@ -134,8 +151,7 @@ private struct HelixTurning: NSViewRepresentable {
     }
 
     final class StrandView: NSView {
-        private let track = CAShapeLayer()
-        private let arc = CAShapeLayer()
+        private let orbits = CAShapeLayer()
         private var tone: Color?
         private let style = HelixStyle.current
         private var moving = false
@@ -144,28 +160,23 @@ private struct HelixTurning: NSViewRepresentable {
             super.init(frame: frame)
             wantsLayer = true
             clipsToBounds = false
-            let ring = CGRect(origin: .zero, size: intrinsicContentSize)
-            let path = CGPath(ellipseIn: ring.insetBy(dx: 1.2, dy: 1.2), transform: nil)
-            for shape in [track, arc] {
-                shape.frame = ring
-                shape.path = path
-                shape.fillColor = nil
-                shape.lineWidth = min(2, max(1.4, style.strand))
-                layer?.addSublayer(shape)
-            }
-            arc.strokeStart = 0
-            arc.strokeEnd = 0.31
-            arc.lineCap = .round
+            orbits.frame = CGRect(origin: .zero, size: intrinsicContentSize)
+            orbits.path = HelixOrbits.path.cgPath
+            orbits.fillColor = nil
+            let stroke = HelixOrbits.stroke
+            orbits.lineWidth = stroke.lineWidth
+            orbits.lineDashPattern = stroke.dash.isEmpty ? nil : stroke.dash.map { NSNumber(value: $0) }
+            layer?.addSublayer(orbits)
             if style.glow {
-                arc.shadowOpacity = 0.8
-                arc.shadowRadius = 2
-                arc.shadowOffset = .zero
+                orbits.shadowOpacity = 0.8
+                orbits.shadowRadius = 2
+                orbits.shadowOffset = .zero
             }
         }
 
         required init?(coder: NSCoder) { nil }
 
-        override var intrinsicContentSize: NSSize { NSSize(width: 13, height: 13) }
+        override var intrinsicContentSize: NSSize { HelixOrbits.size }
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -175,8 +186,7 @@ private struct HelixTurning: NSViewRepresentable {
 
         override func viewDidChangeBackingProperties() {
             super.viewDidChangeBackingProperties()
-            let scale = window?.backingScaleFactor ?? 2
-            for shape in [track, arc] { shape.contentsScale = scale }
+            orbits.contentsScale = window?.backingScaleFactor ?? 2
         }
 
         override func viewDidChangeEffectiveAppearance() {
@@ -196,31 +206,27 @@ private struct HelixTurning: NSViewRepresentable {
             guard let tone else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            track.opacity = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 0.30 : 0.18
-            let dash = style.strandDash
-            arc.lineDashPattern = dash.isEmpty ? nil : dash.map { NSNumber(value: $0) }
             effectiveAppearance.performAsCurrentDrawingAppearance {
                 let color = NSColor(tone).cgColor
-                track.strokeColor = color
-                arc.strokeColor = color
-                arc.shadowColor = color
+                orbits.strokeColor = color
+                orbits.shadowColor = color
             }
             CATransaction.commit()
         }
 
         private func animate() {
             guard moving, window != nil else {
-                arc.removeAnimation(forKey: "turn")
+                orbits.removeAnimation(forKey: "turn")
                 return
             }
-            guard arc.animation(forKey: "turn") == nil else { return }
+            guard orbits.animation(forKey: "turn") == nil else { return }
             let turn = CABasicAnimation(keyPath: "transform.rotation.z")
             turn.fromValue = 0
             turn.toValue = -2 * Double.pi
             turn.duration = max(0.85, style.turn)
             turn.timingFunction = CAMediaTimingFunction(name: .linear)
             turn.repeatCount = .infinity
-            arc.add(turn, forKey: "turn")
+            orbits.add(turn, forKey: "turn")
         }
     }
 }

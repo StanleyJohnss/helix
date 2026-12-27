@@ -72,7 +72,7 @@ import SwiftUI
                 .accessibilityLabel(item.label)
                 .accessibilityAddTraits(.isHeader)
             } else {
-                HelixStrand(state: item.glyph, hue: item.hue, large: true)
+                HelixStrand(state: item.glyph, large: true)
                 Text(verbatim: item.title)
                     .font(.system(size: 15, weight: .semibold, design: .monospaced))
                     .foregroundStyle(Color.helixConversation)
@@ -87,7 +87,7 @@ import SwiftUI
 
     private var status: some View {
         HStack(spacing: 6) {
-            if item.kind == .subagent { HelixStrand(state: item.glyph, hue: item.hue) }
+            if item.kind == .subagent { HelixStrand(state: item.glyph) }
             if let progress = item.progress {
                 HelixLiveLabel(progress: progress)
             } else {

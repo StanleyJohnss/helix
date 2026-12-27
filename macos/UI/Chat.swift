@@ -196,7 +196,7 @@ private struct HelixNewsRow: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 12) {
-                HelixStrand(state: state)
+                HelixStrand(state: state, animateRunning: true)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(verbatim: title).font(.system(size: 13, weight: .medium))
                     Text(verbatim: note).font(.system(size: 12)).foregroundStyle(Color.helixMuted)
