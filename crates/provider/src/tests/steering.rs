@@ -322,6 +322,43 @@ async fn rejections_return_the_intact_message_to_local_intake_and_only_cache_inc
 }
 
 #[tokio::test]
+async fn cached_compression_rejects_malformed_image_settings_before_http_recovery() -> Result<()> {
+    let fx = Fixture::open().await?;
+    let server = async {
+        let mut ws = fx.start_steer().await?;
+        emit(
+            &mut ws,
+            json!({"type":"response.steer.failed","error":{"code":"steering_not_supported"}}),
+        )
+        .await?;
+        emit(&mut ws, completed("a", json!([message("Done")]))).await
+    };
+    paired(server, fx.call(json!([initial()]), Some(true))).await?;
+
+    // The completed socket response supplied image compression for the next HTTP request.
+    let (events, _rx) = mpsc::channel(1);
+    let (_tx, inbox) = mpsc::channel(1);
+    let error = fx
+        .provider
+        .respond_steered(
+            &fx.account.id,
+            json!({"model":MODEL,"input":[initial(),message("Done"),update()],"image":"invalid"}),
+            events,
+            CancellationToken::new(),
+            Attempts::default(),
+            Steering {
+                run: "run".into(),
+                inbox,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("image"), "{error}");
+    assert_eq!(fx.http.calls.lock().unwrap().len(), 1); // Catalog only.
+    Ok(())
+}
+
+#[tokio::test]
 async fn disconnect_before_or_after_successor_replays_only_committed_user_input() -> Result<()> {
     for applied in [false, true] {
         let fx = Fixture::open().await?;
