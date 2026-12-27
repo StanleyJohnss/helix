@@ -9,9 +9,9 @@ struct NoticesPanel: View {
 
     private var detail: String {
         switch notices.mode {
-        case .all: "Questions, approvals, and tasks over a minute that finish or fail while you use another app. \(running)"
-        case .needed: "Only questions and approvals. \(running)"
-        case .off: "The sidebar still marks questions, approvals and new results."
+        case .all: "Questions and tasks over a minute that finish or fail while you use another app. \(running)"
+        case .needed: "Only questions. \(running)"
+        case .off: "The sidebar still marks questions and new results."
         }
     }
 

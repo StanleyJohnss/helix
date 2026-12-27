@@ -28,7 +28,6 @@ Under **Start**, choose **New mail** or **Folder change** instead of **At a time
 - Save the task's output in another folder. Helix cannot tell its own changes from yours, so a task that writes to the watched folder starts itself again until it reaches the daily limit.
 - Pausing forgets what was waiting. After **Resume**, only new arrivals count. **Run Now** also takes whatever is waiting and does not count toward the limit.
 - Triggers do not wake the Mac. New mail and changes from that time are found when it is awake. If Gmail is signed out or another account is connected, the task waits for its own account.
-- In Protected Mode these tasks keep running like other schedules. The list of new messages is still included, but the run itself has no Gmail access.
 
 In chat, ask Helix to run a task when mail arrives or a folder changes.
 

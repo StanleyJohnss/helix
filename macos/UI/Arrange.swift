@@ -17,7 +17,7 @@ extension HelixLayout.Group {
 
     var note: String {
         switch self {
-        case .needs: "Questions and approvals"
+        case .needs: "Unanswered questions"
         case .running: "Chats at work now"
         case .pinned, .chats, .projects: ""
         }

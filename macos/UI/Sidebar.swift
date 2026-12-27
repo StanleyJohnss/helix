@@ -790,8 +790,6 @@ private struct HelixMoreRow: View {
         let prompt: String?
         if request, let question {
             prompt = question.rows("items").first?.string("title") ?? "Question"
-        } else if request {
-            prompt = session.approvals.first { $0.string("thread") == id }?.string("title") ?? "Approval needed"
         } else {
             prompt = nil
         }
@@ -801,7 +799,7 @@ private struct HelixMoreRow: View {
             archived: archived,
             // Only the chat's own place is marked as open.
             selected: !shortcut && id == session.threadID,
-            question: question != nil || session.hasApproval(in: id),
+            question: question != nil,
             unread: !archived && session.hasUnreadResult(thread), connected: session.connected,
             pinning: session.working.contains("pin-" + id),
             agents: (thread["agents"] as? [NSNumber])?.map(\.intValue) ?? [], wake: thread.number("wake_at")
@@ -920,7 +918,7 @@ private struct HelixMoreRow: View {
         let selected = presentation.selected
         let question = presentation.question
         let unread = presentation.unread
-        let state = session.hasApproval(in: thread.recordID) ? "Approval pending" : question ? "Question pending" : thread.isActive ? "Active" : unread ? "New result" : nil
+        let state = question ? "Question pending" : thread.isActive ? "Active" : unread ? "New result" : nil
         let context = [presentation.projectName, state, presentation.prompt].compactMap { $0 }.joined(separator: " · ")
         Button {
             if let open = session.preferredQuestion(in: thread.recordID) { session.showQuestion(open) }

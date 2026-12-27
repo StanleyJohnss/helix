@@ -261,32 +261,24 @@ struct HelixComposer: View {
         }
     }
 
-    /// Keep decisions and explicit wake controls close to the editor.
+    /// Show the wake control during a wait or the project picker in an empty chat.
     @ViewBuilder private var shelf: some View {
         let empty = active == nil && (session.composingNewChat || session.thread?.flag("empty") == true)
         if let active, HelixWait.showsCountdown(active, in: session) {
             HelixWorkingStatus(session: session, run: active, compactWait: true)
                 .id("\(active.recordID) \(active.number("wait_id"))")
                 .frame(maxWidth: .infinity).padding(.bottom, 8)
-        } else if empty || !session.pendingApprovals.isEmpty {
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(session.pendingApprovals, id: \.recordID) { approval in
-                    HelixApproval(session: session, approval: approval)
-                    Color.helixLine.frame(height: 1)
+        } else if empty {
+            HelixProjectBar(session: session, draft: draft, threadID: threadID).id(threadID)
+                .padding(.bottom, 20)
+                .background {
+                    let shape = HelixShape(18, .continuous, top: true)
+                    shape.fill(Color.helixSidebar)
+                        .overlay(shape.strokeBorder(Color.helixFrame, lineWidth: HelixStyle.current.frame))
                 }
-                if empty {
-                    HelixProjectBar(session: session, draft: draft, threadID: threadID).id(threadID)
-                }
-            }
-            .padding(.bottom, 20)
-            .background {
-                let shape = HelixShape(18, .continuous, top: true)
-                shape.fill(Color.helixSidebar)
-                    .overlay(shape.strokeBorder(Color.helixFrame, lineWidth: HelixStyle.current.frame))
-            }
-            .padding(.horizontal, 12)
-            .padding(.bottom, -20)
-            .modifier(HelixEntrance(active: settled, rise: 28))
+                .padding(.horizontal, 12)
+                .padding(.bottom, -20)
+                .modifier(HelixEntrance(active: settled, rise: 28))
         }
     }
 

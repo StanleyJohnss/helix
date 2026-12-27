@@ -275,9 +275,7 @@ import SwiftUI
 
     @ViewBuilder private var content: some View {
         if let state = model.state {
-            if state.flag("protected") {
-                HelixEmptyPage("Git is off in Protected Mode", icon: "lock")
-            } else if !state.flag("repo") {
+            if !state.flag("repo") {
                 HelixEmptyPage("Not a Git repository", icon: "folder", detail: model.folder)
             } else {
                 VStack(spacing: 0) {

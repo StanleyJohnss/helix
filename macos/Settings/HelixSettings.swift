@@ -3,7 +3,7 @@ import Combine
 import SwiftUI
 
 enum SettingsPane: String, CaseIterable {
-    case overview, appearance, instructions, prompts, browser, background, safety, chatgpt, gmail
+    case overview, appearance, instructions, prompts, browser, background, chatgpt, gmail
 
     var title: String {
         switch self {
@@ -11,7 +11,6 @@ enum SettingsPane: String, CaseIterable {
         case .appearance: "Appearance"
         case .instructions: "Instructions"
         case .prompts: "Prompts"
-        case .safety: "Protected Mode"
         case .chatgpt: "ChatGPT"
         case .gmail: "Gmail"
         case .browser: "Browser & Mac"
@@ -25,7 +24,6 @@ enum SettingsPane: String, CaseIterable {
         case .appearance: "Window theme, Dock icon, chat text and cards in empty chats."
         case .instructions: "What Helix should know or do in every chat, scheduled task and subagent."
         case .prompts: "Messages you send often. Type / in the message field to use one."
-        case .safety: "Optional, for projects you don’t trust."
         case .chatgpt: "The account and plan your requests use."
         case .gmail: "The mailbox Helix can work with."
         case .browser: "How Helix uses websites and apps on this Mac."
@@ -39,7 +37,6 @@ enum SettingsPane: String, CaseIterable {
         case .appearance: "circle.lefthalf.filled"
         case .instructions: "text.alignleft"
         case .prompts: "text.append"
-        case .safety: "lock.shield"
         case .chatgpt: "bubble.left.and.bubble.right"
         case .gmail: "envelope"
         case .browser: "macwindow"
@@ -81,7 +78,6 @@ final class HelixSettingsModel: ObservableObject {
     let instructions: InstructionsSession
     let prompts: PromptsSession
     let claude: ServiceSwitch
-    let protection: ServiceSwitch
     let tip: ServiceSwitch
     let workflow: ServiceSwitch
     let plan: SettingsSession<PlanStatus>
@@ -101,7 +97,6 @@ final class HelixSettingsModel: ObservableObject {
         instructions = InstructionsSession(transport)
         prompts = PromptsSession()
         claude = ServiceSwitch("claude", transport)
-        protection = ServiceSwitch("protected", transport)
         tip = ServiceSwitch("tip", transport) {
             NotificationCenter.default.post(name: .helixDailyTip, object: nil)
         }
@@ -135,7 +130,6 @@ final class HelixSettingsModel: ObservableObject {
         case .instructions:
             instructions.load()
             claude.load()
-        case .safety: protection.load()
         case .chatgpt: plan.perform("status")
         case .appearance:
             tip.load()
@@ -223,19 +217,6 @@ struct HelixSettings: View {
         case .prompts:
             PromptsPanel(transport: model.transport, projects: projects, session: model.prompts,
                          store: model.prompts.store)
-        case .safety where service.stopped:
-            service.startRow("Start it to view and change protected mode.")
-        case .safety:
-            SettingsGroup("Sandbox") {
-                ServiceSwitchPanel(
-                    title: "Protected mode",
-                    detail: """
-                        Commands see only the chat's project, not your other files, and have no network. \
-                        Web search, MCP, Gmail, Mac control and scheduling are off. \
-                        When protected mode is off, tasks can use all your files and the network without asking.
-                        """,
-                    session: model.protection)
-            }
         case .chatgpt where service.stopped, .gmail where service.stopped:
             service.startRow("Start it to manage your \(model.pane.title) account.")
         case .chatgpt:

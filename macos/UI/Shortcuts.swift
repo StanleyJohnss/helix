@@ -109,7 +109,7 @@ struct HelixChatResultIntent: AppIntent {
                 try await Task.sleep(for: .seconds(1))
                 continue
             } catch { throw session.restarting ? .restarting : HelixIntentError(error) }
-            let asks = !result.strings("questions").isEmpty || result.number("approvals") > 0
+            let asks = !result.strings("questions").isEmpty
             switch result.string("status") {
             case "completed": return .result(value: result.string("text"))
             case "failed", "cancelled":

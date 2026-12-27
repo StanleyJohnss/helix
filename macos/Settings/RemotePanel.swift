@@ -207,7 +207,7 @@ struct RemotePanel: View {
                             .disabled(!status.enabled && remote.draft.number == nil)
                     }
                 }
-                Text("Paired devices can read chats, approve actions and start tasks with your Mac account’s access to files and apps.")
+                Text("Paired devices can read chats, answer questions and start tasks with your Mac account’s access to files and apps.")
                     .font(.callout).foregroundStyle(Color.helixMuted).fixedSize(horizontal: false, vertical: true)
                 connection(status)
                 if let error = status.error { SettingsWarning(message: error) }
