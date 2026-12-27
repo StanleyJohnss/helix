@@ -399,3 +399,44 @@ fn an_older_helix_lists_a_trigger_but_never_starts_it() -> Result<()> {
     assert!(error.to_string().contains("already run"));
     Ok(())
 }
+
+#[test]
+fn an_overflowing_batch_does_not_advance_the_trigger_cursor() -> Result<()> {
+    let db = database()?;
+    command(&db, "create", mail(20), NOW)?;
+    let seen = only(&db)?;
+    observe(&db, &seen, &found(1, &["a"]), NOW)?;
+    db.execute(
+        "UPDATE calendar_triggers SET watch=json_set(watch,'$.arrivals.count',?1)",
+        [i64::MAX],
+    )?;
+    let seen = only(&db)?;
+    assert!(observe(&db, &seen, &found(2, &["b"]), NOW + 1).is_err());
+    assert_eq!(only(&db)?.cursor, Some(json!(1)));
+    Ok(())
+}
+
+#[test]
+fn a_changed_search_keeps_the_daily_limit_and_rejects_old_results() -> Result<()> {
+    let db = database()?;
+    let task = command(&db, "create", mail(1), NOW)?;
+    step(&db, &[], "completed", NOW)?;
+    step(&db, &["a"], "completed", NOW + 1)?;
+    let old = only(&db)?;
+    let edit = json!({
+        "id":task["id"],"revision":1,
+        "trigger":{"type":"mail","query":"is:starred","daily_limit":1}
+    });
+    let changed = command(&db, "update", edit.clone(), NOW + 2)?;
+    assert_eq!(changed["revision"], 2);
+    assert_eq!(changed["trigger"]["used_today"], 1);
+    assert!(!observe(&db, &old, &found(3, &["stale"]), NOW + 3)?);
+    assert!(command(&db, "update", edit, NOW + 3).is_err());
+    assert!(step(&db, &[], "completed", NOW + 4)?.is_empty());
+    assert!(step(&db, &["b"], "completed", NOW + 5)?.is_empty());
+    let jobs = step(&db, &[], "completed", NOW + DAY)?;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0]["arrived"]["items"], json!([{"id":"b"}]));
+    assert_eq!(jobs[0]["revision"], 2);
+    Ok(())
+}

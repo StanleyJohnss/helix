@@ -17,6 +17,7 @@ pub fn local_zone() -> Option<String> {
 }
 
 use anyhow::{Context, Result, bail, ensure};
+use jiff::Timestamp;
 use rule::{Repeat, Rule};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -264,6 +265,17 @@ impl Task {
         Ok((task, watch))
     }
 
+    // The JSON id is used for history, trigger lookups and writes. It must
+    // never redirect a damaged row to another scheduled task.
+    fn decode(id: &str, raw: &str) -> Result<Self> {
+        let task: Self = serde_json::from_str(raw)?;
+        ensure!(
+            task.id == id,
+            "The stored task identifier does not match its record."
+        );
+        Ok(task)
+    }
+
     fn load(db: &Connection, args: &Value) -> Result<Self> {
         let id = args["id"].as_str().context("Choose a scheduled task.")?;
         let raw = db
@@ -274,7 +286,7 @@ impl Task {
             )
             .optional()?
             .context("This task no longer exists.")?;
-        let task: Self = serde_json::from_str(&raw)?;
+        let task = Self::decode(id, &raw)?;
         ensure!(
             args.get("project")
                 .is_none_or(|p| *p == task.config.project),
@@ -398,7 +410,10 @@ impl Task {
             "cancel" => self.status = Status::Cancelled,
             _ => bail!("This scheduled task cannot be changed that way."),
         }
-        self.revision += 1;
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .context("The task revision is out of range.")?;
         if let Some(watch) = watch
             && cmd != "update"
         {
@@ -411,7 +426,12 @@ impl Task {
         } else if reset {
             // The clock might have moved backwards while this task was paused.
             let last = self.consumed_through;
-            let floor = last.map_or(now, |time| now.max(time + 1));
+            let floor = match last {
+                Some(time) if time >= now => time
+                    .checked_add(1)
+                    .context("The last deadline is out of range.")?,
+                _ => now,
+            };
             let due = self.config.rule.first(floor)?;
             ensure!(
                 last.is_none_or(|time| due > time),
@@ -425,18 +445,41 @@ impl Task {
     }
 
     fn collect_due(&mut self, now: i64) -> Result<()> {
-        while let Some(due) = self.next_due.filter(|due| *due <= now) {
-            let period = self.pending.get_or_insert(Period {
-                first_due: due,
-                latest_due: due,
-                count: 0,
-            });
-            period.latest_due = due;
-            period.count += 1;
-            self.next_due = self.config.rule.after(due)?;
+        if let Some(period) = self.pending {
+            ensure!(
+                period.count > 0
+                    && period.first_due <= period.latest_due
+                    && self.next_due.is_none_or(|due| period.latest_due < due),
+                "The stored period of missed runs is invalid."
+            );
+            Timestamp::from_second(period.first_due)?;
+            Timestamp::from_second(period.latest_due)?;
+        }
+        if let Some(due) = self.next_due.filter(|due| *due <= now) {
+            let (mut period, next) = self.config.rule.collect(due, now)?;
+            if let Some(previous) = self.pending {
+                period.first_due = previous.first_due;
+                period.count = previous
+                    .count
+                    .checked_add(period.count)
+                    .context("The number of missed runs is out of range.")?;
+            }
+            self.pending = Some(period);
+            self.next_due = next;
         }
         Ok(())
     }
+}
+
+fn stored_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, String)> {
+    Ok((row.get(0)?, row.get(1)?))
+}
+
+fn stored_time(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<i64> {
+    let seconds = row.get(column)?;
+    Timestamp::from_second(seconds)
+        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, seconds))?;
+    Ok(seconds)
 }
 
 fn history(db: &Connection, id: &str, limit: i64, offset: i64) -> Result<Vec<Value>> {
@@ -446,8 +489,8 @@ fn history(db: &Connection, id: &str, limit: i64, offset: i64) -> Result<Vec<Val
          FROM calendar_history h WHERE schedule_id = ?1 ORDER BY rowid DESC LIMIT ?2 OFFSET ?3",
     )?;
     let rows = statement.query_map(params![id, limit, offset], |row| {
-        let latest_due: i64 = row.get(4)?;
-        let actual: i64 = row.get(6)?;
+        let latest_due = stored_time(row, 4)?;
+        let actual = stored_time(row, 6)?;
         let mut run = json!({
             "run_id": row.get::<_, String>(0)?,
             "status": row.get::<_, String>(1)?,
@@ -485,15 +528,14 @@ pub fn command(db: &Connection, cmd: &str, args: Value, now: i64) -> Result<Valu
                     .transpose()
             };
             let mut statement = db.prepare_cached(
-                "SELECT task FROM calendar_tasks WHERE (?1 IS NULL OR project = ?1)
+                "SELECT id,task FROM calendar_tasks WHERE (?1 IS NULL OR project = ?1)
                  AND (?2 IS NULL OR json_extract(task,'$.account') = ?2) ORDER BY rowid DESC",
             )?;
             let mut result = Vec::new();
-            let rows = statement.query_map([scope("project")?, scope("account")?], |r| {
-                r.get::<_, String>(0)
-            })?;
+            let rows = statement.query_map([scope("project")?, scope("account")?], stored_task)?;
             for row in rows {
-                result.push(serde_json::from_str::<Task>(&row?)?.view(db, now)?);
+                let (id, raw) = row?;
+                result.push(Task::decode(&id, &raw)?.view(db, now)?);
             }
             return Ok(Value::Array(result));
         }
@@ -566,7 +608,7 @@ pub fn wake_plan(db: &Connection, now: i64) -> Result<Option<Wake>> {
          WHERE status = 'active' AND wake = 1 AND next_due > ?1 ORDER BY next_due, id LIMIT 1",
             [now],
             |row| {
-                let due: i64 = row.get(1)?;
+                let due = stored_time(row, 1)?;
                 Ok(Wake {
                     id: row.get(0)?,
                     at: if due - 60 > now { due - 60 } else { due },
@@ -778,6 +820,7 @@ pub fn run_now(
     now: i64,
     mut launch: impl FnMut(&Connection, &Value) -> Result<Option<String>>,
 ) -> Result<String> {
+    Timestamp::from_second(now)?;
     atomic(db, |db| {
         let mut task = Task::load(db, args)?;
         task.check_revision(args)?;
@@ -820,20 +863,21 @@ pub fn reconcile(
     mut status: impl FnMut(&Connection, &str) -> Result<String>,
     mut launch: impl FnMut(&Connection, &Value) -> Result<Option<String>>,
 ) -> Result<Vec<String>> {
+    Timestamp::from_second(now)?;
     atomic(db, |db| {
         let mut query = db.prepare_cached(
-            "SELECT task FROM calendar_tasks WHERE active_run IS NOT NULL OR
+            "SELECT id,task FROM calendar_tasks WHERE active_run IS NOT NULL OR
              (status = 'active' AND (next_due <= ?1 OR pending IS NOT NULL))
              OR id IN (SELECT schedule_id FROM calendar_triggers)
              ORDER BY next_due, id",
         )?;
         // End the read before changing the indexed columns used to find work.
         let tasks = query
-            .query_map([now], |r| r.get::<_, String>(0))?
+            .query_map([now], stored_task)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut launched = Vec::new();
-        for raw in tasks {
-            let mut task: Task = serde_json::from_str(&raw)?;
+        for (id, raw) in tasks {
+            let mut task = Task::decode(&id, &raw)?;
             let mut watch = Watch::load(db, &task)?;
             if watch.is_some() && task.status == Status::Finished {
                 // An older Helix marks a trigger finished after its current run.
@@ -891,13 +935,13 @@ pub fn delete_run(db: &Connection, run_id: &str) -> Result<()> {
     atomic(db, |db| {
         let active = db
             .query_row(
-                "SELECT task FROM calendar_tasks WHERE active_run = ?1",
+                "SELECT id,task FROM calendar_tasks WHERE active_run = ?1",
                 [run_id],
-                |r| r.get::<_, String>(0),
+                stored_task,
             )
             .optional()?;
-        if let Some(raw) = active {
-            let mut task: Task = serde_json::from_str(&raw)?;
+        if let Some((id, raw)) = active {
+            let mut task = Task::decode(&id, &raw)?;
             let watch = Watch::load(db, &task)?;
             task.release_run(watch.as_ref());
             task.save(db)?;

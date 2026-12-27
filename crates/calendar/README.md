@@ -75,6 +75,8 @@ macOS file events ([FSEvents](https://developer.apple.com/documentation/coreserv
 
 ## Verification
 
+Run `HELIX_FUZZ_SEEDS=10000 scripts/fuzz.sh calendar` to exercise schedule rules, damaged SQLite records and clocks near the limits of the calendar. Each case runs in its own in-memory transaction. It checks that combining missed runs gives the same deadlines and counts as processing them one at a time, even across offset changes, skipped dates and leap days. Set `HELIX_FUZZ_START` to the reported seed and `HELIX_FUZZ_SEEDS=1` to replay a failure.
+
 `tests/triggers.rs` covers the trigger rules with explicit times: rollback before commit, a run that cannot start, arrivals during a run, the daily limit across midnight, stale checks and the older format. `cargo test -p helix-calendar -j 2` uses isolated SQLite databases, explicit times and local queue callbacks. On macOS it also compares a scheduled instant with the system's read-only date formatter. The tests never sign in, install a service, submit an IOKit request or wake a device.
 
 `cargo test -p helix --bin helix-service calendar::tests` exercises the service with temporary folders and simulated provider, clock and account states. It checks manual dispatch, usage, restart, deletion and follow-up access to the same files. A blocked schedule waits up to a minute between checks unless an earlier timer or event arrives. Recovery combines missed periods once and preserves the original accounts.
