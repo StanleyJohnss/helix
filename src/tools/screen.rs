@@ -18,7 +18,7 @@ pub(super) fn normalize(a: &mut Value) -> Result<()> {
     if matches!(
         (s(&a["surface"]), s(&a["action"])),
         ("browser" | "personal" | "mac", "click" | "type")
-            | ("browser", "key" | "upload" | "select")
+            | ("browser", "key" | "upload" | "select" | "inspect")
             | ("mac", "scroll" | "set_value")
     ) && let Some(fields) = a.as_object_mut()
         && let Some(target) = fields.remove("id").filter(|v| !v.is_null())
@@ -31,6 +31,14 @@ pub(super) fn normalize(a: &mut Value) -> Result<()> {
             "Conflicting element and id. Use one ID from the latest read."
         );
         fields.insert("element".into(), target);
+    }
+    if a["surface"] == "browser" && a["action"] == "inspect" {
+        let selector = a["selector"].as_str().is_some_and(|s| !s.trim().is_empty());
+        let element = a["element"].as_str().is_some_and(|s| !s.trim().is_empty());
+        ensure!(
+            (selector && a["element"].is_null()) || (element && a["selector"].is_null()),
+            "Pass one CSS selector or a fresh element ID."
+        );
     }
     if a["surface"] == "browser" && a["action"] == "hover" {
         a["action"] = json!("move");
@@ -87,13 +95,21 @@ fn screen_observation(args: &Value) -> Result<Option<Value>> {
         ("browser" | "mac", "click" | "type" | "key" | "scroll")
             | (
                 "browser",
-                "open" | "navigate" | "reload" | "select" | "status" | "fill" | "move" | "drag"
+                "open"
+                    | "navigate"
+                    | "reload"
+                    | "select"
+                    | "status"
+                    | "viewport"
+                    | "fill"
+                    | "move"
+                    | "drag"
             )
             | ("mac", "focus" | "activate" | "fill")
     );
     ensure!(
         supported && matches!(s(observe), "read" | "snapshot"),
-        "Use observe:'read' or 'snapshot' with Helix browser navigation or status, Mac focus or input on either surface."
+        "Use observe:'read' or 'snapshot' with Helix browser navigation, viewport or status, Mac focus or input on either surface."
     );
     let mut request = json!({"surface":surface,"action":observe});
     if let Some(ms) = settle {
@@ -256,6 +272,7 @@ pub(super) async fn execute(
     let observation = screen_observation(&a)?;
     let may_submit = matches!(action, "click" | "key");
     let tab_status = surface == "browser" && action == "status";
+    let viewport = surface == "browser" && action == "viewport";
     if !app.broker.available()
         && app.transaction(|db| {
             r.check_effect(db)?;
@@ -303,7 +320,9 @@ pub(super) async fn execute(
             | "activate"
             | "focus"
             | "js"
-    ) || selects_option(&a);
+    ) || selects_option(&a)
+        || viewport
+        || (surface == "browser" && matches!(action, "console" | "network") && a["clear"] == true);
     let mut data = if action == "fill" {
         fill_form(app, r, id, a, cancel).await?
     } else {
@@ -341,6 +360,11 @@ pub(super) async fn execute(
                 view["error"].as_str().unwrap_or("Check the view again.")
             );
             sources::screen(app, r, id, &mut view).await?;
+            // A snapshot's width and height describe image pixels. Preserve
+            // the viewport in points even on Retina or for a cropped image.
+            if viewport && view["width"].is_number() {
+                data["viewport"] = json!({"width":data["width"], "height":data["height"]});
+            }
             if let Value::Object(fields) = view {
                 for (key, value) in fields {
                     if key != "ok" {
@@ -358,4 +382,88 @@ pub(super) async fn execute(
         sources::screen(app, r, id, &mut data).await?;
     }
     Ok(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{find, tests::setup, tools, uuid};
+
+    #[tokio::test]
+    async fn viewport_points_survive_an_observed_retina_snapshot() -> Result<()> {
+        let (_tmp, app, run) = setup().await?;
+        app.broker.arrived(&app, &uuid())?;
+        let cancel = CancellationToken::new();
+        let id = uuid();
+        let resize = tools::execute(
+            &app,
+            &run,
+            &id,
+            "screen",
+            json!({"surface":"browser","tab":"site","action":"viewport","preset":"mobile","observe":"snapshot"}),
+            &cancel,
+        );
+        let interface = async {
+            let first = app.broker.next(&app, Some(1000)).await;
+            assert_eq!(first["request"]["action"], "viewport");
+            app.broker.reply(json!({"id":first["id"],"result":{"ok":true,"width":390,"height":844,"preset":"mobile"}}))?;
+            let next = app.broker.next(&app, Some(1000)).await;
+            assert_eq!(
+                next["request"],
+                json!({"surface":"browser","tab":"site","action":"snapshot","owner":run.id})
+            );
+            app.broker
+                .reply(json!({"id":next["id"],"result":{"ok":true,"width":780,"height":1688}}))?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, ()) = tokio::try_join!(resize, interface)?;
+        assert_eq!(result["width"], 780);
+        assert_eq!(result["viewport"], json!({"width":390,"height":844}));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn browser_diagnostics_preserve_filters_and_record_only_state_changes() -> Result<()> {
+        let (_tmp, app, run) = setup().await?;
+        app.broker.arrived(&app, &uuid())?;
+        let cancel = CancellationToken::new();
+        for (mut args, changes_state) in [
+            (
+                json!({"action":"network","status":404,"url_contains":"missing"}),
+                false,
+            ),
+            (json!({"action":"console","level":"warn","limit":2}), false),
+            (json!({"action":"inspect","id":"button"}), false),
+            (json!({"action":"console","clear":true}), true),
+            (json!({"action":"network","clear":true}), true),
+            (json!({"action":"viewport","preset":"mobile"}), true),
+        ] {
+            let id = uuid();
+            args["surface"] = json!("browser");
+            args["tab"] = json!("page");
+            let mut expected = args.clone();
+            expected["owner"] = json!(run.id);
+            if args["action"] == "inspect" {
+                expected.as_object_mut().unwrap().remove("id");
+                expected["element"] = json!("button");
+            }
+            let action = tools::execute(&app, &run, &id, "screen", args, &cancel);
+            let interface = async {
+                let dispatch = app.broker.next(&app, Some(1000)).await;
+                assert_eq!(dispatch["request"], expected);
+                app.broker
+                    .reply(json!({"id":dispatch["id"],"result":{"ok":true}}))?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (result, ()) = tokio::try_join!(action, interface)?;
+            assert_eq!(result["ok"], true);
+            let receipt = find(
+                &app.db.lock(),
+                "SELECT status FROM effects WHERE id=?",
+                [&id],
+            )?;
+            assert_eq!(receipt.as_deref(), changes_state.then_some("confirmed"));
+        }
+        Ok(())
+    }
 }

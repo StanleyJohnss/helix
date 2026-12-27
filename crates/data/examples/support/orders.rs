@@ -1,4 +1,4 @@
-//! Write the same four columns as the delimited benchmark, in independent row groups.
+//! Matching orders for the window example and the hot-path benchmarks.
 use anyhow::{Context, Result};
 use parquet::{
     basic::Compression,
@@ -6,9 +6,27 @@ use parquet::{
     file::{properties::WriterProperties, writer::SerializedFileWriter},
     schema::parser::parse_message_type,
 };
-use std::{fs::File, path::Path};
+use std::{
+    fs::File,
+    io::{BufWriter, Write},
+    path::Path,
+};
 
-pub fn write_benchmark(path: &Path, count: usize) -> Result<()> {
+const CITIES: [&str; 4] = ["Moscow", "Berlin", "Paris", "Tokyo"];
+
+pub fn csv(path: &Path, count: usize, damaged: bool) -> Result<()> {
+    let mut out = BufWriter::new(File::create_new(path)?);
+    writeln!(out, "id,city,amount,comment")?;
+    for id in 0..count {
+        let city = CITIES[id % CITIES.len()];
+        let quote = if damaged && id == count / 2 { "\"" } else { "" };
+        writeln!(out, "{id},{city},{},{quote}Отчёт {id}", id % 1000)?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+pub fn parquet(path: &Path, count: usize) -> Result<()> {
     let schema = parse_message_type(
         "message orders {
             REQUIRED INT64 id;
@@ -21,7 +39,7 @@ pub fn write_benchmark(path: &Path, count: usize) -> Result<()> {
         .set_compression(Compression::SNAPPY)
         .build();
     let mut writer = SerializedFileWriter::new(File::create(path)?, schema.into(), props.into())?;
-    let cities = ["Moscow", "Berlin", "Paris", "Tokyo"].map(ByteArray::from);
+    let cities = CITIES.map(ByteArray::from);
     const GROUP: usize = 32_768;
     for start in (0..count).step_by(GROUP) {
         let range = start..(start + GROUP).min(count);

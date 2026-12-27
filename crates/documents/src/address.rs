@@ -355,7 +355,12 @@ fn edge(value: &str, last: bool) -> Option<(usize, usize)> {
 
 fn cells(value: &str) -> Result<Place> {
     let (sheet, area) = value.rsplit_once('!').unwrap_or(("", value));
-    let sheet = sheet.trim_matches('\'').replace("''", "'");
+    // Generated locations use the literal sheet name. Only Excel's quoted
+    // spelling doubles apostrophes to escape them.
+    let sheet = match sheet.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        Some(quoted) => quoted.replace("''", "'"),
+        None => sheet.to_owned(),
+    };
     let (a, b) = area.split_once(':').unwrap_or((area, area));
     // `5:7` is whole rows and `C:D` whole columns.
     let whole = |a: &str, b: &str| {

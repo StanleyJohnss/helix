@@ -49,12 +49,38 @@ import SwiftUI
             fatalError("A mismatched file list could attach a comment to the wrong path")
         } catch {}
 
+        // No row for a running turn, a child or a turn without edits. The
+        // preview never invents totals from the first three paths.
+        var turn: HelixObject = ["id": "task", "thread": "chat", "status": "completed", "cwd": "/work"]
+        precondition(HelixTurnEdits(turn) == nil)
+        turn["changes"] = ["count": 0]
+        precondition(HelixTurnEdits(turn) == nil)
+        turn["changes"] = ["count": 4, "added": 7, "removed": 2, "files": [
+            ["path": "a", "added": 1], ["path": "b", "added": 1], ["path": "c", "added": 1]
+        ]] as HelixObject
+        let edits = HelixTurnEdits(turn)!
+        precondition(edits.title == "Edited 4 files" && edits.preview.count == 3 && edits.more == 1)
+        precondition(edits.summary.number("added") == 7 && edits.summary.number("removed") == 2)
+        precondition(edits.request.string("thread") == "chat" && edits.request.string("run") == "task")
+        turn["status"] = "running"
+        precondition(HelixTurnEdits(turn) == nil)
+        turn["status"] = "completed"
+        turn["parent"] = "root"
+        precondition(HelixTurnEdits(turn) == nil)
+        let problem = edits.problem(after: ["files": ["a"], "conflicts": ["b.swift"], "safety": "saved",
+                                            "errors": [["file": "c.swift", "error": "not writable"]]])!
+        precondition(problem.contains("b.swift") && problem.contains("c.swift: not writable") && problem.contains("saved"))
+        precondition(edits.problem(after: ["undone": true]) == nil)
+
         // The owner's note stays separate from the excerpt. A failed submit
         // or a change of account must leave it in the originating chat.
         let session = HelixSession()
         let row: HelixObject = ["id": "isolation", "project": "repo", "thread": "chat", "path": "/work/Одно",
                                 "branch": "helix/задача", "base": "origin/topic", "pr_base": "topic"]
         let isolated = HelixWorktree(row)!
+        precondition(isolated.cwd == isolated.path)
+        let nested = HelixWorktree(row.merging(["cwd": "/work/Одно/Sources"]) { _, new in new })!
+        precondition(HelixWorktree(nested.record)?.cwd == "/work/Одно/Sources")
         let saved = try JSONEncoder().encode(isolated.record)
         let restored = try JSONDecoder().decode([String: String].self, from: saved)
         precondition(HelixWorktree(restored) == isolated)
@@ -102,6 +128,20 @@ import SwiftUI
         }
         await notes.send(session)
         precondition(notes.items.count == 1 && notes.items[0].text == "New text")
+        // A standalone chat can open a recorded turn without a linked project.
+        // Its notes must stay in that chat, even when the panel is wide.
+        session.project = nil
+        session.threadID = "private"
+        let standalone = HelixDiffScope(session, project: "", folder: "/private/chat")
+        precondition(standalone.request.string("thread") == "private")
+        let local = session.reviewNotes(standalone)
+        local.text(at: old).wrappedValue = "Check this edit"
+        session.submitTo = { id, items in
+            precondition(id == "private" && items.first?.comment == "Check this edit")
+            return true
+        }
+        await local.send(session)
+        precondition(local.items.isEmpty)
         print("Passed Git patch offsets, file boundaries, note routing and failed sends")
     }
 }

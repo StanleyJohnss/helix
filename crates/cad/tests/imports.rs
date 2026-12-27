@@ -174,6 +174,72 @@ fn obj_with_concave_faces_names_and_negative_indices() {
     assert!(import(b"v 0 0 0\nf 1 2 3\n", Format::Obj).is_err());
 }
 
+#[test]
+fn an_imported_obj_assembly_keeps_its_geometry_in_every_export_format() {
+    use helix_cad::{export, import, mesh::Bounds};
+
+    // A 2 × 3 × 5 block and a tetrahedron with perpendicular edges 3, 4, 6.
+    // OBJ has global vertex numbers. The second object counts from the end.
+    let obj = b"o Block
+v -2 0 0
+v 0 0 0
+v 0 3 0
+v -2 3 0
+v -2 0 5
+v 0 0 5
+v 0 3 5
+v -2 3 5
+f 4 3 2 1
+f 5 6 7 8
+f 1 2 6 5
+f 2 3 7 6
+f 3 4 8 7
+f 4 1 5 8
+o Wedge
+v 7 1 -1
+v 10 1 -1
+v 7 5 -1
+v 7 1 5
+f -4 -2 -3
+f -4 -3 -1
+f -4 -1 -2
+f -3 -2 -1
+";
+    let (model, built) = import::model("Pair", import(obj, Format::Obj).unwrap());
+    for (write, read) in [
+        (export::Format::Step, Format::Step),
+        (export::Format::ThreeMf, Format::ThreeMf),
+        (export::Format::Glb, Format::Gltf),
+        (export::Format::Stl, Format::Stl),
+    ] {
+        let file = export::write(&model, &built, write, None, None).unwrap();
+        let bodies = import(&file.bytes, read).unwrap();
+        // STL flattens the assembly into one mesh with two distinct shells.
+        if read == Format::Stl {
+            assert_eq!(bodies.len(), 1);
+            assert_eq!(bodies[0].mesh.pieces().1, 2);
+        } else {
+            assert_eq!(bodies.len(), 2);
+            for (body, (name, expected)) in bodies.iter().zip([("Block", 30.0), ("Wedge", 12.0)]) {
+                assert_eq!(body.name, name, "{read:?}");
+                close(volume(&world(body)), expected, 1e-6);
+            }
+        }
+        let triangles: Vec<_> = bodies.iter().flat_map(world).collect();
+        assert_eq!(open(&triangles), 0, "{read:?}");
+        close(volume(&triangles), 42.0, 1e-6);
+        let bounds = Bounds::of(triangles.into_iter().flatten()).unwrap();
+        for (actual, expected) in [
+            (bounds.min, [-2.0, 0.0, -1.0]),
+            (bounds.max, [10.0, 5.0, 5.0]),
+        ] {
+            for (a, b) in actual.into_iter().zip(expected) {
+                assert!((a - b).abs() < 1e-6, "{read:?}: {bounds:?}");
+            }
+        }
+    }
+}
+
 fn archive(model: &str) -> Vec<u8> {
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let options = zip::write::SimpleFileOptions::default();

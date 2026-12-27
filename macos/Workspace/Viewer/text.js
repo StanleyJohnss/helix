@@ -8,6 +8,7 @@ V.views.text = {
     this.model = model
     this.text = model.text ?? ''
     this.saved = this.text
+    this.editable = options.editable && !model.truncated && this.text.length < 1.5e6
     this.wraps = model.markdown || !model.language || /^(text|plain|plaintext|log)$/i.test(model.language)
     this.source = model.markdown ? options.source ?? kept?.source ?? !!V.parse(options.at).line : true
     if (model.markdown) {
@@ -50,7 +51,6 @@ V.views.text = {
       if (cut()) this.body.append(cut())
       return
     }
-    const editable = V.options.editable && !this.model.truncated && this.text.length < 1.5e6
     this.lines = this.text.split('\n')
     this.sheet = el('div', { class: 'code-sheet' + (this.wraps ? ' wraps' : '') })
     this.body.style.setProperty('--digits', String(this.lines.length).length)
@@ -58,7 +58,7 @@ V.views.text = {
     this.states = []
     this.sheet.append(...this.paint(0, this.lines))
     this.inner = el('div', { class: 'code' }, this.sheet)
-    if (editable) {
+    if (this.editable) {
       this.field = el('textarea', {
         spellcheck: this.wraps, autocapitalize: 'off', autocomplete: 'off', wrap: this.wraps ? 'soft' : 'off', 'aria-label': 'Document text',
         oninput: () => this.typed(), onblur: () => this.commit(), onkeydown: event => this.key(event)
@@ -76,7 +76,8 @@ V.views.text = {
     return lines.map((line, i) => {
       const [nodes, next] = this.color && this.text.length < 6e5 ? this.color(line, state) : [[line], '']
       state = this.states[from + i] = next
-      const node = V.el('div', { class: 'row' }, nodes)
+      // WebKit scopes CSS counters to each content-visibility row.
+      const node = V.el('div', { class: 'row', 'data-line': from + i + 1 }, nodes)
       if (!line) node.append('\u200b')
       return node
     })
@@ -102,6 +103,8 @@ V.views.text = {
     if (end && this.color && this.states[lines.length - end - 1] !== before) {
       const again = this.paint(lines.length - end, lines.slice(lines.length - end))
       for (let i = lines.length - end; i < lines.length; i++) rows[i].replaceWith(again[i - lines.length + end])
+    } else if (lines.length !== old.length) {
+      for (let i = lines.length - end; i < lines.length; i++) rows[i].dataset.line = i + 1
     }
     this.body.style.setProperty('--digits', String(lines.length).length)
     V.clearFind()
@@ -157,6 +160,21 @@ V.views.text = {
     }
   },
 
+  /// Put the insertion point on the linked line, or the first visible line
+  /// when editing from a preview. Focusing alone must never replace text.
+  focusSource() {
+    if (!this.editable) return
+    this.mode(true)
+    const match = V.found?.ranges[V.found.index]?.startContainer.parentElement?.closest('.row')
+    const target = this.sheet.querySelector('.row.here') ?? match
+    const row = target ? Array.prototype.indexOf.call(this.sheet.children, target) + 1 : V.parse(this.position().at).line[0]
+    let start = 0
+    for (let i = 0; i < row - 1; i++) start += this.lines[i].length + 1
+    this.field.focus({ preventScroll: true })
+    this.field.setSelectionRange(start, start)
+    this.reveal([this.row(row)])
+  },
+
   // MARK: Places
 
   row(index) { return this.sheet?.children[index - 1] },
@@ -168,7 +186,8 @@ V.views.text = {
     const [a, b] = place.line
     if (this.source) {
       const nodes = []
-      for (let i = a; i <= Math.min(b, a + 2000); i++) if (this.row(i)) nodes.push(this.row(i))
+      // An out-of-range line can exceed Number.MAX_SAFE_INTEGER, where i++ no longer advances.
+      for (let i = a; i <= Math.min(b, this.lines.length); i++) if (this.row(i)) nodes.push(this.row(i))
       return nodes
     }
     // The innermost blocks that touch these lines.
@@ -222,7 +241,7 @@ V.views.text = {
       const node = [...this.blocks()].find(item => item.getBoundingClientRect().bottom > top)
       line = Number(node?.dataset.line.split('-')[0] ?? 1)
     }
-    return { at: `line=${line}`, label: `Line ${line.toLocaleString()} of ${total.toLocaleString()}` }
+    return { at: `line=${line}`, label: `Line ${line.toLocaleString()} of ${total.toLocaleString()}`, canEditSource: this.editable }
   }
 }
 
@@ -235,7 +254,7 @@ V.highlighter = language => {
   const words = list => new Set(list.split(' '))
   const base = 'if else for while do break continue return switch case default try catch finally throw new class extends import export from as in of const let var function async await yield static public private protected void this super typeof instanceof delete null true false undefined'
   const families = {
-    c: [/^(js|jsx|javascript|mjs|ts|tsx|typescript|java|c|h|cpp|cc|hpp|cs|csharp|kotlin|kt|scala|dart|php|objective-c|m|mm)$/, words(base + ' int float double bool boolean string char long short unsigned struct enum interface implements abstract final package using namespace template type readonly val fun when object override public'), '//', ['/*', '*/']],
+    c: [/^(js|jsx|javascript|mjs|ts|tsx|typescript|java|c|h|cpp|cc|hpp|cs|csharp|kotlin|kt|scala|dart|php|objectivec|objective-c|m|mm)$/, words(base + ' int float double bool boolean string char long short unsigned struct enum interface implements abstract final package using namespace template type readonly val fun when object override public'), '//', ['/*', '*/']],
     rust: [/^(rust|rs|go|swift|zig)$/, words('fn let mut pub use mod struct enum impl trait for in while loop if else match return self Self super crate where as ref move async await dyn const static type unsafe break continue true false func var class extension protocol import package go defer chan select range map interface guard switch case default do try catch throw throws init deinit nil some any private public internal fileprivate final override lazy weak inout is'), '//', ['/*', '*/']],
     python: [/^(python|py|pyi)$/, words('def class return if elif else for while in not and or is None True False import from as with try except finally raise pass break continue lambda yield global nonlocal assert async await del match case self'), '#', null],
     shell: [/^(sh|bash|zsh|shell|fish|dockerfile|makefile|make|ruby|rb|perl|pl|r|elixir|ex)$/, words('if then else elif fi for in do done while case esac function return local export set unset source echo exit def end class module require include unless begin rescue ensure yield nil true false self FROM RUN COPY CMD ENTRYPOINT ENV WORKDIR ARG EXPOSE'), '#', null],

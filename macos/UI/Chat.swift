@@ -8,6 +8,7 @@ struct HelixRow: Identifiable {
         /// it has ended. Both share one row ID, so the line stays where it is.
         case header(disclosure: Bool), tail(disclosure: Bool)
         case question(answerEvent: Int64?)
+        case edits(HelixTurnEdits)
         case agent(HelixActivityItem)
         case returned(HelixActivityItem)
         case group(HelixOperationGroup)
@@ -357,6 +358,13 @@ struct HelixRow: Identifiable {
             if !run.string("error").isEmpty && id != unfinished && !history.contains(where: { $0.string("kind") == "error" && $0.string("run") == id }) {
                 add(.error, "failure-" + id, ["text": run.string("error")])
             }
+            // A passage may stop before the end of this turn. Keep its card
+            // with the final reply instead of repeating it on every page.
+            if let edits = HelixTurnEdits(run), id != unfinished || history.contains(where: {
+                $0.string("kind") == "assistant" && $0.string("run") == id
+            }) {
+                add(.edits(edits), "edits-" + id, run)
+            }
             if run.isActive {
                 if passage || waitingAtComposer { continue }
                 rows.insert(HelixRow(id: "run-" + id, kind: .tail(disclosure: disclosure && !inline), record: run, owner: id), at: start)
@@ -422,6 +430,20 @@ struct HelixRow: Identifiable {
             .overlayPreferenceValue(MeterAnchors.self) { anchors in usage.panel(anchors) }
             .onChange(of: threadID) { meter = nil }
             .sheet(item: $session.rewindTarget) { HelixRewindSheet(session: session, target: $0) }
+            .sheet(isPresented: Binding(get: { session.turnUndoProblem != nil },
+                                        set: { if !$0 { session.turnUndoProblem = nil } })) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Some edits couldn’t be undone").font(type.heading(17))
+                    ScrollView {
+                        Text(verbatim: session.turnUndoProblem ?? "").textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .scrollBounceBehavior(.basedOnSize).frame(maxHeight: 320)
+                    Button("Done") { session.turnUndoProblem = nil }.buttonStyle(.helixPrimary)
+                        .keyboardShortcut(.defaultAction).frame(maxWidth: .infinity, alignment: .trailing)
+                }
+                .padding(20).frame(width: 460)
+            }
         }
     }
 
@@ -527,6 +549,8 @@ struct HelixRow: Identifiable {
         case .user:
             HelixUserMessage(item: item, transport: session.transport, at: HelixChat.sentAt(item),
                              rewind: HelixRewindAction.handler(session: session, row: row))
+        case .edits(let turn):
+            HelixEditCard(session: session, turn: turn)
         case .header(let disclosure):
             if disclosure {
                 Button {

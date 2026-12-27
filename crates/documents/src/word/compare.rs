@@ -670,13 +670,17 @@ struct Line {
     format: String,
 }
 
-fn lines(doc: &Doc, part: Part) -> Result<Vec<Line>> {
-    let sides = side::all(doc)?;
-    let parts = side::load(doc, &sides);
-    let mut targets = Targets::new(doc)?;
+fn lines(doc: &Doc, sides: &[side::Side], part: Part) -> Vec<Line> {
+    let selected = sides.iter().filter(|s| s.part == part);
+    let parts = side::load(doc, selected.clone());
+    let mut targets = Targets {
+        doc,
+        rels: Vec::new(),
+        parts: BTreeMap::new(),
+    };
     let mut out = Vec::new();
     let mut loaded = "";
-    for found in sides.iter().filter(|s| s.part == part) {
+    for found in selected {
         let Some(xml) = parts.get(&found.name) else {
             continue;
         };
@@ -702,15 +706,19 @@ fn lines(doc: &Doc, part: Part) -> Result<Vec<Line>> {
             });
         }
     }
-    Ok(out)
+    out
 }
 
 /// What differs in headers, footers and notes. Each kind is one run of lines,
 /// so a note added early doesn't make every later one look changed.
 fn outside_the_body(old: &Doc, new: &Doc) -> Result<Vec<Difference>> {
+    // Index notes once per document. Load their XML only for the notes pass.
+    let old_sides = side::all(old)?;
+    let new_sides = side::all(new)?;
     let mut out = Vec::new();
     for part in [Part::Header, Part::Footer, Part::Note] {
-        let (before, after) = (lines(old, part)?, lines(new, part)?);
+        let before = lines(old, &old_sides, part);
+        let after = lines(new, &new_sides, part);
         let keys = |l: &[Line]| l.iter().map(|l| l.key.clone()).collect::<Vec<_>>();
         let mut name = part.name().to_owned();
         name[..1].make_ascii_uppercase();

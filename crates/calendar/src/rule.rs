@@ -1,3 +1,4 @@
+use crate::Period;
 use anyhow::{Context, Result, ensure};
 use jiff::{
     Timestamp,
@@ -92,24 +93,34 @@ impl Rule {
         Ok(local.date().to_string())
     }
 
+    fn resolve(&self) -> Result<(Time, TimeZone)> {
+        ensure!(self.date.year() > 0, "Choose a four-digit year.");
+        Ok((wall_time(&self.time)?, named_zone(&self.zone)?))
+    }
+
     /// Preserve the wall time and weekday using the system's IANA rules.
     pub fn first(&self, since: i64) -> Result<i64> {
-        ensure!(self.date.year() > 0, "Choose a four-digit year.");
-        let time = wall_time(&self.time)?;
-        let zone = named_zone(&self.zone)?;
-        if self.repeat == Repeat::Once {
-            return instant(&zone, self.date.to_datetime(time));
+        let (time, zone) = self.resolve()?;
+        self.first_in(&zone, time, since)
+    }
+
+    fn scheduled(&self, date: Date) -> bool {
+        match self.repeat {
+            Repeat::Once | Repeat::Daily => true,
+            Repeat::Weekly => date.weekday() == self.date.weekday(),
+            Repeat::Weekdays => !matches!(date.weekday(), Weekday::Saturday | Weekday::Sunday),
         }
-        let today = zone.to_datetime(Timestamp::from_second(since)?).date();
-        let mut date = today.max(self.date);
+    }
+
+    fn first_in(&self, zone: &TimeZone, time: Time, since: i64) -> Result<i64> {
+        let start = Timestamp::from_second(since)?;
+        if self.repeat == Repeat::Once {
+            return instant(zone, self.date.to_datetime(time));
+        }
+        let mut date = zone.to_datetime(start).date().max(self.date);
         loop {
-            let scheduled = match self.repeat {
-                Repeat::Once | Repeat::Daily => true,
-                Repeat::Weekly => date.weekday() == self.date.weekday(),
-                Repeat::Weekdays => !matches!(date.weekday(), Weekday::Saturday | Weekday::Sunday),
-            };
-            if scheduled {
-                let due = instant(&zone, date.to_datetime(time))?;
+            if self.scheduled(date) {
+                let due = instant(zone, date.to_datetime(time))?;
                 if due >= since {
                     return Ok(due);
                 }
@@ -118,10 +129,48 @@ impl Rule {
         }
     }
 
-    pub fn after(&self, previous: i64) -> Result<Option<i64>> {
-        if self.repeat == Repeat::Once {
-            return Ok(None);
+    /// Collect through the supplied clock reading, keeping the original first
+    /// deadline even if the system's zone rules have changed since it was saved.
+    pub fn collect(&self, first: i64, now: i64) -> Result<(Period, Option<i64>)> {
+        const WEEK: i64 = 7 * 86_400;
+        Timestamp::from_second(first)?;
+        let mut period = Period {
+            first_due: first,
+            latest_due: first,
+            count: 1,
+        };
+        let per_week = match self.repeat {
+            Repeat::Once => return Ok((period, None)),
+            Repeat::Weekly => 1,
+            Repeat::Weekdays => 5,
+            Repeat::Daily => 7,
+        };
+        let (time, zone) = self.resolve()?;
+        loop {
+            let next = self.first_in(&zone, time, period.latest_due + 1)?;
+            if next > now {
+                return Ok((period, Some(next)));
+            }
+            period.latest_due = next;
+            period.count += 1;
+            // Whole weeks repeat exactly up to the next offset change. Step
+            // through the transition itself so gaps and folds keep their policy.
+            if now - next < WEEK {
+                continue;
+            }
+            let at = Timestamp::from_second(next)?;
+            let local = zone.to_datetime(at);
+            // A gap can move a deadline to another time or even another day.
+            if local.time() != time || !self.scheduled(local.date()) {
+                continue;
+            }
+            let end = zone
+                .following(at)
+                .next()
+                .map_or(now, |change| now.min(change.timestamp().as_second() - 1));
+            let weeks = (end - next) / WEEK;
+            period.latest_due += weeks * WEEK;
+            period.count += weeks * per_week;
         }
-        Ok(Some(self.first(previous + 1)?))
     }
 }

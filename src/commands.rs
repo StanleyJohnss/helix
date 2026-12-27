@@ -113,6 +113,9 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
         "project.changes" | "project.apply" | "project.discard" | "project.trust" => {
             return copies::command(app, cmd, a).await;
         }
+        "turn.changes" | "turn.diff" | "turn.undo" => {
+            return workspace::changes::command(app, cmd, a).await;
+        }
         "rewind.preview" | "rewind.apply" | "rewind.undo" => {
             // A rewind moves runs out of their chat, so note review runs first.
             if cmd == "rewind.apply" {

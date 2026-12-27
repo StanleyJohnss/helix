@@ -104,6 +104,23 @@ pub fn definitions(r: &Run) -> Vec<Value> {
     list
 }
 
+/// A network status code filters HTTP requests. All other status fields
+/// are timeline metadata, omitted from arguments and repeat detection.
+pub(crate) fn http_status_filter(name: &str, args: &Value) -> bool {
+    name == "screen"
+        && args["surface"] == "browser"
+        && args["action"] == "network"
+        && args["status"].is_number()
+}
+
+pub(crate) fn strip_progress(name: &str, args: &mut Value) {
+    if !http_status_filter(name, args)
+        && let Some(fields) = args.as_object_mut()
+    {
+        fields.remove("status");
+    }
+}
+
 pub async fn execute(
     app: &App,
     r: &Run,
@@ -126,12 +143,9 @@ pub async fn execute_with_preview(
     selected: Option<&mut String>,
 ) -> Result<Value> {
     r.check(&app.db.lock())?;
-    // The timeline consumes this optional metadata. Never forward it to
-    // strict argument decoders, MCP servers or external actions.
+    ensure!(a.is_object(), "Tool arguments must be a JSON object");
     let progress = status(&a);
-    a.as_object_mut()
-        .context("Tool arguments must be a JSON object")?
-        .remove("status");
+    strip_progress(name, &mut a);
     if name == "screen" {
         screen::normalize(&mut a)?;
     }
@@ -230,8 +244,26 @@ pub async fn execute_with_preview(
                 jobs::work(app, &selection.run, id, auth, cancel, false, selected).await
             }
         }
-        "extensions" => extensions::execute(app, r, id, auth, cancel).await,
-        "document" => documents::tool::execute(app, r, id, auth.into_args(), cancel).await,
+        "extensions" => {
+            workspace::Observation::track(
+                app,
+                r,
+                cancel,
+                a["op"] == "call",
+                extensions::execute(app, r, id, auth, cancel),
+            )
+            .await
+        }
+        "document" => {
+            workspace::Observation::track(
+                app,
+                r,
+                cancel,
+                matches!(s(&a["op"]), "edit" | "create" | "restore" | "export"),
+                documents::tool::execute(app, r, id, auth.into_args(), cancel),
+            )
+            .await
+        }
         "schedule" => effects::schedule(app, r, id, auth).await,
         "gmail" => mail::execute(app, r, id, auth, cancel).await,
         "screen" => screen::execute(app, r, id, auth, cancel).await,

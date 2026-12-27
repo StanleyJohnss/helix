@@ -75,7 +75,7 @@ struct BrowserChecks {
     }
 
     @MainActor
-    static func browserFocus() throws {
+    static func browserFocus() async throws {
         let broker = HelixBrowserBroker(store: .nonPersistent(), script: nil)
         let first = broker.add(nil, owner: nil)
         let second = broker.add(nil, owner: nil)
@@ -95,12 +95,21 @@ struct BrowserChecks {
         }
         let editors = fields(host)
         guard editors.count == 2, let draft = editors.first(where: { $0.placeholderString == "Draft" }),
-              let address = editors.first(where: { $0 !== draft }) else {
+              let search = editors.first(where: { $0.placeholderString == "Search files or enter a URL" }) else {
             throw HelixBrowserError("Missing focus targets in the test window")
         }
         // A key equivalent can arrive before the next SwiftUI layout pass.
-        try require(window.makeFirstResponder(address) && broker.hasBrowserFocus(in: window), "Missed address focus")
+        try require(window.makeFirstResponder(search) && broker.hasBrowserFocus(in: window), "Missed file search focus")
+        try require(!first.resident && !second.resident, "Blank tabs started WebKit")
         try require(window.makeFirstResponder(draft) && !broker.closeFocusedTab(in: window), "A draft closed a tab")
+        second.web.loadHTMLString("<title>Test page</title>", baseURL: URL(string: "https://example.invalid/"))
+        for _ in 0..<100 where second.web.window == nil {
+            try await Task.sleep(for: .milliseconds(30))
+            host.layoutSubtreeIfNeeded()
+        }
+        guard let address = fields(host).first(where: { $0.placeholderString == "Search the web or enter a URL" }) else {
+            throw HelixBrowserError("A page has no address field")
+        }
         try require(window.makeFirstResponder(second.web) && broker.hasBrowserFocus(in: window), "Missed page focus")
         try require(window.makeFirstResponder(address) && broker.closeFocusedTab(in: window) &&
                     broker.current === first && !broker.paused, "Close Tab targeted the wrong view")
@@ -251,6 +260,7 @@ struct BrowserChecks {
             return id
         }
         if mode == "login" {
+            try await diagnostics(tab)
             func settle() async throws {
                 for _ in 0..<240 {
                     try await Task.sleep(for: .milliseconds(50))
@@ -1327,7 +1337,7 @@ struct BrowserChecks {
                 if mode == "mac" { try await realMac(); exit(0) }
                 if mode == "login" {
                     try addressAndDownload()
-                    try browserFocus()
+                    try await browserFocus()
                     try checkSelection()
                     try await checkHostIdentity()
                 }

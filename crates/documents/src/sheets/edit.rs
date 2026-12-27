@@ -371,10 +371,12 @@ fn sheet_xml(
             // An optional hint that would no longer be true.
             tag.set("spans", None);
         }
-        let mut cells: BTreeMap<u32, String> =
-            changes.keys().map(|&c| (c, fresh(row.number, c))).collect();
+        let mut cells = BTreeMap::new();
         for &(col, at) in &row.cells {
             cells.insert(col, rewrite(row.number, col, at, changes.get(&col)));
+        }
+        for &col in changes.keys() {
+            cells.entry(col).or_insert_with(|| fresh(row.number, col));
         }
         let body: String = cells.into_values().collect();
         // Anything after the last cell, such as extensions.

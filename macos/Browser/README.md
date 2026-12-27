@@ -8,7 +8,9 @@ Use **Take Control** during automation to stop input and invalidate pending hand
 
 ## Built-in browser
 
-Use the globe button or ⇧⌘B to open the browser beside the conversation. In narrow windows the panel overlays the chat. Drag its left edge to resize it or double-click the divider to restore the automatic width.
+Choose **Toggle Workspace** or press ⇧⌘B to open the panel beside the conversation. In narrow windows it overlays the chat. Drag its left edge to resize it or double-click the divider to restore the automatic width.
+
+On **New Tab**, use **Search files or enter a URL** to find a project file or open a website. Shortcuts lead to **Changes**, **Terminal**, **Files** and **Web**. Choose **Web** to focus the field for a URL or web search. The browser toolbar appears on web pages.
 
 Click **Expand Panel** next to the **+** to fill the Helix window. **Restore Panel** brings back the chat and the previous panel width. To use the entire screen, also click the green macOS window button. **Hide Panel** keeps the tabs and pauses their media. Opening a tab for an agent leaves the current application in front.
 
@@ -17,6 +19,17 @@ Helix keeps up to 12 recently used manual pages live, or six under memory pressu
 Press ⌘L to enter a web address or search phrase. Helix sends search text to Google only when you press Return. You can also open a source link from chat. Press ⌘W while editing the address or using the page to close the selected browser tab.
 
 Sign in directly on the site if needed. WebKit keeps cookies and website data in a [dedicated persistent data store](https://developer.apple.com/documentation/webkit/wkwebsitedatastore). The app does not import another browser’s profile. **Clear Browser Data** in Settings closes Helix tabs and clears this store, including sign-ins. It leaves chat history and other browser profiles intact.
+
+### Inspect a web page
+
+Click **DevTools** beside the address or press ⌥⌘J. The drawer works in the workspace and in **Astra’s Browser**. Opening it on an active task page hands control to you.
+
+- **Console** shows messages, uncaught errors and rejected promises. Filter by level, clear messages or enter JavaScript and press Return. Expressions run in the current page and can change it.
+- **Network** lists the page’s fetch and XMLHttpRequest calls. Expand a row for the method, address, status, duration, script-visible headers and body previews. Streaming and binary bodies may have a partial preview or none.
+- **Elements** lets you pick a page element without activating it. Check its tag, classes, attributes, bounds and computed styles. Press Esc to cancel.
+- **Viewport** switches between **Responsive**, **Desktop** (1440 × 900) and **Mobile** (390 × 844). The preview fits the panel while the page lays out at the selected size. This tests layout with the same Mac browser and input devices.
+
+The main document keeps the latest 500 messages and 200 requests in memory, even with the drawer closed. A fresh load starts a new history. Network previews can include private data supplied by a page. For developer tools such as the JavaScript debugger, click **Safari Web Inspector** for [instructions to inspect Helix from Safari’s Develop menu](https://webkit.org/blog/13936/enabling-the-inspection-of-web-content-in-apps/).
 
 ### Watch Astra
 
@@ -41,6 +54,22 @@ Use `navigate` with a tab and URL to open another site in place. Use `reload` to
 Use `status` for the loading state, selection, visibility and media pause. A status check alone is passive. With `observe`, a selected, loaded tab can also return a read or snapshot. Helix skips the view while loading. For an unselected loaded tab it returns the status and an `observation_error` without switching tabs.
 
 To see the page in the same tool response, add `"observe":"read"` or `"observe":"snapshot"` to `open`, `navigate`, `reload`, `select`, `click`, `type`, `fill`, `key`, `move`, `scroll` or `drag`. The result includes the usual read or snapshot fields. A snapshot can take `rect`, `format` and `compare`. A read replaces the previous set of element IDs. Omit `observe` while using the other IDs in a form.
+
+For DevTools actions, use the selected, loaded Helix tab. The shared Chrome tab has its own controls.
+
+```js
+const page = {surface: "browser", tab};
+print(screen({...page, action: "console", level: "error", limit: 5}));
+print(screen({...page, action: "network", status: 404, url_contains: "/api/"}));
+print(screen({...page, action: "inspect", selector: "main button"}));
+return screen({...page, action: "viewport", preset: "mobile", observe: "snapshot"});
+```
+
+`console` returns `entries`. The optional level is `log`, `info`, `warn` or `error`. `network` returns `requests` and accepts a numeric HTTP `status` and a substring in `url_contains`. Both accept `limit` for the latest matches. Add `clear: true` to remove the returned rows from this document’s buffer.
+
+`inspect` returns `elements` with text, attributes, a rectangle in CSS pixels, computed styles and the inferred accessibility role and name. Pass a CSS `selector` (first 20 matches by default, adjustable with `limit`) or a fresh `element` ID from a read or snapshot. Inspection leaves the control in place.
+
+`viewport` accepts `preset` values `mobile`, `desktop` and `reset`, or a positive whole `width` and `height` in points. Add `observe` for the new view. With a snapshot, `viewport` gives the page size in points and the top-level `width` and `height` describe the image in pixels. Get fresh IDs and coordinates after a resize.
 
 The service confirms the action before requesting the observation. It skips the observation on a failed action, a download or a page still loading. By default, when you request an observation with `click` or `key`, Helix waits 180 ms for short transitions or form responses without holding up other tabs. Slower requests can still be in progress. An `observation_error` means the follow-up failed. Check the tab before retrying any input.
 
@@ -172,7 +201,7 @@ Run from the repository root. The window and Mac form checks need an unlocked de
 | Command | Evidence |
 | --- | --- |
 | `python3 macos/Browser/Tests/check.py --access` | Simulated passive checks and ScreenCaptureKit responses. Covers a missing window on the first lookup, one-pixel changes and comparison reset, screen-only access, changed windows, late updates, mismatched results, refusal, revocation and Helix-only windows. Add `--preview` to render the panel with synthetic permissions. |
-| `python3 macos/Browser/Tests/check.py` | Real WebKit login across two processes, editable content, disabled fieldsets, stale handles after text or form destination changes, a snapshot with a password field and iframe, JavaScript links, cross-site navigation and redirects on loopback. A test handler receives explicit mail and phone clicks. A hidden AppKit window checks address and page focus. Local fixtures verify search encoding without sending a query, idle handoff and file replacement with simulated transfers. Peer identity and framed native messaging use a local signed test peer. The temporary data store is removed. |
+| `python3 macos/Browser/Tests/check.py` | Real WebKit login across two processes, editable content, disabled fieldsets, stale handles after text or form destination changes, a snapshot with a password field and iframe, JavaScript links, cross-site navigation and redirects on loopback. A test handler receives explicit mail and phone clicks. A hidden AppKit window checks address and page focus, the DevTools console, fetch and XHR previews, element inspection and CSS dimensions at each viewport size. Local fixtures verify search encoding without sending a query, idle handoff and file replacement with simulated transfers. Peer identity and framed native messaging use a local signed test peer. The temporary data store is removed. |
 | `python3 macos/Browser/Tests/check.py --window` | Uses a temporary window behind other windows on loopback content. Checks hover without pressing, secondary and modified clicks, background drags, native keys, one-pixel changes, stale coordinates, scripts, cancellation, a popup, tab ownership, hidden downloads, draft focus, Esc, ⌘., manual handoff and clearing an ephemeral profile. A test delegate rejects the real WebKit file picker request before choosing any file. |
 | `python3 macos/Browser/Tests/check.py --window --load` | Builds an optimized window fixture and measures three batches of 300 reads on the same local page after 12 warmup reads. Reports broker change notifications, client CPU time and elapsed time. Four batches of 30 snapshots compare static and moving frames with and without pixel comparison. Client CPU excludes WebKit subprocesses. Notifications indicate SwiftUI invalidations. GPU time and actual frame counts are unmeasured. |
 | `python3 macos/Browser/Tests/check.py --mac` | Briefly opens a disposable AppKit form. With existing Accessibility access the adapter recovers from a simulated AppKit refusal by bringing the form forward through Accessibility, checks both app identifiers after a failed focus, changes a value, rejects stale input after an inactive app check, checkbox change or window change, targets a wheel event, clicks the intended field, selects its contents with ⌘A, types Unicode and stops on handoff. Without access the check reports the block. Add `--capture-fixture` where Screen Recording is already allowed to test an edit after a JPEG capture and verify the position of the scroll target in a 200 × 60 crop from a window with over 320 controls. |

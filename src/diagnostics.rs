@@ -299,6 +299,7 @@ fn command(cmd: &str) -> &'static str {
             Some("document") => "document",
             Some("memory") => "memory",
             Some("rewind") => "rewind",
+            Some("turn") => "turn",
             Some("git") => "git",
             Some("mcp") => "mcp",
             Some("provider") => "provider",

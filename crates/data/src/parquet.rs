@@ -1,5 +1,7 @@
 //! Keep the footer, not the rows. Decode only the requested columns of each
 //! intersecting row group and skip whole data pages when the file allows it.
+mod strings;
+
 use crate::Row;
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -218,7 +220,19 @@ impl Parquet {
             for &i in indices {
                 check(cancel)?;
                 let descriptor = &self.metadata.file_metadata().schema_descr().columns()[i];
-                batch.column(group.get_column_reader(i)?, descriptor)?;
+                let reader = if descriptor.physical_type() == Type::BYTE_ARRAY {
+                    let pages = strings::StringPages {
+                        inner: group.get_column_page_reader(i)?,
+                        column: descriptor.clone(),
+                    };
+                    ColumnReader::ByteArrayColumnReader(ColumnReaderImpl::new(
+                        descriptor.clone(),
+                        Box::new(pages),
+                    ))
+                } else {
+                    group.get_column_reader(i)?
+                };
+                batch.column(reader, descriptor)?;
             }
             requests = &requests[size..];
         }
@@ -713,6 +727,35 @@ mod tests {
                 Some("[[3]]")
             ],
         );
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_string_length_returns_an_error() -> Result<()> {
+        let schema = parse_message_type("message data { REQUIRED BINARY label (UTF8); }")?;
+        let props = WriterProperties::builder()
+            .set_dictionary_enabled(false)
+            .set_statistics_enabled(EnabledStatistics::None)
+            .build();
+        let mut writer = SerializedFileWriter::new(Vec::new(), schema.into(), props.into())?;
+        let mut group = writer.next_row_group()?;
+        let mut column = group.next_column()?.unwrap();
+        column.typed::<ByteArrayType>().write_batch(
+            &["Paris", ""].map(ByteArray::from),
+            None,
+            None,
+        )?;
+        column.close()?;
+        group.close()?;
+        let mut bytes = writer.into_inner()?;
+        // A damaged first length leaves an incomplete prefix for the next row.
+        let label = bytes.windows(5).position(|w| w == b"Paris").unwrap();
+        bytes[label - 4] += 1;
+        let file = tempfile::NamedTempFile::new()?;
+        std::fs::write(file.path(), bytes)?;
+        let cancel = CancellationToken::new();
+        let table = Parquet::open(file.path(), &cancel)?;
+        assert!(table.page(0, 2, &cancel).is_err());
         Ok(())
     }
 

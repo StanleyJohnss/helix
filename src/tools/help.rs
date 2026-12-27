@@ -15,7 +15,7 @@ fn focused_help(mut help: Value, topic: &Value, shared: &[&str]) -> Value {
 
 pub(super) fn screen(topic: &Value) -> Result<Value> {
     let shared: &[&str] = match s(topic) {
-        "browser" => &["actions", "web", "key", "js", "snapshot"],
+        "browser" => &["actions", "web", "key", "js", "devtools", "snapshot"],
         "personal" => &["actions", "web"],
         "mac" => &["actions", "key", "snapshot"],
         _ => &["actions"],

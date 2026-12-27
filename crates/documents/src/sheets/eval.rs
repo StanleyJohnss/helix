@@ -660,15 +660,17 @@ impl<'a> Engine<'a> {
             Node::Plus(a) => self.eval(a, cx)?,
             Node::Neg(a) => {
                 let value = self.eval(a, cx)?;
-                self.lift(&[value], cx, &mut |_, v| {
-                    Ok(funcs::to_number(&v[0]).map_or_else(Val::Err, |n| number(-n)))
+                self.lift(&[value], cx, &mut |e, v| {
+                    Ok(funcs::to_number(&v[0], e.book.date1904)
+                        .map_or_else(Val::Err, |n| number(-n)))
                 })?
             }
             Node::Percent(a, times) => {
                 let value = self.eval(a, cx)?;
                 let by = 100f64.powi((*times).min(16) as i32);
-                self.lift(&[value], cx, &mut |_, v| {
-                    Ok(funcs::to_number(&v[0]).map_or_else(Val::Err, |n| number(n / by)))
+                self.lift(&[value], cx, &mut |e, v| {
+                    Ok(funcs::to_number(&v[0], e.book.date1904)
+                        .map_or_else(Val::Err, |n| number(n / by)))
                 })?
             }
             Node::Chain(first, rest) => {
@@ -741,12 +743,7 @@ fn binary(op: &str, a: &Val, b: &Val, date1904: bool) -> Val {
             _ => order.is_ge(),
         });
     }
-    // A date written as text counts from the workbook's own first day.
-    let operand = |v: &Val| match v {
-        Val::Str(s) => funcs::parse_number(s, date1904).ok_or_else(|| "#VALUE!".into()),
-        other => funcs::to_number(other),
-    };
-    let (a, b) = match (operand(a), operand(b)) {
+    let (a, b) = match (funcs::to_number(a, date1904), funcs::to_number(b, date1904)) {
         (Ok(a), Ok(b)) => (a, b),
         (Err(e), _) | (_, Err(e)) => return Val::Err(e),
     };

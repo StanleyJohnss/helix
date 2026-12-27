@@ -15,6 +15,7 @@ use tokio::{
 
 mod patch;
 mod review;
+pub(crate) mod stats;
 pub(crate) mod worktree;
 
 const READ: Duration = Duration::from_secs(30);
@@ -128,7 +129,9 @@ async fn act(tools: &Tools, op: &str, folder: &Path, a: &Value) -> Result<Value>
         _ => bail!("Unknown Git command"),
     }
     drop(edit);
-    Ok(repo.state().await?.view(&repo.root))
+    let mut state = repo.state().await?;
+    repo.add_counts(&mut state).await;
+    Ok(state.view(&repo.root))
 }
 
 struct Finished {

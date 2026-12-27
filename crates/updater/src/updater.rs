@@ -236,11 +236,8 @@ impl Updater {
             self.publish(self.state("current"));
             return Ok(());
         }
-        let marker = install::failure_marker(&self.root, release.build);
-        if marker.try_exists()? && !force {
-            bail!(
-                "The previous update did not start. Helix restored your app. Check again to retry."
-            )
+        if !force {
+            install::check_previous_failure(&self.root, release.build)?;
         }
         let mut state = self.state("preparing");
         state["available"] = json!(release.build);
@@ -364,7 +361,8 @@ impl Updater {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manifest::{Release, filename, hash, public_key};
+    use crate::manifest::{Release, filename, public_key};
+    use std::fs;
 
     #[test]
     fn github_release_assets_keep_their_repository_and_transport() -> Result<()> {
@@ -407,47 +405,79 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn a_refused_archive_is_prepared_once_until_the_owner_retries() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
+    fn local_updater(tmp: &TempDir, build: u64) -> Result<Updater> {
         let root = tmp.path().canonicalize()?;
-        let (private, feed) = (root.join("signing"), root.join("Updates"));
-        std::fs::create_dir(&feed)?;
-        let info = Info::sample(public_key(&private)?, 1);
-        let archive = feed.join(filename(2));
-        let publish = |bytes: &[u8]| -> Result<()> {
-            std::fs::write(&archive, bytes)?;
-            let release = Release {
-                schema: 1,
-                id: info.id.clone(),
-                arch: std::env::consts::ARCH.into(),
-                build: 2,
-                version: "2".into(),
-                minimum: "14.4".into(),
-                file: filename(2),
-                size: bytes.len() as u64,
-                archive_sha256: hash(bytes)?,
-                bundle_sha256: "1".repeat(64),
-            };
-            let signed = Manifest::sign(&private, &info, release)?;
-            Ok(std::fs::write(
-                feed.join("latest.json"),
-                serde_json::to_vec(&signed)?,
-            )?)
-        };
-        publish(b"not an archive")?;
-        let updater = Updater {
+        let feed = root.join("Updates");
+        fs::create_dir(&feed)?;
+        Ok(Updater {
             app: root.join("Helix.app"),
-            info: info.clone(),
-            root: root.clone(),
-            service: Channel::Local(feed.clone()),
+            info: Info::sample(public_key(&root.join("signing"))?, build),
+            root,
+            service: Channel::Local(feed),
             cache: tokio::sync::Mutex::new(Cache {
                 fingerprint: None,
                 refused: None,
                 staged: None,
             }),
             status: watch::Sender::new(json!({"state":"idle"})),
-        };
+        })
+    }
+
+    fn publish(updater: &Updater, build: u64, bytes: &[u8]) -> Result<PathBuf> {
+        let feed = updater.root.join("Updates");
+        let release = Release::sample(&updater.info, build, bytes)?;
+        let archive = feed.join(&release.file);
+        let signed = Manifest::sign(&updater.root.join("signing"), &updater.info, release)?;
+        fs::write(&archive, bytes)?;
+        fs::write(feed.join("latest.json"), serde_json::to_vec(&signed)?)?;
+        Ok(archive)
+    }
+
+    #[tokio::test]
+    async fn stale_signed_builds_are_ignored_on_poll_and_rejected_at_install() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let updater = local_updater(&tmp, 3)?;
+        for build in [2, 3] {
+            // Prove the checker never tries to fetch an ineligible archive.
+            fs::remove_file(publish(&updater, build, b"archive")?)?;
+            assert_eq!(updater.refresh().await?["state"], "current");
+            assert!(updater.install().await.is_err());
+            let release = Release::sample(&updater.info, build, b"archive")?;
+            let next = updater.root.join(bundle::STAGED_BUNDLE);
+            let err = bundle::verify(&updater.app, &updater.info, &next, &release).unwrap_err();
+            assert!(err.to_string().contains("older or identical"));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_or_changed_downloads_never_leave_a_prepared_app() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let updater = local_updater(&tmp, 1)?;
+        let archive = publish(&updater, 2, b"archive")?;
+        for (bytes, expected) in [
+            (&b"arch"[..], "Incomplete update."),
+            (&b"archivE"[..], "Update checksum mismatch."),
+        ] {
+            fs::write(&archive, bytes)?;
+            assert_eq!(updater.refresh().await.unwrap_err().to_string(), expected);
+            assert_eq!(updater.status()["state"], "error");
+            assert!(updater.install().await.is_err());
+            assert!(updater.cache.lock().await.staged.is_none());
+            for entry in fs::read_dir(&updater.root)? {
+                let name = entry?.file_name();
+                assert!(!name.to_string_lossy().starts_with(".helix-update-"));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_refused_archive_is_prepared_once_until_the_owner_retries() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let updater = local_updater(&tmp, 1)?;
+        let feed = updater.root.join("Updates");
+        let archive = publish(&updater, 2, b"not an archive")?;
         // Feed notifications can arrive back-to-back, including after replacement.
         let mut status = updater.subscribe();
         assert!(updater.poll().await.is_err());
@@ -455,20 +485,20 @@ mod tests {
         let error = status.borrow_and_update().clone();
         assert_eq!(error["state"], "error");
         // Without its archive, a second attempt would end in another error.
-        std::fs::remove_file(&archive)?;
+        fs::remove_file(&archive)?;
         assert_eq!(updater.poll().await?, error);
         assert!(!status.has_changed()?);
         // The feed folder may be away for a while.
         let (latest, away) = (feed.join("latest.json"), feed.join("away"));
-        std::fs::rename(&latest, &away)?;
+        fs::rename(&latest, &away)?;
         assert_eq!(updater.poll().await?["state"], "current");
-        std::fs::rename(&away, &latest)?;
+        fs::rename(&away, &latest)?;
         assert_eq!(updater.poll().await?, error);
         assert!(updater.refresh().await.is_err());
         assert_ne!(updater.status(), error);
         // An incomplete feed is read again, and so is a new manifest.
         assert!(updater.poll().await.is_err());
-        publish(b"another archive")?;
+        publish(&updater, 2, b"another archive")?;
         assert!(updater.poll().await.is_err());
         assert_eq!(updater.poll().await?["state"], "error");
         Ok(())

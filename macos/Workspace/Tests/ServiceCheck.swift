@@ -231,8 +231,10 @@ private struct Failure: LocalizedError {
         let shownTotal = String(describing: (total as? [String: Any])?["cells"] ?? "")
         try require(shownTotal.contains("1126750"), "recalculated total \(shownTotal)")
         tab.find("item 1234", step: 1)
-        try await wait("find in a long sheet \(tab.found)") { tab.found == "1 of 1" }
-        try require(tab.position.hasSuffix("A1235"), "find jumps there, not \(tab.position)")
+        // The match count returns directly. WebKit posts the selected cell on its next turn.
+        try await wait("find the only match in A1235") {
+            tab.found == "1 of 1" && tab.position.hasSuffix("A1235")
+        }
         window.close()
 
         let people = folder.appendingPathComponent("people.csv")

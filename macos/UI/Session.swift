@@ -418,6 +418,7 @@ extension Transport: HelixDocumentService {}
     @Published var dialog: HelixDialog?
     @Published var rewindTarget: HelixRewindTarget?
     @Published var rewindReport: HelixRewindReport?
+    @Published var turnUndoProblem: String?
     @Published var sidebar = true
     @Published var browserExpanded = false
     enum SidebarRequest { case search, archive, toggleArchive }
@@ -578,6 +579,24 @@ extension Transport: HelixDocumentService {}
         else { return nil }
         return tree
     }
+    /// Relative links, file search and the terminal share the chat’s working folder.
+    /// Only the primary folder follows a chat worktree.
+    var workspaceRoots: [String] {
+        if let project {
+            let primary: String
+            if let worktree {
+                primary = worktree.cwd
+            } else if project.flag("copy") {
+                primary = (active?["cwd"] as? String) ?? HelixLocalFolder.project(project.recordID)?.path ?? project.string("path")
+            } else {
+                primary = project.string("path")
+            }
+            return ([primary] + project.strings("folders")).filter { $0.hasPrefix("/") }
+        }
+        guard let thread, standalone, let local = HelixLocalFolder.chat(thread) else { return [] }
+        return [local.path]
+    }
+
     var current: Bool { composingNewChat || threadID != nil && snapshot.string("thread") == threadID }
     var hasEarlier: Bool { current && !composingNewChat && snapshot.flag("has_earlier") }
     var runs: [HelixObject] { current && !composingNewChat ? currentRuns : [] }

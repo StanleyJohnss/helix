@@ -1,7 +1,8 @@
 import CoreGraphics
 import Foundation
 
-/// `helix-doc:///absolute/path#location`, a `file://` URL or an absolute path.
+/// A document and, optionally, a place in it. Only chat markup can hold an
+/// unresolved path. The chat supplies the current checkout when the user clicks.
 struct HelixDocumentAddress: Equatable {
     var path: String
     var location = ""
@@ -11,55 +12,95 @@ struct HelixDocumentAddress: Equatable {
         self.location = location
     }
 
-    init?(url: URL) {
-        switch url.scheme?.lowercased() {
-        case "helix-doc", "file":
-            guard url.host == nil || url.host == "" || url.host == "localhost", url.path.hasPrefix("/") else { return nil }
-            var location = url.fragment(percentEncoded: false) ?? ""
-            // Words that hold something like `%20` themselves are not decoded twice.
-            if location.range(of: "%[0-9A-Fa-f]{2}", options: .regularExpression) != nil {
-                location = location.replacingOccurrences(of: "%", with: "%25")
-            }
-            self.init(path: url.path, location: location)
-        case nil:
-            let raw = url.absoluteString.removingPercentEncoding ?? url.absoluteString
-            guard raw.hasPrefix("/"), !raw.hasPrefix("//") else { return nil }
-            self.init(text: raw)
-        default:
-            return nil
-        }
+    init?(url: URL, roots: [String] = []) {
+        guard let link = Self(link: url), let address = link.resolved(in: roots) else { return nil }
+        self = address
     }
 
-    /// What was submitted in the address bar, when it names a local file.
-    /// Never used for anything a page or a link supplies.
-    init?(typed entry: String) {
+    private func resolved(in roots: [String]) -> Self? {
+        if path.hasPrefix("/") { return self }
+        // Linked folders come after the primary folder. A missing file still
+        // opens in the primary folder, where the viewer offers Try Again.
+        let paths = roots.filter { $0.hasPrefix("/") }.map { ($0 as NSString).appendingPathComponent(path) }
+        guard let absolute = paths.first(where: FileManager.default.fileExists(atPath:)) ?? paths.first else { return nil }
+        return Self(path: absolute, location: location)
+    }
+
+    /// Keep relative links independent of the project in the Markdown cache.
+    static func markdown(_ url: URL) -> URL? { Self(link: url)?.url }
+
+    private init?(link url: URL) {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              parts.user == nil, parts.password == nil, parts.port == nil else { return nil }
+        var path = parts.path
+        switch parts.scheme?.lowercased() {
+        case "helix-doc" where parts.host == nil:
+            break // helix-doc:src/main.swift#line=2
+        case "helix-doc", "file":
+            guard parts.host == nil || parts.host == "" || parts.host?.lowercased() == "localhost",
+                  path.hasPrefix("/") else { return nil }
+        case nil:
+            guard parts.host == nil, parts.query == nil else { return nil }
+        default:
+            // Foundation reads the name in `main.swift:12` as a URL scheme.
+            guard let name = parts.scheme, parts.host == nil, parts.query == nil,
+                  Self.knownName(name), path.range(of: #"^[0-9]+(-[0-9]+)?$"#, options: .regularExpression) != nil
+            else { return nil }
+            path = name + ":" + path
+        }
+        var location = parts.fragment ?? ""
+        // Words that hold something like `%20` themselves are not decoded twice.
+        if location.range(of: "%[0-9A-Fa-f]{2}", options: .regularExpression) != nil {
+            location = location.replacingOccurrences(of: "%", with: "%25")
+        }
+        self.init(reference: path, location: location)
+    }
+
+    private init?(reference: String, location: String) {
+        var path = reference, at = location
+        guard !path.isEmpty, !path.hasPrefix("//"), !path.contains("\0"), !path.contains(where: \.isNewline) else { return nil }
+        if path.hasPrefix("~/") { path = NSHomeDirectory() + path.dropFirst() }
+        if let lines = path.range(of: #":[0-9]+(-[0-9]+)?$"#, options: .regularExpression) {
+            at = "line=" + path[lines].dropFirst()
+            path.removeSubrange(lines)
+        } else if at.range(of: #"^L[0-9]+(-L?[0-9]+)?$"#, options: .regularExpression) != nil {
+            at = "line=" + at.replacingOccurrences(of: "L", with: "")
+        }
+        guard !path.isEmpty, path != "/" else { return nil }
+        self.init(path: path, location: at)
+    }
+
+    /// An address bar entry. A relative file must exist so a web search
+    /// containing a slash is still a search.
+    init?(typed entry: String, roots: [String] = []) {
         var raw = entry.trimmingCharacters(in: .whitespacesAndNewlines)
         if raw.count > 1, let quote = raw.first, "\"'".contains(quote), raw.last == quote { raw = String(raw.dropFirst().dropLast()) }
-        if raw.lowercased().hasPrefix("file:") {
-            var rest = raw.dropFirst(5)
-            if rest.hasPrefix("//") {
-                rest = rest.dropFirst(2)
-                if rest.lowercased().hasPrefix("localhost/") { rest = rest.dropFirst(9) }
-            }
-            guard rest.hasPrefix("/") else { return nil }
-            let mark = rest.firstIndex(of: "#")
-            let path = String(rest[..<(mark ?? rest.endIndex)])
-            let place = mark.map { String(rest[rest.index(after: $0)...]) } ?? ""
-            self.init(path: path.removingPercentEncoding ?? path, location: place.removingPercentEncoding ?? place)
+        if raw.lowercased().hasPrefix("file:") || raw.hasPrefix("helix-doc:") {
+            guard let url = URL(string: raw) else { return nil }
+            self.init(url: url, roots: roots)
             return
         }
         if raw.hasPrefix("~/") { raw = NSHomeDirectory() + raw.dropFirst() }
-        guard raw.hasPrefix("/"), !raw.hasPrefix("//"), raw.count > 1 else { return nil }
-        let exists = FileManager.default.fileExists(atPath:)
-        // A terminal writes a dragged path with escaped spaces.
-        if !exists(raw) { raw = raw.replacingOccurrences(of: "\\ ", with: " ") }
-        // `#` may be part of the name, so a file that is there wins over a place.
-        if exists(raw) { self.init(path: raw); return }
-        if let mark = raw.lastIndex(of: "#"), exists(String(raw[..<mark])) {
-            self.init(path: String(raw[..<mark]), location: String(raw[raw.index(after: mark)...]))
-            return
+        guard !raw.isEmpty, !raw.hasPrefix("//"), raw != "/", !raw.contains("\0") else { return nil }
+        let absolute = raw.hasPrefix("/")
+        guard absolute || !roots.isEmpty && !raw.contains("://") else { return nil }
+        // A terminal writes a dragged path with escaped spaces. A real file
+        // containing a literal backslash, hash or colon wins over a location.
+        let paths = absolute ? [raw] : roots.filter { $0.hasPrefix("/") }.map { ($0 as NSString).appendingPathComponent(raw) }
+        for path in paths {
+            var folder: ObjCBool = false
+            if FileManager.default.fileExists(atPath: path, isDirectory: &folder) {
+                if folder.boolValue && !absolute { continue }
+                self.init(path: path)
+                return
+            }
+            guard let address = Self(text: path.replacingOccurrences(of: "\\ ", with: " ")) else { continue }
+            if absolute || FileManager.default.fileExists(atPath: address.path, isDirectory: &folder) && !folder.boolValue {
+                self = address
+                return
+            }
         }
-        self.init(text: raw)
+        return nil
     }
 
     /// A path as answers write it: `/a/b.swift:12`, `/a/b.pdf#page=3`.
@@ -71,31 +112,48 @@ struct HelixDocumentAddress: Equatable {
             return
         }
         if raw.hasPrefix("~/") { raw = NSHomeDirectory() + raw.dropFirst() }
-        guard raw.hasPrefix("/"), !raw.contains("\n") else { return nil }
+        guard raw.hasPrefix("/") else { return nil }
         var location = ""
         // `#` may be part of a name: the longest path that is there wins.
-        let marks = [raw.endIndex] + raw.indices.filter { raw[$0] == "#" }.reversed()
-        let plain = { (end: String.Index) in
-            raw[..<end].replacingOccurrences(of: #":\d+(-\d+)?$"#, with: "", options: .regularExpression)
+        if let first = raw.firstIndex(of: "#") {
+            let marks = [raw.endIndex] + raw.indices.filter { raw[$0] == "#" }.reversed()
+            let mark = marks.first { end in
+                guard let address = Self(reference: String(raw[..<end]), location: "") else { return false }
+                return FileManager.default.fileExists(atPath: address.path)
+            } ?? first
+            if mark != raw.endIndex {
+                location = String(raw[raw.index(after: mark)...])
+                raw = String(raw[..<mark])
+            }
         }
-        if let mark = marks.first(where: { FileManager.default.fileExists(atPath: plain($0)) }) ?? raw.firstIndex(of: "#"),
-           mark != raw.endIndex {
-            location = String(raw[raw.index(after: mark)...])
-            raw = String(raw[..<mark])
-        }
-        if let lines = raw.range(of: #":\d+(-\d+)?$"#, options: .regularExpression) {
-            location = "line=" + raw[lines].dropFirst()
-            raw = String(raw[..<lines.lowerBound])
-        }
-        guard raw.count > 1 else { return nil }
-        self.init(path: raw, location: location)
+        self.init(reference: raw, location: location)
     }
 
-    /// Inline code is linked only when it names a file unambiguously.
-    static func inCode(_ text: String) -> HelixDocumentAddress? {
-        guard text.range(of: #"^(~|/[^/\n]+)/([^\n]*/)?[^/\n]*[^/\n .]\.[A-Za-z0-9]{1,8}(:\d+(-\d+)?)?$"#,
-                         options: .regularExpression) != nil else { return nil }
-        return HelixDocumentAddress(text: text)
+    private static func knownName(_ name: String) -> Bool {
+        HelixDocumentKind(path: "/" + name) != .other
+    }
+
+    /// Link code spans and prose only where the path is unambiguous. Plain
+    /// file names in prose need a line number, unlike explicit Markdown links.
+    static func reference(_ text: String, code: Bool) -> URL? {
+        if text.hasPrefix("file:") || text.hasPrefix("helix-doc:") {
+            return URL(string: text).flatMap(markdown)
+        }
+        guard !text.contains("://"), !text.hasPrefix("//"), !text.contains("\n"),
+              !text.prefix(while: { $0 != "/" }).contains(where: \.isWhitespace) else { return nil }
+        // A path copied from Finder may contain a literal # or percent sequence.
+        // Inline code preserves the name as written, unlike a URL destination.
+        let literal = code && (text.hasPrefix("/") || text.hasPrefix("~/"))
+        guard let address = literal ? Self(text: text) : URL(string: text).flatMap(Self.init(link:)) else { return nil }
+        let file = (address.path as NSString).lastPathComponent
+        if address.path.contains("/") {
+            guard !address.path.hasSuffix("/"), !address.path.hasPrefix(" "),
+                  file.range(of: #"[^ .]\.[A-Za-z0-9]+$"#, options: .regularExpression) != nil || knownName(file)
+            else { return nil }
+        } else {
+            guard code || !address.location.isEmpty, knownName(file) else { return nil }
+        }
+        return address.url
     }
 
     static func escape(_ part: String) -> String {
@@ -105,7 +163,7 @@ struct HelixDocumentAddress: Equatable {
     var url: URL {
         var parts = URLComponents()
         parts.scheme = "helix-doc"
-        parts.host = ""
+        parts.host = path.hasPrefix("/") ? "" : nil
         parts.path = path
         if !location.isEmpty { parts.percentEncodedFragment = HelixLocation(location).encoded ?? Self.escape(location) }
         return parts.url ?? URL(fileURLWithPath: path)
@@ -224,7 +282,7 @@ enum HelixPageMath {
 
 /// Which viewer draws a file.
 enum HelixDocumentKind: String {
-    case pdf, page, image, html, solid, other, artifact
+    case pdf, page, image, html, solid, other, embedded
 
     /// The grid reads windows of these files. Only the text formats have a document editor.
     static let dataEditorTypes: Set<String> = ["csv", "tsv", "jsonl", "ndjson", "log"]
@@ -234,20 +292,21 @@ enum HelixDocumentKind: String {
         "yaml", "yml", "toml", "xml", "ini", "cfg", "conf", "plist", "swift", "rs", "py", "js", "mjs", "cjs", "ts",
         "tsx", "jsx", "c", "h", "cpp", "hpp", "cc", "m", "mm", "java", "kt", "go", "rb", "php", "pl", "lua", "sh",
         "zsh", "bash", "sql", "css", "scss", "less", "r", "scala", "cs", "dart", "ex", "exs", "clj", "hs", "tex",
-        "diff", "patch", "env", "gitignore", "lock", "vue", "svelte"
+        "diff", "patch", "env", "gitignore", "lock", "vue", "svelte", "mdx", "pyw", "mts", "xhtml",
+        "sass", "fish", "command", "cxx", "hh", "kts"
     ]
     static let solidTypes: Set<String> = ["hcad", "stl", "3mf", "obj", "glb", "gltf", "step", "stp"]
     static let imageTypes: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "heic", "tif", "tiff", "bmp", "svg"]
 
     init(path: String) {
-        let url = URL(fileURLWithPath: path)
-        let type = url.pathExtension.lowercased()
+        let file = path as NSString
+        let type = file.pathExtension.lowercased()
         if type == "pdf" { self = .pdf }
         else if type == "html" || type == "htm" { self = .html }
         else if Self.imageTypes.contains(type) { self = .image }
         else if Self.solidTypes.contains(type) { self = .solid }
         else if Self.pageTypes.contains(type) || Self.dataTypes.contains(type)
-                    || ["Makefile", "Dockerfile", "LICENSE", "README", ".gitignore", ".env"].contains(url.lastPathComponent) {
+                    || ["Makefile", "Dockerfile", "LICENSE", "README", ".gitignore", ".env"].contains(file.lastPathComponent) {
             self = .page
         } else { self = .other }
     }

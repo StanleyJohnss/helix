@@ -1,5 +1,8 @@
 //! Data Studio's read-only file readers and query engine.
 
+#[cfg(test)]
+#[path = "../../../benches/hot_paths/data.rs"]
+mod benchmarks;
 mod cache;
 mod index;
 mod parquet;

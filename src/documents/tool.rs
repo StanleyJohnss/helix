@@ -744,10 +744,6 @@ pub async fn execute(
     if op == "show" {
         return show(app, r, &args, cancel).await;
     }
-    if matches!(op.as_str(), "edit" | "create" | "restore" | "export") {
-        // The same starting point as a patch, so the Changes panel sees it.
-        crate::workspace::baseline(app, r, cancel).await?;
-    }
     let call = Call {
         app: app.clone(),
         run: r.clone(),

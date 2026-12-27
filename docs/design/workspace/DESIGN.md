@@ -1,6 +1,6 @@
 # Workspace
 
-The right pane of Helix is a shared desk. The user and Astra open the same web pages and files there, point at the same places, comment, edit and review each other's changes. The chat stays the way to talk about them.
+The [Workspace panel](../../../macos/Workspace/README.md) holds files, task diffs, terminals and web pages beside the chat. Astra can show files and pages there. Automated browsing runs in a separate window with its own tabs and selection.
 
 ## Principles
 
@@ -133,7 +133,9 @@ Stress figures are linear estimates for solid or evenly filled parts. Threads, g
 
 ## Panel
 
-Web tabs and documents share one tab strip. `+` opens a new web tab, a file or a recent document. Files can also be dropped on the panel, or opened with ⌘O, from an attachment, a file path in an answer, the Changes tab or a link.
+Documents, web pages, artifacts, task diffs and terminals share one tab strip. A blank tab searches names in the chat’s working folder and linked folders. WebKit starts on navigation. A document, terminal or Changes tab chosen from the start page replaces the blank tab. Files can also be dropped on the panel or opened with ⌘O.
+
+The Changes tab follows the current chat, project and worktree. A card selects the task and, optionally, a file in that scope. A terminal keeps its original shell and directory when the user changes chats. Only file tabs are restored after restart.
 
 A document has one quiet toolbar: position ("Page 3 of 12", "Budget · B2:D5"), find, zoom, comments, versions and a menu. Selecting anything shows a small bar beside the selection: **Ask Astra**, **Comment**, **Copy**. **Ask Astra** puts a chip with the place in the message field and focuses it. **Comment** opens an inline note. Draft comments collect in a tray: "3 comments · Send to Astra".
 

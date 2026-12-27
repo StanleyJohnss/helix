@@ -160,8 +160,8 @@ html:not(.dark) .paper:not(.flow) { background: #fff; color: #17191d }
 .code:has(.wraps) { min-width: 0 }
 .code-sheet { --gutter: calc(var(--digits) * 1ch + 30px) }
 .code-sheet, .code textarea { font: calc(var(--size) - 1px)/1.6 var(--mono); tab-size: 4; font-variant-ligatures: none }
-.code-sheet .row { position: relative; min-height: 1.6em; padding: 0 24px 0 var(--gutter); white-space: pre; counter-increment: row; content-visibility: auto; contain-intrinsic-height: auto 1.6em }
-.code-sheet .row::before { content: counter(row); position: absolute; left: 0; width: calc(var(--gutter) - 16px); text-align: right; color: var(--faint); user-select: none }
+.code-sheet .row { position: relative; min-height: 1.6em; padding: 0 24px 0 var(--gutter); white-space: pre; content-visibility: auto; contain-intrinsic-height: auto 1.6em }
+.code-sheet .row::before { content: attr(data-line); position: absolute; left: 0; width: calc(var(--gutter) - 16px); text-align: right; color: var(--faint); user-select: none }
 .code-sheet.wraps .row { white-space: pre-wrap; overflow-wrap: anywhere }
 .code textarea {
   position: absolute; inset: 12px 0 0 0; width: 100%; height: calc(100% - 12px); margin: 0; border: 0; outline: none; resize: none; overflow: hidden; background: none;

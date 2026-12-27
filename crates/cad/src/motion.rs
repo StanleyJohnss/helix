@@ -1365,6 +1365,25 @@ mod tests {
     }
 
     #[test]
+    fn a_push_waits_for_a_whole_tick_and_adds_momentum_once() {
+        let mut w = world(&setup(&part("a", ""), "", STILL, &[[20.0; 3]]));
+        let center = [0.0, 0.0, 10.0];
+        let mass = w.mass(0).unwrap();
+        // A central impulse gives 0.1 m/s with no spin.
+        w.push(0, center, [0.1 * mass, 0.0, 0.0]).unwrap();
+        w.step(TICK / 2.0);
+        assert_eq!(w.time(), 0.0);
+        assert_eq!(at(&w, 0), [0.0; 3]);
+        w.step(TICK / 2.0);
+        assert_eq!(w.time(), TICK);
+        let start = at(&w, 0);
+        w.step(0.5);
+        let travel = sub(at(&w, 0), start);
+        assert!(norm(sub(travel, [50.0, 0.0, 0.0])) < 1e-6, "{travel:?}");
+        assert!(norm(sub(w.poses()[0].direction(center), center)) < 1e-6);
+    }
+
+    #[test]
     fn a_pendulum_keeps_its_period() {
         let parts = part("post", r#", "fixed": true, "at": [0, 0, 150]"#) + "," + &part("rod", "");
         let joint = r#"{"id": "h", "type": "revolute", "parent": "post", "child": "rod",

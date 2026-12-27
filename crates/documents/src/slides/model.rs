@@ -30,6 +30,7 @@ fn sheet(pkg: &Package, part: Option<String>) -> Result<Option<Sheet>> {
     }))
 }
 
+#[derive(Default)]
 struct Colors {
     theme: Theme,
     map: BTreeMap<String, String>,
@@ -750,31 +751,36 @@ pub fn open(deck: &Deck) -> Result<Opened> {
         approximate: BTreeSet::new(),
     };
     let mut slides = Vec::new();
+    let mut page = Page {
+        deck,
+        colors: Colors::default(),
+        layout: None,
+        master: None,
+        number: 0,
+    };
     for (i, slide) in deck.slides.iter().enumerate() {
         let xml = deck.pkg.xml(&slide.part)?;
         let rels = deck.pkg.rels(&slide.part)?;
-        let layout = sheet(&deck.pkg, linked(&rels, "slideLayout"))?;
-        let master = sheet(
-            &deck.pkg,
-            layout.as_ref().and_then(|l| linked(&l.rels, "slideMaster")),
-        )?;
-        let theme_part = master.as_ref().and_then(|m| linked(&m.rels, "theme"));
-        let map = xml
+        // A layout has a fixed master and theme in this package. Keep only
+        // the current layout, even for a deck with many distinct designs.
+        let layout = linked(&rels, "slideLayout");
+        if page.layout.as_ref().map(|l| &l.part) != layout.as_ref() {
+            page.layout = sheet(&deck.pkg, layout)?;
+            let master = page
+                .layout
+                .as_ref()
+                .and_then(|l| linked(&l.rels, "slideMaster"));
+            page.master = sheet(&deck.pkg, master)?;
+            let theme = page.master.as_ref().and_then(|m| linked(&m.rels, "theme"));
+            page.colors.theme = Theme::read(&deck.pkg, theme.as_deref());
+        }
+        page.number = i + 1;
+        page.colors.map = xml
             .root
             .path(&["p:clrMapOvr", "a:overrideClrMapping"])
-            .or_else(|| master.as_ref()?.xml.root.child("p:clrMap"))
+            .or_else(|| page.master.as_ref()?.xml.root.child("p:clrMap"))
             .map(|m| m.attrs.iter().cloned().collect())
             .unwrap_or_default();
-        let page = Page {
-            deck,
-            colors: Colors {
-                theme: Theme::read(&deck.pkg, theme_part.as_deref()),
-                map,
-            },
-            layout,
-            master,
-            number: i + 1,
-        };
 
         let mut value = json!({"n": i + 1});
         if matches!(xml.root.attr("show"), Some("0" | "false")) {

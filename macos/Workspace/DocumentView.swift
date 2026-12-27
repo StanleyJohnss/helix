@@ -97,7 +97,7 @@ struct HelixDocumentView: View {
     @State private var versions = false
 
     var body: some View {
-        if let embedded = tab.embedded { embedded().id(tab.id) }
+        if let embedded = tab.embedded { embedded }
         else { document }
     }
 
@@ -127,6 +127,9 @@ struct HelixDocumentView: View {
     }
 
     private var readable: Bool { tab.load == .ready }
+    private var showsText: Bool {
+        tab.model?.string("kind") == "text" && (tab.kind == .page || tab.kind == .html && tab.source)
+    }
 
     private var toolbar: some View {
         HStack(spacing: 2) {
@@ -143,8 +146,17 @@ struct HelixDocumentView: View {
                 }
                 if tab.kind == .html {
                     HelixIconButton("chevron.left.forwardslash.chevron.right", "Source", size: 26, selected: tab.source) {
-                        tab.selection = nil
-                        tab.source.toggle()
+                        Task { await tab.toggleHTMLSource() }
+                    }
+                }
+                if showsText {
+                    if tab.canEditSource {
+                        HelixIconButton("pencil", "Edit source", size: 26) {
+                            (tab.viewer as? HelixPageViewer)?.focusSource()
+                        }
+                    }
+                    HelixIconButton("folder", "Show in Finder", size: 26) {
+                        NSWorkspace.shared.activateFileViewerSelecting([tab.url])
                     }
                 }
                 if tab.hasDataEditor {
@@ -205,8 +217,10 @@ struct HelixDocumentView: View {
     private var menu: some View {
         Menu {
             Button("Open in Default App") { NSWorkspace.shared.open(tab.url) }.disabled(tab.load == .missing)
-            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([tab.url]) }
-                .disabled(tab.load == .missing)
+            if !showsText {
+                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([tab.url]) }
+                    .disabled(tab.load == .missing)
+            }
             Divider()
             Button("Copy Link") { HelixFormat.copy(HelixDocumentAddress(path: tab.path, location: tab.location).url.absoluteString) }
             Button("Copy Path") { HelixFormat.copy(tab.path) }
@@ -308,16 +322,20 @@ struct HelixDocumentView: View {
     @ViewBuilder private var viewer: some View {
         switch tab.kind {
         case .pdf: HelixPDFContainer(tab: tab).id(tab.id)
-        case .page, .image:
-            HelixPageContainer(tab: tab, workspace: workspace, openLink: openLink,
-                               comment: { tab.compose($0) }).id(tab.id)
+        case .page, .image: page
         case .html:
-            if tab.source { HelixSourceView(tab: tab).id(tab.id) }
-            else { HelixLiveHTML(tab: tab, openLink: openLink).id(tab.id) }
+            if !tab.source { HelixLiveHTML(tab: tab, openLink: openLink).id(tab.id) }
+            else if showsText { page }
+            else { HelixSourceView(tab: tab).id(tab.id) }
         case .solid: HelixSolidContainer(tab: tab, workspace: workspace).id(tab.id)
         case .other: HelixQuickLook(tab: tab).id(tab.id)
-        case .artifact: EmptyView()
+        case .embedded: EmptyView()
         }
+    }
+
+    private var page: some View {
+        HelixPageContainer(tab: tab, workspace: workspace, openLink: openLink,
+                           comment: { tab.compose($0) }).id(tab.id)
     }
 
     private func state(_ icon: String, _ title: String, _ text: String,

@@ -11,7 +11,7 @@ pub(super) async fn execute(
     auth: Authorized,
     cancel: &CancellationToken,
 ) -> Result<Value> {
-    if matches!(s(&auth.args()["op"]), "tools" | "schema" | "call") {
+    if matches!(s(&auth.args()["op"]), "tools" | "schema") {
         workspace::baseline(app, r, cancel).await?;
     }
     let sessions = {

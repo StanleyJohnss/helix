@@ -1,3 +1,5 @@
+mod common;
+
 use anyhow::Result;
 use helix_data::{Page, Studio};
 use rusqlite::Connection;
@@ -420,6 +422,180 @@ fn seeded_csv_windows_keep_escaped_fields_and_physical_newlines() -> Result<()> 
                 );
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_utf16_byte_order_precedes_the_zero_byte_heuristic() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("labels.tsv");
+    let studio = Studio::default();
+    // Each code unit ends in 00, the opposite of the usual pattern for ASCII.
+    let bytes: Vec<_> = "\u{feff}一一"
+        .encode_utf16()
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    fs::write(&path, bytes)?;
+    let page = run(&studio, &path, json!({"header": false}))?;
+    assert_eq!(page.rows[0][0].as_deref(), Some("一一"));
+    Ok(())
+}
+
+#[test]
+fn utf16_recovers_quoted_rows_and_a_truncated_final_code_unit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("comments.csv");
+    let text = "\u{feff}id,note\r\n1,\"line\r\n\"\"two\"\"\"\r\n2,\"unfinished\r\n3,東京";
+    for encode in [u16::to_le_bytes, u16::to_be_bytes] {
+        let mut bytes: Vec<_> = text.encode_utf16().flat_map(encode).collect();
+        bytes.push(0x41);
+        fs::write(&path, bytes)?;
+        let page = run(&Studio::default(), &path, json!({}))?;
+        assert_eq!(page.schema.columns, ["id", "note"]);
+        assert_eq!(page.schema.total, 3);
+        assert!(!page.schema.warnings.is_empty());
+        assert_eq!(page.rows[0][1].as_deref(), Some("line\r\n\"two\""));
+        assert_eq!(page.rows[1][1].as_deref(), Some("\"unfinished"));
+        assert_eq!(page.rows[2][1].as_deref(), Some("東京\u{fffd}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn dictionary_lists_keep_nulls_across_sql_pages_and_row_groups() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("orders.parquet");
+    fs::write(&path, common::parquet()?)?;
+    let studio = Studio::default();
+    let sql = r#"SELECT id, "tags.list.element" AS tags FROM data ORDER BY id DESC"#;
+    let first = run(&studio, &path, json!({"sql":sql,"limit":3}))?;
+    let next = run(
+        &studio,
+        &path,
+        json!({"sql":sql,"offset":3,"limit":4,"profile":1}),
+    )?;
+    assert_eq!(first.revision, next.revision);
+    assert_eq!(first.schema.total, 10);
+    assert_eq!(first.rows[2][1].as_deref(), Some("[null]"));
+    assert_eq!(next.profile.unwrap().nulls, 2);
+    assert_eq!(
+        next.rows,
+        [
+            [Some("6"), Some("[]")],
+            [Some("5"), None],
+            [Some("4"), Some(r#"["red"]"#)],
+            [Some("3"), Some(r#"["雪","red","red"]"#)],
+        ]
+        .map(|row| row.map(|s| s.map(str::to_owned)).to_vec())
+    );
+    Ok(())
+}
+
+#[test]
+fn damaged_parquet_footers_do_not_reuse_an_earlier_page() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("orders.parquet");
+    let replacement = dir.path().join("replacement.parquet");
+    let bytes = common::parquet()?;
+    let studio = Studio::default();
+    fs::write(&path, &bytes)?;
+    assert_eq!(run(&studio, &path, json!({}))?.schema.total, 10);
+    let footer = bytes.len() - 8;
+    for suffix in [b"\xff\xff\xff\xffPAR1".as_slice(), b"\x01\0\0\0BAD!", b""] {
+        fs::write(&replacement, [&bytes[..footer], suffix].concat())?;
+        fs::rename(&replacement, &path)?;
+        let error = run(&studio, &path, json!({})).err().expect("broken footer");
+        assert!(!error.to_string().is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn virtual_table_writes_leave_no_files_or_mutations() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("rows.csv");
+    let original = "id,name\n1,first\n2,second\n";
+    fs::write(&path, original)?;
+    let studio = Studio::default();
+    let before = run(&studio, &path, json!({}))?;
+    let directory_stamp = fs::metadata(dir.path())?.modified()?;
+    for sql in common::rejected_sql(dir.path(), 1) {
+        let error = run(&studio, &path, json!({"sql":sql})).err().expect(&sql);
+        assert!(!error.to_string().is_empty(), "{sql}");
+    }
+    assert_eq!(fs::read_to_string(&path)?, original);
+    assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+    assert_eq!(fs::metadata(dir.path())?.modified()?, directory_stamp);
+    assert_eq!(run(&studio, &path, json!({}))?.revision, before.revision);
+    let after = run(
+        &studio,
+        &path,
+        json!({"sql":"SELECT * FROM data ORDER BY id"}),
+    )?;
+    assert_eq!(after.rows, before.rows);
+    Ok(())
+}
+
+#[test]
+fn cancelled_reruns_preserve_the_last_complete_sql_result() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("rows.csv");
+    let mut contents = String::from("id,name\n");
+    for i in 0..4097 {
+        contents.push_str(&format!("{i},row{i}\n"));
+    }
+    fs::write(&path, contents)?;
+    let studio = Studio::default();
+    let sql = "SELECT rowid, id FROM data ORDER BY id DESC";
+    let first = run(&studio, &path, json!({"sql":sql,"limit":0}))?;
+    assert_eq!(first.schema.total, 4097);
+    assert!(first.rows.is_empty());
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let request = serde_json::from_value(json!({"sql":sql,"refresh":true}))?;
+    let error = studio
+        .page(&path, request, &cancel)
+        .err()
+        .expect("cancellation");
+    assert_eq!(error.to_string(), "Data query cancelled.");
+    for (offset, limit) in [(2047, 3), (4094, usize::MAX), (usize::MAX, usize::MAX)] {
+        let page = run(
+            &studio,
+            &path,
+            json!({"sql":sql,"offset":offset,"limit":limit}),
+        )?;
+        assert_eq!(page.revision, first.revision);
+        assert_eq!(page.rows.len(), limit.min(4097usize.saturating_sub(offset)));
+        for (index, row) in page.rows.iter().enumerate() {
+            let id = 4096 - offset - index;
+            assert_eq!(row, &[Some((id + 1).to_string()), Some(id.to_string())]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_dirty_csv_preview_stops_at_the_last_recovered_record() -> Result<()> {
+    use std::fmt::Write;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("partial.csv");
+    for end in [256, 300] {
+        let mut text = String::from("id,note\n1,\"unfinished\n");
+        for i in 2..=end {
+            writeln!(text, "{i},row{i}")?;
+        }
+        // This quote reveals that the previous lines were separate records.
+        text.push_str("301,\"quoted\"\n302,last\n");
+        fs::write(&path, text)?;
+        let studio = Studio::default();
+        let preview = run(&studio, &path, json!({"preview":true,"limit":256}))?;
+        let full = run(&studio, &path, json!({"limit":256}))?;
+        assert!(preview.schema.partial);
+        assert_eq!(preview.schema.total, 256);
+        assert_eq!(full.schema.total, end + 2);
+        assert_eq!(full.rows[255][1].as_deref(), Some("row256"));
+        assert_eq!(preview.rows[255], full.rows[255]);
     }
     Ok(())
 }

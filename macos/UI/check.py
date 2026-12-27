@@ -109,11 +109,12 @@ def standalone(home):
     assert old["folded"] == ["projects"] and old["sidebar_pins"] == [linked["thread"]]
     assert not old["sidebar_needs"] and old["order"] == ["needs", "pinned", "projects", "chats"]
     assert linked["thread"] not in old["sidebar_nested"] and other["thread"] in old["sidebar_chats"]
-    assert opened["browser"] and opened["browser_attached"] and opened["editor"] and not opened["folded"]
-    assert closed["tabs"] == 1 and not closed["browser"] and not closed["browser_attached"]
+    assert opened["browser"] and opened["workspace_attached"] and opened["editor"] and not opened["folded"]
+    assert not opened["web_resident"], "Opening Workspace started WebKit"
+    assert closed["tabs"] == 1 and not closed["browser"] and not closed["workspace_attached"]
     assert opened["activity"] and closed["activity"]
     assert not unpinned["sidebar_pins"] and linked["thread"] in unpinned["sidebar_nested"]
-    print("Passed pinned project chat, saved section and right browser panel with draft retention")
+    print("Passed pinned project chat, saved section and Workspace with draft retention")
     # A section takes chats from any project, survives a relaunch and gives them back.
     def section(action, **args):
         return {"cmd": "section", "action": action, "args": args}
@@ -341,6 +342,7 @@ def scenario(home):
     agent_history(home, first[0])
     agent_steps(home, first[0])
     changes_view(home)
+    task_edits(home)
 
 
 def stop_during_question(home):
@@ -590,16 +592,19 @@ def live_update(home, project):
               "content": [{"type": "output_text", "text": "I found the files.", "annotations": []}]}
     code = {"name": "workspace", "args": {"op": "code", "script": "return 42", "status": "Calculate total"}}
     memory = {"name": "memory", "args": {"op": "search", "query": "total", "status": "Check stored totals"}}
-    script = [[code, memory, command("true")], [update, command("exit 1"),
-               command("while test ! -f checked; do sleep 0.1; done")], ["Done."]]
+    # The fixture signal must stay outside the observed project. This turn
+    # exercises a command with no file edits.
+    checked = home / "checked"
+    wait = f'while test ! -f "{checked}"; do sleep 0.1; done'
+    script = [[code, memory, command("true")], [update, command("exit 1"), command(wait)], ["Done."]]
     call(home, "send", thread=thread, text="fixture:" + json.dumps(script))
-    wait_for(lambda: any("test ! -f checked" in (e["data"].get("command") or "")
+    wait_for(lambda: any(wait in (e["data"].get("command") or "")
                          for e in call(home, "snapshot", thread=thread)["events"] if e["kind"] == "tool"),
              "The last command did not start")
     show, view = {"cmd": "show", "thread": thread}, {"cmd": "inspect"}
     group = {"cmd": "history", "level": "group", "align": False}
     result = interface(home, [show, view, group, dict(group, index=1), view,
-                              {"cmd": "touch", "path": str(Path(project["path"]) / "checked")},
+                              {"cmd": "touch", "path": str(checked)},
                               {"cmd": "wait", "status": "completed"}, view,
                               {"cmd": "history", "level": "turn", "align": False}, view, group, view,
                               {"cmd": "history", "level": "command", "align": False, "open": False}])
@@ -661,7 +666,7 @@ def agent_history(home, project):
     assert thread in before["unread"] and thread not in panel["unread"] and thread not in empty["unread"]
     assert panel["activity"] and panel["editor_focused"] and transcript["editor_focused"]
     assert panel["inspector"] and transcript["inspector"] and browser["inspector"]
-    assert browser["browser_attached"] and browser["activity_id"] == transcript["activity_id"] == agent["id"]
+    assert browser["workspace_attached"] and browser["activity_id"] == transcript["activity_id"] == agent["id"]
     assert empty["activity"] and empty["unsent"] and not empty["subagents"] and "activity_id" not in empty
     print("Passed agent, focus, simultaneous browsing and activity isolation in a new draft")
 
@@ -728,6 +733,50 @@ def changes_view(home):
             labels = report[-2]["labels"]
             assert ("Commit" in labels) == trusted and ("Review…" in labels) != trusted, labels
     print("Passed Git in trusted folders and Review with a working copy")
+
+
+def task_edits(home):
+    """A file click follows this task, even in a plain folder edited again after the reply."""
+    with tempfile.TemporaryDirectory(prefix="helix-turn-", dir="/tmp") as directory:
+        folder = Path(directory).resolve()
+        original = "let before = 1\nlet a = 1\nlet b = 2\nlet c = 3\n"
+        source = folder / "B.swift"
+        source.write_text(original)
+        project = call(home, "project.create", name="Task edits", path=str(folder))["id"]
+        call(home, "project.trust", project=project, trusted=True)
+        thread = call(home, "thread.create", project=project, title="Task edits")["id"]
+        command = ("printf 'let after = 1\\nlet extra = 2\\nlet a = 1\\nlet b = 2\\nlet c = 3\\n' > B.swift; "
+                   "for file in A C D; do echo 'let value = 1' > \"$file.swift\"; done")
+        script = [[{"name": "workspace", "args": {"op": "bash", "command": command}}], ["Updated."]]
+        call(home, "send", thread=thread, text="fixture:" + json.dumps(script))
+
+        def run():
+            return call(home, "snapshot", thread=thread)["runs"][0]
+
+        wait_for(lambda: run()["status"] == "completed", "No reply")
+        summary = run()["changes"]
+        assert (summary["count"], summary["added"], summary["removed"]) == (4, 5, 1), summary
+        later = "// A later edit\n"
+        source.write_text(source.read_text() + later)
+        view = {"cmd": "inspect"}
+        settle = {"cmd": "probe", "seconds": 1}
+        rows = interface(home, [
+            # Attach the accessibility client before presenting the transcript's hosted views.
+            view, {"cmd": "show", "thread": thread}, {"cmd": "resize", "width": 1420, "height": 880}, view,
+            {"cmd": "layout", "action": "tab", "args": {"group": "changes"}}, settle, view,
+            {"cmd": "closePanels"}, {"cmd": "pressQuestion", "control": "turn-file-B.swift"}, settle, view,
+            {"cmd": "pressQuestion", "control": "task-undo"}, settle, view,
+        ], accessibility=True)
+        card, inspector, wide, undone = [row for row in rows[1:] if "row_kinds" in row]
+        assert card["row_kinds"][-2:] == ["answer", "edits"], card["row_kinds"]
+        assert {"Edited 4 files", "5 lines added, 1 line removed", "Show 1 more file"} <= set(card["labels"]), card["labels"]
+        assert inspector["tab"] == "changes" and "Unified" in inspector["labels"], inspector["labels"]
+        assert "Added D.swift, 1 line added, 0 lines removed" in inspector["labels"], inspector["labels"]
+        assert wide["browser"] and "Ask Astra about old line 1" in wide["labels"], wide["labels"]
+        assert "Undo file edits" not in undone["labels"], undone["labels"]
+        assert run()["changes"]["undone"] and source.read_text() == original + later
+        assert not any((folder / name).exists() for name in ("A.swift", "C.swift", "D.swift"))
+    print("Passed task edit totals, non-Git inspector, selected workspace diff and file-only undo")
 
 
 def job_history(home, project):
@@ -805,7 +854,8 @@ def chat_shortcuts_and_paste(home):
     tasks = [
         {"cmd": "show", "thread": thread}, {"cmd": "controls"}, {"cmd": "sidebarShortcut"}, shortcut("f"),
         {"cmd": "show", "page": "scheduled"}, shortcut("1"), view,
-        {"cmd": "toggleBrowser"}, shortcut("w"),
+        # Start with a single new tab, independent of documents restored from earlier scenarios.
+        {"cmd": "closePanels", "tabs": True}, {"cmd": "toggleBrowser"}, view, shortcut("w"),
     ]
     # The controls probe measures the title bar while the window is ordered out.
     if "--offscreen" in sys.argv:
@@ -826,8 +876,9 @@ def chat_shortcuts_and_paste(home):
     assert queued["runs"][-1]["status"] == "waiting"
     message, = queued["followups"]
     assert (message["delivery"], message["text"]) == ("after_turn", "After the timer.")
-    states = [row for row in report if "editor" in row]
-    assert len(states) == 1 and states[0]["thread"] == thread
+    chat, hub = [row for row in report if "editor" in row]
+    assert chat["thread"] == hub["thread"] == thread
+    assert hub["workspace_attached"] and hub["tabs"] == 1 and not hub["web_resident"]
     assert not list((home / "draft-images").glob("*/*.png"))
     with sqlite3.connect(home / "history.sqlite3") as db:
         assert db.execute("SELECT count(*) FROM memory_blocks WHERE label='Pasted image.png' AND binary=1").fetchone()[0] == 1

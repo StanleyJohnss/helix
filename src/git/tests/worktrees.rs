@@ -370,3 +370,69 @@ async fn forks_rewind_and_undo_use_only_the_chats_checkout() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn turn_undo_targets_only_the_worktrees_project_subfolder() -> Result<()> {
+    let (world, app, project) = fixture("nested").await?;
+    let linked = world.tmp.path().canonicalize()?.join("linked");
+    fs::create_dir(&linked)?;
+    call(
+        &app,
+        "project.folders",
+        &json!({"project":project,"previous":[],"folders":[linked]}),
+    )
+    .await?;
+    call(
+        &app,
+        "project.trust",
+        &json!({"project":project,"trusted":true}),
+    )
+    .await?;
+    let tree = create(&app, &project, &uuid(), "helix/task").await?;
+    let run = start(&app, &tree, true).await?;
+    let edit = "printf 'one\\ntwo\\n' > notes.txt";
+    execute(&app, &run, json!({"op":"bash","command":edit})).await?;
+    execute(
+        &app,
+        &run,
+        json!({"op":"bash","command":edit,"folder":linked}),
+    )
+    .await?;
+    let changes = workspace::changes::prepare(&app, &run, &app.shutdown)
+        .await?
+        .context("Missing worktree changes")?;
+    app.transaction(|db| {
+        changes.commit(db, &run.id)?;
+        finish(db, &run.id, "completed", None)
+    })?;
+    let args = json!({"run":run.id,"thread":run.thread});
+    let summary = call(&app, "turn.changes", &args).await?;
+    assert_eq!(summary["root"], tree["cwd"]);
+    assert_eq!(summary["count"], 1);
+    assert_eq!(summary["files"][0]["path"], "notes.txt");
+    let status = call(&app, "git.status", &scope(&tree)).await?;
+    assert_eq!(status["unstaged"][0]["path"], "nested/notes.txt");
+    assert_eq!(status["unstaged"][0]["added"], 2);
+    assert_eq!(status["unstaged"][0]["removed"], 1);
+    world.put("nested/notes.txt", "one\ntwo\n")?;
+    let other = json!({"run":run.id,"thread":uuid()});
+    assert!(call(&app, "turn.undo", &other).await.is_err());
+    // Git still recognizes the worktree when only its project subfolder
+    // has been replaced. Do not undo against identical bytes there.
+    let saved = run.cwd.with_extension("saved");
+    fs::rename(&run.cwd, &saved)?;
+    fs::create_dir(&run.cwd)?;
+    fs::write(run.cwd.join("notes.txt"), "one\ntwo\n")?;
+    assert!(call(&app, "turn.undo", &args).await.is_err());
+    assert_eq!(fs::read_to_string(run.cwd.join("notes.txt"))?, "one\ntwo\n");
+    fs::rename(&run.cwd, run.cwd.with_extension("replacement"))?;
+    fs::rename(&saved, &run.cwd)?;
+    assert_eq!(call(&app, "turn.undo", &args).await?["undone"], true);
+    assert_eq!(fs::read_to_string(run.cwd.join("notes.txt"))?, "original\n");
+    assert_eq!(
+        fs::read_to_string(world.dir().join("nested/notes.txt"))?,
+        "one\ntwo\n"
+    );
+    assert_eq!(fs::read_to_string(linked.join("notes.txt"))?, "one\ntwo\n");
+    Ok(())
+}

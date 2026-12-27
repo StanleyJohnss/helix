@@ -322,7 +322,27 @@ function helixPage(request) {
         }
         return result;
     }
-    globalThis.__helixBindings = null;
+    const inspect = action === "inspect" && request.kind === "webkit";
+    const describe = el => {
+        const protectedField = sensitive(el, getComputedStyle(el));
+        return globalThis.__helixDescribe(el, protectedField ? "" : label(el), protectedField);
+    };
+    if (inspect && request.selector != null) {
+        if (request.element != null || typeof request.selector !== "string" || !request.selector.trim())
+            return fail("Choose a CSS selector or an element ID.");
+        const limit = request.limit ?? 20;
+        if (!Number.isSafeInteger(limit) || limit < 1) return fail("Use a positive integer for limit.");
+        let matches;
+        try { matches = document.querySelectorAll(request.selector); }
+        catch { return fail("Invalid CSS selector."); }
+        const elements = [];
+        for (const el of matches) {
+            if (elements.length === limit) break;
+            elements.push(describe(el));
+        }
+        return {ok:true, elements, truncated: elements.length < matches.length};
+    }
+    if (!inspect) globalThis.__helixBindings = null;
     if (action === "key" && request.kind === "webkit" && request.element == null) {
         // The native key pair goes to the control that already has focus.
         return {ok: true};
@@ -346,6 +366,7 @@ function helixPage(request) {
         return signature(el, label(el, content), content ?? value) === saved.signature;
     };
     if (!usable()) return fail("The control changed. Read the tab again.");
+    if (inspect) return {ok:true, elements:[describe(el)]};
     el.scrollIntoView({block: "nearest", inline: "nearest", behavior: "instant"});
     // A wrapped link has multiple boxes and a sticky header can cover the
     // center. Only accept points whose topmost control is the saved element.

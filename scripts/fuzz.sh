@@ -1,7 +1,7 @@
 #!/bin/sh
 # Seeded fuzzing of the parsers that read untrusted input.
 #
-#   scripts/fuzz.sh [gmail|documents|cad|provider|extensions|updater|worker|merge|ipc|transport|markdown ...]
+#   scripts/fuzz.sh [gmail|documents|cad|cad-schema|data|calendar|provider|extensions|updater|worker|merge|ipc|transport|markdown ...]
 #
 # With no name it runs all targets. HELIX_FUZZ_SEEDS sets how many cases each one
 # runs and HELIX_FUZZ_START the first; each target has its own default count.
@@ -10,7 +10,7 @@
 # of 500, so start an IPC replay at the multiple of 500 below the seed.
 set -eu
 cd "$(dirname "$0")/.."
-[ $# -gt 0 ] || set -- gmail documents cad provider extensions updater worker merge ipc transport markdown
+[ $# -gt 0 ] || set -- gmail documents cad cad-schema data calendar provider extensions updater worker merge ipc transport markdown
 # Optimized enough for large runs; debug assertions and overflow checks stay.
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 export CARGO_PROFILE_TEST_OPT_LEVEL="${CARGO_PROFILE_TEST_OPT_LEVEL:-2}"
@@ -30,8 +30,7 @@ for target in "$@"; do
     filter=fuzz_
     case "$target" in
         gmail) rust -p helix-gmail ;;
-        documents) rust -p helix-documents --test fuzz ;;
-        cad) rust -p helix-cad --test fuzz ;;
+        documents|cad|cad-schema|data|calendar) rust -p "helix-$target" --test fuzz ;;
         provider|extensions|updater|worker) rust -p "helix-$target" --lib ;;
         merge) filter=fuzz_merge_lines; rust -p helix --features fixture --bin helix-service ;;
         ipc)

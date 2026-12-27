@@ -14,6 +14,7 @@ use std::{
 use tokio::sync::Mutex as ProjectGate;
 
 mod apfs;
+pub(crate) mod changes;
 mod edits;
 mod forks;
 mod merge;

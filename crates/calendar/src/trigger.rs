@@ -107,8 +107,12 @@ struct Arrivals {
 
 impl Arrivals {
     /// Several changes to one file before a run starts are one arrival.
-    fn add(&mut self, found: &Found) {
-        self.count += found.count;
+    fn add(&mut self, found: &Found) -> Result<()> {
+        ensure!(self.count >= 0, "Invalid number of waiting arrivals.");
+        self.count = self
+            .count
+            .checked_add(found.count)
+            .context("The number of waiting arrivals is out of range.")?;
         let mut bytes: usize = self.items.iter().map(|item| item.to_string().len()).sum();
         for item in &found.items {
             if let Some(path) = item["path"].as_str()
@@ -126,6 +130,7 @@ impl Arrivals {
                 self.items.push(item.clone());
             }
         }
+        Ok(())
     }
 }
 
@@ -303,14 +308,14 @@ pub struct Found {
 pub fn watched(db: &Connection) -> Result<Vec<Watched>> {
     let tasks = db
         .prepare_cached(
-            "SELECT t.task FROM calendar_triggers w JOIN calendar_tasks t ON t.id=w.schedule_id
+            "SELECT t.id,t.task FROM calendar_triggers w JOIN calendar_tasks t ON t.id=w.schedule_id
              WHERE t.status='active' ORDER BY t.rowid",
         )?
-        .query_map([], |row| row.get::<_, String>(0))?
+        .query_map([], crate::stored_task)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut result = vec![];
-    for raw in tasks {
-        let task: Task = serde_json::from_str(&raw)?;
+    for (id, raw) in tasks {
+        let task = Task::decode(&id, &raw)?;
         if let Some(watch) = Watch::load(db, &task)? {
             result.push(Watched {
                 id: task.id,
@@ -352,7 +357,7 @@ fn current(db: &Connection, seen: &Watched) -> Result<Option<Watch>> {
         )
         .optional()?;
     let Some(raw) = raw else { return Ok(None) };
-    Ok(Watch::load(db, &serde_json::from_str(&raw)?)?
+    Ok(Watch::load(db, &Task::decode(&seen.id, &raw)?)?
         .filter(|watch| watch.arm == seen.arm && watch.cursor == seen.cursor))
 }
 
@@ -374,7 +379,7 @@ pub fn observe(db: &Connection, seen: &Watched, found: &Found, now: i64) -> Resu
                     count: 0,
                     items: vec![],
                 })
-                .add(found);
+                .add(found)?;
         }
         watch.save(db, &seen.id)?;
         let mut put = db.prepare_cached(

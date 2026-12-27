@@ -81,7 +81,7 @@ enum HelixStepKind: String, CaseIterable {
         case "type", "fill", "set_value": return .pageType
         case "key": return .pageKey
         case "scroll": return .pageScroll
-        case "read", "inspect", "sample": return .pageRead
+        case "read", "inspect", "sample", "console", "network": return .pageRead
         case "js": return .pageScript
         case "snapshot": return .screenshot
         case "upload": return .pageUpload

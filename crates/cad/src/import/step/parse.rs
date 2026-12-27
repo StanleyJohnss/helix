@@ -243,7 +243,9 @@ pub(super) fn parse(bytes: &[u8]) -> Result<HashMap<u32, Entity>> {
         let id = text.id()?;
         text.expect(b'=')?;
         let complex = text.eat(b'(');
-        let mut entity = Entity::new();
+        // Simple instances have exactly one record. Avoid the spare slots
+        // from growing an empty vector for every entity in a large file.
+        let mut entity = Entity::with_capacity(1);
         loop {
             let name = text.word();
             ensure!(

@@ -84,7 +84,9 @@ const V = {
     }
     if (place.cells) {
       const split = place.cells.lastIndexOf('!')
-      place.sheet = split < 0 ? '' : place.cells.slice(0, split).replace(/^'|'$/g, '').replaceAll("''", "'")
+      const name = split < 0 ? '' : place.cells.slice(0, split)
+      const quoted = /^'(.*)'$/s.exec(name)
+      place.sheet = quoted ? quoted[1].replaceAll("''", "'") : name
       const [a, b] = place.cells.slice(split + 1).split(':').map(V.corner)
       if (a) {
         const end = b ?? a
@@ -728,7 +730,11 @@ const V = {
 
 window.workspace = {
   load: (model, options) => V.load(model, options),
-  show: at => V.show(at),
+  show(at, source) {
+    if (source && V.model?.markdown) V.view.mode(true)
+    return V.show(at)
+  },
+  focusSource: () => V.view?.focusSource?.(),
   theme: theme => V.setTheme(theme),
   comments: list => { V.comments = list ?? []; V.mark() },
   changes: list => { V.differences = list ?? []; V.mark() },
