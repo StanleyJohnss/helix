@@ -49,9 +49,23 @@ pub(super) fn prepare(mut body: Value, model: &Model) -> Result<Value> {
     let role = body["instructions"]
         .as_str()
         .unwrap_or("Follow the user's instructions.");
-    body["instructions"] = json!(format!(
+    let instructions = format!(
         "You are OpenAI {name} (model ID {slug}), running in Helix, an independent macOS app connected through the user's ChatGPT plan.\n\n{role}"
-    ));
+    );
+    // Astra charges top-level instructions on every continuation. Fold the
+    // adapter identity into the existing developer item without shifting
+    // the service's durable item count or its attachment indices.
+    if slug == "gpt-6.3-astra"
+        && !persistent
+        && body.get("instructions").is_none()
+        && let Some(first) = input.first()
+        && first["role"] == "developer"
+        && let Some(text) = first["content"].as_str()
+    {
+        body["input"][0]["content"] = Value::String(format!("{instructions}\n\n{text}"));
+    } else {
+        body["instructions"] = Value::String(instructions);
+    }
     body["model"] = json!(slug);
     body["store"] = json!(false);
     body["stream"] = json!(true);

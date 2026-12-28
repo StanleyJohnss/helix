@@ -382,13 +382,18 @@ async fn missing_connection_state_restarts_from_the_exact_local_prefix() -> Resu
         let server = async {
             let mut ws = fx.peer().await?;
             let first = read(&mut ws).await?;
-            assert_eq!(first["input"], start);
-            let instructions = first["instructions"].as_str().unwrap();
-            assert!(!instructions.contains(role["content"].as_str().unwrap()));
+            assert!(first.get("instructions").is_none());
+            assert_eq!(first["input"][0]["role"], "developer");
+            let instructions = first["input"][0]["content"].as_str().unwrap();
+            assert!(instructions.contains("GPT-6.3 Astra"));
+            assert!(instructions.contains(MODEL));
+            assert!(instructions.ends_with(role["content"].as_str().unwrap()));
+            assert_eq!(first["input"][1], initial());
             emit(&mut ws, created("a")).await?;
             emit(&mut ws, completed("a", json!([message("Progress")]))).await?;
             let delta = read(&mut ws).await?;
             assert_eq!(delta["input"], json!([update()]));
+            assert!(delta.get("instructions").is_none());
             emit(
                 &mut ws,
                 json!({"type":"error","error":{"code":code},"status":400}),
@@ -397,7 +402,11 @@ async fn missing_connection_state_restarts_from_the_exact_local_prefix() -> Resu
             let mut next = fx.peer().await?;
             let replay = read(&mut next).await?;
             assert_eq!(replay["previous_response_id"], Value::Null);
-            assert_eq!(replay["input"], full);
+            assert!(replay.get("instructions").is_none());
+            assert_eq!(
+                replay["input"],
+                json!([first["input"][0], initial(), message("Progress"), update()])
+            );
             emit(&mut next, created("b")).await?;
             emit(&mut next, completed("b", json!([]))).await
         };
