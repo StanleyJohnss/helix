@@ -86,7 +86,17 @@ pub(crate) fn handoff(app: &Path, root: &Path, stage: &Path) -> Result<()> {
     ready
 }
 
-fn lock(path: &Path) -> Result<Option<File>> {
+struct Lease(File);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // A concurrent fork can retain the file description until exec.
+        // Release the lock when the installer finishes using it.
+        let _ = self.0.unlock();
+    }
+}
+
+fn lock(path: &Path) -> Result<Option<Lease>> {
     let f = OpenOptions::new()
         .write(true)
         .create(true)
@@ -96,13 +106,13 @@ fn lock(path: &Path) -> Result<Option<File>> {
         .open(path)?;
     ensure!(f.metadata()?.is_file(), "Invalid update lock.");
     match f.try_lock() {
-        Ok(()) => Ok(Some(f)),
+        Ok(()) => Ok(Some(Lease(f))),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
 
-fn quarantine(root: &Path, wait: Duration) -> Result<(File, File)> {
+fn quarantine(root: &Path, wait: Duration) -> Result<(Lease, Lease)> {
     let until = Instant::now() + wait;
     loop {
         if let Some(ui) = lock(&root.join("interface.lock"))?
@@ -360,9 +370,14 @@ mod tests {
         let ui = root.join("interface.lock");
         let service = root.join("service.lock");
         for (busy, free) in [(&ui, &service), (&service, &ui)] {
-            let _busy = lock(busy)?.unwrap();
+            let held = lock(busy)?.unwrap();
+            // Simulate a child that inherited the descriptor before exec.
+            let inherited = held.0.try_clone()?;
             assert!(quarantine(&root, Duration::ZERO).is_err());
             assert!(lock(free)?.is_some());
+            drop(held);
+            assert!(lock(busy)?.is_some());
+            drop(inherited);
         }
         let _locks = quarantine(&root, Duration::ZERO)?;
         Ok(())
