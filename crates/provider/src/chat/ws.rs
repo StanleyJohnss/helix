@@ -155,7 +155,9 @@ impl Pool {
         let signed_out = session.end.clone();
         let session = Arc::downgrade(session);
         let expires = lane.expires;
-        lane.cold_reason = None;
+        // A completed HTTP recovery may retain an image hint, but never
+        // the connection. The next create is a reconnect, not a first turn.
+        lane.cold_reason = lane.connected.is_none().then_some("ws_reconnect");
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -452,6 +454,17 @@ fn finish_steered(event: &mut Value, completed: &mut Completed) {
     event["type"] = json!("response.completed");
 }
 
+fn has_image(body: &Value) -> bool {
+    body["input"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|item| [&item["content"], &item["output"]])
+        .filter_map(Value::as_array)
+        .flatten()
+        .any(|part| part["type"] == "input_image")
+}
+
 impl Turn<'_> {
     async fn availability(
         &self,
@@ -625,6 +638,7 @@ impl Turn<'_> {
                     && connection.as_ref().is_some_and(|c| c.pending.is_some())
                 {
                     connection = None;
+                    lane.cold_reason = Some("steer_retract");
                 }
                 let reason = if delta.is_some() {
                     None
@@ -721,6 +735,7 @@ impl Turn<'_> {
                 Availability::Unavailable
             )
             && let Some(compression) = &lane.compression
+            && has_image(body)
         {
             body["image"]["context_compression"] = json!(compression);
         }

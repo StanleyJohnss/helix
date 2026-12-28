@@ -185,9 +185,18 @@ def model_turns(service, thread):
         db.row_factory = sqlite3.Row
         columns = {row["name"] for row in db.execute("PRAGMA table_info(requests)")}
         fields = [f"q.{key}" for key in ROUTE if key in columns]
-        join = ""
+        if any(row["name"] == "context_window" for row in db.execute("PRAGMA table_info(runs)")):
+            fields.append("r.context_window AS catalog_window")
+        joins = []
+        samples = {row["name"] for row in db.execute("PRAGMA table_info(context_samples)")}
+        if samples:
+            joins.append("LEFT JOIN context_samples m ON m.request_id=q.id")
+            fields.extend(["m.revision AS context_revision", "m.operation AS context_operation"])
+            fields.extend(f"m.{key}" for key in ("text_bytes", "image_count", "estimated_saved_tokens",
+                                                 "estimated_reprocessed_tokens", "break_even_requests")
+                          if key in samples)
         if db.execute("PRAGMA table_info(read_samples)").fetchone():
-            join = "LEFT JOIN read_samples s ON s.request_id=q.id"
+            joins.append("LEFT JOIN read_samples s ON s.request_id=q.id")
             # A missing sample means no reread. A measured turn with unknown
             # usage must retain a null cost rather than looking free.
             fields.extend(f"coalesce(s.{key},0) AS {key}" for key in READ_COUNTS)
@@ -200,7 +209,7 @@ def model_turns(service, thread):
                    q.duration_ms, q.input, q.cached, q.output, count(c.id) AS tools {extra}
             FROM runs r JOIN requests q ON q.run=r.id
             LEFT JOIN calls c ON c.run=q.run AND c.turn=q.id AND c.started IS NOT NULL
-            {join}
+            {' '.join(joins)}
             WHERE r.thread=? AND q.kind='model'
             GROUP BY q.rowid ORDER BY q.rowid
         """, (thread,))]
@@ -241,6 +250,8 @@ def context_metrics(runs):
     for key in (*READ_COUNTS, "reread_input_tokens"):
         values = [turn.get(key) for turn in turns]
         result[key] = sum(values) if values and None not in values else None
+    compactions = [run.get("automatic_compactions") for run in runs]
+    result["automatic_compactions"] = sum(compactions) if compactions and None not in compactions else None
     for op in ("plan", "edit"):
         counts = [run["tool_calls"].get(f"memory.{op}", 0) for run in runs
                   if run.get("prompted_memory") is not None and op not in run["prompted_memory"]]
@@ -387,7 +398,11 @@ def attempt(service, task, project, options, solution=None):
     calls, completed = tool_counts(state["events"])
     model = next((entry for entry in state["provider"].get("models", [])
                   if entry["slug"] == runs[root]["model"]), {})
-    usage.update(tool_calls=calls, model_turns=turns,
+    # A single revision can appear on multiple dispatches, or a batch can
+    # span several revisions. Count the service's committed event once.
+    compactions = sum(1 for event in state["events"] if event["kind"] == "activity"
+                      and event["data"].get("op") == "compact" and event["data"].get("automatic"))
+    usage.update(tool_calls=calls, model_turns=turns, automatic_compactions=compactions,
                  prompted_memory=PROMPTED_MEMORY.get(task["name"], []) if service.live else None)
     return dict(usage, **context_metrics([usage]), seconds=round(seconds, 1), questions=len(skipped),
                 uncached=usage["input"] - usage["cached"] if not usage["missing"] else None,
@@ -551,6 +566,7 @@ def solutions(tasks, kind):
 
 def run(args):
     tasks = [load(name) for name in dict.fromkeys(args.tasks) or names()]
+    checkout = source()  # A long run can outlive the checkout that started it.
     began = datetime.datetime.now(datetime.timezone.utc)
     if args.no_keychain_ui and not args.live:
         raise SystemExit("--no-keychain-ui requires --live")
@@ -584,7 +600,7 @@ def run(args):
                 model = "fixture"
     result = report(tasks, attempts, live=args.live, model=model, effort=args.effort,
                     jobs=args.jobs, started=began.isoformat(timespec="seconds"),
-                    complete=not stopped, **source())
+                    complete=not stopped, **checkout)
     args.output.write_text(json.dumps(result, indent=1) + "\n")
     summary = result["total"]
     print(f"{summary['passed']} of {summary['attempts']} passed. Result: {args.output}")
@@ -743,7 +759,8 @@ def table(result):
                        ("ccm_full", "CCM_FULL overrides"), ("repeated_sources", "Repeated sources"),
                        ("repeated_files", "Repeated file reads"),
                        ("autonomous_memory_plan", "Unprompted memory plan"),
-                       ("autonomous_memory_edit", "Unprompted memory edit")):
+                       ("autonomous_memory_edit", "Unprompted memory edit"),
+                       ("automatic_compactions", "Automatic compactions")):
         metric(label, a[key], b[key])
     for key, title in (("cache_drops", "Cache drops"), ("replay_reasons", "Dispatch reasons")):
         left, right = a[key], b[key]

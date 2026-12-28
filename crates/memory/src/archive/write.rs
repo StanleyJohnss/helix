@@ -71,8 +71,7 @@ impl Memory<'_> {
         items: &[&Value],
         prepared: Option<PreparedFile>,
     ) -> Result<String> {
-        let encoded = serde_json::to_string(items)?;
-        let size = encoded.len();
+        let (encoded, size, images) = self.encode_images(items)?;
         let blob = Blob {
             kind,
             label: kind,
@@ -118,9 +117,18 @@ impl Memory<'_> {
         };
         if kind == "exchange" {
             crate::replay::exchange_view(self.db, &id, items, size)?;
+        } else if kind == "user" && !images.is_empty() {
+            crate::replay::register_items(
+                self.db,
+                &id,
+                kind,
+                items.iter().copied().cloned().collect(),
+                size,
+            )?;
         } else {
             crate::replay::register(self.db, &id)?;
         }
+        self.index_images(&id, images)?;
         Ok(id)
     }
 
@@ -243,8 +251,17 @@ impl Memory<'_> {
             )
             .optional()?
         {
+            // An interrupted older build may already have committed inline
+            // images under this key. Compare both representations as stored.
+            let same = items == blob.items
+                || if let (Some(raw), Some(expected)) = (&items, &blob.items) {
+                    let legacy: Vec<Value> = serde_json::from_str(raw)?;
+                    self.encode_images(&legacy.iter().collect::<Vec<_>>())?.0 == *expected
+                } else {
+                    false
+                };
             ensure!(
-                kind == blob.kind && shared == blob.shared && items == blob.items,
+                kind == blob.kind && shared == blob.shared && same,
                 "This source key is already in use."
             );
             return Ok(Some(id));

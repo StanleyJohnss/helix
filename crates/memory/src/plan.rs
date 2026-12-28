@@ -7,47 +7,100 @@ use serde_json::{Value, json};
 use super::{Memory, context::ids, replay::Slots};
 
 const PAGE: usize = 16;
-// CCM's illustrative 20:1 cold/warm input scenario, not a plan tariff.
-const MISS_PREMIUM: u64 = 19;
+
+/// The service supplies observations separately from the model's arguments.
+/// A new run starts with the original illustrative warm-prefix scenario.
+#[derive(serde::Serialize)]
+pub struct Calibration {
+    pub bytes_per_token: f64,
+    pub tokens_per_image: u64,
+    pub prefix_reuse: f64,
+    pub input_ratio: f64,
+    pub text_pairs: usize,
+    pub image_pairs: usize,
+    pub cache_pairs: usize,
+}
+
+impl Default for Calibration {
+    fn default() -> Self {
+        Self {
+            bytes_per_token: 4.0,
+            tokens_per_image: 1000,
+            prefix_reuse: 1.0,
+            input_ratio: 20.0,
+            text_pairs: 0,
+            image_pairs: 0,
+            cache_pairs: 0,
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Payload {
+    bytes: u64,
+    image_bytes: u64,
+    images: u64,
+}
+
+impl Payload {
+    fn add(&mut self, bytes: u64, images: usize) {
+        self.bytes += bytes;
+        if images > 0 {
+            self.image_bytes += bytes;
+            self.images += images as u64;
+        }
+    }
+
+    fn tokens_after(self, removed: Self, scale: &Calibration) -> u64 {
+        // Never count a retained screenshot's data URL as text.
+        let bytes = self
+            .bytes
+            .saturating_sub(self.image_bytes)
+            .saturating_sub(removed.bytes.saturating_sub(removed.image_bytes));
+        let images = self.images.saturating_sub(removed.images);
+        (bytes as f64 / scale.bytes_per_token).ceil() as u64 + images * scale.tokens_per_image
+    }
+}
 
 #[derive(Default)]
 struct Batch {
     count: usize,
-    saved: u64,
-    text_bytes: u64,
-    images: u64,
-    tail: u64,
+    saved: Payload,
+    tail: Payload,
 }
 
 impl Batch {
-    fn add(&mut self, saved: u64, tail: u64, images: usize) {
+    fn add(&mut self, saved: u64, tail: Payload, images: usize) {
         self.count += 1;
-        self.saved += saved;
-        if images == 0 {
-            self.text_bytes += saved;
-        } else {
-            self.images += images as u64;
-        }
+        self.saved.add(saved, images);
         // A batch invalidates the suffix once at its earliest change.
-        self.tail = self.tail.max(tail);
+        if tail.bytes > self.tail.bytes {
+            self.tail = tail;
+        }
     }
 
-    fn estimate(&self, input: Option<u64>, steps: Option<u64>, horizon: Option<u64>) -> Value {
+    fn estimate(
+        &self,
+        input: Option<u64>,
+        steps: Option<u64>,
+        horizon: Option<u64>,
+        scale: &Calibration,
+    ) -> Value {
         if self.count == 0 {
             return Value::Null;
         }
-        // Match the service's rough fit estimate. A larger PNG does not
-        // consume more image tokens merely because it compresses poorly.
-        let saved = self.text_bytes.div_ceil(4) + 1000 * self.images;
-        // Base64 and opaque reasoning bytes in a suffix need not correspond
-        // to text tokens. A warm prefix cannot exceed the measured input.
+        let saved = self.saved.tokens_after(Payload::default(), scale);
         let retained = input.and_then(|n| n.checked_sub(saved));
-        let lost = self
+        let suffix = self
             .tail
-            .saturating_sub(self.saved)
-            .div_ceil(4)
+            .tokens_after(self.saved, scale)
             .min(retained.unwrap_or(u64::MAX));
-        let payback = |tokens: u64| tokens.saturating_mul(MISS_PREMIUM).div_ceil(saved).max(1);
+        // Only previously reusable tokens incur a new miss. Saved tokens
+        // avoid a mix of warm and cold work on each subsequent request.
+        let penalty = scale.input_ratio - 1.0;
+        let lost = (suffix as f64 * scale.prefix_reuse).round() as u64;
+        let saving = saved as f64 * (1.0 + penalty * (1.0 - scale.prefix_reuse));
+        let payback = |tokens: u64| (tokens as f64 * penalty / saving).ceil().max(1.0) as u64;
         let warm = payback(lost);
         // A comparison with unchanged history cannot predict what the model
         // will do when it reaches the reserve, including whether it will compact.
@@ -56,7 +109,7 @@ impl Batch {
             .filter(|&n| n < warm || before_reserve != Some(false))
             .map(|n| n >= warm);
         json!({
-            "count":self.count, "saved_bytes":self.saved, "estimated_saved_tokens":saved,
+            "count":self.count, "saved_bytes":self.saved.bytes, "estimated_saved_tokens":saved,
             "estimated_reprocessed_tokens":lost, "break_even_requests":warm,
             "estimated_input_after":retained,
             "cold_break_even_requests":retained.map(payback),
@@ -66,6 +119,12 @@ impl Batch {
 }
 
 impl Memory<'_> {
+    #[must_use]
+    pub fn with_calibration(mut self, scale: Calibration) -> Self {
+        self.calibration = scale;
+        self
+    }
+
     /// The service supplies measured counters separately from tool arguments.
     pub fn plan(&self, args: &Value, last: &Value, growth: Option<u64>) -> Result<Value> {
         self.plan_for(self.current()?, args, last, growth)
@@ -132,6 +191,7 @@ impl Memory<'_> {
         } else {
             0
         };
+        let mut pictures = Payload::default();
         let mut parts = parts.into_iter().rev().peekable();
         while let Some(row) = rows.next()? {
             let seq: i64 = row.get(4)?;
@@ -161,6 +221,10 @@ impl Memory<'_> {
                 }
                 if slot.saved <= 0 {
                     continue;
+                }
+                if !masked && slot.media.as_deref() == Some("Image") {
+                    // User uploads can follow an older editable result.
+                    pictures.add(slot.saved as u64, 1);
                 }
                 let (tool, call, source, tail, images) = if let Some(output) = slot.output {
                     (
@@ -193,7 +257,13 @@ impl Memory<'_> {
                 } else {
                     continue;
                 };
-                let tail = suffix + tail.saturating_add_signed(-later);
+                if !masked && !images.is_empty() {
+                    pictures.add(slot.saved as u64, images.len());
+                }
+                let tail = Payload {
+                    bytes: suffix + tail.saturating_add_signed(-later),
+                    ..pictures
+                };
                 // A dry run should not put a redundant index page into context.
                 if explicit {
                     if !masked && chosen.remove(&id) {
@@ -244,8 +314,9 @@ impl Memory<'_> {
             "revision":rev.number,"outputs":page,"next":next,"last_request":last,
             "growth_tokens_per_request":growth,"estimated_requests_to_reserve":horizon,
             "selection":if explicit {"hide"} else {"visible on this page"},
-            "steps":steps,"preview":batch.estimate(last["input_tokens"].as_u64(),steps,horizon),
-            "basis":"No changes. Estimate 1,000 tokens per omitted image, 4 JSON bytes per text token and 20:1 cold/warm input. Assumes an otherwise warm prefix, stable answers and no compaction. Cold scenario loses the entire measured prefix. Payback at or beyond the projected reserve is uncertain. Not billing."
+            "steps":steps,"preview":batch.estimate(last["input_tokens"].as_u64(),steps,horizon,&self.calibration),
+            "calibration":self.calibration,
+            "basis":"No changes. Fewer than 3 comparable pairs use defaults for text, images or prefix reuse. The cold/warm input ratio is illustrative. A cold replay loses the whole prefix. Payback beyond the reserve is uncertain."
         }))
     }
 }

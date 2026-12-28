@@ -76,6 +76,7 @@ struct Section {
     text: String,
     rank: Rank,
     hunk: bool,
+    heading: bool,
     blank: bool,
 }
 
@@ -93,7 +94,9 @@ impl Section {
         }
         self.blank
             || code
-            || diagnostic && self.rank != Rank::Diagnostic && !line.starts_with(char::is_whitespace)
+            // A heading often carries the ticket, file or test suite that
+            // identifies the following measurements. Rank them together.
+            || diagnostic && !self.heading && self.rank != Rank::Diagnostic && !line.starts_with(char::is_whitespace)
     }
 
     // Reserve a gap marker even when this block could eventually be adjacent.
@@ -252,6 +255,7 @@ fn select(
             previous.push_str(line);
         }
 
+        let heading = line.trim_start().starts_with("=== ") || line.trim_start().starts_with("## ");
         let code = starts_code(line);
         let diagnostic = words(line)
             .any(|word| SIGNALS.iter().any(|s| word.eq_ignore_ascii_case(s)))
@@ -260,13 +264,14 @@ fn select(
             || line.contains(r#""ok":false"#)
             || line.contains(r#""ok": false"#);
         let gap = number > section.last + 1;
-        if section.starts_new(line, gap, code, diagnostic) {
+        if section.starts_new(line, gap, code || heading, diagnostic) {
             selection.push(std::mem::take(&mut section));
         }
         if section.text.is_empty() {
             section.first = number;
             section.hunk = line.starts_with("@@ ");
-            if code {
+            section.heading = heading;
+            if code || heading {
                 section.rank = Rank::Code;
             }
         }
@@ -338,6 +343,25 @@ mod tests {
         assert!(selected.contains("181: unique checkpoint"));
         assert!(selected.contains("361: still waiting"));
         assert!(selected.len() + 512 <= text.len());
+    }
+
+    #[test]
+    fn a_report_heading_stays_with_its_diagnostic_when_the_prompt_changes() {
+        let noise: String = (0..250)
+            .map(|n| {
+                format!(
+                    "probe {n} route=/health/{} sample_ms={n} replicated=true\n",
+                    n % 37
+                )
+            })
+            .collect();
+        let report = format!(
+            "{noise}=== Current candidate RC-045 ===\nAcceptance tests failed: 1\np95_ms: 181\n{noise}"
+        );
+        let selected = preview(&report).unwrap();
+        for expected in ["RC-045", "Acceptance tests failed: 1", "p95_ms: 181"] {
+            assert!(selected.contains(expected), "lost {expected}");
+        }
     }
 
     #[test]

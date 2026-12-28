@@ -15,7 +15,7 @@ const CHATS: usize = 20;
 /// https://developers.openai.com/api/docs/pricing (December 2026) and each
 /// model's reference. This comparison excludes tool and cache-write premiums.
 /// ChatGPT does not report the subscription's dollar cost in the token ledger.
-fn rates(model: &str) -> Option<(f64, f64, f64)> {
+pub(crate) fn rates(model: &str) -> Option<(f64, f64, f64)> {
     match model {
         "gpt-6.3-astra" | "gpt-6.2-astra" => Some((8.0, 0.40, 40.0)),
         "gpt-6.2-sol" | "gpt-6.1-sol" => Some((2.0, 0.10, 10.0)),

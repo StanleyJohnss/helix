@@ -40,27 +40,44 @@ impl std::fmt::Display for Overflow {
 }
 impl std::error::Error for Overflow {}
 
-/// A rough number of tokens, at four bytes each. The exact number comes from
-/// the last answer, and this only measures what changed since.
-fn tokens(value: &Value) -> u64 {
-    fn bytes(value: &Value) -> u64 {
+/// Collect calibration counters in the existing fit pass. The admission
+/// and emergency compaction estimates stay in their original units.
+#[derive(Default, Clone, Copy)]
+pub struct Size {
+    pub tokens: u64,
+    text_bytes: u64,
+    images: u64,
+    other_media: bool,
+}
+
+fn measure(value: &Value) -> Size {
+    fn bytes(value: &Value, size: &mut Size) -> u64 {
         match value {
-            // An image costs about a thousand tokens, whatever its file size.
-            Value::String(text) if text.starts_with("data:") => 4000,
+            Value::String(text) if text.starts_with("data:") => {
+                if text.starts_with("data:image/") {
+                    size.images += 1;
+                } else {
+                    size.other_media = true;
+                }
+                4000
+            }
             Value::String(text) => text.len() as u64 + 2,
-            Value::Array(items) => items.iter().map(bytes).sum(),
+            Value::Array(items) => items.iter().map(|v| bytes(v, size)).sum(),
             Value::Object(fields) => fields
                 .iter()
                 .map(|(key, value)| match (key.as_str(), value) {
-                    // Encrypted text in Base64
                     ("encrypted_content", Value::String(text)) => text.len() as u64 * 3 / 4,
-                    _ => key.len() as u64 + 4 + bytes(value),
+                    _ => key.len() as u64 + 4 + bytes(value, size),
                 })
                 .sum(),
             _ => 4,
         }
     }
-    bytes(value) / 4
+    let mut size = Size::default();
+    let total = bytes(value, &mut size);
+    size.tokens = total / 4;
+    size.text_bytes = total - 4000 * size.images;
+    size
 }
 
 struct Scale {
@@ -120,15 +137,15 @@ fn enabled(settings: &Result<config::Config>) -> bool {
 }
 
 /// Returns the size of the request, or an error if it can't fit.
-pub fn check(app: &App, r: &Run, base: i64, request: &Value) -> Result<u64> {
-    let size = tokens(request);
+pub fn check(app: &App, r: &Run, base: i64, request: &Value) -> Result<Size> {
+    let size = measure(request);
     let settings = config::load(&app.root);
     if enabled(&settings) {
         let scale = Scale::load(&app.db.lock(), r, &settings)?;
-        if scale.tokens(size) > scale.limit {
+        if scale.tokens(size.tokens) > scale.limit {
             bail!(Overflow {
                 base,
-                size,
+                size: size.tokens,
                 refused: None
             });
         }
@@ -162,7 +179,8 @@ pub fn unsent(error: &anyhow::Error) -> bool {
 pub fn answered(
     db: &Connection,
     r: &Run,
-    size: u64,
+    measurement: Size,
+    turn: Option<&str>,
     response: &Value,
     input: Option<i64>,
 ) -> Result<()> {
@@ -176,11 +194,19 @@ pub fn answered(
         )?;
         return Ok(());
     };
+    if let Some(turn) = turn
+        && !measurement.other_media
+    {
+        db.prepare_cached(
+            "UPDATE context_samples SET text_bytes=?,image_count=? WHERE request_id=?",
+        )?
+        .execute(params![measurement.text_bytes, measurement.images, turn])?;
+    }
     db.execute(
         "INSERT INTO context_fit(scope,model,size,input) VALUES(?,?,?,?)
          ON CONFLICT(scope) DO UPDATE SET
            model=excluded.model,size=excluded.size,input=excluded.input,compacted=NULL",
-        params![r.history_scope(), r.model, size, input],
+        params![r.history_scope(), r.model, measurement.tokens, input],
     )?;
     Ok(())
 }
@@ -292,7 +318,9 @@ fn compact(
         target: scale.size(window / 2),
     };
     let memory = r.history(db, &app.root);
-    let (revision, previous) = match memory.fit(&request, |items| items.iter().map(tokens).sum())? {
+    let (revision, previous) = match memory.fit(&request, |items| {
+        items.iter().map(|v| measure(v).tokens).sum()
+    })? {
         Fit::Compacted { revision, previous } => (revision, previous),
         Fit::Stale => return Ok(true),
         Fit::Exhausted => bail!(
