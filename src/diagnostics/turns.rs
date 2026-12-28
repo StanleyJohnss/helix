@@ -1,5 +1,6 @@
 //! One sample per model or research request, including failed and cancelled
 //! requests. The runtime adds tool time to the same turn after dispatch.
+use crate::context_samples::Transport;
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -12,7 +13,7 @@ use uuid::Uuid;
 
 const LIMIT: usize = 32;
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Serialize)]
 struct Turn {
     at_ms: i64,
     run: Option<Uuid>,
@@ -26,6 +27,8 @@ struct Turn {
     ttfb_ms: Option<u64>,
     stream_ms: Option<u64>,
     retries: u64,
+    #[serde(flatten)]
+    route: Option<Transport>,
     tool_count: u64,
     tool_ms: u64,
     tool_errors: u64,
@@ -66,6 +69,7 @@ impl Turns {
             sending: None,
             returned: None,
             attempts: None,
+            memory_edit: false,
             completed: false,
         }
     }
@@ -114,6 +118,7 @@ pub(crate) struct Request<'a> {
     pub(crate) returned: Option<Instant>,
     pub(crate) attempts: Option<helix_provider::Attempts>,
     pub(crate) completed: bool,
+    pub(crate) memory_edit: bool,
 }
 
 impl Drop for Request<'_> {
@@ -144,6 +149,10 @@ impl Drop for Request<'_> {
             ttfb_ms: times.map(|(wait, _)| ms(wait)),
             stream_ms: times.map(|(_, stream)| ms(stream)),
             retries: attempts.saturating_sub(1),
+            route: self
+                .attempts
+                .as_ref()
+                .and_then(|meter| Transport::read(meter.transport(), self.memory_edit)),
             tool_count: 0,
             tool_ms: 0,
             tool_errors: 0,

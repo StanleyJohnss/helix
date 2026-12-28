@@ -89,6 +89,8 @@ struct RunUsage {
     counts: Usage,
     incomplete: u64,
     #[serde(skip)]
+    transport: Value,
+    #[serde(skip)]
     sent: Option<Instant>,
     #[serde(skip)]
     first_byte: Option<Instant>,
@@ -118,6 +120,29 @@ impl Attempts {
             .zip(run.first_byte)
             .map(|(sent, first)| (first - sent, run.finished.unwrap_or(stopped) - first));
         (run.counts.requests, times)
+    }
+
+    /// Last dispatch for this logical request. Usage still includes all attempts.
+    pub fn transport(&self) -> Value {
+        self.run().transport.clone()
+    }
+
+    pub(crate) fn route(
+        &self,
+        transport: &str,
+        reason: Option<&str>,
+        prefix: Option<(usize, usize)>,
+    ) {
+        self.run().transport = json!({
+            "transport":transport,"previous_response_id":transport=="ws_delta",
+            "matched_prefix_bytes":prefix.map(|(matched,_)|matched),
+            "matched_prefix_ratio":prefix.map(|(matched,total)|matched as f64/total.max(1) as f64),
+            "replay_reason":reason
+        });
+    }
+
+    pub(crate) fn reason(&self, reason: &str) {
+        self.run().transport["replay_reason"] = json!(reason);
     }
 
     pub(crate) fn begin(&self) {

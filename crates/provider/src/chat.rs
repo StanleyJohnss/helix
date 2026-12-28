@@ -218,9 +218,9 @@ impl Provider {
         let http = &self.0.http;
         let mut credentials = self.credentials(account).await?;
         let mut replay = ws::Replay::default();
-        let mut first = if let Some(mut steering) =
-            steering.filter(|_| !persistent && slug.starts_with("gpt-6"))
-        {
+        let steering = steering.filter(|_| !persistent && slug.starts_with("gpt-6"));
+        let fallback = steering.is_some();
+        let mut first = if let Some(mut steering) = steering {
             ws::Turn {
                 provider: self,
                 account,
@@ -235,6 +235,7 @@ impl Provider {
             None
         };
         let mut retries = AdmissionRetries::default();
+        let mut http_reason = fallback.then_some(replay.http_reason.unwrap_or("ws_unavailable"));
         loop {
             let mut terminal = if let Some(reply) = first.take() {
                 reply
@@ -260,6 +261,11 @@ impl Provider {
                 ensure!(
                     prior.is_none_or(|end| end > Utc::now()),
                     "The native Persistent deadline has expired. Start a new run."
+                );
+                attempts.route(
+                    if fallback { "http_fallback" } else { "http" },
+                    http_reason,
+                    None,
                 );
                 attempts.begin();
                 let response = request
@@ -403,6 +409,9 @@ impl Provider {
                 } else if error.before_work
                     && rejected.is_some_and(|feature| feature.omit(&mut body))
                 {
+                    if matches!(rejected, Some(OptionalFeature::ImageCompression)) {
+                        http_reason = Some("image_hint_retry");
+                    }
                     continue;
                 } else if let Some(next) = retries.retry(self, account, &error, credentials).await?
                 {

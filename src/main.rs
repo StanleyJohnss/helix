@@ -350,6 +350,10 @@ impl Service {
 
     fn cancel_tasks(&self, run: &str) {
         self.release_run(run);
+        // Waiting runs have no active dispatcher to close a parked socket.
+        if let Some(provider) = &self.provider {
+            provider.finish_run(run);
+        }
         let jobs = self.jobs.lock();
         let prefix = format!("{run}:");
         for (key, job) in jobs.iter() {

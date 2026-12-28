@@ -94,7 +94,9 @@ async fn command(app: &App, cmd: &str, args: Value, id: &str) -> Result<Value> {
         "history.around" => return find::around(&app.db.lock(), a),
         "history.after" => return find::after(&app.db.lock(), a),
         "history.before" => return history::before(&app.db.lock(), a),
-        "usage.breakdown" => return usage::breakdown(app).await,
+        "usage.breakdown" => {
+            return usage::breakdown(app, a["thread"].as_str().map(str::to_owned)).await;
+        }
         "usage.workflow_summary" => return workflow::summary(app, a).await,
         "workflow.get" => return workflow::status(app).await,
         "workflow.set" => return workflow::set(app, a),

@@ -39,6 +39,8 @@ use tokio_util::sync::CancellationToken;
 
 pub struct Steering {
     pub run: String,
+    /// Number of replay items before this turn's temporary reminders and excerpts.
+    pub durable_items: usize,
     pub inbox: mpsc::Receiver<Steer>,
 }
 
@@ -56,41 +58,108 @@ type Socket = WebSocketStream<reqwest::Upgraded>;
 const LIFETIME: Duration = Duration::from_secs(60 * 60);
 const IDLE: Duration = Duration::from_secs(15 * 60);
 
-type Parked = HashMap<String, (Lane, tokio_util::sync::DropGuard)>;
+const PING_INTERVAL: Duration = Duration::from_secs(30);
+
+struct Parked {
+    scope: Option<String>,
+    finished: bool,
+    resume: tokio_util::sync::DropGuard,
+    ready: oneshot::Receiver<Lane>,
+}
 
 #[derive(Default)]
-pub(crate) struct Pool(Mutex<Parked>);
+pub(crate) struct Pool(Mutex<HashMap<String, Parked>>);
 
 impl Provider {
-    /// Release the idle connection immediately when a run exits.
-    pub fn finish_run(&self, account: &str, run: &str) {
-        if let Ok(account) = self.0.state.get(account) {
+    /// Run IDs are unique across registrations. Cancellation can arrive
+    /// after the service deleted a run or while it holds a write transaction.
+    pub fn finish_run(&self, run: &str) {
+        for account in self.0.state.all() {
             account.session.sockets.parked().remove(run);
+        }
+    }
+
+    /// Only a completed lead can hand a socket to the next run. Never
+    /// transfer a pending steer or a lane without an explicit history key.
+    pub fn handoff(&self, account: &str, run: &str) {
+        if let Ok(account) = self.0.state.get(account) {
+            let mut pool = account.session.sockets.parked();
+            if let Some(mut parked) = pool.remove(run)
+                && parked.scope.is_some()
+            {
+                pool.retain(|_, entry| !entry.finished || entry.scope != parked.scope);
+                parked.finished = true;
+                pool.insert(run.to_owned(), parked);
+            }
         }
     }
 }
 
 impl Pool {
-    fn parked(&self) -> MutexGuard<'_, Parked> {
-        // Only whole lanes enter or leave the map. All socket I/O happens
-        // after checkout, so a poisoned lock cannot expose a half-read frame.
+    fn parked(&self) -> MutexGuard<'_, HashMap<String, Parked>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn park(session: &Arc<crate::state::Session>, run: String, lane: Lane) {
-        let expires = lane.expires;
+    async fn checkout(&self, run: &str, scope: Option<&str>) -> Option<(Lane, bool)> {
+        let entry = {
+            let mut pool = self.parked();
+            if let Some(parked) = pool.remove(run) {
+                parked
+            } else {
+                let scope = scope?;
+                let previous = pool
+                    .iter()
+                    .find(|(_, p)| p.finished && p.scope.as_deref() == Some(scope))?
+                    .0
+                    .clone();
+                pool.remove(&previous)?
+            }
+        };
+        // Only the idle task reads the socket until it gives up ownership.
+        // Cancellation while waiting also drops the receiver and socket.
+        drop(entry.resume);
+        Some((entry.ready.await.ok()?, entry.finished))
+    }
+
+    fn park(
+        session: &Arc<crate::state::Session>,
+        run: String,
+        scope: Option<String>,
+        mut lane: Lane,
+    ) {
         let released = CancellationToken::new();
-        session
-            .sockets
-            .parked()
-            .insert(run.clone(), (lane, released.clone().drop_guard()));
+        let (send, ready) = oneshot::channel();
+        let transferable = lane.connected.as_ref().is_some_and(|c| c.pending.is_none());
+        session.sockets.parked().insert(
+            run.clone(),
+            Parked {
+                scope: scope.filter(|_| transferable),
+                finished: false,
+                resume: released.clone().drop_guard(),
+                ready,
+            },
+        );
         let signed_out = session.end.clone();
         let session = Arc::downgrade(session);
+        let expires = lane.expires;
+        lane.cold_reason = None;
         tokio::spawn(async move {
-            tokio::select! {
-                _ = released.cancelled() => return,
-                _ = sleep_until(expires) => (),
-                _ = signed_out.cancelled() => (),
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = signed_out.cancelled() => break,
+                    _ = sleep_until(expires) => break,
+                    // Consume an already queued close or late steer failure
+                    // before handing the socket back to a waiting request.
+                    reason = lane.keep_alive(&session), if lane.connected.is_some() => {
+                        lane.connected = None;
+                        lane.cold_reason = Some(reason);
+                    }
+                    _ = released.cancelled() => {
+                        let _ = send.send(lane);
+                        return;
+                    }
+                }
             }
             if let Some(session) = session.upgrade() {
                 let mut pool = session.sockets.parked();
@@ -107,6 +176,56 @@ struct Lane {
     expires: Instant,
     compression: Option<String>,
     connected: Option<Connection>,
+    cold_reason: Option<&'static str>,
+}
+
+impl Lane {
+    async fn keep_alive(
+        &mut self,
+        session: &std::sync::Weak<crate::state::Session>,
+    ) -> &'static str {
+        let Some(connection) = &mut self.connected else {
+            return "ws_idle_drop";
+        };
+        let socket = &mut connection.socket;
+        let mut waiting = false;
+        let mut next = Instant::now() + PING_INTERVAL;
+        loop {
+            tokio::select! {
+                biased;
+                frame = socket.next() => match frame {
+                    // Tungstenite queues the Pong on read, including its payload.
+                    Some(Ok(Message::Ping(_))) => {
+                        if !matches!(timeout_at(next, socket.flush()).await, Ok(Ok(()))) {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(data))) => if data.is_empty() { waiting = false; },
+                    Some(Ok(Message::Text(data))) => {
+                        let Ok(event) = serde_json::from_str::<Value>(&data) else { break };
+                        match event["type"].as_str() {
+                            Some("codex.rate_limits" | "rate_limits") => {
+                                if let Some(session) = session.upgrade() {
+                                    session.limits.event(&event, &self.model);
+                                }
+                            }
+                            Some("response.steer.failed") => return "steer_retract",
+                            _ => break,
+                        }
+                    }
+                    _ => break,
+                },
+                _ = sleep_until(next) => {
+                    next = Instant::now() + PING_INTERVAL;
+                    if waiting || !write(socket, Message::Ping(Default::default()), next).await {
+                        break;
+                    }
+                    waiting = true;
+                }
+            }
+        }
+        "ws_idle_drop"
+    }
 }
 
 struct Connection {
@@ -115,54 +234,84 @@ struct Connection {
     grant: [u8; 32],
     previous: String,
     prefix: Prefix,
+    // Detect a replay that accidentally made a previously temporary hint durable.
+    hint: Option<(usize, Fingerprint)>,
     pending: Option<(String, Prefix)>,
 }
 
 // Avoid retaining attachment bytes in an idle connection. Continue only when
 // the service supplied exactly the same items, including all provider output.
-struct Prefix {
-    count: usize,
+#[derive(Default)]
+struct Prefix(Vec<Fingerprint>);
+
+#[derive(Default)]
+struct HashWriter {
+    hash: Sha256,
+    bytes: usize,
+}
+
+impl std::io::Write for HashWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.hash.update(buf);
+        self.bytes += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(PartialEq)]
+struct Fingerprint {
+    bytes: usize,
     digest: [u8; 32],
 }
 
-impl Prefix {
-    fn new<'a>(items: impl IntoIterator<Item = &'a Value>) -> Self {
-        let mut count = 0;
-        let mut hash = Sha256::new();
-        for item in items {
-            // A JSON Value is already representable and the hash writer is infallible.
-            serde_json::to_writer(&mut hash, item).expect("JSON value");
-            count += 1;
-        }
+impl Fingerprint {
+    fn of(item: &Value) -> Self {
+        let mut writer = HashWriter::default();
+        serde_json::to_writer(&mut writer, item).expect("JSON value");
         Self {
-            count,
-            digest: hash.finalize().into(),
+            bytes: writer.bytes,
+            digest: writer.hash.finalize().into(),
         }
     }
+}
 
-    fn matches(&self, input: &[Value]) -> bool {
-        input
-            .get(..self.count)
-            .is_some_and(|v| Self::new(v).digest == self.digest)
+impl Prefix {
+    fn new(items: &[Value]) -> Self {
+        Self(items.iter().map(Fingerprint::of).collect())
+    }
+
+    fn overlap(&self, next: &Self) -> (usize, usize) {
+        let matched = self
+            .0
+            .iter()
+            .zip(&next.0)
+            .take_while(|(a, b)| a == b)
+            .map(|(a, _)| a.bytes)
+            .sum();
+        (matched, self.0.iter().map(|item| item.bytes).sum())
     }
 }
 
 impl Connection {
-    fn delta<'a>(&self, input: &'a [Value]) -> Option<Vec<&'a Value>> {
-        if !self.prefix.matches(input) {
+    fn delta<'a>(&self, input: &'a [Value], next: &Prefix) -> Option<Vec<&'a Value>> {
+        if !next.0.starts_with(&self.prefix.0) {
             return None;
         }
-        let tail = &input[self.prefix.count..];
+        let tail = &input[self.prefix.0.len()..];
         let mut delta = Vec::new();
         if let Some((_, pending)) = &self.pending {
             // The server prepends the steer to the matching tool results.
             // Locally the exchange is atomic, followed by the user block.
             let user = tail.iter().position(|item| item["role"] == "user")?;
-            if !pending.matches(&tail[user..]) {
+            if Prefix::new(tail.get(user..user + pending.0.len())?).0 != pending.0 {
                 return None;
             }
             delta.extend(&tail[..user]);
-            delta.extend(&tail[user + pending.count..]);
+            delta.extend(&tail[user + pending.0.len()..]);
         } else {
             delta.extend(tail);
         }
@@ -198,6 +347,7 @@ impl Command<'_> {
 #[derive(Default)]
 pub(super) struct Replay {
     pub output: Vec<Value>,
+    pub http_reason: Option<&'static str>,
     steers: Vec<Value>,
 }
 
@@ -401,22 +551,47 @@ impl Turn<'_> {
         replay: &mut Replay,
     ) -> Result<Option<Terminal>> {
         let session = &self.account.session;
-        let mut lane = session
+        let scope = body[super::CACHE_KEY]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let grant: [u8; 32] = Sha256::digest(&self.credentials.access_token).into();
+        let parked = session
             .sockets
-            .parked()
-            .remove(&steering.run)
-            .map(|(lane, _)| lane)
-            .filter(|lane| lane.model == self.model.slug && lane.expires > Instant::now())
-            .unwrap_or_else(|| Lane {
+            .checkout(&steering.run, scope.as_deref())
+            .await;
+        let handoff = parked.as_ref().is_some_and(|(_, finished)| *finished);
+        let mut lane = match parked {
+            Some((lane, _))
+                if lane.model == self.model.slug
+                    && lane.expires > Instant::now()
+                    && lane.connected.as_ref().is_none_or(|c| c.grant == grant) =>
+            {
+                lane
+            }
+            other => Lane {
                 model: self.model.slug.clone(),
                 expires: Instant::now() + LIFETIME,
                 compression: None,
                 connected: None,
-            });
-        let grant: [u8; 32] = Sha256::digest(&self.credentials.access_token).into();
+                cold_reason: other.map(|_| {
+                    if handoff {
+                        "new_run_same_thread"
+                    } else {
+                        "ws_reconnect"
+                    }
+                }),
+            },
+        };
+        let input = body["input"].as_array().context(MISSING_INPUT)?;
+        let original_len = input.len();
+        let mut prefix = Prefix::new(
+            input
+                .get(..steering.durable_items)
+                .context("Invalid replay boundary")?,
+        );
         let mut reply = None;
-        let supported = !matches!(self.model.capabilities.websocket, Availability::Unavailable)
-            && !matches!(self.model.capabilities.steering, Availability::Unavailable);
+        let supported = !matches!(self.model.capabilities.websocket, Availability::Unavailable);
         if supported {
             for retry in [false, true] {
                 let fields = body
@@ -426,11 +601,40 @@ impl Turn<'_> {
                     .get("input")
                     .and_then(Value::as_array)
                     .context(MISSING_INPUT)?;
-                let mut connection = lane.connected.take().filter(|c| c.grant == grant);
-                let delta = connection.as_ref().and_then(|c| c.delta(input));
-                if delta.is_none() && connection.as_ref().is_some_and(|c| c.pending.is_some()) {
+                let mut connection = lane.connected.take();
+                let delta = connection.as_ref().and_then(|c| c.delta(input, &prefix));
+                let matched = connection.as_ref().map(|c| c.prefix.overlap(&prefix));
+                if handoff && delta.is_none() {
+                    connection = None;
+                    lane.compression = None;
+                    lane.cold_reason.get_or_insert("new_run_same_thread");
+                } else if delta.is_none()
+                    && connection.as_ref().is_some_and(|c| c.pending.is_some())
+                {
                     connection = None;
                 }
+                let reason = if delta.is_some() {
+                    None
+                } else if retry {
+                    Some("ws_reconnect")
+                } else if lane.cold_reason.is_some() {
+                    lane.cold_reason
+                } else if connection
+                    .as_ref()
+                    .and_then(|c| c.hint.as_ref())
+                    .is_some_and(|(index, hint)| prefix.0.get(*index) == Some(hint))
+                {
+                    Some("reminder_drift")
+                } else if connection.is_some() {
+                    Some("prefix_mismatch")
+                } else {
+                    Some("first_turn")
+                };
+                let route = if delta.is_some() {
+                    "ws_delta"
+                } else {
+                    "ws_full"
+                };
                 let mut connection = if let Some(connection) = connection {
                     connection
                 } else {
@@ -442,7 +646,8 @@ impl Turn<'_> {
                         socket,
                         grant,
                         previous: String::new(),
-                        prefix: Prefix::new(&[]),
+                        prefix: Prefix::default(),
+                        hint: None,
                         pending: None,
                     }
                 };
@@ -459,6 +664,8 @@ impl Turn<'_> {
                 }
                 .frame()?;
                 self.begin(body).await?;
+                self.attempts.route(route, reason, matched);
+                replay.http_reason = Some("ws_reconnect");
                 let outcome = if write(&mut connection.socket, frame, lane.expires).await {
                     self.drive(body, steering, replay, &mut connection, &mut lane)
                         .await?
@@ -468,6 +675,23 @@ impl Turn<'_> {
                 match outcome {
                     Outcome::Reply(terminal) => {
                         if terminal.failure.is_none() && !connection.previous.is_empty() {
+                            // The server already holds this turn's reminders. Compare the
+                            // next local replay against only durable items, including
+                            // any predecessor output and steers added during drive().
+                            let input = body["input"].as_array().context(MISSING_INPUT)?;
+                            prefix.0.extend(
+                                input[original_len..]
+                                    .iter()
+                                    .chain(output(&terminal.event["response"]))
+                                    .map(Fingerprint::of),
+                            );
+                            connection.hint = (steering.durable_items < original_len).then(|| {
+                                (
+                                    steering.durable_items,
+                                    Fingerprint::of(&input[steering.durable_items]),
+                                )
+                            });
+                            connection.prefix = prefix;
                             lane.connected = Some(connection);
                         }
                         reply = Some(*terminal);
@@ -488,7 +712,7 @@ impl Turn<'_> {
             body["image"]["context_compression"] = json!(compression);
         }
         if lane.connected.is_some() || lane.compression.is_some() {
-            Pool::park(session, steering.run.clone(), lane);
+            Pool::park(session, steering.run.clone(), scope, lane);
         }
         Ok(reply)
     }
@@ -507,6 +731,7 @@ impl Turn<'_> {
         let mut accepted: Option<String> = None;
         let mut terminal: Option<Terminal> = None;
         let mut eligible = true;
+        let can_steer = !matches!(self.model.capabilities.steering, Availability::Unavailable);
         let mut first = true;
         let mut recover = Outcome::Http;
         // A previous pending steer was omitted from this delta. A late refusal
@@ -517,7 +742,7 @@ impl Turn<'_> {
         loop {
             let until = if terminal.is_some() { SHORT } else { IDLE };
             let frame = tokio::select! {
-                Some(msg) = steering.inbox.recv(), if active.is_some() && sent.is_none() && eligible && terminal.is_none() => {
+                Some(msg) = steering.inbox.recv(), if can_steer && active.is_some() && sent.is_none() && eligible && terminal.is_none() => {
                     if msg.revoke.is_cancelled() { continue; }
                     let frame = Command::Steer {
                         previous_response_id: active.as_deref().context("Missing active response.")?,
@@ -558,6 +783,7 @@ impl Turn<'_> {
                         };
                         self.settle(&done.usage).await?;
                         self.begin(body).await?;
+                        self.attempts.reason("in_flight_steer");
                         replay
                             .extend(
                                 self.events,
@@ -579,7 +805,7 @@ impl Turn<'_> {
                             .context("Missing ChatGPT response ID.")?
                             .to_owned(),
                     );
-                    event["helix_steer"] = json!(eligible);
+                    event["helix_steer"] = json!(can_steer && eligible);
                     send(self.events, event).await?;
                     continue;
                 }
@@ -599,6 +825,8 @@ impl Turn<'_> {
                     event["helix_id"] = json!(msg.id);
                     send(self.events, event).await?;
                     if !(&mut msg.accepted).await.unwrap_or(false) || msg.revoke.is_cancelled() {
+                        self.attempts.reason("steer_retract");
+                        replay.http_reason = Some("steer_retract");
                         // The service has already applied a retraction or edit.
                         // Finish the predecessor, but never dispatch the successor.
                         sent = None;
@@ -697,6 +925,7 @@ impl Turn<'_> {
                                 if done.usage.is_null() =>
                             {
                                 self.availability(Availability::Unavailable, None).await?;
+                                replay.http_reason = Some("ws_unavailable");
                                 break;
                             }
                             _ if error.before_work => done.event = Value::Null,
@@ -726,9 +955,6 @@ impl Turn<'_> {
             {
                 if eligible {
                     connection.previous = active.context("Missing active response.")?;
-                    let input = body["input"].as_array().context(MISSING_INPUT)?;
-                    connection.prefix =
-                        Prefix::new(input.iter().chain(output(&done.event["response"])));
                 } else if output(&done.event["response"]).is_empty() {
                     // Retraction or refusal after an immediate steer left no
                     // completed item to run. Resume from the original request.

@@ -4,11 +4,13 @@ import SwiftUI
 /// own records, so it is read once, when Usage Details opens.
 @MainActor struct HelixUsageBreakdown: View {
     let transport: Transport
+    let thread: String?
     let review: () -> Void
     @ObservedObject private var workflow = HelixWorkflowModel.shared
     @State private var report: HelixObject?
     @State private var failure: String?
     @State private var full = Set<String>()
+    @State private var requestCount = 10
 
     private static let short = 5
 
@@ -16,6 +18,18 @@ import SwiftUI
         let days = report?.number("days_covered") ?? 30
         Text("Last \(days) days").font(.headline)
         if let report {
+            let requests = report.rows("requests")
+            if !requests.isEmpty {
+                DisclosureGroup("Requests in this chat") {
+                    VStack(alignment: .leading, spacing: 12) {
+                        note("Newest first. The prefix shows how much of the previous conversation still matches. ChatGPT reports cached tokens separately.")
+                        ForEach(requests.prefix(requestCount), id: \.recordID) { request($0) }
+                        if requests.count > requestCount {
+                            Button("Show Older Requests") { requestCount += 20 }.buttonStyle(.link)
+                        }
+                    }.padding(.top, 6)
+                }
+            }
             if report.rows("days").isEmpty {
                 note("No token usage recorded.")
             } else {
@@ -93,7 +107,8 @@ import SwiftUI
 
     private func load() async {
         do {
-            guard let reply = try await transport.send("usage.breakdown") as? HelixObject,
+            let args = thread.map { ["thread": $0] } ?? [:]
+            guard let reply = try await transport.send("usage.breakdown", args) as? HelixObject,
                   reply["days"] is [HelixObject], reply["places"] is [HelixObject], reply["tools"] is [HelixObject]
             else { throw CocoaError(.coderReadCorrupt) }
             report = reply
@@ -112,6 +127,52 @@ import SwiftUI
             Button(open ? "Show Less" : "Show All") { full.formSymmetricDifference([heading]) }
                 .buttonStyle(.link).font(.callout)
                 .accessibilityLabel("\(open ? "Show Less" : "Show All"), \(heading)")
+        }
+    }
+
+    private func request(_ row: HelixObject) -> some View {
+        let role = row.flag("agent") ? "Agent" : "Task"
+        let kind = row.string("kind") == "model" ? role : row.string("kind").capitalized
+        let route = switch row.string("transport") {
+        case "ws_delta": "WebSocket delta"
+        case "ws_full": "Full WebSocket request"
+        case "http_fallback": "HTTP fallback"
+        default: "HTTP"
+        }
+        return VStack(alignment: .leading, spacing: 3) {
+            Text("\(kind) \(row.string("run").prefix(8)) · \(HelixFormat.date(row.number("started_ms") / 1000))")
+                .fontWeight(.medium)
+            Text(verbatim: route + (row.flag("previous_response_id") ? " · Previous response linked" : " · No previous response linked"))
+            if let reason = row["replay_reason"] as? String {
+                Text(verbatim: Self.reason(reason))
+            }
+            if let ratio = row["matched_prefix_ratio"] as? NSNumber {
+                let share = ratio.doubleValue.formatted(.percent.precision(.fractionLength(0...1)))
+                note("Matched prefix \(share) · \(row.number("matched_prefix_bytes").formatted()) bytes")
+            }
+            if let input = row["input"] as? NSNumber, let cached = row["cached"] as? NSNumber {
+                note("\(cached.int64Value.formatted()) of \(input.int64Value.formatted()) input tokens cached")
+            }
+            if row.number("attempts") > 1 { note("\(row.number("attempts")) attempts · Last transport shown") }
+        }
+        .font(.callout)
+        .accessibilityElement(children: .combine)
+    }
+
+    private static func reason(_ reason: String) -> String {
+        switch reason {
+        case "first_turn": "First request"
+        case "new_run_same_thread": "New task in this chat"
+        case "prefix_mismatch": "Input prefix changed"
+        case "reminder_drift": "Runtime reminder changed"
+        case "ws_idle_drop": "Idle connection closed"
+        case "ws_reconnect": "WebSocket reconnected"
+        case "in_flight_steer": "Follow-up during a response"
+        case "memory_edit": "Working memory changed"
+        case "ws_unavailable": "WebSocket unavailable"
+        case "steer_retract": "Follow-up withdrawn"
+        case "image_hint_retry": "Retried without image compression settings"
+        default: reason.replacingOccurrences(of: "_", with: " ")
         }
     }
 
