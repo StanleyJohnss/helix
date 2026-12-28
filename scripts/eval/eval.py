@@ -185,6 +185,8 @@ def model_turns(service, thread):
         db.row_factory = sqlite3.Row
         columns = {row["name"] for row in db.execute("PRAGMA table_info(requests)")}
         fields = [f"q.{key}" for key in ROUTE if key in columns]
+        fields.extend(f"q.{key}" for key in ("cache_write_tokens", "cache_write_30m_tokens",
+                                             "cache_write_12h_tokens") if key in columns)
         if any(row["name"] == "context_window" for row in db.execute("PRAGMA table_info(runs)")):
             fields.append("r.context_window AS catalog_window")
         joins = []
