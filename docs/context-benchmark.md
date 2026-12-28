@@ -64,6 +64,10 @@ All 72 completed responses reported zero writes. Of these, 55 also reported zero
 
 Helix keeps per-history keys and automatic breakpoints. Each create still sends current tools and effort. The local prefix comparison covers durable input, so a tool change alone does not force a replay. The [caching guide](https://developers.openai.com/api/docs/guides/prompt-caching) describes how settings can still affect server-side reuse. These observations apply to the tested plan and requests only.
 
+The full service repeated `dispatch-bash` on builds `9422e26f` and `9837924c` with medium effort. Both produced identical bookings for eight orders and used ten requests each. All nine continuations linked on both builds. Prior input minus current cached input went from 53 to 3 on the first continuation and from 78 to 28 on each of the remaining eight. The extra 25 tokens are consistent with the [assistant reading](../crates/memory/README.md#per-step-feedback) after the last tool result, outside the automatic breakpoint. We did not isolate that reading in a separate trial.
+
+Uncached input on linked turns fell from 2,514 to 2,050 tokens (18.5%). Including the initial request it fell from 5,004 to 4,536 (9.4%). Overall cache share rose from 93.01% to 93.65%. The nine linked requests took 26.42 and 27.52 seconds in total, excluding the first requests that waited for Keychain access. The revised ledger recorded zero writes for all ten requests, with lifetime counts only on the first. This single pair measures neither a general speedup nor the effect on a 500-turn run.
+
 ### Paired engineering runs
 
 Compared release builds `76715d8c` and `9422e26f` on the isolated plan with the same runner, task files and helpers. Each task ran once per build. Both versions passed all four checkers. The controls ran together, earlier build first. The engineering tasks ran together in reverse build order. Totals include children and reported retries. Usage was complete.
