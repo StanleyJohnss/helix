@@ -609,3 +609,48 @@ async fn text_only_recovery_does_not_offer_an_image_setting() -> Result<()> {
     };
     paired(server, client).await
 }
+
+#[tokio::test]
+async fn an_unsupported_input_does_not_disable_the_socket_or_retry_started_work() -> Result<()> {
+    let fx = Fixture::open().await?;
+    let refusal = json!({"type":"error","status":400,"error":{
+        "code":"subscription_sharing_unsupported_capability","message":"Unsupported input item"
+    }});
+    fx.http.push(400, &refusal);
+    let server = async {
+        let mut ws = fx.peer().await?;
+        read(&mut ws).await?;
+        emit(&mut ws, created("a")).await?;
+        emit(&mut ws, completed("a", json!([]))).await?;
+        assert_eq!(read(&mut ws).await?["previous_response_id"], "a");
+        emit(&mut ws, refusal.clone()).await?;
+        let mut next = fx.peer().await?;
+        read(&mut next).await?;
+        emit(&mut next, created("b")).await?;
+        emit(&mut next, refusal.clone()).await
+    };
+    let client = async {
+        fx.call(json!([initial()]), None).await?;
+        let update = json!({"type":"configuration_update","reasoning":{"effort":"medium"}});
+        let admission = Attempts::default();
+        assert!(
+            fx.tracked(json!([initial(), update]), None, admission.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(admission.transport()["transport"], "http_fallback");
+        let model = fx.provider.model_status(&fx.account.id, Some(MODEL))?;
+        assert_eq!(model["capabilities"]["websocket"], "Verified");
+
+        let started = Attempts::default();
+        assert!(
+            fx.tracked(json!([initial()]), None, started.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(started.transport()["transport"], "ws_full");
+        assert_eq!(started.snapshot()["requests"], 1);
+        Ok(())
+    };
+    paired(server, client).await
+}
