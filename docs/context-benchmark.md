@@ -94,6 +94,14 @@ The full service repeated `dispatch-bash` at `6e9d82cd` using the same task vers
 
 The earlier run had a gap of 3 on the first continuation and 28 on the other eight. The revised run had a gap of 3 throughout. Uncached input fell 11.9% on the continuations and 5.4% overall. Initial requests waited for macOS authorization and are excluded from the timing comparison. One pair cannot establish general latency or plan savings.
 
+### Restored Astra instructions
+
+The release restores the role text from `76715d8c` while keeping it in the first developer message and retaining the per-step meter inside the last function response. Sixteen locally rendered cases matched the original bytes across the lead, shared agent, forked agent and scheduled roles with two context sizes and both deadline settings.
+
+On 28 December 2026 the isolated GPT-6.3 Astra plan at medium effort ran the same `dispatch-bash` task at `3cc406be` as the earlier short-prompt run at `6e9d82cd`. All eight bookings matched. The first input increased from 6,198 to 6,551 tokens with 3,712 read from cache in both cases. The nine linked requests used 1,806 and 1,807 uncached tokens respectively. Prior input minus cached input remained three on every continuation. Overall uncached input increased from 4,292 to 4,646. Linked duration was 26.07 and 32.28 seconds in these single runs.
+
+The restored build also passed `parallel-report` with two concurrent agents and a rebuild on new data. All eleven continuations linked with a full local prefix match, including five child continuations. Four gaps were larger than three (143 to 166 tokens). The three-token observation applies to the dispatch sequence. Local matches alone do not guarantee the same cache reads across tasks.
+
 ### Paired engineering runs
 
 Compared release builds `76715d8c` and `9422e26f` on the isolated plan with the same runner, task files and helpers. Each task ran once per build. Both versions passed all four checkers. The controls ran together, earlier build first. The engineering tasks ran together in reverse build order. Totals include children and reported retries. Usage was complete.
