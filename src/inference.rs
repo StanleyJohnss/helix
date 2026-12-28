@@ -638,7 +638,7 @@ pub async fn respond(
     let mut research = research;
     let mut queued = uploads::Intake::default();
     let mut excerpts = helix_memory::Excerpts::default();
-    let ((mut request, durable_items), recall, base, started) = loop {
+    let ((mut request, durable_items), recall, base, started, generation) = loop {
         ensure!(!cancel.is_cancelled(), "Cancelled");
         // Owner instructions can change while we read the attachments.
         // Reload on every pass and reject a stale read before consuming mail.
@@ -672,7 +672,7 @@ pub async fn respond(
                 timing.memory_edit = change.changed_input();
                 context_samples::record(db, turn, base, change)?;
             }
-            Ok(Some((body, recall, base, started)))
+            Ok(Some((body, recall, base, started, generation)))
         })?;
         if let Some(request) = ready {
             break request;
@@ -691,7 +691,7 @@ pub async fn respond(
     let (sender, mut rx) = mpsc::channel::<Value>(64);
     let (steer, inbox) = mpsc::channel(1);
     let mut delivery = steering::Delivery::new(app, r, turn);
-    let offer = || steering::Delivery::offer(app, r, &steer, cancel);
+    let offer = || steering::Delivery::offer(app, r, base, generation, &steer, cancel);
     let candidate = offer();
     tokio::pin!(candidate);
     let attempts = timing.attempts.insert(helix_provider::Attempts::default());
