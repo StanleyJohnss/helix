@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS memory_revisions (
     restored_from INTEGER,
     state TEXT NOT NULL,
     note_anchors TEXT,
+    snapshot_after INTEGER,
     PRIMARY KEY(project, thread, revision)
 );
 

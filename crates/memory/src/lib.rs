@@ -38,6 +38,14 @@ pub fn init(db: &Connection) -> Result<()> {
             [],
         )?;
     }
+    if !db.column_exists(None, "memory_revisions", "snapshot_after")? {
+        // Older snapshots followed every block. Freeze their current position
+        // once, without guessing an edit time from second-resolution timestamps.
+        db.execute_batch(
+            "ALTER TABLE memory_revisions ADD COLUMN snapshot_after INTEGER;
+             UPDATE memory_revisions SET snapshot_after=(SELECT coalesce(max(seq),0) FROM memory_blocks);",
+        )?;
+    }
     replay::backfill(db)
 }
 

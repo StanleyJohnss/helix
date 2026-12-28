@@ -42,7 +42,9 @@ A requested edit validates the entire selection before publication. The service 
 
 Following [OCM’s anchored notes](https://github.com/0FL01/OCM/blob/v0.2.2/docs/memory.md#note-projection), Helix inserts a note after the last complete history block at the time of the edit. Appending to a note leaves the earlier text in place and adds just the continuation at the next boundary. This lets the provider reuse a longer prefix, but puts older facts farther from the end of the request. Rewriting or shortening a note replaces its fragments with one current copy. Edits at the same boundary coalesce. After 128 fragments the newest fragment grows at the latest boundary. This never truncates the note.
 
-The editor, file and revision history still show one complete note. Only sequence numbers and UTF-8 offsets go in the new nullable `memory_revisions.note_anchors` column. Undo and restore recover the saved placement. Hiding or showing a block preserves nearby note positions. A legacy revision, a note saved before the first block or a missing boundary after a rewind falls back to one trailing note. Selected sources still follow the history and are checked on every replay. Use `input_with_anchors(false)` to compare against the previous layout.
+The editor, file and revision history still show one complete note. Only sequence numbers and UTF-8 offsets go in `memory_revisions.note_anchors`. Undo and restore recover the saved note placement. Hiding or showing a block preserves nearby note positions.
+
+Selected excerpts and any note without valid fragments form one snapshot. Each revision records the latest block sequence in `memory_revisions.snapshot_after`. The snapshot follows blocks up to that boundary, so later messages and tool exchanges can extend the prefix. Upgrading an older store pins existing snapshots at the end of its current history. Helix still checks source access and content on every replay. An edit, missing file or revoked source can change the prefix. Use `input_with_anchors(false)` to compare against the previous trailing layout.
 
 ## Per-step feedback
 
