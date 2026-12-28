@@ -84,6 +84,7 @@ pub struct Memory<'a> {
     run: &'a str,
     calibration: Calibration,
     defer_sync: bool,
+    tool_meter: bool,
     excerpts: Option<&'a Excerpts>,
     family: OnceCell<Option<String>>,
     resolve: Option<&'a dyn FamilyLookup>,
@@ -105,10 +106,18 @@ impl<'a> Memory<'a> {
             run,
             calibration: Calibration::default(),
             defer_sync: false,
+            tool_meter: false,
             excerpts: None,
             family: OnceCell::new(),
             resolve: None,
         }
+    }
+
+    /// Include the reading in the last function result during input projection only.
+    #[must_use]
+    pub fn with_tool_meter(mut self) -> Self {
+        self.tool_meter = true;
+        self
     }
 
     /// Require detached source reads for this operation. Reopen Memory after

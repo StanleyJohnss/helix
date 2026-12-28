@@ -1022,6 +1022,65 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn astra_keeps_the_meter_inside_the_last_tool_result_on_replay() -> Result<()> {
+        let (_tmp, app, mut run) = crate::tests::setup().await?;
+        run.model = Some("gpt-6.3-astra".into());
+        let db = app.db.lock();
+        let memory = run.history(&db, &app.root);
+        let call = |id| json!({"type":"function_call","name":"workspace","call_id":id});
+        let result =
+            |id, output: Value| json!({"type":"function_call_output","call_id":id,"output":output});
+        let meter = "[Helix previous input 6198/272000, cache 59.9%]";
+        let reading = json!({"type":"input_text","text":format!("\n{meter}")});
+        let text = json!({"preview":"a line"}).to_string();
+        let first = result("a", json!(text));
+        memory.exchange_with_meter(
+            "one",
+            &[call("a")],
+            std::slice::from_ref(&first),
+            Some(meter),
+        )?;
+        let before = request(&run, &db, &app)?["input"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            before.last().unwrap(),
+            &result(
+                "a",
+                json!([
+                    {"type":"input_text","text":text},reading
+                ])
+            )
+        );
+
+        let image = json!({"type":"input_image","image_url":"data:image/png;base64,YWJj"});
+        let other = result("b", json!("second"));
+        memory.exchange_with_meter(
+            "two",
+            &[call("b"), call("c")],
+            &[other.clone(), result("c", json!([image]))],
+            Some(meter),
+        )?;
+        let after = request(&run, &db, &app)?;
+        let items = after["input"].as_array().unwrap();
+        assert!(items.starts_with(&before));
+        assert_eq!(
+            &items[before.len()..],
+            &[
+                call("b"),
+                call("c"),
+                other,
+                result("c", json!([image, reading]))
+            ]
+        );
+        let raw = memory.replay_items()?;
+        assert!(raw.contains(&first));
+        assert_eq!(raw.last().unwrap()["content"], meter);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn replay_boundary_precedes_both_budget_notes_and_recalled_excerpts() -> Result<()> {
         let (_tmp, app, mut r) = crate::tests::setup().await?;
         r.instructions = "Use the project style guide.".into();
