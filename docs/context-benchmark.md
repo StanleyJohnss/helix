@@ -64,9 +64,35 @@ All 72 completed responses reported zero writes. Of these, 55 also reported zero
 
 Helix keeps per-history keys and automatic breakpoints. Each create still sends current tools and effort. The local prefix comparison covers durable input, so a tool change alone does not force a replay. The [caching guide](https://developers.openai.com/api/docs/guides/prompt-caching) describes how settings can still affect server-side reuse. These observations apply to the tested plan and requests only.
 
-The full service repeated `dispatch-bash` on builds `9422e26f` and `9837924c` with medium effort. Both produced identical bookings for eight orders and used ten requests each. All nine continuations linked on both builds. Prior input minus current cached input went from 53 to 3 on the first continuation and from 78 to 28 on each of the remaining eight. The extra 25 tokens are consistent with the [assistant reading](../crates/memory/README.md#per-step-feedback) after the last tool result, outside the automatic breakpoint. We did not isolate that reading in a separate trial.
+The full service repeated `dispatch-bash` on builds `9422e26f` and `9837924c` with medium effort. Both produced identical bookings for eight orders and used ten requests each. All nine continuations linked on both builds. Prior input minus current cached input went from 53 to 3 on the first continuation and from 78 to 28 on each of the remaining eight. The extra 25 tokens are consistent with the [assistant reading](../crates/memory/README.md#per-step-feedback) after the last tool result, outside the automatic breakpoint. The [meter trial](#per-step-meter) below isolates that reading.
 
 Uncached input on linked turns fell from 2,514 to 2,050 tokens (18.5%). Including the initial request it fell from 5,004 to 4,536 (9.4%). Overall cache share rose from 93.01% to 93.65%. The nine linked requests took 26.42 and 27.52 seconds in total, excluding the first requests that waited for Keychain access. The revised ledger recorded zero writes for all ten requests, with lifetime counts only on the first. This single pair measures neither a general speedup nor the effect on a 500-turn run.
+
+### Per-step meter
+
+On 28 December 2026 the isolated ChatGPT profile ran three versions of a five-request receipt task twice, reversing the order on the second pass. The adapter at `e0785546` used fixed medium effort, the same GPT-6.3 Astra instructions, table, tool schema and receipt sequence. The model had to return the exact previous reading alongside the next number, or an empty string if absent. Each version started on a fresh connection with 3,854 input tokens. All 24 continuations linked on the first attempt and all 30 decisions were correct.
+
+| Reading placement | Prior input minus current cached input on the four continuations | Uncached input per continuation | Exact readings returned |
+| --- | --- | --- | --- |
+| Separate assistant message | 3, 28, 28, 28 | 64, 109, 109, 109 | 8 of 8 |
+| No reading | 3, 3, 3, 3 | 39, 39, 39, 39 | 8 of 8 empty |
+| Text part in the last tool result | 3, 3, 3, 3 | 58, 78, 78, 78 | 8 of 8 |
+
+Both passes gave the same counts. The first continuation introduces the reading. From the next request onward the separate message left 25 more previous tokens uncached. Including the reading in the tool response also reduced new input by six tokens per step in this trial. The control without feedback has shorter model replies too, so its total uncached input cannot isolate the cost of delivering feedback alone.
+
+The full service repeated `dispatch-bash` at `6e9d82cd` using the same task version, model and effort as the earlier `9837924c` run. Both booked all eight orders identically, with ten requests and nine linked continuations. The archived readings matched the ledger on all nine tool steps in each build.
+
+| Metric | Separate message | Last result part |
+| --- | ---: | ---: |
+| Median previous input minus current cached input | 28 | 3 |
+| Median uncached input per linked request | 246 | 216 |
+| Uncached input across nine continuations | 2,050 | 1,806 |
+| Linked cache share | 96.859% | 97.223% |
+| Uncached input including the first request | 4,536 | 4,292 |
+| Overall cache share | 93.65% | 93.98% |
+| Combined duration of linked requests | 27.52 s | 26.07 s |
+
+The earlier run had a gap of 3 on the first continuation and 28 on the other eight. The revised run had a gap of 3 throughout. Uncached input fell 11.9% on the continuations and 5.4% overall. Initial requests waited for macOS authorization and are excluded from the timing comparison. One pair cannot establish general latency or plan savings.
 
 ### Paired engineering runs
 
