@@ -225,6 +225,37 @@ impl Checkout {
     }
 }
 
+// The implicit cache boundary ends at the last tool response. Only a Helix
+// reading can follow results within the same archived exchange. Keep it a
+// separate text part so the original JSON and any image parts stay intact.
+fn attach_meter(block: &mut Vec<Value>) {
+    let [.., result, observation] = block.as_mut_slice() else {
+        return;
+    };
+    if result["type"] != "function_call_output"
+        || observation["role"] != "assistant"
+        || observation
+            .as_object()
+            .is_none_or(|fields| fields.len() != 2)
+    {
+        return;
+    }
+    let Some(text) = observation["content"].as_str() else {
+        return;
+    };
+    let reading = json!({"type":"input_text","text":format!("\n{text}")});
+    match &mut result["output"] {
+        Value::String(raw) => {
+            let mut part = json!({"type":"input_text"});
+            part["text"] = Value::String(std::mem::take(raw));
+            result["output"] = Value::Array(vec![part, reading]);
+        }
+        Value::Array(parts) => parts.push(reading),
+        _ => return,
+    }
+    block.pop();
+}
+
 impl Memory<'_> {
     pub(super) fn current(&self) -> Result<Revision> {
         self.version(None)
@@ -486,6 +517,9 @@ impl Memory<'_> {
         self.each_block(&rev.state.hidden, |seq, _, mut block| {
             while let Some((_, message)) = parts.next_if(|(after, _)| *after < seq) {
                 items.push(message);
+            }
+            if self.tool_meter {
+                attach_meter(&mut block);
             }
             items.append(&mut block);
         })?;

@@ -561,7 +561,11 @@ impl Run {
         db: &'a Connection,
         root: &'a Path,
     ) -> Result<helix_memory::Memory<'a>> {
-        Ok(self.history(db, root).with_family_lookup(self))
+        let memory = self.history(db, root).with_family_lookup(self);
+        if self.model.as_deref() == Some("gpt-6.3-astra") && self.mode != "persistent" {
+            return Ok(memory.with_tool_meter());
+        }
+        Ok(memory)
     }
 
     /// Root runs share a chat history. Each agent keeps its own across restarts.
