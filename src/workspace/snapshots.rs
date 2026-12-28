@@ -120,11 +120,11 @@ impl Workspace<'_> {
         self.git.keep(&id, &image.tree)?;
         let saved = self.app.transaction(|db| {
             db.execute(
-                "INSERT INTO workspace_snapshots(id,project,run,fork,parent,kind,label,created,tree,head,metadata,skipped,ignored,changed_files,insertions,deletions)
-                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO workspace_snapshots(id,project,run,fork,parent,kind,label,created,tree,head,metadata,skipped,ignored,changed_files,insertions,deletions,result_revision)
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 params![id,self.project,self.run.id,fork,parent,kind,label,now(),image.tree,image.head,
                     metadata.to_string(),serde_json::to_string(&image.skipped_large_files)?,serde_json::to_string(&ignored)?,
-                    stats["changed_files"].as_i64(),stats["insertions"].as_i64(),stats["deletions"].as_i64()],
+                    stats["changed_files"].as_i64(),stats["insertions"].as_i64(),stats["deletions"].as_i64(),self.run.revision],
             )?;
             if fork.is_none() && (kind == "manual" || (kind == "baseline" && self.run.parent.is_none())) {
                 self.set_head(db, &id)?;

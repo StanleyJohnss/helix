@@ -1,11 +1,13 @@
 # Evaluation tasks
 
-Twenty-five small tasks with a deterministic checker each. Use them to see whether a change to Helix makes Astra's work better, worse or more expensive.
+Each task has a deterministic checker. Compare runs to see how a Helix change affects Astra’s results and cost.
 
 | Task | What it tests |
 | --- | --- |
 | `format-change`, `late-alias` | The owner changes the goal during the work or after it |
 | `long-trail`, `long-desk` | Long work with an early rule. `long-desk` also gets a new rule halfway |
+| `canary-rollout` | Review 64 noisy deployment reports and revisit earlier decisions after a change to the latency limit |
+| `connector-migration` | Two agents migrate 75 manifests each in parallel. A follow-up changes the release checklist after the catalog builds |
 | `wrong-comment`, `loud-suspect`, `stale-readme` | Misleading evidence |
 | `field-rename`, `currency-field`, `owner-edits` | Edits across files, with exceptions or beside the owner's unfinished work |
 | `memory-handoff` | A one-shot capture, an appended calibration correction and a verification label in the archived log |
@@ -33,6 +35,16 @@ scripts/build.sh --fixture --release
 
 `eval.py run` without `--live` plays the correct solutions and writes a result. It tests the runner. Its tokens are constants of the fixture.
 
+## Long sessions
+
+```sh
+scripts/eval/eval.py prove canary-rollout connector-migration
+```
+
+The correct fixture scripts use 70 and 162 model decisions respectively. The first includes one report over 8 KiB per zone. The second splits the work across two children and the lead. Each task requires an in-run follow-up and leaves working memory choices to the model. The wrong solutions skip retroactive corrections or confuse a default zero with an explicit override.
+
+A live run without task names includes both long sessions. Allow for at least 214 completed model turns per passing pair, plus the shorter tasks. Specify individual task names to limit plan usage.
+
 ## Measure Astra
 
 This uses your ChatGPT plan. A live run starts a separate service with its own database, settings, instructions and sign-in, so your chats and `~/.helix` stay out of it. Its commands run with your normal access to the Mac, as in Helix. Tasks work directly in new project folders.
@@ -51,27 +63,38 @@ For an unattended run on a Mac, rebuild the evaluation service first and add `--
 
 The run stops when the plan has no usage left, at an error or with Control-C. It keeps finished attempts and marks the result as incomplete. On Control-C or a plan limit, it cancels the current work so the service cannot resume it on the next launch. Each attempt starts in a separate temporary folder. Live attempts move into `work` in the state folder after checking. To remove the sign-in, delete the **Helix ChatGPT** item of this installation in Keychain Access and disconnect Helix in the ChatGPT settings.
 
-An attempt passes when the run completes in time and the checker finds no problem. Nobody answers questions: they are skipped, counted, and Astra goes on. If the work ends before a planned change of goal arrives, the message starts a new turn.
+An attempt passes when the run completes in time and the checker finds no problem. Nobody answers questions: they are skipped, counted, and Astra goes on. If the work ends before a planned change of goal arrives, the message starts a new turn unless the task requires mid-run delivery.
 
-A result holds, per attempt and in total, passes, requests, input, cached and output tokens, requests with missing usage, agents, questions and seconds. Subagents count. A new goal during the work stops a request, which can lose its token counts. Token sums and `cache_share`, cached input divided by input, hold only the attempts with all counts. `measured` says how many these are.
+A result holds, per attempt and in total, passes, requests, input, cached and output tokens, requests with missing usage, agents, questions and seconds. Subagents count. Interrupting a request can lose its token counts. Token sums and `cache_share`, cached input divided by input, hold only the attempts with all counts. `measured` says how many these are.
 
 `compare` uses the tasks that both results have in the same version, and each task weighs the same. A task's version covers its files, messages and checker. The comparison also pools individual attempts for median and p95 duration, cache share percentiles, tool counts and failure reasons. Attempts vary: with three per task, one pass more or less says little. Look for changes that hold across tasks and repeats.
+
+### Reading the measurements
+
+The first table compares means per attempt, including uncached input (input minus cached) and wall time in seconds. The second section pools observations across the matching tasks. Use `compare --json` for the same breakdown by task. Earlier reports remain readable. Missing measurements appear as `unknown` or JSON `null`.
+
+- Root and subagent cache shares divide reported cached tokens by input for each group, using model requests from attempts with complete usage. Peak input uses completed, single-attempt model requests.
+- WebSocket delta share divides `ws_delta` turns by model turns with a recorded transport. Dispatch reasons count every recorded label, including first requests and retries. A cache drop is a decrease in reported cached tokens between adjacent completed, single-attempt model requests with known counts. Root runs share one history. Each child is compared with itself. A retry or an automatic steer successor can combine several usage records in one turn. Such a turn breaks the comparison on both sides. Its last transport and reason still count, and complete aggregate usage still contributes to cache shares and token totals. The second request’s label describes what happened on that request. It cannot establish why a provider missed the cache. A drop without a label is `unattributed`.
+- Re-read calls count each qualifying tool call once, even when it reads several files or matches several categories. Re-read turns count the next completed model request in the same run and revision once per batch. Its full input is an upper bound on extra tokens because the turn may do other work too. Reads and recalls of shortened outputs, repeated sources and files, and `# CCM_FULL` overrides also have separate counters.
+- Unprompted memory usage counts attempts to call `memory plan` or `memory edit` in live tasks that did not request that operation. Add any explicitly requested operations to [prompted_memory.json](prompted_memory.json) when writing a task. Labels apply to the whole task and stay outside its version hash. Scripted solutions never count as autonomous behavior.
 
 ## Add a task
 
 Create a folder in `tasks` with:
 
 - Give `task.json` a `title`, `tags`, a `timeout` in seconds and `messages`. A later message is sent when the previous work ends, or as soon as the file in `after` exists.
+- Set `"after": {"file": "progress/12", "delivery": "next_safe"}` to exercise a queued follow-up while work continues. The original run must record the included user message. A late delivery in another run fails the task. A file trigger without this option retains the interrupting `steer` behavior.
+- Set `min_root_turns` or `min_turns` on a task only when the prompt requires separate decisions. These count completed model turns on the lead or on all agents together. Several tools or retries in one request still count as one turn.
 - A message can require specific identifiers in the working note with `note_contains`, a list of case-sensitive strings. The runner checks the saved note when a turn completes, before sending another message. Use separate turns for this check. Steering a running task skips that boundary. The report records a failure without copying the note.
 - `files/` for the starting files, and `setup.py` for generated ones. It runs in the new project and must give the same result each time.
 - `check.py` with `check(project, original, answer)`, which yields a sentence per problem. [checker.py](checker.py) lists the helpers. Check the result and accept every reasonable solution. When the prompt explicitly requires a tool or forbids one, use `min_calls` for successful calls, `max_calls` for total calls, `parallel_agents` for overlapping children or `forbidden_calls` for attempts in `task.json`.
-- `solutions.json` with `correct`, `wrong` and `because`, a part of the expected problem. Each has one entry per run, with shell commands or tool calls as `steps`.
+- `solutions.json` with `correct`, `wrong` and `because`, a part of the expected problem. Each has one entry per run, with shell commands or tool calls as `steps`. For long streams, `solutions.py` can instead define a deterministic `solutions()` function returning the same object. The runner loads these scripts only for fixtures.
 
 Folder names and checkers are never shown to the model. Keep hints out of `files/`.
 
 ## Limits
 
-- These tasks are small and synthetic. The [live browser checks](../../macos/Browser/README.md#live-astra-checks) use the installed app and its ChatGPT sign-in separately. This suite doesn't cover Mac control, mail, media or work over days.
+- These tasks use synthetic data. The [live browser checks](../../macos/Browser/README.md#live-astra-checks) use the installed app and its ChatGPT sign-in separately. This suite doesn't cover Mac control, mail, media or work over days.
 - The [live context comparison](../../docs/context-benchmark.md#live-measurements-on-26-december-2026) covers `memory-handoff` and `long-trail` on Astra. The other tasks have only been checked with scripted answers here.
 - Separate folders prevent accidental reuse. Commands with normal Mac access can still look outside the project.
 - A live run needs the fixture bundle too, for the document reader, `rg` and the command worker.

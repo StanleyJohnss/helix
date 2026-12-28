@@ -10,6 +10,7 @@ use std::path::PathBuf;
 mod bash;
 mod code;
 mod scan;
+pub(crate) use bash::read_paths;
 
 /// Shell builtins and common programs, named even where they are not installed.
 const COMMON: &str = "[ [[ . : alias bg break builtin cd command continue declare dirs eval exec exit export fg getopts hash history jobs let local popd printf pushd pwd read readonly return set shift shopt source test trap type typeset ulimit umask unalias unset wait echo true false \

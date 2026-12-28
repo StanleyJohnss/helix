@@ -249,6 +249,7 @@ pub fn enter(db: &Connection, run: &str, note: Option<&str>) -> Result<()> {
         Some("child") => "Waiting for an agent",
         Some("timer") => "Waiting for the timer",
         Some("answer") => "Waiting for your answer",
+        Some("wake") => "Waiting for you to retry",
         Some("interface") => "Waiting for the Helix window",
         _ => "Waiting for an event",
     };
@@ -305,6 +306,9 @@ pub fn resume(db: &Connection, r: &Run, root: &Path, signal: &str) -> Result<()>
         "job" => ("job", "Resumed after a command finished"),
         "child" => ("child", "Resumed after an agent finished"),
         "wake" => ("wake", "Resumed early"),
+        "followup" if r.parent.is_some() => {
+            ("message", "Resumed after a message from the lead agent")
+        }
         "followup" | "steer" => ("message", "Resumed after your message"),
         "answer" => ("answer", "Resumed after your answer"),
         "approval" => ("approval", "Resumed after your decision"),

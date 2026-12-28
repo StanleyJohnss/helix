@@ -82,3 +82,87 @@ async fn project_types_need_trust() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn the_role_pins_its_fork_budget_and_catalog_settings_across_restart() -> Result<()> {
+    let (tmp, app, run) = setup().await?;
+    let dir = app.home.join("agents");
+    write(
+        &dir,
+        "tester.md",
+        "---\ndescription: Test\nworkspace: fork\nbudget: 9\nmodel: gpt-6.2-astra\neffort: high\nspeed: ultrafast\n---\nCheck the task.",
+    )?;
+    let made = call(&app, &run, "agent", json!({
+        "task":"Check", "type":"tester", "budget":100, "workspace":"shared", "model":"fixture-mini"
+    })).await?;
+    assert_eq!(made["workspace"], "fork");
+    assert_eq!(made["budget"], 9);
+    fs::remove_file(dir.join("tester.md"))?;
+    drop(app);
+    let app = Service::open(tmp.path().canonicalize()?, true).await?;
+    let snapshot = snapshot::read(&app, json!({"thread":run.thread})).await?;
+    let agent = snapshot["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == made["child"])
+        .unwrap();
+    assert_eq!(agent["speed"], "ultrafast");
+    let db = app.db.lock();
+    let child = Run::get(&db, required(&made, "child")?)?;
+    let parent = Run::get(&db, &run.id)?;
+    assert_eq!(parent.model, run.model);
+    assert_eq!(parent.speed, run.speed);
+    assert_eq!(parent.budget, run.budget - 9);
+    assert_eq!(child.budget, 9);
+    assert_ne!(child.cwd, parent.cwd);
+    assert_eq!(child.fork.as_deref(), Some(required(&made, "fork")?));
+    let request = inference::request(&child, &db, &app)?;
+    assert_eq!(request["model"], "gpt-6.2-astra");
+    assert_eq!(request["reasoning"]["effort"], "high");
+    assert_eq!(request["service_tier"], "ultrafast");
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_or_incompatible_role_settings_never_reserve_a_child() -> Result<()> {
+    let (_tmp, app, run) = setup().await?;
+    let dir = app.home.join("agents");
+    app.db.lock().execute(
+        "UPDATE events SET data=json_set(data,'$.speed','priority') WHERE run=? AND kind='user'",
+        [&run.id],
+    )?;
+    let run = Run::get(&app.db.lock(), &run.id)?;
+    assert_eq!(run.speed.as_deref(), Some("priority"));
+    for (header, problem) in [
+        ("model: missing", "model"),
+        ("model: fixture-mini", "speed"),
+        (
+            "model: fixture-mini\nspeed: standard\neffort: max",
+            "effort",
+        ),
+        ("budget: 0", "budget"),
+        ("workspace: typo", "workspace"),
+    ] {
+        write(
+            &dir,
+            "tester.md",
+            &format!("---\ndescription: Test\n{header}\n---\nCheck."),
+        )?;
+        let err = call(&app, &run, "agent", json!({"type":"tester","task":"Check"}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(problem), "{err}");
+    }
+    assert_eq!(Run::get(&app.db.lock(), &run.id)?.budget, run.budget);
+    write(
+        &dir,
+        "tester.md",
+        "---\ndescription: Test\nmodel: fixture-mini\nspeed: standard\neffort: minimal\n---\nCheck.",
+    )?;
+    let made = call(&app, &run, "agent", json!({"type":"tester","task":"Check"})).await?;
+    let child = Run::get(&app.db.lock(), required(&made, "child")?)?;
+    assert_eq!(child.speed, None);
+    assert_eq!(child.context_window, Some(128_000));
+    Ok(())
+}

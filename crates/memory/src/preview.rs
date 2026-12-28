@@ -1,6 +1,7 @@
 //! Select complete lines as the command transcript is archived. Keep the
 //! selection with the result so a later prompt cannot rewrite an older one.
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, HashSet, VecDeque},
     fmt::Write as _,
     io::{self, BufRead, BufReader, BufWriter, Read, Write},
@@ -11,11 +12,10 @@ use anyhow::Result;
 
 use super::{FileSlot, PreparedFile, snapshot_file};
 
-const EDGE: usize = 8;
 pub(super) const PREVIEW_BYTES: usize = 8192;
 
 impl FileSlot {
-    /// Shorter output already fits comfortably in the ordinary preview.
+    /// Smaller transcripts keep the ordinary preview even for repeated lines.
     pub const MIN_COMMAND_BYTES: u64 = 2048;
 
     /// The ordinary preview remains available on the returned file. No
@@ -52,26 +52,174 @@ const SIGNALS: &[&str] = &[
     "exit_code",
 ];
 
+/// Numbered blocks stay small enough to keep several independent results.
+/// Each end gets at least one block before competing for the middle.
+const BLOCK: usize = 1024;
+const HEADER: &str = "[Selected lines. Use memory read with source_id for the original.]\n";
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    #[default]
+    Plain,
+    Match,
+    Code,
+    MatchedCode,
+    Change,
+    Diagnostic,
+    Edge,
+}
+
+#[derive(Default)]
+struct Section {
+    first: usize,
+    last: usize,
+    text: String,
+    rank: Rank,
+    hunk: bool,
+    blank: bool,
+}
+
+impl Section {
+    fn starts_new(&self, line: &str, gap: bool, code: bool, diagnostic: bool) -> bool {
+        if self.text.is_empty() {
+            return false;
+        }
+        if gap || self.text.len() + line.len() > BLOCK {
+            return true;
+        }
+        // A context line can itself look like a declaration or an error.
+        if self.hunk {
+            return !line.starts_with([' ', '+', '-', '\\']);
+        }
+        self.blank
+            || code
+            || diagnostic && self.rank != Rank::Diagnostic && !line.starts_with(char::is_whitespace)
+    }
+
+    // Reserve a gap marker even when this block could eventually be adjacent.
+    fn cost(&self) -> usize {
+        self.text.len() + 40
+    }
+}
+
+#[derive(Default)]
+struct Selection {
+    head_bytes: usize,
+    tail: VecDeque<Section>,
+    tail_bytes: usize,
+    ranked: BTreeMap<(Rank, Reverse<usize>), Section>,
+    bytes: usize,
+    discarded: bool,
+}
+
+impl Selection {
+    fn push(&mut self, mut section: Section) {
+        if self.head_bytes < BLOCK {
+            self.head_bytes += section.text.len();
+            section.rank = Rank::Edge;
+            self.keep(section);
+            return;
+        }
+        self.tail_bytes += section.text.len();
+        self.tail.push_back(section);
+        while let Some(first) = self.tail.front()
+            && self.tail_bytes - first.text.len() >= BLOCK
+            && let Some(block) = self.tail.pop_front()
+        {
+            self.tail_bytes -= block.text.len();
+            self.keep(block);
+        }
+    }
+
+    // Evict the lowest rank first. For tied blocks the first wins because
+    // the moving tail already preserves the newest output.
+    fn keep(&mut self, section: Section) {
+        self.bytes += section.cost();
+        self.ranked
+            .insert((section.rank, Reverse(section.first)), section);
+        while self.bytes + HEADER.len() > PREVIEW_BYTES
+            && let Some((_, removed)) = self.ranked.pop_first()
+        {
+            self.bytes -= removed.cost();
+            self.discarded = true;
+        }
+    }
+
+    fn render(mut self, original: usize, lines: usize) -> Option<String> {
+        while let Some(mut section) = self.tail.pop_front() {
+            section.rank = Rank::Edge;
+            self.keep(section);
+        }
+        // A fitting transcript may lose duplicates only. Never drop a unique
+        // line just to pay for line numbers or to highlight a prompt match.
+        if original <= PREVIEW_BYTES && self.discarded {
+            return None;
+        }
+        // Without a useful middle block, keep the full ordinary head and tail.
+        if self.discarded
+            && self
+                .ranked
+                .values()
+                .all(|block| matches!(block.rank, Rank::Plain | Rank::Edge))
+        {
+            return None;
+        }
+        let mut blocks: Vec<_> = self.ranked.into_values().collect();
+        blocks.sort_unstable_by_key(|block| block.first);
+        if blocks.first()?.first != 1 || blocks.last()?.last != lines {
+            return None;
+        }
+        let mut text = String::from(HEADER);
+        let mut last = 0;
+        for block in blocks {
+            if block.first > last + 1 {
+                writeln!(text, "[lines {}-{} omitted]", last + 1, block.first - 1).ok()?;
+            }
+            text.push_str(&block.text);
+            last = block.last;
+        }
+        (text.len() <= PREVIEW_BYTES && (original > PREVIEW_BYTES || text.len() + 512 <= original))
+            .then_some(text)
+    }
+}
+
+fn starts_code(line: &str) -> bool {
+    let text = line.trim_start();
+    [
+        "@@ ",
+        "diff --git ",
+        "fn ",
+        "pub ",
+        "struct ",
+        "enum ",
+        "impl ",
+        "class ",
+        "def ",
+        "func ",
+        "function ",
+        "async ",
+        "export ",
+    ]
+    .iter()
+    .any(|prefix| text.starts_with(prefix))
+}
+
 fn select(
     source: &mut impl BufRead,
     out: &mut impl Write,
     prompt: &str,
 ) -> io::Result<Option<String>> {
     // Sample both ends so the command and the user's question each contribute.
-    let mut terms: HashSet<_> = words(prompt)
+    let terms: HashSet<_> = words(prompt)
         .take(16)
         .chain(words(prompt).rev().take(16))
         .collect();
-    let mut after_match = false;
-    let mut kept = BTreeMap::new();
-    let mut recent = VecDeque::<(usize, String)>::new();
-    let mut repeats = 0;
+    let mut selection = Selection::default();
+    let mut section = Section::default();
+    let mut previous = String::new();
     let mut streak = 0;
-    let mut changes = 0;
     let mut number = 0;
     let mut offset = 0;
-    let mut middle_hit = None;
-    let mut kept_bytes = 0;
     let mut bytes = Vec::new();
     loop {
         bytes.clear();
@@ -82,8 +230,7 @@ fn select(
             break;
         }
         out.write_all(&bytes)?;
-        // A binary, non-UTF8 or oversized line gets the existing preview.
-        // Continue archiving without buffering an unbounded line.
+        // Binary, invalid UTF-8 and oversized lines retain the ordinary preview.
         let Some(line) = std::str::from_utf8(&bytes)
             .ok()
             .filter(|s| n < PREVIEW_BYTES && !s.contains('\0'))
@@ -91,95 +238,158 @@ fn select(
             io::copy(source, out)?;
             return Ok(None);
         };
+        offset += n;
         number += 1;
         let line = line.strip_suffix('\n').unwrap_or(line);
-        let repeated = recent.back().is_some_and(|(_, last)| last == line);
-        let mut hit = false;
-        if repeated {
-            repeats += 1;
+        if number > 1 && line == previous {
             streak += 1;
+            if streak >= 8 {
+                continue;
+            }
         } else {
-            // A single different line after a long run can be the whole result.
-            if streak >= EDGE && changes < EDGE {
-                changes += 1;
-                hit = true;
-            }
-            streak = 0;
-            // A successful wrapper may report multiple failed subprocesses.
-            // Include each diagnostic, even when its keyword has appeared before.
-            for word in words(line) {
-                hit |= terms.remove(word)
-                    || SIGNALS
-                        .iter()
-                        .any(|signal| word.eq_ignore_ascii_case(signal));
-            }
-            hit |= line.contains("Error:")
-                || line.contains("Exception:")
-                || line.contains(r#""ok":false"#)
-                || line.contains(r#""ok": false"#);
+            streak = 1;
+            previous.clear();
+            previous.push_str(line);
         }
-        if hit && number > EDGE {
-            middle_hit.get_or_insert(number);
-        }
-        offset += n;
-        if number <= EDGE || hit || after_match {
-            if hit && let Some((n, prior)) = recent.back() {
-                kept.entry(*n).or_insert_with(|| {
-                    kept_bytes += prior.len() + 1;
-                    prior.clone()
-                });
-            }
-            kept_bytes += n;
-            if kept_bytes >= PREVIEW_BYTES {
-                io::copy(source, out)?;
-                return Ok(None);
-            }
-            kept.insert(number, line.to_owned());
-        }
-        after_match = hit;
-        let mut text = if recent.len() == EDGE
-            && let Some((_, text)) = recent.pop_front()
-        {
-            text
-        } else {
-            String::new()
-        };
-        text.clear();
-        text.push_str(line);
-        recent.push_back((number, text));
-    }
 
-    // For results that already fit, shorten only repetitive or focused output.
-    // For larger results, even the edges alone can replace an 8 KiB preview.
-    if offset < FileSlot::MIN_COMMAND_BYTES as usize
-        || (offset <= PREVIEW_BYTES
-            && repeats * 3 < number
-            && middle_hit.is_none_or(|line| number - line < EDGE))
-    {
+        let code = starts_code(line);
+        let diagnostic = words(line)
+            .any(|word| SIGNALS.iter().any(|s| word.eq_ignore_ascii_case(s)))
+            || line.contains("Error:")
+            || line.contains("Exception:")
+            || line.contains(r#""ok":false"#)
+            || line.contains(r#""ok": false"#);
+        let gap = number > section.last + 1;
+        if section.starts_new(line, gap, code, diagnostic) {
+            selection.push(std::mem::take(&mut section));
+        }
+        if section.text.is_empty() {
+            section.first = number;
+            section.hunk = line.starts_with("@@ ");
+            if code {
+                section.rank = Rank::Code;
+            }
+        }
+        if words(line).any(|word| terms.contains(word)) {
+            section.rank = if section.rank == Rank::Code {
+                Rank::MatchedCode
+            } else {
+                section.rank.max(Rank::Match)
+            };
+        }
+        if gap {
+            section.rank = section.rank.max(Rank::Change);
+        }
+        if diagnostic && !section.hunk {
+            section.rank = Rank::Diagnostic;
+        }
+        section.blank = line.trim().is_empty();
+        section.last = number;
+        writeln!(section.text, "{number}: {line}").map_err(io::Error::other)?;
+    }
+    if offset < FileSlot::MIN_COMMAND_BYTES as usize {
         return Ok(None);
     }
-    kept.extend(recent);
-    Ok(render(&kept, number).filter(|text| text.len() + 512 <= offset.min(PREVIEW_BYTES)))
+    if number > section.last {
+        selection.push(section);
+        section = Section {
+            first: number,
+            last: number,
+            text: format!("{number}: {previous}\n"),
+            rank: Rank::Edge,
+            ..Section::default()
+        };
+    }
+    selection.push(section);
+    Ok(selection.render(offset, number))
 }
 
-fn render(kept: &BTreeMap<usize, String>, total: usize) -> Option<String> {
-    let mut selected =
-        String::from("[Selected lines. Use memory read with source_id for the original.]\n");
-    let mut last = 0;
-    let mut previous = None;
-    for (&number, line) in kept {
-        if previous == Some(line) && number < total {
-            continue;
-        }
-        if number > last + 1 {
-            writeln!(selected, "[lines {}-{} omitted]", last + 1, number - 1).ok()?;
-        }
-        writeln!(selected, "{number}: {line}").ok()?;
-        if selected.len() >= PREVIEW_BYTES {
-            return None;
-        }
-        last = number;
-        previous = Some(line);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn preview(text: &str) -> Option<String> {
+        let mut archive = Vec::new();
+        let selected = select(&mut text.as_bytes(), &mut archive, "inspect retryQueue").unwrap();
+        assert_eq!(archive, text.as_bytes());
+        selected
     }
-    Some(selected)
+
+    #[test]
+    fn a_match_never_cuts_a_fitting_source_listing() {
+        let mut text: String = (0..100)
+            .map(|n| format!("let number{n} = {};\n", n + 1))
+            .collect();
+        text.push_str("fn retryQueue() {}\n");
+        text.push_str(&text.replace("number", "second"));
+        assert!(preview(&text).is_none());
+        text.push_str(&" ".repeat(PREVIEW_BYTES - text.len()));
+        assert!(preview(&text).is_none());
+    }
+
+    #[test]
+    fn shortening_a_fitting_log_only_removes_long_duplicate_runs() {
+        let text = format!(
+            "{}unique checkpoint\n{}",
+            "starting job\n".repeat(180),
+            "still waiting\n".repeat(180)
+        );
+        let selected = preview(&text).unwrap();
+        assert!(selected.contains("181: unique checkpoint"));
+        assert!(selected.contains("361: still waiting"));
+        assert!(selected.len() + 512 <= text.len());
+    }
+
+    #[test]
+    fn noisy_matches_leave_room_for_later_hunks_and_diagnostics() {
+        let noise: String = (0..400)
+            .map(|n| format!("processed retryQueue item {n}\n"))
+            .collect();
+        let text = format!(
+            "begin
+{noise}fn retryQueue() {{
+    let count = 1;
+    dispatch(count);
+}}
+
+{noise}@@ -20,2 +20,2 @@ retryQueue
+ fn handler() {{
+-old
++new
+ unchanged
+
+{noise}error[E0425]: missing variable
+  --> src/lib.rs:12:4
+   |
+12 |     send(ticket);
+   |          ^^^^^^ not found
+
+{noise}test billing ... FAILED
+thread 'billing' panicked at check.rs:9
+assertion failed
+  left: 10
+ right: 20
+
+{noise}end
+"
+        );
+        let selected = preview(&text).unwrap();
+        assert!(selected.len() <= PREVIEW_BYTES);
+        for expected in [
+            "1: begin",
+            "fn retryQueue",
+            "dispatch(count)",
+            "@@ -20",
+            "-old",
+            "+new",
+            " unchanged",
+            "error[E0425]",
+            "^^^^^^ not found",
+            "test billing ... FAILED",
+            "right: 20",
+            ": end\n",
+        ] {
+            assert!(selected.contains(expected), "omitted {expected}");
+        }
+    }
 }

@@ -731,6 +731,7 @@ pub async fn respond(
             cancel,
             Some(helix_provider::Steering {
                 run: r.id.clone(),
+                parent: r.parent.clone(),
                 inbox,
                 durable_items,
             }),
@@ -848,6 +849,8 @@ pub async fn respond(
         }
         if status == "completed" && !public {
             let response = result.as_ref().unwrap_or(&Value::Null);
+            let billed = input.filter(|_| app.fixture || usage["missing_input_tokens"] == 0);
+            context_samples::reads::charge(db, app, r, turn, billed)?;
             fit::answered(db, r, size.load(std::sync::atomic::Ordering::Relaxed), response, input.filter(|_| count == 1))?;
         }
         db.execute("UPDATE requests SET stage=NULL,duration_ms=?,status=?,input=?,output=?,cached=?,attempts=? WHERE id=?", params![elapsed, status, input, output, cached, count, turn])?;

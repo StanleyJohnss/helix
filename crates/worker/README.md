@@ -15,6 +15,10 @@ Call `help` with `{"name":"workspace","topic":"code"}` for a Code Mode example a
 | `fetch` | Pass `tool: "cargo"` to download Rust dependencies. Helix runs `cargo fetch` in your home directory with the project’s manifest, skipping the project’s Cargo configuration. |
 | `wait_file` | `path` names a regular file. Helix watches the nearest existing directory for missing folders and the file. After 250 ms without writes, Helix reopens the path and verifies the same file version. A writer that pauses longer can appear finished. Prefer a final rename by the producer. |
 
+For plain inspection commands joined by `;`, newlines or pipes, an empty `rg`, `grep` or `git grep` search and a `diff` that found differences count as successful results (exit 0). The next inspection runs. If a successful `head` closes a pipe early, Helix accepts status 141 from a recognized stream producer upstream. It checks every pipeline stage and reports the last actual error. For example, `cat missing | grep name | head` still fails. Code Mode’s `bash()` uses the same rules.
+
+For a build, test, custom command, shell condition, substitution or file redirection other than `/dev/null`, Helix runs the whole script unchanged. Use `if grep ...`, `&&` or `||` to act on a match or difference yourself. `git diff --exit-code` keeps its normal status.
+
 All six operations accept an optional `fork` ID. The service selects the corresponding directory before launch. Local Code Mode helpers and nested calls, including extensions, inherit that directory. A nested workspace call can select another fork. The `jobs` list retains each job’s fork after completion.
 
 For `image` and `wait_file`, use a project path or a run file such as `$HELIX_SCRATCH/plot.png`. You can also reach other files through absolute paths, `..`, `$TMPDIR/plot.png`, `~/Desktop/plot.png` or `$HOME/Desktop/plot.png`. Helix expands these directory prefixes without interpreting filenames as shell commands. It resolves links and checks the destination before reading.
@@ -141,7 +145,7 @@ Bash, Code Mode and stdio MCP servers start with umask `022`. Ordinary files def
 
 Helix keeps its own OAuth credentials in Keychain. The launcher closes inherited service descriptors and removes the one-time update handshake from tool environments. Avoid printing private data. Command output flows unchanged to a private file with an 8 KiB preview. Code Mode holds the result of each nested Bash call in memory, so direct large downloads to files. Helix stops jobs whose output exceeds 128 MiB. Interactive input uses a queue of eight and a three-second delivery deadline. A timed-out write may leave partial input.
 
-For successful Bash and Code Mode calls, Helix can send a numbered excerpt to the model. Above 8 KiB, it selects the first and last eight lines, changes after runs of identical lines, recognized diagnostics and matches from the latest user message or assignment and the command. It includes one line on either side of a match. At 2–8 KiB it only shortens repetitive output or output with a match in the middle. The excerpt must save at least 512 bytes. It may miss relevant lines.
+For successful Bash and Code Mode calls, Helix can send a numbered excerpt to the model. Up to 8 KiB, it only collapses runs of at least eight identical lines when the formatted result saves at least 512 bytes. Above 8 KiB, it keeps the beginning and end and ranks blocks of code, diff hunks, compiler and test diagnostics and repeated matches from the prompt within an 8 KiB budget. It may miss relevant lines.
 
 Selection runs while copying the transcript and costs CPU for large text files. Failed commands, binary output, oversized lines and selections that do not fit keep the usual preview. The timeline and nested `tool()` calls also retain that preview. The model’s copy stays fixed on replay.
 

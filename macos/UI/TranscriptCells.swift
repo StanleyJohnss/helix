@@ -256,6 +256,7 @@ private struct TranscriptHost: NSViewRepresentable {
         if changed {
             if source.map({ $0.version != next.version || $0.connected != next.connected || $0.expanded != next.expanded }) ?? true {
                 rows = HelixPerf.time("rows") { HelixRow.make(session, expanded: draft.expanded) }
+                view.rail.lanes = HelixRow.lanes(in: rows)
             }
         }
         view.isHidden = rows.isEmpty
@@ -525,6 +526,7 @@ private struct TranscriptHost: NSViewRepresentable {
             tag += " \(agent.status) \(agent.title) \(agent.record.string("summary")) \(String(describing: agent.progress))"
             other = agent.record
             estimate = 56
+        case .continued(let agent): tag += "continued \(agent.hue)"; other = agent.record; estimate = 22
         case .returned(let agent): tag += "returned \(agent.hue)"; other = agent.record; estimate = 22
         case .group(let group): tag += "group \(group.kind) \(group.failures) \(group.running) \(group.title)"
         case .command(let operation): tag += "command \(operation.status)"

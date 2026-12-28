@@ -67,8 +67,8 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         ),
         tool(
             "jobs",
-            "List jobs/agents. Use job ID for results, stdin, eof:true or signal (INT/TERM/KILL).",
-            json!({"job":text,"stdin":text,"signal":text}),
+            "List jobs/agents. Use job ID for results, stdin, eof:true or signal (INT/TERM/KILL). With child ID: op cancel, steer an active agent with text, or continue a completed agent with text and optional budget.",
+            json!({"job":text,"stdin":text,"signal":text,"child":text,"op":text,"text":text,"budget":{"type":"integer"}}),
         ),
     ];
     if r.parent.is_none() {
@@ -96,10 +96,10 @@ pub fn definitions(r: &Run) -> Vec<Value> {
         ),
         tool("gmail", "Connected mailbox. Use help for actions and write requirements.", json!({"action":text})),
         tool("schedule", if r.standalone() {
-            "Schedule fresh chats sharing a new folder. Use help for triggers."
+            "List schedules (op:'list'), get one (op:'get', id) or schedule fresh chats sharing a new folder. Use help for triggers."
         } else {
-            "Schedule fresh chats in this project. Use help for triggers."
-        }, json!({"title":text,"prompt":text})),
+            "List schedules (op:'list'), get one (op:'get', id) or schedule fresh chats in this project. Use help for triggers."
+        }, json!({"op":text,"id":text,"title":text,"prompt":text})),
     ]);
     list
 }
@@ -178,7 +178,16 @@ pub async fn execute_with_preview(
                 "read" | "bytes" | "image" | "search" | "recall"
             ) =>
         {
-            sources::tool(app, r, &a, cancel).await
+            let data = sources::tool(app, r, &a, cancel).await?;
+            let op = s(&a["op"]);
+            if matches!(op, "read" | "recall")
+                && let Some(source) = data["source"]["id"].as_str()
+            {
+                app.transaction(|db| {
+                    crate::context_samples::reads::memory(db, app, r, id, op, source)
+                })?;
+            }
+            Ok(data)
         }
         "memory" if matches!(s(&a["op"]), "stats" | "plan") => {
             let (_publication, settings) = config::snapshot(&app.root);
@@ -222,7 +231,7 @@ pub async fn execute_with_preview(
             Ok(json!({"artifact_id":id,"revision":1}))
         }),
         "wait" => app.transaction(|db| waits::register(db, r, &a)),
-        "jobs" => jobs::execute(app, r, &a).await,
+        "jobs" => jobs::execute(app, r, id, &a).await,
         "agent" => agent::spawn_child(app, r, id, &a, progress, cancel).await,
         "workspace" => {
             match helix_worker::operation(&a)? {

@@ -1,6 +1,6 @@
 //! Persist a turn's calls and commit their results together before advancing the run.
 use super::{
-    repetition::{Repeated, Repeats, stop_repeating},
+    repetition::{self, Repeated, stop_repeating},
     replay::{TurnResults, turn_results},
     timeline::{prepare_command, tool_finished, tool_started},
 };
@@ -58,7 +58,6 @@ pub(super) async fn execute_turn(
     app: &App,
     r: &Run,
     turn: &str,
-    repeats: &mut Repeats,
     cancel: &CancellationToken,
 ) -> Result<bool> {
     let started = std::time::Instant::now();
@@ -255,7 +254,7 @@ pub(super) async fn execute_turn(
         let waiting = find(db, "SELECT wait_for FROM runs WHERE id=? AND wait_for IS NOT NULL", [&r.id])?.is_some();
         if pending(db, &r.id)? {
             // New input can change what the same call means.
-            *repeats = Repeats::default();
+            repetition::reset(db,&r.id)?;
             return Ok(true);
         }
         if !waiting && !results.is_empty() {
@@ -263,21 +262,22 @@ pub(super) async fn execute_turn(
                 // Input that was only posted has the same receipt whatever it did.
                 || observed.iter().any(|call| call.posted)
                 || waits::outstanding(db, r, "any")?;
-            return match repeats.observe(&observed, polling) {
+            return match repetition::observe(db,r,&observed, polling)? {
                 Repeated::No => Ok(true),
-                Repeated::Note => {
+                Repeated::Note(count) => {
                     r.history(db, &app.root).signal(&format!("repeated:{turn}"), &json!({
-                        "event":"repeated_calls", "count":repeats.count,
+                        "event":"repeated_calls", "count":count,
                         "note":"The last turns made the same calls and got the same results. Try a different approach. Use wait for running work. If something blocks the task, tell the user what it is."
                     }))?;
                     Ok(true)
                 }
-                Repeated::Stop => {
-                    stop_repeating(db, r, &app.root, turn, &observed[0], repeats.count)?;
+                Repeated::Stop(count) => {
+                    stop_repeating(db, r, &app.root, turn, count)?;
                     Ok(false)
                 }
             };
         }
+        repetition::reset(db,&r.id)?;
         // Code Mode can call more tools and needs a live run. Only a shell
         // command can continue independently after an interactive answer.
         let implicit_wait = if r.can_leave_shell_running() && answered(output) {
@@ -302,7 +302,6 @@ pub(super) async fn execute_turn(
             return Ok(true);
         } else {
             if followups::release(db, &r.id)? {
-                *repeats = Repeats::default();
                 return Ok(true);
             }
             if let Some(changes) = changes {

@@ -8,7 +8,7 @@ struct HelixRow: Identifiable {
         case header(disclosure: Bool), tail(disclosure: Bool)
         case question(answerEvent: Int64?)
         case edits(HelixTurnEdits)
-        case agent(HelixActivityItem)
+        case agent(HelixActivityItem), continued(HelixActivityItem)
         case returned(HelixActivityItem)
         case group(HelixOperationGroup)
         case command(HelixOperation)
@@ -28,7 +28,7 @@ struct HelixRow: Identifiable {
     var inset: CGFloat {
         if nested { return 19 }
         switch kind {
-        case .step, .summary, .wake, .returned, .group, .command, .halt, .research: return 10
+        case .step, .summary, .wake, .returned, .continued, .group, .command, .halt, .research: return 10
         default: return 0
         }
     }
@@ -145,6 +145,7 @@ struct HelixRow: Identifiable {
             if assigned.contains(run) {
                 switch event.string("kind") {
                 case "ask", "answer", "artifact", "error": break
+                case "activity" where event.object("data").flag("continued"): break
                 default: continue
                 }
             } else if agents[run] != nil, event.string("kind") == "activity", event.object("data").string("tool") == "agent" {
@@ -244,9 +245,16 @@ struct HelixRow: Identifiable {
                         flushActions()
                         add(.agent(agent), "agent-" + agentID, agent.event, detail: true)
                     }
+                    // A continuation keeps the child ID and has a new receipt.
+                    if !isRoot && data.string("tool") == "agent_message" && data.flag("continued") {
+                        flushActions()
+                        add(.continued(agent), "continue-\(event.number("id"))", event, detail: true)
+                    }
                     if isRoot && kind == "job" && ["completed", "failed", "interrupted", "cancelled"].contains(data.string("status")) {
                         flushActions()
-                        add(.returned(agent), "return-" + agentID, event, detail: true)
+                        let key = "return-" + agentID
+                        let revision = data.number("revision")
+                        add(.returned(agent), revision > 1 ? key + "-\(revision)" : key, event, detail: true)
                     }
                     if !["ask", "answer", "artifact", "error"].contains(kind) { continue }
                 }
@@ -335,5 +343,57 @@ struct HelixRow: Identifiable {
             }
         }
         return rows
+    }
+}
+
+/// Anchored to the visible assignment and receipt, not to a guessed row
+/// height. The same lane stays open through grouped tools and split Markdown.
+struct HelixThreadLane {
+    enum Edge { case start, through, join, stop, fail, open }
+    let hue: HelixHue
+    let column: Int
+    var edge: Edge
+}
+
+extension HelixRow {
+    static func lanes(in rows: [HelixRow]) -> [String: [HelixThreadLane]] {
+        var result: [String: [HelixThreadLane]] = [:]
+        var active: [String: HelixThreadLane] = [:]
+        for (index, row) in rows.enumerated() {
+            var closed: String?
+            switch row.kind {
+            case .agent(let agent), .continued(let agent):
+                let taken = Set(active.values.map(\.column))
+                var column = 1
+                while taken.contains(column) { column += 1 }
+                active[agent.id] = HelixThreadLane(hue: agent.hue, column: column, edge: .start)
+            case .returned(let agent):
+                active[agent.id]?.edge = switch row.record.object("data").string("status") {
+                case "cancelled": .stop
+                case "failed", "interrupted": .fail
+                default: .join
+                }
+                closed = agent.id
+            case .halt:
+                for key in active.keys { active[key]?.edge = .stop }
+            default: break
+            }
+            guard !active.isEmpty else { continue }
+            let last = index + 1 == rows.endIndex || rows[index + 1].owner != row.owner
+            if last {
+                for key in active.keys where active[key]?.edge == .through { active[key]?.edge = .open }
+            }
+            result[row.id] = active.values.sorted { $0.column < $1.column }
+            if last { active.removeAll(keepingCapacity: true) }
+            else if case .halt = row.kind { active.removeAll(keepingCapacity: true) }
+            else if let closed { active.removeValue(forKey: closed) }
+            else {
+                switch row.kind {
+                case .agent(let agent), .continued(let agent): active[agent.id]?.edge = .through
+                default: break
+                }
+            }
+        }
+        return result
     }
 }

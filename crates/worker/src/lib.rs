@@ -1,4 +1,6 @@
 //! Local macOS jobs. The service owns credentials, history and cancellation.
+mod inspection;
+pub use inspection::bash_input;
 mod launch;
 pub use launch::{check_install_path, project_root, user_command, user_env};
 
@@ -222,8 +224,7 @@ impl Worker {
             "bash" => {
                 let command = text(&args, "command")?;
                 ensure!(!command.contains('\0'), "NUL in Bash command");
-                let mut bytes = command.as_bytes().to_vec();
-                bytes.push(0);
+                let mut bytes = bash_input(command);
                 if let Some(stdin) = optional(&args, "stdin") {
                     bytes.extend_from_slice(
                         stdin.as_str().context("Expected stdin text")?.as_bytes(),
@@ -405,7 +406,7 @@ pub fn help() -> Value {
     json!({
         "bash": {
             "example": {"op":"bash","command":"cat","stdin":"hello\n","background":true},
-            "input":"Bash -e -o pipefail in the project. Optional stdin text. interactive:true queues a job with piped input. Use jobs with {job,stdin} and close with eof:true."
+            "input":"Bash -e -o pipefail in the project. In simple inspection lists, no matches (rg, grep, git grep), differences (diff), and early head reads are normal results. Use explicit shell conditions to branch on status. Optional stdin text. interactive:true queues a job with piped input. Use jobs with {job,stdin} and close with eof:true."
         },
         "background":"Use background:true without shell &. Call wait with {for:'job:ID'} when you need its result; in an interactive lead task, omit wait to leave a Bash job running after your final reply. Optional timeout_secs (positive integer) covers the whole job.",
         "code": {

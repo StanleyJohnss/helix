@@ -208,6 +208,7 @@ pub fn daily(app: &App) -> Result<()> {
     }
     drop(db);
     documents::sweep(app);
+    retire_update_markers(&app.root, now())?;
     for category in ["spool", "working-memory"] {
         let base = app.root.join(category);
         if !direct_dir(&app.root, &base) {
@@ -255,5 +256,55 @@ pub fn daily(app: &App) -> Result<()> {
     let checkpoint = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
     db.busy_timeout(Duration::from_secs(4))?;
     checkpoint?;
+    Ok(())
+}
+
+// The installer waits up to 20 seconds for the two process IDs. A day
+// leaves the current startup handshake alone, including after a rollback.
+fn retire_update_markers(root: &Path, at: i64) -> Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(build) = name.to_str().and_then(|s| s.strip_prefix("update-ready-")) else {
+            continue;
+        };
+        if build.is_empty() || !build.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = path.symlink_metadata()?;
+        if !meta.is_file() || meta.mtime() > at - DAY || meta.len() > 22 {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if text.lines().count() == 2 && text.lines().all(|line| line.parse::<u32>().is_ok()) {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn only_expired_update_receipts_are_retired() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    for name in ["update-ready-42", "update-ready-notes", "update-ready-43"] {
+        fs::write(
+            root.path().join(name),
+            if name.ends_with("43") {
+                "Notes"
+            } else {
+                "87\n32\n"
+            },
+        )?;
+    }
+    let marker = root.path().join("update-ready-42");
+    let written = marker.metadata()?.mtime();
+    retire_update_markers(root.path(), written)?;
+    assert!(marker.exists());
+    retire_update_markers(root.path(), written + DAY)?;
+    assert!(!marker.exists());
+    assert_eq!(fs::read_dir(root.path())?.count(), 2);
     Ok(())
 }

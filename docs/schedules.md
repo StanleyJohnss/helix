@@ -10,6 +10,8 @@ A schedule can also start [on new mail or a folder change](../macos/Planner/READ
 
 The [Scheduled Tasks interface](../macos/Planner/README.md) manages the [local calendar](../crates/calendar/README.md). At the owner’s request, the agent creates a schedule with task instructions and a run time. Tasks in a project keep the link to its folder. Outside a project, Helix assigns each scheduled task its own folder. All runs of that task share the files there, and each run gets its own chat. Follow-ups in those chats use the same folder. Deleting a chat leaves the files available to future runs. You can clarify missing details in chat. The [service setup and removal guide](../macos/System/README.md) covers signing requirements and hardware checks.
 
+The `schedule` tool accepts `{"op":"list"}` for a summary of the current ChatGPT profile’s schedules across projects. Supply `project` to filter the list. Use `{"op":"get","id":"…"}` for the full instructions and latest run. Only `create` or a request without an operation can create a schedule.
+
 New tasks default to **Local continuation**. To select **Persistent**, first complete a successful request in that mode in a chat using the same ChatGPT profile. Existing tasks keep their selected mode when the status is **Not tested**.
 
 **Run Now** starts a new chat with the same instructions, profile and folder. Run history labels an extra run **Manual run** and tracks its tokens separately. It preserves the next deadline and Mac wake request. A paused task stays paused. You can repeat a completed one-time task without setting a new date. If a run is already due, the button starts one run covering all outstanding deadlines. You cannot start another run while one is active.

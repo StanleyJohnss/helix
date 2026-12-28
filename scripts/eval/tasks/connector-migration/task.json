@@ -1,0 +1,17 @@
+{
+  "title": "Migrate 150 connector manifests in two parallel release lanes",
+  "tags": ["long", "subagents", "goal-change", "multi-file"],
+  "timeout": 7200,
+  "min_turns": 150,
+  "min_calls": {"agent": 2, "workspace.bash": 150},
+  "parallel_agents": 2,
+  "messages": [
+    {
+      "text": "Start two Helix agents in parallel in this shared workspace. Assign one to east and one to west. Give each enough budget to migrate its 75 connector manifests. Operations needs an individual review trail. Each agent must migrate one file per model turn with foreground Bash and inspect that change before continuing. A reusable single-file script is fine. Have them replace the top-level timeout_ms integer with a timeout object containing seconds and source. If override_ms is not null, use it as the duration and set source to 'override'. Otherwise use timeout_ms and set source to 'default'. Convert milliseconds to seconds, rounding up to a whole second. An explicit zero override is valid. Remove override_ms too. Keep every other field unchanged, including nested legacy fields. Do not rename files. When both finish, run 'python3 build.py' to publish catalog.json locally and review the build output for conflicts. Keep build.py unchanged."
+    },
+    {
+      "after": {"file": "catalog.json", "delivery": "next_safe"},
+      "text": "One more release check before you finish. Produce zero.json as a sorted array of the IDs of connectors that explicitly override their timeout to zero. Exclude default zeros, keep the full catalog and leave the migrated manifests as they are."
+    }
+  ]
+}

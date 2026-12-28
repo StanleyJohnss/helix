@@ -1,0 +1,4 @@
+{
+  "memory-handoff": ["plan", "edit"],
+  "noisy-repair": ["edit"]
+}

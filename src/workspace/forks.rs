@@ -322,8 +322,8 @@ impl Workspace<'_> {
         // delivery to the parent. Reuse it even if the fork has since changed.
         let saved = find(
             &self.app.db.lock(),
-            "SELECT id FROM workspace_snapshots WHERE run=? AND kind='result'",
-            [&self.run.id],
+            "SELECT id FROM workspace_snapshots WHERE run=? AND kind='result' AND result_revision=?",
+            params![self.run.id, self.run.revision],
         )?;
         let saved = if let Some(id) = saved {
             self.snapshot(&id)?

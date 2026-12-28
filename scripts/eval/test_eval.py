@@ -2,9 +2,11 @@
 """Checks of the runner itself. The checkers have `eval.py prove`."""
 
 import argparse
+from contextlib import closing
 import io
 import json
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -26,6 +28,62 @@ def result(**tasks):
 
 
 class Numbers(unittest.TestCase):
+    def test_cache_drops_follow_each_lane_and_rereads_count_once_per_turn(self):
+        with tempfile.TemporaryDirectory() as home:
+            service = argparse.Namespace(home=Path(home))
+            with closing(sqlite3.connect(service.home / "history.sqlite3")) as db:
+                db.executescript("""
+                    CREATE TABLE runs(id, thread, parent);
+                    CREATE TABLE requests(id, run, kind DEFAULT 'model', status DEFAULT 'completed',
+                        duration_ms, attempts DEFAULT 1, input DEFAULT 100, cached, output DEFAULT 1);
+                    CREATE TABLE calls(id, run, turn, started);
+                    INSERT INTO runs VALUES ('a','t',NULL),('b','t','a'),('c','t','a'),('d','t',NULL);
+                    INSERT INTO requests(id,run,cached) VALUES (1,'a',90),(2,'b',70),(3,'c',5),
+                        (4,'b',80),(5,'d',30);
+                    INSERT INTO requests(id,run,cached,attempts) VALUES (6,'c',4,2),(7,'c',3,1);
+                    INSERT INTO calls VALUES ('x','b',4,1),('y','b',4,1);
+                """)
+                old = runner.model_turns(service, "t")
+                db.executescript("""
+                    ALTER TABLE requests ADD COLUMN transport;
+                    ALTER TABLE requests ADD COLUMN replay_reason;
+                    ALTER TABLE requests ADD COLUMN previous_response_id;
+                    ALTER TABLE requests ADD COLUMN matched_prefix_bytes;
+                    ALTER TABLE requests ADD COLUMN matched_prefix_ratio;
+                    UPDATE requests SET transport='ws_full',replay_reason='first_turn';
+                    UPDATE requests SET transport='ws_delta',replay_reason=NULL WHERE id=4;
+                    UPDATE requests SET replay_reason='ws_idle_drop' WHERE id=5;
+                    UPDATE requests SET replay_reason='in_flight_steer' WHERE id=6;
+                    CREATE TABLE read_samples(request_id, truncated_reads, truncated_recalls,
+                        ccm_full, repeated_sources, repeated_files, rereads, reread_turns, reread_input_tokens);
+                    INSERT INTO read_samples VALUES (4,1,1,1,1,0,2,1,100);
+                """)
+            turns = runner.model_turns(service, "t")
+        usage = dict(input=700, cached=282, requests=8)
+        found = runner.compare(result(a=[outcome(model_turns=old, **usage)]),
+                               result(a=[outcome(model_turns=turns, **usage)]))
+        before, after = found["before"], found["after"]
+        self.assertIsNone(before["ws_delta_share"])
+        self.assertIsNone(before["rereads"])
+        self.assertEqual(after["root_cache_share"], .6)
+        self.assertEqual(after["subagent_cache_share"], .324)
+        self.assertEqual(after["ws_delta_share"], .1429)
+        self.assertEqual(after["replay_reasons"]["in_flight_steer"], 1)
+        self.assertEqual(after["cache_comparisons"], 2)
+        self.assertEqual(after["cache_drops"], {"ws_idle_drop": 1})
+        self.assertEqual((after["rereads"], after["reread_turns"], after["reread_input_tokens"]), (2, 1, 100))
+        self.assertEqual(after["uncached"], 418)
+        self.assertIn("ws_idle_drop", runner.table(found))
+
+    def test_scripted_and_required_memory_calls_do_not_count_as_autonomous(self):
+        calls = {"memory.plan": 1, "memory.edit": 2}
+        samples = [outcome(tool_calls=calls, prompted_memory=label)
+                   for label in (None, runner.PROMPTED_MEMORY["memory-handoff"],
+                                 runner.PROMPTED_MEMORY["noisy-repair"], [])]
+        counts = runner.context_metrics(samples)
+        self.assertEqual((counts["autonomous_memory_plan"], counts["autonomous_memory_edit"]), (2, 2))
+        self.assertIsNone(runner.context_metrics(samples[:2])["autonomous_memory_edit"])
+
     def test_tokens_leave_out_attempts_with_missing_counts(self):
         self.assertEqual(runner.total([outcome(), outcome(input=3000)])["cache_share"], 0.2)
         found = runner.total([outcome(), outcome(input=9, missing=1)])
@@ -110,6 +168,7 @@ class Numbers(unittest.TestCase):
             (task["folder"] / "check.py").write_text("one")
             first = runner.version(task)
             (task["folder"] / "solutions.json").write_text("{}")
+            (task["folder"] / "solutions.py").write_text("def solutions(): return {}")
             self.assertEqual(runner.version(task), first)
             (task["folder"] / "check.py").write_text("two")
             self.assertNotEqual(runner.version(task), first)
@@ -244,6 +303,15 @@ class Runs(unittest.TestCase):
             {"text": "Go"}, {"text": "More", "after": {"file": "never"}}])
         self.assertTrue(found["passed"], found)
         self.assertEqual(found["requests"], 4)
+
+    def test_mid_run_followup_requires_delivery_to_the_original_run(self):
+        messages = [{"text": "Go"}, {"text": "More", "after": {"file": "signal", "delivery": "next_safe"}}]
+        found = self.play(["touch done"], messages=messages)
+        self.assertIn("missed", found["problems"][0])
+        found = self.play(["touch done signal", dict(name="wait", args={"for": "timer", "seconds": 3})],
+                          messages=messages, min_root_turns=4, min_turns=4)
+        self.assertEqual(found["problems"], ["Expected at least 4 completed model turns",
+                                             "Expected at least 4 completed root turns"])
 
     def test_an_error_keeps_the_finished_attempts(self):
         def task(name, **values):

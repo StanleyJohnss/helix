@@ -91,7 +91,7 @@ Click [**Usage**](../macos/Settings/README.md#usage-limits) to the left of the g
 
 Click the model to open the effort picker and a menu of models available to the current account. Use a labeled stop on the slider to choose a fixed effort. Turn on **Persistent** or drag past the right edge to activate it. A night sky opens from the knob. Turning **Persistent** off restores the previous effort.
 
-The account catalog determines which speeds appear. One speed gets a switch. Several speeds appear as a choice between **Standard** and the catalog names. If none are available, the row stays hidden. Speed applies to the whole task, including its agents, and is disabled in Persistent. Helix shows only the effort levels, speeds and Persistent support available for the chosen model and plan. Opening the picker refreshes a catalog older than 15 minutes.
+The account catalog determines which speeds appear. One speed gets a switch. Several speeds appear as a choice between **Standard** and the catalog names. If none are available, the row stays hidden. Speed is disabled in Persistent. Agents inherit the task’s speed unless their [role file](../macos/UI/README.md#agent-types) specifies another. Helix shows only the effort levels, speeds and Persistent support available for the chosen model and plan. Opening the picker refreshes a catalog older than 15 minutes.
 
 ### Settings and interactive replies
 

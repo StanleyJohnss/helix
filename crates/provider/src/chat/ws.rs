@@ -39,6 +39,8 @@ use tokio_util::sync::CancellationToken;
 
 pub struct Steering {
     pub run: String,
+    /// A completed child can continue under this same lead until the lead exits.
+    pub parent: Option<String>,
     /// Number of replay items before this turn's temporary reminders and excerpts.
     pub durable_items: usize,
     pub inbox: mpsc::Receiver<Steer>,
@@ -61,6 +63,7 @@ const IDLE: Duration = Duration::from_secs(15 * 60);
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 
 struct Parked {
+    parent: Option<String>,
     scope: Option<String>,
     finished: bool,
     resume: tokio_util::sync::DropGuard,
@@ -75,20 +78,28 @@ impl Provider {
     /// after the service deleted a run or while it holds a write transaction.
     pub fn finish_run(&self, run: &str) {
         for account in self.0.state.all() {
-            account.session.sockets.parked().remove(run);
+            account
+                .session
+                .sockets
+                .parked()
+                .retain(|id, entry| id != run && entry.parent.as_deref() != Some(run));
         }
     }
 
-    /// Only a completed lead can hand a socket to the next run. Never
-    /// transfer a pending steer or a lane without an explicit history key.
+    /// Keep a completed child's socket for that agent alone. A completed
+    /// lead releases all its children and can pass its socket to a new run.
+    /// Never transfer a pending steer or a lane without a history key.
     pub fn handoff(&self, account: &str, run: &str) {
         if let Ok(account) = self.0.state.get(account) {
             let mut pool = account.session.sockets.parked();
+            pool.retain(|_, entry| entry.parent.as_deref() != Some(run));
             if let Some(mut parked) = pool.remove(run)
                 && parked.scope.is_some()
             {
-                pool.retain(|_, entry| !entry.finished || entry.scope != parked.scope);
-                parked.finished = true;
+                if parked.parent.is_none() {
+                    pool.retain(|_, entry| !entry.finished || entry.scope != parked.scope);
+                    parked.finished = true;
+                }
                 pool.insert(run.to_owned(), parked);
             }
         }
@@ -123,16 +134,18 @@ impl Pool {
 
     fn park(
         session: &Arc<crate::state::Session>,
-        run: String,
+        steering: &Steering,
         scope: Option<String>,
         mut lane: Lane,
     ) {
+        let run = steering.run.clone();
         let released = CancellationToken::new();
         let (send, ready) = oneshot::channel();
         let transferable = lane.connected.as_ref().is_some_and(|c| c.pending.is_none());
         session.sockets.parked().insert(
             run.clone(),
             Parked {
+                parent: steering.parent.clone(),
                 scope: scope.filter(|_| transferable),
                 finished: false,
                 resume: released.clone().drop_guard(),
@@ -712,7 +725,7 @@ impl Turn<'_> {
             body["image"]["context_compression"] = json!(compression);
         }
         if lane.connected.is_some() || lane.compression.is_some() {
-            Pool::park(session, steering.run.clone(), scope, lane);
+            Pool::park(session, steering, scope, lane);
         }
         Ok(reply)
     }

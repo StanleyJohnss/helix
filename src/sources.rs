@@ -174,10 +174,21 @@ pub async fn viewer(app: &App, args: &Value, command: bool) -> Result<Value> {
     result.finish(&check(&db)?.context(&db, &app.root)?)
 }
 
+pub fn full_preview(args: &Value) -> bool {
+    match s(&args["op"]) {
+        "bash" => s(&args["command"]).contains("# CCM_FULL"),
+        "code" => s(&args["script"]).contains("// CCM_FULL"),
+        _ => false,
+    }
+}
+
 pub fn preview_command(args: &Value) -> Option<String> {
+    if full_preview(args) {
+        return None;
+    }
     let command = match s(&args["op"]) {
-        "bash" if !s(&args["command"]).contains("# CCM_FULL") => args["command"].as_str(),
-        "code" if !s(&args["script"]).contains("// CCM_FULL") => args["script"].as_str(),
+        "bash" => args["command"].as_str(),
+        "code" => args["script"].as_str(),
         _ => None,
     }?;
     Some(clip(command, 4096))

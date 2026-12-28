@@ -141,8 +141,7 @@ fn shell(script: &str) -> Result<String> {
         .stderr(writer)
         .spawn()?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(script.as_bytes())?;
-        stdin.write_all(&[0])?;
+        stdin.write_all(&helix_worker::bash_input(script))?;
     }
     let mut output = Vec::new();
     reader.read_to_end(&mut output)?;

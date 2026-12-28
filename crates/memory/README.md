@@ -50,6 +50,12 @@ After a tool exchange, the service records one reading such as `[Helix previous 
 
 `memory stats` includes `last_edit` for the most recent measured change in this uninterrupted run, or null. It compares the old and new selection against the same memory history, before adding folders, guidance and temporary hints. It includes serialized byte counts, common prefix size, available output estimates and the provider's reported usage on the edited request. Computing these numbers requires a second replay only when the revision changes. The service saves counters and operation names in `context_samples` alongside the request ledger. Deleting a request removes its sample.
 
+## Command previews
+
+A successful Bash or Code Mode transcript up to 8 KiB stays complete even when a prompt word matches a line in the middle. Starting at 2 KiB, Helix can collapse a run of at least eight identical lines if the numbered result saves at least 512 bytes. Every distinct line stays visible.
+
+For longer text Helix reserves space at both ends and ranks sections within the 8 KiB budget. A compiler or test diagnostic keeps its context, and a declaration or diff hunk matching the question or command outranks a plain text match. Later occurrences still count. Blank lines, new declarations and hunk headers split sections. Sections longer than about 1 KiB can split between lines. Previews may still omit relevant details. Use the [worker overrides](../worker/README.md) for the usual head and tail, or read the complete transcript by source ID. The archive always keeps the original bytes.
+
 ## Planning a batch
 
 Helix implements the [CCM approach by Kiwunaka](https://github.com/Kiwunaka/codex-context-manager/blob/b1862768c137ebcb49b3198fe4523adb0c2e41e8/docs/design.md) in Rust using its own service, archive and revision history. [Command previews](../worker/README.md) are selected once on delivery. Subsequent changes to past results require an explicit edit.

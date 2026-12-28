@@ -11,6 +11,11 @@ pub struct Kind {
     pub name: String,
     description: String,
     pub effort: Option<String>,
+    pub fork: bool,
+    pub budget: Option<i64>,
+    pub speed: Option<String>,
+    pub model: Option<String>,
+    pub context_window: Option<u64>,
     source: &'static str,
     body: String,
 }
@@ -48,15 +53,35 @@ fn load(path: &Path, source: &'static str) -> Result<Kind> {
     let description = prompts::described(&lines).map(|d| d.1).unwrap_or_default();
     ensure!(!description.is_empty(), "Add a description to the header");
     ensure!(!body.trim().is_empty(), "Add instructions below the header");
-    let effort = lines
-        .iter()
-        .find_map(|line| line.strip_prefix("effort:"))
-        .map(|value| prompts::unquote(value.trim()))
-        .filter(|value| !value.is_empty());
+    let field = |key: &str| {
+        lines
+            .iter()
+            .find_map(|line| line.strip_prefix(key))
+            .map(|value| prompts::unquote(value.trim()))
+            .filter(|value| !value.is_empty())
+    };
+    let fork = match field("workspace:").as_deref() {
+        None => false,
+        Some("fork") => true,
+        _ => bail!("Use workspace: fork or omit workspace"),
+    };
+    let budget = field("budget:")
+        .map(|n| {
+            n.parse::<i64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .context("Use a positive integer budget")
+        })
+        .transpose()?;
     Ok(Kind {
         name,
         description,
-        effort,
+        effort: field("effort:"),
+        fork,
+        budget,
+        speed: field("speed:"),
+        model: field("model:"),
+        context_window: None,
         source,
         body: body.trim().to_owned(),
     })
@@ -157,13 +182,14 @@ pub async fn help(app: &App, r: &Run, help: &mut Value) -> Result<()> {
     let (kinds, issues) = catalog(app, r).await?;
     if !kinds.is_empty() {
         help["type"] = json!(
-            "Optional. Adds the owner's instructions for that role to the subagent. Give the assignment in task as usual."
+            "Optional. A role can require a fork, cap the budget and select the model, speed and effort. Give the assignment in task as usual."
         );
         help["types"] = kinds
             .values()
             .map(|k| {
                 json!({"name":k.name,"description":clip(&k.description, 300),
-                       "effort":k.effort,"source":k.source})
+                       "workspace":k.fork.then_some("fork"),"budget":k.budget,"effort":k.effort,
+                       "speed":k.speed,"model":k.model,"source":k.source})
             })
             .collect();
     }
@@ -173,7 +199,7 @@ pub async fn help(app: &App, r: &Run, help: &mut Value) -> Result<()> {
     Ok(())
 }
 
-/// The type a new subagent asked for, with an effort its model supports.
+/// Resolve the role only at launch. The tool accepts a type, never a model override.
 pub async fn chosen(app: &App, r: &Run, args: &Value) -> Result<Option<Kind>> {
     let Some(value) = args.get("type").filter(|v| !v.is_null()) else {
         return Ok(None);
@@ -191,12 +217,19 @@ pub async fn chosen(app: &App, r: &Run, args: &Value) -> Result<Option<Kind>> {
     if r.mode == "persistent" {
         // Persistent has no fixed effort, and a subagent keeps its mode.
         kind.effort = None;
-    } else if kind.effort.is_some() {
-        let ask = json!({"account":r.account,"model":r.model,"effort":kind.effort});
-        commands::validate_accounts(app, &ask).map_err(|e| {
-            let effort = kind.effort.as_deref().unwrap_or_default();
-            anyhow::anyhow!("{}/{name}.md asks for effort {effort}. {e}", kind.source)
-        })?;
+    }
+    if kind.effort.is_some() || kind.model.is_some() || kind.speed.is_some() {
+        let speed = kind
+            .speed
+            .as_ref()
+            .or(r.speed.as_ref())
+            .filter(|id| *id != "standard");
+        let ask = json!({"account":r.account, "mode":r.mode,
+            "model":kind.model.as_ref().or(r.model.as_ref()),
+            "effort":kind.effort.as_ref().or(r.effort.as_ref()),"speed":speed});
+        let (_, model) = commands::validate_accounts(app, &ask)
+            .map_err(|e| anyhow::anyhow!("{}/{name}.md: {e}", kind.source))?;
+        kind.context_window = model["context_window"].as_u64();
     }
     Ok(Some(kind))
 }

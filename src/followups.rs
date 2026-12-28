@@ -129,6 +129,28 @@ pub fn queue(
     Ok(json!({"id": id}))
 }
 
+/// Use the same queue and acknowledgement protocol as a user follow-up.
+/// Attribute the instruction to the lead in both the wire item and the timeline.
+pub fn from_lead(
+    db: &Connection,
+    child: &Run,
+    id: &str,
+    text: &str,
+    continued: bool,
+) -> Result<()> {
+    let parent = child.parent.as_deref().context("Expected a child agent")?;
+    let message = json!({"id":id,"run":child.id,"revision":child.revision,"account":child.account,
+        "text":format!("[Helix follow-up from the lead agent]\n{text}"), "parent":parent,
+        "continued":continued, "at":now(),"status":"queued","delivery":"next_safe","files":[]});
+    notify(
+        db,
+        &child.id,
+        &format!("followup:{id}"),
+        "followup",
+        &message,
+    )
+}
+
 /// Image steers can lose the warm prefix on the server's automatic successor.
 /// Check the first eligible message *before* filtering images so later text
 /// cannot overtake it. Older attachments lack a classification and take the
@@ -378,11 +400,11 @@ pub fn include(
         row["source"] == source && message["run"] == r.id,
         "Invalid follow-up owner."
     );
-    if r.parent.is_some()
-        || r.id != r.root_run
+    if message["parent"].as_str() != r.parent.as_deref()
+        || r.parent.as_deref().unwrap_or(&r.id) != r.root_run
         || message["revision"] != r.revision
         || message["account"] != r.account
-        || (r.scheduled && !helix_calendar::current(db, &r.id, now())?)
+        || (r.scheduled && !helix_calendar::current(db, &r.root_run, now())?)
     {
         return undelivered(db, &r.id, message, "superseded");
     }
@@ -394,6 +416,12 @@ pub fn include(
     // The event is stamped on delivery. The chat shows when the message was sent.
     let mut data = json!({"followup_id":id,"status":"included","source_id":source_id,"screens":screens,"files":files,"paths":message["files"],"sent_at":message["at"]});
     with_context(&mut data, selected(message));
+    if let Some(parent) = &r.parent {
+        data["parent"] = json!(parent);
+        data["tool"] = json!("agent_message");
+        data["continued"] = message["continued"].clone();
+        return event_once(db, &r.id, "activity", text, data, Some(&source));
+    }
     event_once(db, &r.id, "user", text, data, Some(&source))
 }
 
