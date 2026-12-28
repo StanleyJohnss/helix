@@ -27,6 +27,9 @@ struct Turn {
     ttfb_ms: Option<u64>,
     stream_ms: Option<u64>,
     retries: u64,
+    cache_write_tokens: Option<u64>,
+    cache_write_30m_tokens: Option<u64>,
+    cache_write_12h_tokens: Option<u64>,
     #[serde(flatten)]
     route: Option<Transport>,
     reads: Counts,
@@ -134,6 +137,11 @@ impl Drop for Request<'_> {
             .as_ref()
             .map(|meter| meter.timings(end))
             .unwrap_or_default();
+        let usage = self
+            .attempts
+            .as_ref()
+            .map(|a| a.snapshot())
+            .unwrap_or_default();
         let admitted = self.admitted.unwrap_or(end);
         let row = Turn {
             at_ms: self.at_ms,
@@ -154,6 +162,9 @@ impl Drop for Request<'_> {
             ttfb_ms: times.map(|(wait, _)| ms(wait)),
             stream_ms: times.map(|(_, stream)| ms(stream)),
             retries: attempts.saturating_sub(1),
+            cache_write_tokens: usage["cache_write_tokens"].as_u64(),
+            cache_write_30m_tokens: usage["cache_write_30m_tokens"].as_u64(),
+            cache_write_12h_tokens: usage["cache_write_12h_tokens"].as_u64(),
             route: self
                 .attempts
                 .as_ref()

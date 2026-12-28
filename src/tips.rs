@@ -416,7 +416,10 @@ fn settle(app: &Service, job: &Job, response: Option<&Value>, usage: &Value) -> 
     // After midnight the file may belong to the next day already.
     if state["day"] == job.day {
         state["usage"] = json!({"input":usage["input_tokens"],"output":usage["output_tokens"],
-            "requests":usage["requests"],"missing":usage["incomplete"]});
+            "requests":usage["requests"],"missing":usage["incomplete"],
+            "cache_write_tokens":usage["cache_write_tokens"],
+            "cache_write_30m_tokens":usage["cache_write_30m_tokens"],
+            "cache_write_12h_tokens":usage["cache_write_12h_tokens"]});
         save(app, &state)?;
     }
     let mut request = app.tips.request.lock();
