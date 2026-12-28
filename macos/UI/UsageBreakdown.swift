@@ -153,6 +153,15 @@ import SwiftUI
             if let input = row["input"] as? NSNumber, let cached = row["cached"] as? NSNumber {
                 note("\(cached.int64Value.formatted()) of \(input.int64Value.formatted()) input tokens cached")
             }
+            if let writes = row["cache_write_tokens"] as? NSNumber {
+                let count = writes.int64Value.formatted()
+                if writes.int64Value > 0, let short = row["cache_write_30m_tokens"] as? NSNumber,
+                   let long = row["cache_write_12h_tokens"] as? NSNumber {
+                    note("Tokens written to cache · \(count) (30 min · \(short.int64Value.formatted()), 12 hr · \(long.int64Value.formatted()))")
+                } else {
+                    note("Tokens written to cache · \(count)")
+                }
+            }
             if row.number("attempts") > 1 { note("\(row.number("attempts")) attempts · Last transport shown") }
         }
         .font(.callout)

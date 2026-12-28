@@ -13,7 +13,7 @@ const CHATS: usize = 20;
 
 /// Standard API USD per million uncached input, cached input and output tokens.
 /// https://developers.openai.com/api/docs/pricing (December 2026) and each
-/// model's reference. This comparison excludes tool and cache-write premiums.
+/// model's reference. This comparison excludes tool and speed premiums.
 /// ChatGPT does not report the subscription's dollar cost in the token ledger.
 pub(crate) fn rates(model: &str) -> Option<(f64, f64, f64)> {
     match model {
@@ -27,6 +27,13 @@ pub(crate) fn rates(model: &str) -> Option<(f64, f64, f64)> {
     }
 }
 
+/// The input total already includes writes at the ordinary rate. Only
+/// add the premium (1.25x for 30 minutes, 2.5x for 12 hours) in input units.
+/// Without a TTL breakdown use the default 30-minute rate.
+pub(crate) fn write_premium(writes: f64, extended: f64) -> f64 {
+    0.25 * (writes - extended) + 1.5 * extended
+}
+
 pub fn measure(db: &Connection, runs: &mut [Value]) -> Result<()> {
     if runs.is_empty() {
         return Ok(());
@@ -36,7 +43,9 @@ pub fn measure(db: &Connection, runs: &mut [Value]) -> Result<()> {
         "SELECT coalesce(sum(q.attempts),0),coalesce(sum(q.duration_ms),0),
         (SELECT input FROM requests WHERE run=j.value AND kind='model' AND status='completed' AND attempts=1 AND input IS NOT NULL ORDER BY rowid DESC LIMIT 1),
         count(q.cached),total(q.input-q.cached) FILTER (WHERE q.input>272000),
-        total(q.cached) FILTER (WHERE q.input>272000),total(q.output) FILTER (WHERE q.input>272000),j.key
+        total(q.cached) FILTER (WHERE q.input>272000),total(q.output) FILTER (WHERE q.input>272000),j.key,
+        total(q.cache_write_tokens * iif(q.input>272000,2.0,1.0)),
+        total(q.cache_write_12h_tokens * iif(q.input>272000,2.0,1.0))
         FROM json_each(?1) j LEFT JOIN requests q ON q.run=j.value GROUP BY j.key")?;
     let mut rows = metrics.query([serde_json::to_string(&ids)?])?;
     while let Some(row) = rows.next()? {
@@ -58,7 +67,8 @@ pub fn measure(db: &Connection, runs: &mut [Value]) -> Result<()> {
             && usage["missing"] == 0
             && run_cached <= run_input
         {
-            let cost = ((run_input - run_cached) as f64 + row.get::<_, f64>(4)?) * read
+            let premium = write_premium(row.get(8)?, row.get(9)?);
+            let cost = ((run_input - run_cached) as f64 + row.get::<_, f64>(4)? + premium) * read
                 + (run_cached as f64 + row.get::<_, f64>(5)?) * hit
                 + (run_output as f64 + 0.5 * row.get::<_, f64>(6)?) * generate;
             usage["estimated_cost_usd"] = json!(cost / 1_000_000.0);
@@ -94,7 +104,9 @@ pub async fn breakdown(app: &App, thread: Option<String>) -> Result<Value> {
                    'agent',json(iif(r.parent IS NULL,'false','true')),'status',q.status,'attempts',q.attempts,
                    'transport',q.transport,'previous_response_id',json(iif(q.previous_response_id,'true','false')),
                    'matched_prefix_bytes',q.matched_prefix_bytes,'matched_prefix_ratio',q.matched_prefix_ratio,
-                   'replay_reason',q.replay_reason,'input',q.input,'cached',q.cached)
+                   'replay_reason',q.replay_reason,'input',q.input,'cached',q.cached,
+                   'cache_write_tokens',q.cache_write_tokens,'cache_write_30m_tokens',q.cache_write_30m_tokens,
+                   'cache_write_12h_tokens',q.cache_write_12h_tokens)
                  FROM requests q JOIN runs r ON r.id=q.run
                  WHERE r.thread=? AND q.started_ms>=? AND q.transport IS NOT NULL
                  ORDER BY q.started_ms DESC,q.rowid DESC",
@@ -358,6 +370,12 @@ async fn request_details_preserve_cache_counts_and_distinguish_edits_from_reconn
                  VALUES(?,?,1,'model',?,'completed',1,14000,2048)",
                 params![turn, run.id, started + index as i64],
             )?;
+            if index == 1 {
+                db.execute(
+                    "UPDATE requests SET cache_write_tokens=0 WHERE id=?",
+                    [&turn],
+                )?;
+            }
             context_samples::Transport::read(
                 json!({
                     "transport":"ws_full","previous_response_id":false,
@@ -374,12 +392,47 @@ async fn request_details_preserve_cache_counts_and_distinguish_edits_from_reconn
     let requests = report["requests"].as_array().unwrap();
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0]["replay_reason"], "ws_reconnect");
+    assert_eq!(requests[0]["cache_write_tokens"], 0);
+    assert!(requests[0]["cache_write_12h_tokens"].is_null());
     let edit = &requests[1];
     assert_eq!(edit["replay_reason"], "memory_edit");
     assert_eq!(edit["matched_prefix_bytes"], 12000);
     assert_eq!(edit["matched_prefix_ratio"], 0.25);
     assert_eq!(edit["previous_response_id"], false);
     assert_eq!(edit["cached"], 2048);
+    assert!(edit["cache_write_tokens"].is_null());
     assert_eq!(report["days"][0]["input"], 28000);
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn estimate_charges_only_the_cache_write_premium_at_the_request_tier() -> Result<()> {
+    let (_tmp, app, run) = crate::tests::setup().await?;
+    let db = app.db.lock();
+    // Boundary, long mixed TTLs, unspecified TTL and an older request.
+    for (input, cached, output, writes, short, long) in [
+        (272000, 100, 1000, Some(2000), Some(2000), Some(0)),
+        (272001, 100, 1000, Some(3000), Some(2000), Some(1000)),
+        (10, 0, 0, Some(10), None, None),
+        (100, 0, 0, None, None, None),
+    ] {
+        db.execute(
+            "INSERT INTO requests(id,run,revision,kind,started_ms,status,attempts,input,cached,output,
+                cache_write_tokens,cache_write_30m_tokens,cache_write_12h_tokens)
+             VALUES(?,?,1,'model',0,'completed',1,?,?,?,?,?,?)",
+            params![uuid(),run.id,input,cached,output,writes,short,long],
+        )?;
+    }
+    let mut runs = [json!({"id":run.id,"model":"gpt-6.3-astra",
+        "usage":{"input":544111,"cached":200,"output":2000,"missing":0}})];
+    measure(&db, &mut runs)?;
+    let standard = 269900. * 8. + 100. * 0.40 + 2000. * 10. + 1000. * 40.;
+    let long = 268901. * 16. + 100. * 0.80 + 2000. * 20. + 1000. * 40. + 1000. * 60.;
+    let rest = 10. * 10. + 100. * 8.;
+    assert_eq!(
+        runs[0]["usage"]["estimated_cost_usd"],
+        (standard + long + rest) / 1_000_000.
+    );
     Ok(())
 }

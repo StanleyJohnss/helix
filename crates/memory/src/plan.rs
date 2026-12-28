@@ -19,6 +19,7 @@ pub struct Calibration {
     pub text_pairs: usize,
     pub image_pairs: usize,
     pub cache_pairs: usize,
+    pub write_pairs: usize,
 }
 
 impl Default for Calibration {
@@ -31,6 +32,7 @@ impl Default for Calibration {
             text_pairs: 0,
             image_pairs: 0,
             cache_pairs: 0,
+            write_pairs: 0,
         }
     }
 }
@@ -339,7 +341,7 @@ impl Memory<'_> {
             "selection":if explicit {"hide"} else {"visible on this page"},
             "steps":steps,"preview":batch.preview(input,steps,horizon,&self.calibration),
             "calibration":self.calibration,
-            "basis":"No changes. Fewer than 3 comparable pairs use defaults for text, images or prefix reuse. The cold/warm input ratio is illustrative. A cold replay loses the whole prefix. Payback beyond the reserve is uncertain."
+            "basis":"No changes. Fewer than 3 comparable pairs use defaults for text, images or prefix reuse. The estimated miss/read price ratio includes reported writes after 3 priced pairs. A cold replay loses the whole prefix. Payback beyond the reserve is uncertain."
         });
         if !explicit && batch.count > 0 {
             result["alone_basis"] = json!(
