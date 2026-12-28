@@ -61,6 +61,8 @@ pub(super) struct Revision {
     parent: i64,
     pub state: State,
     pub unavailable: Vec<Excerpt>,
+    // A high-water mark, not a reference to a block that must still exist.
+    snapshot_after: Option<i64>,
 }
 
 /// One operation's selection. A revision may be reused after rewind, so
@@ -235,7 +237,7 @@ impl Memory<'_> {
         let row = self
             .db
             .query_row(
-                "SELECT revision,parent,state,coalesce(through_revision,0),note_anchors
+                "SELECT revision,parent,state,coalesce(through_revision,0),note_anchors,snapshot_after
                  FROM memory_revisions LEFT JOIN memory_scope_limits USING(project,thread)
                  WHERE project=?1 AND thread=?2 AND (?3 IS NULL OR revision=?3)
                  ORDER BY revision DESC LIMIT 1",
@@ -247,11 +249,12 @@ impl Memory<'_> {
                         row.get::<_, String>(2)?,
                         row.get::<_, i64>(3)?,
                         row.get::<_, Option<String>>(4)?,
+                        row.get(5)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((number, parent, state, boundary, anchors)) = row else {
+        let Some((number, parent, state, boundary, anchors, snapshot_after)) = row else {
             ensure!(revision.is_none(), "Unknown revision.");
             return Ok(Revision::default());
         };
@@ -289,11 +292,12 @@ impl Memory<'_> {
             parent,
             state,
             unavailable,
+            snapshot_after,
         })
     }
 
     // A rewind can move individual blocks to a different chat. When boundaries
-    // are missing, preserve the whole note at the end rather than guessing.
+    // are missing, include the whole note with the revision snapshot.
     fn note_anchors(&self, raw: &str, note: &str) -> Result<Vec<(i64, usize)>> {
         let Ok(anchors) = serde_json::from_str::<Vec<(i64, usize)>>(raw) else {
             return Ok(vec![]);
@@ -451,24 +455,12 @@ impl Memory<'_> {
     }
 
     fn project_input(&self, rev: Revision, anchored: bool) -> Result<Vec<Value>> {
-        let mut items = vec![];
-        let anchored = anchored && !rev.state.anchors.is_empty();
-        let parts = if anchored {
+        let mut parts = if anchored {
             rev.state.fragments()?
         } else {
             vec![]
         };
-        let mut parts = parts.into_iter().peekable();
-        // Hidden exchanges leave gaps in seq. Insert after the original
-        // boundary even if that exchange is not part of this replay.
-        self.each_block(&rev.state.hidden, |seq, _, mut block| {
-            while let Some((_, message)) = parts.next_if(|(after, _)| *after < seq) {
-                items.push(message);
-            }
-            items.append(&mut block);
-        })?;
-        items.extend(parts.map(|(_, message)| message));
-        if (!anchored && !rev.state.note.is_empty())
+        if (parts.is_empty() && !rev.state.note.is_empty())
             || !rev.state.evidence.is_empty()
             || !rev.unavailable.is_empty()
         {
@@ -479,11 +471,25 @@ impl Memory<'_> {
                     .map(|item| json!({"id":item.id,"unavailable":true})),
             );
             let mut data = json!({"revision":rev.number,"sources":sources});
-            if !anchored {
+            if parts.is_empty() {
                 data["note"] = Value::String(rev.state.note);
             }
-            items.push(evidence("Working memory", &data)?);
+            // Pin the position only. A revoked or damaged source changes
+            // the message and invalidates reuse of its previous contents.
+            let after = rev.snapshot_after.filter(|_| anchored).unwrap_or(i64::MAX);
+            parts.push((after, evidence("Working memory", &data)?));
         }
+        let mut items = vec![];
+        let mut parts = parts.into_iter().peekable();
+        // Hidden exchanges leave gaps in seq. Insert after the original
+        // boundary even if that exchange is not part of this replay.
+        self.each_block(&rev.state.hidden, |seq, _, mut block| {
+            while let Some((_, message)) = parts.next_if(|(after, _)| *after < seq) {
+                items.push(message);
+            }
+            items.append(&mut block);
+        })?;
+        items.extend(parts.map(|(_, message)| message));
         Ok(items)
     }
 
@@ -751,8 +757,8 @@ impl Memory<'_> {
         self.db
             .execute(
                 "INSERT INTO memory_revisions
-             (project,thread,revision,run,operation,parent,restored_from,state,note_anchors)
-             VALUES (?,?,?,?,?,?,?,?,?)",
+             (project,thread,revision,run,operation,parent,restored_from,state,note_anchors,snapshot_after)
+             VALUES (?,?,?,?,?,?,?,?,?,(SELECT coalesce(max(seq),0) FROM memory_blocks))",
                 params![
                     self.project,
                     self.thread,

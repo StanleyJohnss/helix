@@ -105,6 +105,12 @@ pub struct Loaded {
 }
 
 impl Upload {
+    /// Documents use text excerpts even when the upload is a binary file.
+    pub fn media_type(&self) -> Option<&'static str> {
+        let bytes = &self.file.as_ref()?.bytes;
+        mime(bytes).filter(|_| document(&self.path, bytes).is_none())
+    }
+
     pub fn name(&self) -> &str {
         self.path
             .file_name()
@@ -393,11 +399,7 @@ pub fn screens(files: &[Upload]) -> Vec<usize> {
     files
         .iter()
         .enumerate()
-        .filter_map(|(index, item)| {
-            let bytes = &item.file.as_ref()?.bytes;
-            (media::label(mime(bytes)?) == "Image" && document(&item.path, bytes).is_none())
-                .then_some(index)
-        })
+        .filter_map(|(index, item)| (media::label(item.media_type()?) == "Image").then_some(index))
         .collect()
 }
 

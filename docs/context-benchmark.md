@@ -46,6 +46,34 @@ The service now uses the developer placement. These were short trials with the e
 
 An offline comparison captured the fixture service’s full request bodies before and after the change across `memory-handoff`, `parallel-report`, `archive-recall`, `dispatch-code` and `dispatch-bash`. All 39 revised bodies contained one leading developer message. The lead’s role text fell from 3,892 to 2,241 UTF-8 bytes, excluding the adapter’s identity and default instruction. The local function names and order stayed the same for leads and children. The fixture does not report real cache usage.
 
+### Paired engineering runs
+
+Compared release builds `76715d8c` and `9422e26f` on the isolated plan with the same runner, task files and helpers. Each task ran once per build. Both versions passed all four checkers. The controls ran together, earlier build first. The engineering tasks ran together in reverse build order. Totals include children and reported retries. Usage was complete.
+
+| Task | Requests before → after | Uncached input before → after | Cached share before → after |
+| --- | ---: | ---: | ---: |
+| Change routing | 521 → 506 | 604,970 → 141,014 | 97.80% → 99.48% |
+| Trace analyzer | 14 → 14 | 30,802 → 20,959 | 85.47% → 89.70% |
+| Connector migration | 163 → 166 | 184,405 → 57,458 | 91.36% → 97.15% |
+| Canary rollout | 71 → 69 | 322,141 → 142,634 | 93.91% → 97.22% |
+
+The engineering study used local data outside the default suite. Each lead made 500 blind predictions in order, one per turn, from actual Helix change subjects. Each case offered the touched path and four generated alternatives. A separate program learned from 250 earlier labeled changes. The lead could choose its workflow and delegate engineering work. Only the earlier run delegated, adding 15 child requests. Both leads made 506 requests each.
+
+Of the 500 predictions, 472 were right on both builds, six only before and four only after. The separate programs scored 19/40 and 23/40 on unseen changes. With alternatives drawn from the same top-level folder on those 40 changes, the scores were 22/40 and 21/40. This is a candidate ranking experiment. It does not measure open-ended code search.
+
+| Matched lead decisions | Before | After |
+| --- | ---: | ---: |
+| Uncached input | 556,135 | 132,589 |
+| Uncached input on 499 pairs linked on both builds | 513,144 | 132,330 |
+| Median uncached tokens per decision | 1,024 | 262 |
+| Median previous input minus current cache reads on linked requests | 840 | 78 |
+| Time from first prediction request to last prediction response | 2,403.1 s | 2,412.3 s |
+| P95 request duration | 7.38 s | 7.93 s |
+
+One reconnect affected the earlier run. On pairs with a single attempt and a full local match on both builds, uncached input fell 74.2%. The 762-token difference between medians matches the short placement experiment. Total time for the 500 predictions was almost unchanged. The timings exclude initial macOS authorization, which delayed the earlier build’s first research requests by about 160 seconds.
+
+Both trace analyzers processed 434 anonymized real request records, handled two requirement revisions and passed hidden input checks. Their results on the 467 new control turns also matched an independent calculation. In the migration, child cache share went from 91.95% to 97.61%. The earlier canary needed HTTP recovery after a disconnect. The 68.3% reduction in pooled uncached input across the four tasks includes these differences. Total input fell 2.0%. Neither build needed a memory plan, an edit or automatic compaction in this comparison. These runs do not isolate the effect of shorter instructions or predict subscription charges.
+
 ### Concurrent agents and follow-ups
 
 With service `05b155ae`, the two agents in `connector-migration` completed 150 file migrations with the late zero-override rule. The checker passed in 299.4 seconds, including 162 model requests across the task. The children made 153 requests on two distinct lanes. Their first two requests were full creates and all 151 subsequent requests linked the previous response. This includes steps 22, 42 and 62 on each lane. The provider reported 1,831,306 cached of 1,991,350 input tokens for the children (91.96%). The lead’s share was 76.64%. This run has no matched HTTP control.

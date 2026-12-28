@@ -121,7 +121,7 @@ pub fn queue(
         "files":args["files"].as_array().map(Vec::as_slice).unwrap_or_default()});
     if !files.is_empty() {
         // Classify the captured bytes once. The original paths may already be stale.
-        message["has_image"] = json!(!uploads::screens(&files).is_empty());
+        message["has_media"] = json!(files.iter().any(|file| file.media_type().is_some()));
     }
     with_context(&mut message, &selected);
     notify(db, &r.id, &source, "followup", &message)?;
@@ -151,10 +151,9 @@ pub fn from_lead(
     )
 }
 
-/// Image steers can lose the warm prefix on the server's automatic successor.
-/// Check the first eligible message *before* filtering images so later text
-/// cannot overtake it. Older attachments lack a classification and take the
-/// same path through the next regular request.
+/// A steer cannot carry native audio or video. Images can lose the warm
+/// prefix on an automatic successor. Only dispatch attachments known to
+/// render as text, so later messages cannot overtake media or older uploads.
 pub fn next_steer(db: &Connection, run: &str) -> Result<Option<Value>> {
     let Some(raw) = find(
         db,
@@ -167,7 +166,7 @@ pub fn next_steer(db: &Connection, run: &str) -> Result<Option<Value>> {
         return Ok(None);
     };
     let message: Value = serde_json::from_str(&raw)?;
-    if message["files"].as_array().is_some_and(|f| !f.is_empty()) && message["has_image"] != false {
+    if message["files"].as_array().is_some_and(|f| !f.is_empty()) && message["has_media"] != false {
         return Ok(None);
     }
     Ok(Some(message))
@@ -226,7 +225,7 @@ fn selected(message: &Value) -> &[Value] {
 pub fn list(db: &Connection, thread: Option<&str>) -> Result<Vec<Value>> {
     rows(
         db,
-        "SELECT json_insert(json_remove(i.payload,'$.woke','$.has_image'),'$.delivery','next_safe') FROM inbox i JOIN runs r ON r.id=i.run
+        "SELECT json_insert(json_remove(i.payload,'$.woke','$.has_image','$.has_media'),'$.delivery','next_safe') FROM inbox i JOIN runs r ON r.id=i.run
          WHERE r.thread=? AND r.parent IS NULL AND i.kind='followup' AND i.consumed=0
          ORDER BY i.seq",
         [thread],
@@ -492,6 +491,43 @@ mod tests {
             assert!(list(db, Some(&r.thread))?.is_empty());
             Ok(())
         })
+    }
+
+    #[tokio::test]
+    async fn recordings_wait_for_a_request_with_the_right_tools() -> Result<()> {
+        for (bytes, kind) in [
+            (b"    ftypisom", "input_video_reference"),
+            (b"RIFF    WAVE", "input_audio"),
+        ] {
+            let (_tmp, app, r) = start().await?;
+            let file = r.cwd.join("clip.dat");
+            std::fs::write(&file, bytes)?;
+            let mut message = args(&r, "Inspect this.");
+            message["files"] = json!([file]);
+            commands::handle(&app, "followup.queue", &message, &uuid()).await?;
+            std::fs::remove_file(file)?;
+            commands::handle(&app, "followup.queue", &args(&r, "Then compare."), &uuid()).await?;
+            app.transaction(|db| {
+                assert!(next_steer(db, &r.id)?.is_none(), "{kind}");
+                let body = request(&app, db, &r)?;
+                let [.., recording, text] = body["input"].as_array().unwrap().as_slice() else {
+                    bail!("Missing messages")
+                };
+                assert_eq!(recording["content"][2]["type"], kind);
+                assert_eq!(text["content"], "Then compare.");
+                if kind == "input_video_reference" {
+                    assert!(
+                        body["tools"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|t| t["type"] == "video_read")
+                    );
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     #[tokio::test]

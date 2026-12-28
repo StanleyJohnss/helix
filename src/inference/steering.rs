@@ -38,6 +38,8 @@ impl<'a> Delivery<'a> {
     pub async fn offer(
         app: &App,
         r: &Run,
+        base: i64,
+        generation: u64,
         tx: &mpsc::Sender<Steer>,
         cancel: &CancellationToken,
     ) -> Result<Offer> {
@@ -49,6 +51,13 @@ impl<'a> Delivery<'a> {
                 let Some(message) = followups::next_steer(db, &r.id)? else {
                     return Ok(None);
                 };
+                // An automatic successor inherits the active request. Leave
+                // this message queued if the next request needs fresh context.
+                if generation != app.instruction_writer.generation()
+                    || base != r.history(db, &app.root).revision()?
+                {
+                    return Ok(None);
+                }
                 ensure!(
                     message["account"] == r.account && message["revision"] == r.revision,
                     "Stale follow-up"
@@ -273,6 +282,39 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn edits_before_an_offer_keep_the_followup_for_fresh_context() -> Result<()> {
+        for command in ["instructions.set", "memory.edit"] {
+            let (_tmp, app, r) = crate::tests::setup().await?;
+            let (tx, mut rx) = mpsc::channel(1);
+            let cancel = CancellationToken::new();
+            let candidate = Delivery::offer(&app, &r, 0, 0, &tx, &cancel);
+            tokio::pin!(candidate);
+            assert!(futures_util::poll!(&mut candidate).is_pending());
+            let edit = if command == "memory.edit" {
+                json!({"thread":r.thread,"run":r.id,"base":"","note":"Use metric units."})
+            } else {
+                json!({"text":"Use metric units."})
+            };
+            commands::handle(&app, command, &edit, &uuid()).await?;
+            let message = json!({"run":r.id,"revision":r.revision,"account":r.account,"text":"Apply that correction."});
+            commands::handle(&app, "followup.queue", &message, &uuid()).await?;
+            assert!(
+                futures_util::poll!(&mut candidate).is_pending(),
+                "{command}"
+            );
+            assert!(rx.try_recv().is_err());
+            app.transaction(|db| {
+                runtime::receive(&app, db, &r)?;
+                let input = request(&r, db, &app)?["input"].to_string();
+                assert!(input.contains("Use metric units."));
+                assert_eq!(input.matches("Apply that correction.").count(), 1);
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn accepted_steer_archives_the_exact_offer_once_at_the_response_boundary() -> Result<()> {
         for applied in [true, false] {
             let (_tmp, app, r) = crate::tests::setup().await?;
@@ -282,7 +324,7 @@ mod tests {
             commands::handle(&app, "followup.queue", &args, &uuid()).await?;
             let (tx, mut rx) = mpsc::channel(1);
             let cancel = CancellationToken::new();
-            let candidate = Delivery::offer(&app, &r, &tx, &cancel);
+            let candidate = Delivery::offer(&app, &r, 0, 0, &tx, &cancel);
             tokio::pin!(candidate);
             assert!(futures_util::poll!(&mut candidate).is_pending());
             assert!(rx.try_recv().is_err());
@@ -383,7 +425,8 @@ mod tests {
         commands::handle(&app, "followup.queue", &args, &id).await?;
         let (tx, mut rx) = mpsc::channel(1);
         let mut delivery = Delivery::new(&app, &r, "turn");
-        delivery.offered = Some(Delivery::offer(&app, &r, &tx, &CancellationToken::new()).await?);
+        delivery.offered =
+            Some(Delivery::offer(&app, &r, 0, 0, &tx, &CancellationToken::new()).await?);
         let steer = rx.try_recv()?;
         args["id"] = json!(id);
         args["text"] = json!("Corrected");

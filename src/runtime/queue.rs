@@ -96,11 +96,17 @@ fn claim(app: &App) -> Result<()> {
             // every active run without materializing the entire ready backlog.
             let active = app.active.lock();
             let mut query = db.prepare_cached(
-                "SELECT id,fork_pending FROM (
-                    SELECT id,0 AS fork_pending,started,rowid AS seq FROM runs WHERE status='ready'
+                "SELECT id,fork_pending,first_chat_turn FROM (
+                    SELECT id,0 AS fork_pending,started,rowid AS seq,
+                           CASE WHEN parent IS NULL AND turns=0 THEN thread END AS first_chat_turn
+                    FROM runs WHERE status='ready'
                     UNION ALL
-                    SELECT id,1,started,rowid FROM runs WHERE fork_pending
+                    SELECT id,1,started,rowid,NULL FROM runs WHERE fork_pending
                 ) ORDER BY started,seq LIMIT ?",
+            )?;
+            let mut previous = db.prepare_cached(
+                "SELECT id FROM runs WHERE thread=? AND parent IS NULL AND status='completed'
+                 ORDER BY rowid DESC LIMIT 1",
             )?;
             let jobs = app.jobs.lock();
             let mut ready = query.query([available + active.len() + jobs.len()])?;
@@ -108,6 +114,15 @@ fn claim(app: &App) -> Result<()> {
                 let id = row.get_ref(0)?.as_str()?;
                 let publishing: bool = row.get(1)?;
                 if active.contains_key(id) {
+                    continue;
+                }
+                // A new lead can be queued between the previous commit and
+                // socket handoff. Its predecessor wakes dispatch after release.
+                if !active.is_empty()
+                    && let Some(thread) = row.get_ref(2)?.as_str_or_null()?
+                    && let Some(lead) = previous.query([thread])?.next()?
+                    && active.contains_key(lead.get_ref(0)?.as_str()?)
+                {
                     continue;
                 }
                 // A terminal agent can still be reaping its last process.
@@ -208,6 +223,30 @@ mod tests {
     use rusqlite::params;
     use serde_json::json;
     use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn next_lead_waits_for_chat_socket_handoff() -> Result<()> {
+        let (_tmp, app, lead) = crate::tests::setup().await?;
+        app.active
+            .lock()
+            .insert(lead.id.clone(), app.shutdown.child_token());
+        app.transaction(|db| finish(db, &lead.id, "completed", None))?;
+        let next = commands::handle(
+            &app,
+            "send",
+            &json!({"thread":lead.thread,"text":"Continue the report."}),
+            &uuid(),
+        )
+        .await?;
+        let id = required(&next, "run")?;
+        claim(&app)?;
+        assert_eq!(Run::get(&app.db.lock(), id)?.status, "ready");
+        app.active.lock().remove(&lead.id);
+        claim(&app)?;
+        assert_eq!(Run::get(&app.db.lock(), id)?.status, "running");
+        app.shutdown.cancel();
+        Ok(())
+    }
 
     #[tokio::test]
     async fn lead_request_failure_keeps_work_until_wake_or_stop() -> Result<()> {

@@ -128,6 +128,74 @@ fn replay_preserves_actual_roles_and_whole_pairs_across_restart() -> Result<()> 
 }
 
 #[test]
+fn selected_evidence_keeps_its_position_until_edited_or_revoked() -> Result<()> {
+    let (dir, db) = setup()?;
+    let other = Memory::new(&db, dir.path(), "project", "other", "review");
+    let source = other.user("receipt", "Confirmed total 365.")?;
+    let m = Memory::new(&db, dir.path(), "project", "chat", "lead");
+    m.user("goal", "Check the receipt.")?;
+    m.command(json!({"op":"edit","note":"Keep the receipt.","evidence":[{"id":source}]}))?;
+    let first = m.input()?;
+    assert!(json!(first).to_string().contains("Confirmed total 365."));
+    let call = json!({"type":"function_call","call_id":"c","name":"workspace","arguments":"{}"});
+    let result = json!({"type":"function_call_output","call_id":"c","output":"Checked."});
+    m.exchange(
+        "step",
+        std::slice::from_ref(&call),
+        std::slice::from_ref(&result),
+    )?;
+    drop(db);
+
+    let db = Connection::open(dir.path().join("service.sqlite"))?;
+    init(&db)?;
+    let memory = || Memory::new(&db, dir.path(), "project", "chat", "lead");
+    let mut expected = first;
+    expected.extend([call, result]);
+    let reads = helix_memory::Excerpts::default();
+    assert!(
+        memory()
+            .with_excerpts(&reads)
+            .input_after(|| panic!("Early intake"))?
+            .is_none()
+    );
+    let reads = reads.read(|| false)?;
+    assert_eq!(memory().with_excerpts(&reads).input()?, expected);
+    let m = memory();
+    assert_eq!(m.input_at_revision(1)?, expected);
+
+    helix_memory::reassign_thread(&db, "project", "elsewhere", "other")?;
+    let input = json!(m.input()?).to_string();
+    assert!(!input.contains("Confirmed total 365."));
+    assert!(input.contains("unavailable") && input.contains("Keep the receipt."));
+    m.command(json!({"op":"edit","evidence":[],"note":"Receipt removed."}))?;
+    let corrected = m.input()?;
+    m.user("next", "Continue.")?;
+    assert!(m.input()?.starts_with(&corrected));
+    Ok(())
+}
+
+#[test]
+fn legacy_snapshot_keeps_the_upgrade_boundary_after_reopening() -> Result<()> {
+    let (dir, db) = setup()?;
+    let m = Memory::new(&db, dir.path(), "project", "chat", "lead");
+    m.user("goal", "Verify the report.")?;
+    m.write_note("", "Old note")?;
+    m.user("detail", "Check row 3.")?;
+    let old = m.input_with_anchors(false)?;
+    db.execute_batch(
+        "ALTER TABLE memory_revisions DROP COLUMN note_anchors;
+         ALTER TABLE memory_revisions DROP COLUMN snapshot_after;",
+    )?;
+    init(&db)?;
+    assert_eq!(m.input()?, old);
+    m.user("next", "Check row 5.")?;
+    init(&db)?;
+    assert!(m.input()?.starts_with(&old));
+    assert!(!m.input_with_anchors(false)?.starts_with(&old));
+    Ok(())
+}
+
+#[test]
 fn project_conversations_are_searchable_without_replaying_or_editing_other_chats() -> Result<()> {
     let (dir, db) = setup()?;
     let first = Memory::new(&db, dir.path(), "project", "first", "lead");
