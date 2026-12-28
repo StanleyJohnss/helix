@@ -628,7 +628,9 @@ async fn limit_during_a_stream_pauses_the_account_across_restart() -> Result<()>
         json!({
             "requests":1,"input_tokens":17,"output_tokens":3,"cached_tokens":0,
             "missing_input_tokens":0,"missing_output_tokens":0,"missing_cached_tokens":0,
-            "missing_usage":0,"incomplete":0
+            "missing_usage":0,"incomplete":0,
+            "cache_write_tokens":null,"cache_write_30m_tokens":null,"cache_write_12h_tokens":null,
+            "cache_write_reports":0,"cache_write_splits":0
         })
     );
     let vault = provider.0.vault.clone();
@@ -784,6 +786,48 @@ async fn sign_out_cancels_streams_and_keeps_registrations_separate() -> Result<(
         server.calls.lock().unwrap().last().unwrap().fields()["token_type_hint"] == "refresh_token"
     );
     Ok(())
+}
+
+#[test]
+fn cache_write_totals_require_complete_attempts_and_distinguish_lifetimes() {
+    let attempts = Attempts::default();
+    let add = |attempts: &Attempts, details: Value| {
+        attempts.begin();
+        attempts
+            .settle(&json!({"input_tokens":100,"output_tokens":3,"input_tokens_details":details}));
+        attempts.snapshot()
+    };
+    let split = |short: u64, long: u64| {
+        json!({
+            "cached_tokens":5,"cache_write_tokens":short+long,
+            "cache_write_tokens_details":{"ttl_30m_tokens":short,"ttl_12h_tokens":long}
+        })
+    };
+    assert_eq!(add(&attempts, split(0, 0))["cache_write_tokens"], 0);
+    add(&attempts, split(11, 3));
+    let both = add(&attempts, split(0, 4));
+    assert_eq!(both["cache_write_tokens"], 18);
+    assert_eq!(both["cache_write_30m_tokens"], 11);
+    assert_eq!(both["cache_write_12h_tokens"], 7);
+    let total = add(
+        &attempts,
+        json!({"cached_tokens":10,"cache_write_tokens":9}),
+    );
+    assert_eq!(total["cache_write_tokens"], 27);
+    assert!(total["cache_write_30m_tokens"].is_null());
+    assert!(total["cache_write_12h_tokens"].is_null());
+    let partial = add(&attempts, json!({"cached_tokens":5}));
+    assert!(partial["cache_write_tokens"].is_null());
+    assert_eq!(partial["incomplete"], 0);
+
+    let invalid = Attempts::default();
+    let mut inconsistent = split(5, 3);
+    inconsistent["cache_write_tokens"] = json!(7);
+    let bad_split = add(&invalid, inconsistent);
+    assert_eq!(bad_split["cache_write_tokens"], 7);
+    assert!(bad_split["cache_write_12h_tokens"].is_null());
+    let excess = add(&invalid, split(96, 0));
+    assert!(excess["cache_write_tokens"].is_null());
 }
 
 #[tokio::test]

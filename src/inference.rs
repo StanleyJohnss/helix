@@ -841,7 +841,12 @@ pub async fn respond(
             let measurement = *size.get().context("Missing request measurement")?;
             fit::answered(db, r, measurement, (!app.fixture).then_some(turn), response, input.filter(|_| count == 1))?;
         }
-        db.execute("UPDATE requests SET stage=NULL,duration_ms=?,status=?,input=?,output=?,cached=?,attempts=? WHERE id=?", params![elapsed, status, input, output, cached, count, turn])?;
+        db.execute(
+            "UPDATE requests SET stage=NULL,duration_ms=?,status=?,input=?,output=?,cached=?,attempts=?,
+             cache_write_tokens=?,cache_write_30m_tokens=?,cache_write_12h_tokens=? WHERE id=?",
+            params![elapsed, status, input, output, cached, count, usage["cache_write_tokens"].as_i64(),
+                usage["cache_write_30m_tokens"].as_i64(), usage["cache_write_12h_tokens"].as_i64(), turn],
+        )?;
         if let Some(route) = route {
             route.record(db, turn)?;
         }

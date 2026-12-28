@@ -29,6 +29,11 @@ pub(crate) struct Usage {
     input_tokens: u64,
     output_tokens: u64,
     cached_tokens: u64,
+    cache_write_tokens: u64,
+    cache_write_30m_tokens: u64,
+    cache_write_12h_tokens: u64,
+    cache_write_reports: u64,
+    cache_write_splits: u64,
     missing_usage: u64,
     missing_input_tokens: u64,
     missing_output_tokens: u64,
@@ -52,7 +57,25 @@ impl Usage {
     pub fn settle(&mut self, usage: &Value) -> bool {
         let input = usage["input_tokens"].as_u64();
         let output = usage["output_tokens"].as_u64();
-        let cached = usage["input_tokens_details"]["cached_tokens"].as_u64();
+        let details = &usage["input_tokens_details"];
+        let cached = details["cached_tokens"].as_u64();
+        // Writes are a subset of uncached input, not additional input.
+        // Older plan responses can omit either the total or its TTL split.
+        if let Some(total) = details["cache_write_tokens"].as_u64()
+            && input.is_none_or(|n| total <= n.saturating_sub(cached.unwrap_or(0)))
+        {
+            self.cache_write_reports = self.cache_write_reports.saturating_add(1);
+            self.cache_write_tokens = self.cache_write_tokens.saturating_add(total);
+            let split = &details["cache_write_tokens_details"];
+            if let Some(short) = split["ttl_30m_tokens"].as_u64()
+                && let Some(long) = split["ttl_12h_tokens"].as_u64()
+                && short.checked_add(long) == Some(total)
+            {
+                self.cache_write_splits = self.cache_write_splits.saturating_add(1);
+                self.cache_write_30m_tokens = self.cache_write_30m_tokens.saturating_add(short);
+                self.cache_write_12h_tokens = self.cache_write_12h_tokens.saturating_add(long);
+            }
+        }
         self.input_tokens = self.input_tokens.saturating_add(input.unwrap_or_default());
         self.output_tokens = self
             .output_tokens
@@ -67,8 +90,22 @@ impl Usage {
         input.is_some() && output.is_some() && cached.is_some()
     }
 
-    fn display(&self) -> Value {
+    fn report(&self) -> Value {
         let mut value = json!(self);
+        // A partial total cannot price a request with multiple attempts.
+        // Registrations from older versions have no historical write reports.
+        if self.requests == 0 || self.cache_write_reports != self.requests {
+            value["cache_write_tokens"] = Value::Null;
+        }
+        if self.requests == 0 || self.cache_write_splits != self.requests {
+            value["cache_write_30m_tokens"] = Value::Null;
+            value["cache_write_12h_tokens"] = Value::Null;
+        }
+        value
+    }
+
+    fn display(&self) -> Value {
+        let mut value = self.report();
         if self.input_tokens > 0 && self.missing_cached_tokens < self.requests {
             value["cache_ratio"] = json!(self.cached_tokens as f64 / self.input_tokens as f64);
         } else {
@@ -83,18 +120,13 @@ impl Usage {
 #[derive(Default, Clone)]
 pub struct Attempts(Arc<Mutex<RunUsage>>);
 
-#[derive(Default, Serialize)]
+#[derive(Default)]
 struct RunUsage {
-    #[serde(flatten)]
     counts: Usage,
     incomplete: u64,
-    #[serde(skip)]
     transport: Value,
-    #[serde(skip)]
     sent: Option<Instant>,
-    #[serde(skip)]
     first_byte: Option<Instant>,
-    #[serde(skip)]
     finished: Option<Instant>,
 }
 
@@ -107,7 +139,10 @@ impl Attempts {
     /// Counts every dispatched inference attempt. A pending or interrupted
     /// attempt counts as incomplete until a terminal event supplies metrics.
     pub fn snapshot(&self) -> Value {
-        json!(&*self.run())
+        let run = self.run();
+        let mut value = run.counts.report();
+        value["incomplete"] = json!(run.incomplete);
+        value
     }
 
     /// Attempts dispatched and, if streaming began, time to the first body

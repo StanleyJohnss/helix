@@ -110,6 +110,14 @@ pub fn init(db: &mut Connection, root: &Path) -> Result<Startup> {
     }
     workspace::changes::init(&tx)?;
     fit::init(&tx)?;
+    // A missing write count (including all historical requests) is unknown.
+    if !tx.column_exists(None, "requests", "cache_write_tokens")? {
+        tx.execute_batch(
+            "ALTER TABLE requests ADD COLUMN cache_write_tokens INTEGER;
+             ALTER TABLE requests ADD COLUMN cache_write_30m_tokens INTEGER;
+             ALTER TABLE requests ADD COLUMN cache_write_12h_tokens INTEGER;",
+        )?;
+    }
     context_samples::init(&tx)?;
     uploads::init(&tx)?;
     scratch::init(&tx)?;

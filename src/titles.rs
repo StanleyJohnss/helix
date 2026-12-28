@@ -148,10 +148,21 @@ fn settle(
     // If the chat has been deleted, its requests are gone too. A late result
     // cannot recreate them, charge another run or overwrite a user edit.
     if db.execute(
-        "UPDATE requests SET status=?,duration_ms=?,attempts=?,input=?,output=?,cached=?
+        "UPDATE requests SET status=?,duration_ms=?,attempts=?,input=?,output=?,cached=?,
+         cache_write_tokens=?,cache_write_30m_tokens=?,cache_write_12h_tokens=?
          WHERE id=? AND run=? AND kind='title' AND status='pending'",
         params![
-            status, elapsed, count, input, output, cached, job.id, job.run
+            status,
+            elapsed,
+            count,
+            input,
+            output,
+            cached,
+            usage["cache_write_tokens"].as_i64(),
+            usage["cache_write_30m_tokens"].as_i64(),
+            usage["cache_write_12h_tokens"].as_i64(),
+            job.id,
+            job.run
         ],
     )? == 0
     {

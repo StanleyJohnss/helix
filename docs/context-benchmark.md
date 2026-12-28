@@ -46,6 +46,28 @@ The service now uses the developer placement. These were short trials with the e
 
 An offline comparison captured the fixture service’s full request bodies before and after the change across `memory-handoff`, `parallel-report`, `archive-recall`, `dispatch-code` and `dispatch-bash`. All 39 revised bodies contained one leading developer message. The lead’s role text fell from 3,892 to 2,241 UTF-8 bytes, excluding the adapter’s identity and default instruction. The local function names and order stayed the same for leads and children. The fixture does not report real cache usage.
 
+### Plan request options
+
+Two short series on the same isolated ChatGPT plan used the adapter at `c03f2ba3` with experimental fields, fixed-effort Astra and synthetic tables. All nine rejected probe cases were followed by successful ordinary requests on the same model. The second series refreshed the catalog after a generic refusal because the old adapter disabled WebSocket for later requests. All 34 completed responses in this series passed the numeric and function-call checks. In the earlier series both variants missed a follow-up instruction inside a tool result. The repeat placed the receipt requirement in the initial user message.
+
+| Change | Observed result |
+| --- | --- |
+| Put the unchanged identity and default instruction in the first developer item | Uncached input fell from 90 to 40 tokens after a tool result and from 76 to 26 on a direct follow-up. Prior input minus current cached input fell from 53 to 3. |
+| Unique key, shared key or no key | Zero cached input across 18 fresh WebSocket connections, three per condition in each series. Each condition reused its own fixed reference with changing final questions. These simulated separate chats, without spawning children. |
+| Set explicit or implicit mode, or mark an input text block alone | The route rejected the supplied mode or breakpoint with `invalid_parameter`. |
+| Supply `comparison_response_id` in `prompt_cache_options` | Accepted on a linked turn and a full request. Both returned `unavailable` for diagnostics. |
+| Change effort from low to medium | The route refused the `configuration_update` item. Changing the top-level effort on a linked request returned medium and reused 5,608 of 5,661 prior tokens. |
+| Change a function description | The linked request reused 5,607 of 5,659 prior tokens. This did not test replacing an agent role enum. |
+| Append `additional_tools` | Astra called the new function correctly both alone and in a new namespace. The route refused `video_read` both here and at the top level. |
+
+All 72 completed responses reported zero writes. Of these, 55 also reported zeros for both lifetimes. Positive writes and their [price estimates](https://developers.openai.com/api/docs/models/gpt-6.3-astra) were checked with fixtures. Subscription consumption cannot be determined from these API prices.
+
+Helix keeps per-history keys and automatic breakpoints. Each create still sends current tools and effort. The local prefix comparison covers durable input, so a tool change alone does not force a replay. The [caching guide](https://developers.openai.com/api/docs/guides/prompt-caching) describes how settings can still affect server-side reuse. These observations apply to the tested plan and requests only.
+
+The full service repeated `dispatch-bash` on builds `9422e26f` and `9837924c` with medium effort. Both produced identical bookings for eight orders and used ten requests each. All nine continuations linked on both builds. Prior input minus current cached input went from 53 to 3 on the first continuation and from 78 to 28 on each of the remaining eight. The extra 25 tokens are consistent with the [assistant reading](../crates/memory/README.md#per-step-feedback) after the last tool result, outside the automatic breakpoint. We did not isolate that reading in a separate trial.
+
+Uncached input on linked turns fell from 2,514 to 2,050 tokens (18.5%). Including the initial request it fell from 5,004 to 4,536 (9.4%). Overall cache share rose from 93.01% to 93.65%. The nine linked requests took 26.42 and 27.52 seconds in total, excluding the first requests that waited for Keychain access. The revised ledger recorded zero writes for all ten requests, with lifetime counts only on the first. This single pair measures neither a general speedup nor the effect on a 500-turn run.
+
 ### Paired engineering runs
 
 Compared release builds `76715d8c` and `9422e26f` on the isolated plan with the same runner, task files and helpers. Each task ran once per build. Both versions passed all four checkers. The controls ran together, earlier build first. The engineering tasks ran together in reverse build order. Totals include children and reported retries. Usage was complete.

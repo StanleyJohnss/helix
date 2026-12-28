@@ -950,9 +950,13 @@ impl Turn<'_> {
                                 done.event = Value::Null;
                             }
                             UNSUPPORTED | "steering_not_supported" | "invalid_stream_id"
-                                if done.usage.is_null() =>
+                                if error.before_work =>
                             {
-                                self.availability(Availability::Unavailable, None).await?;
+                                // The plan can reject a particular input on both transports.
+                                // Try HTTP once without disabling a working socket for later turns.
+                                if error.code != UNSUPPORTED {
+                                    self.availability(Availability::Unavailable, None).await?;
+                                }
                                 replay.http_reason = Some("ws_unavailable");
                                 break;
                             }

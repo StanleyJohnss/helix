@@ -262,7 +262,8 @@ impl History {
         let requests = rows(
             db,
             "SELECT json_array(id,run,input,output,cached,attempts,transport,previous_response_id,
-               matched_prefix_bytes,matched_prefix_ratio,replay_reason) FROM requests",
+               matched_prefix_bytes,matched_prefix_ratio,replay_reason,
+               cache_write_tokens,cache_write_30m_tokens,cache_write_12h_tokens) FROM requests",
             [],
         )?;
         if v == 1 {
@@ -277,6 +278,9 @@ impl History {
                     30,
                     10,
                     if v == 2 { 1 } else { 2 },
+                    null,
+                    null,
+                    null,
                     null,
                     null,
                     null,

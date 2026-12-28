@@ -83,12 +83,15 @@ pub fn calibration(db: &Connection, r: &Run) -> Result<helix_memory::Calibration
         images: u64,
         input: u64,
         cached: Option<u64>,
+        writes: Option<u64>,
+        extended: Option<u64>,
     }
     let samples = db
         .prepare_cached(
             "SELECT c.revision,c.text_bytes,c.image_count,q.input,q.cached,
                 q.status='completed' AND q.attempts=1 AND coalesce(q.input,0)>0 AND
-                c.text_bytes IS NOT NULL AND c.image_count IS NOT NULL
+                c.text_bytes IS NOT NULL AND c.image_count IS NOT NULL,
+                q.cache_write_tokens,q.cache_write_12h_tokens
              FROM requests q LEFT JOIN context_samples c ON c.request_id=q.id
              WHERE q.run=? AND q.revision=? AND q.kind='model' ORDER BY q.rowid DESC LIMIT 17",
         )?
@@ -102,14 +105,14 @@ pub fn calibration(db: &Connection, r: &Run) -> Result<helix_memory::Calibration
                 images: row.get(2)?,
                 input: row.get(3)?,
                 cached: row.get(4)?,
+                writes: row.get(6)?,
+                extended: row.get(7)?,
             }))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     let mut scale = helix_memory::Calibration::default();
-    if let Some((cold, warm, _)) = r.model.as_deref().and_then(usage::rates) {
-        scale.input_ratio = cold / warm;
-    }
+    let (mut priced_misses, mut premium) = (0, 0.0);
     let mut text = Vec::new();
     let mut screenshots = Vec::new();
     let (mut cached, mut available) = (0, 0);
@@ -125,6 +128,16 @@ pub fn calibration(db: &Connection, r: &Run) -> Result<helix_memory::Calibration
             cached += n.min(prior.input);
             available += prior.input;
             scale.cache_pairs += 1;
+            // Count known zero writes, but never assume that an absent
+            // reading is a zero or that every uncached token was written.
+            let misses = now.input - n;
+            if misses > 0
+                && let Some(writes) = now.writes.filter(|&w| w <= misses)
+            {
+                priced_misses += misses;
+                premium += usage::write_premium(writes as f64, now.extended.unwrap_or(0) as f64);
+                scale.write_pairs += 1;
+            }
         }
         let Some(bytes) = now.bytes.checked_sub(prior.bytes) else {
             continue;
@@ -168,6 +181,13 @@ pub fn calibration(db: &Connection, r: &Run) -> Result<helix_memory::Calibration
     }
     if scale.cache_pairs >= 3 {
         scale.prefix_reuse = cached as f64 / available as f64;
+    }
+    if let Some((cold, warm, _)) = r.model.as_deref().and_then(usage::rates) {
+        // Long inputs double both read and write prices, leaving the ratio unchanged.
+        scale.input_ratio = cold / warm;
+        if scale.write_pairs >= 3 {
+            scale.input_ratio *= 1.0 + premium / priced_misses as f64;
+        }
     }
     Ok(scale)
 }
@@ -329,7 +349,8 @@ mod tests {
 
     #[tokio::test]
     async fn plan_calibrates_text_images_and_cache_loss_from_comparable_turns() -> Result<()> {
-        let (_tmp, app, r) = crate::tests::setup().await?;
+        let (_tmp, app, mut r) = crate::tests::setup().await?;
+        r.model = Some("gpt-6.3-astra".into());
         let db = app.db.lock();
         let memory = r.history(&db, &app.root);
         for (call, bytes) in [("early", 1800), ("late", 12000)] {
@@ -437,6 +458,26 @@ mod tests {
                 .as_u64()
                 .unwrap()
                 < cost
+        );
+        // Only reported writes contribute to the observed price of a miss.
+        assert_eq!(scale["input_ratio"], 20.0);
+        app.db.lock().execute(
+            "UPDATE requests SET cache_write_tokens=input-cached WHERE run=?",
+            [&r.id],
+        )?;
+        let written = plan()?;
+        assert_eq!(written["calibration"]["input_ratio"], 25.0);
+        assert_eq!(written["calibration"]["write_pairs"], 7);
+        app.db.lock().execute(
+            "UPDATE requests SET cache_write_12h_tokens=cache_write_tokens,
+            cache_write_30m_tokens=0 WHERE run=?",
+            [&r.id],
+        )?;
+        let extended = plan()?;
+        assert_eq!(extended["calibration"]["input_ratio"], 50.0);
+        assert_eq!(
+            extended["outputs"][1]["alone"][2],
+            (cost * 98).div_ceil(saving * 51)
         );
         Ok(())
     }
