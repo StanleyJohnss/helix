@@ -24,6 +24,35 @@ pub(crate) use repetition::reset as reset_repetitions;
 pub(crate) use timeline::{prepare_command, tool_finished, tool_started};
 use turn::{enqueue_calls, execute_turn};
 
+/// App-server owns the outer conversation. Journal each dynamic call through
+/// the normal service path before returning its committed result over stdio.
+#[cfg(all(feature = "eval", not(feature = "fixture")))]
+pub(crate) async fn dynamic_call(
+    app: &App,
+    r: &Run,
+    call: Value,
+    cancel: &CancellationToken,
+) -> Result<Value> {
+    let turn = uuid();
+    app.transaction(|db| {
+        r.check(db)?;
+        let output = std::slice::from_ref(&call);
+        db.execute(
+            "INSERT INTO turns VALUES(?,?,?,?)",
+            params![turn, r.id, r.revision, serde_json::to_string(output)?],
+        )?;
+        enqueue_calls(db, r, &turn, output)
+    })?;
+    let (proceed, mut outputs) = turn::execute_with_results(app, r, &turn, cancel).await?;
+    ensure!(proceed, "Dynamic tool suspended the evaluation");
+    let output = outputs.pop().context("Missing committed tool result")?;
+    ensure!(
+        outputs.is_empty() && output["call_id"] == call["call_id"],
+        "Unexpected dynamic tool result"
+    );
+    Ok(output)
+}
+
 #[cfg(test)]
 pub(super) fn receive(app: &Service, db: &Connection, r: &Run) -> Result<()> {
     let mut intake = uploads::Intake::default();

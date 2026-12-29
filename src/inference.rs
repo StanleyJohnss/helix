@@ -216,7 +216,7 @@ impl RequestFiles {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(feature = "eval", not(feature = "fixture"))))]
 pub fn request(r: &Run, db: &Connection, app: &Service) -> Result<Value> {
     assemble(
         r,

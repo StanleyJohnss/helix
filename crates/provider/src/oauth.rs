@@ -43,6 +43,25 @@ pub(crate) struct Grant {
     code: String,
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn launch(url: &Url) -> Result<()> {
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::{NSString, NSURL};
+    // Avoid putting the authorization URL or an ID-token hint in argv.
+    let url = NSURL::URLWithString(&NSString::from_str(url.as_str()))
+        .context("Invalid OpenAI sign-in URL.")?;
+    ensure!(
+        NSWorkspace::sharedWorkspace().openURL(&url),
+        "Open your default browser and try signing in again."
+    );
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn launch(_url: &Url) -> Result<()> {
+    bail!("Sign-in requires macOS.")
+}
+
 impl Attempt {
     pub async fn begin(
         host: &str,
@@ -93,23 +112,8 @@ impl Attempt {
         })
     }
 
-    #[cfg(target_os = "macos")]
     pub fn launch(&self) -> Result<()> {
-        use objc2_app_kit::NSWorkspace;
-        use objc2_foundation::{NSString, NSURL};
-        // Avoid putting the authorization URL or an ID-token hint in argv.
-        let url = NSURL::URLWithString(&NSString::from_str(self.url.as_str()))
-            .context("Invalid OpenAI sign-in URL.")?;
-        ensure!(
-            NSWorkspace::sharedWorkspace().openURL(&url),
-            "Open your default browser and try signing in again."
-        );
-        Ok(())
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub fn launch(&self) -> Result<()> {
-        bail!("Sign-in requires macOS.")
+        launch(&self.url)
     }
 
     pub fn validate(&self, path: &str) -> Result<Grant> {

@@ -18,6 +18,10 @@ use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 #[cfg(all(feature = "eval", not(feature = "fixture")))]
+#[path = "../scripts/eval/app_server.rs"]
+mod app_server_eval;
+
+#[cfg(all(feature = "eval", not(feature = "fixture")))]
 #[path = "../scripts/eval/visual.rs"]
 mod visual;
 
@@ -431,6 +435,11 @@ async fn serve() -> Result<Option<std::time::Instant>> {
     let Some((listener, _lease)) = ipc::listen(&root)? else {
         return Ok(None);
     };
+    #[cfg(all(feature = "eval", not(feature = "fixture")))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--eval-app-server")) {
+        app_server_eval::run(&root).await?;
+        return Ok(None);
+    }
     #[cfg(all(feature = "eval", not(feature = "fixture")))]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--eval-visual")) {
         visual::measure(&root).await?;

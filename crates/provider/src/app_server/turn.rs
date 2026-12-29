@@ -9,6 +9,7 @@ pub struct Reply {
     pub images: Vec<Vec<u8>>,
     pub items: Vec<String>,
     pub total: Value,
+    pub first: Value,
     pub usage: Value,
 }
 
@@ -17,6 +18,7 @@ pub struct Turn {
     turn: String,
     prior: Option<Value>,
     total: Value,
+    first: Option<Value>,
     text: Vec<String>,
     images: Vec<Vec<u8>>,
     items: Vec<String>,
@@ -32,6 +34,7 @@ impl Turn {
             turn: turn.into(),
             prior,
             total: json!({}),
+            first: None,
             text: Vec::new(),
             images: Vec::new(),
             items: Vec::new(),
@@ -57,6 +60,8 @@ impl Turn {
                 // A tool call can produce multiple snapshots. `last` covers
                 // only one request, and summing snapshots counts it twice.
                 self.total = params["tokenUsage"]["total"].clone();
+                self.first
+                    .get_or_insert_with(|| params["tokenUsage"]["last"].clone());
             }
             "item/completed" => {
                 let item = &params["item"];
@@ -119,6 +124,7 @@ impl Turn {
             images: self.images,
             items: self.items,
             total: self.total,
+            first: self.first.unwrap_or_default(),
             usage,
         })
     }
