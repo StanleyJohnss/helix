@@ -10,10 +10,6 @@ struct HelixWinding {
     var energy: CGFloat = 0
     /// How much the knob is held, from 0 to 1.
     var press: CGFloat = 0
-    /// How far the knob is pulled past the last stop, from 0 to 1.
-    var stretch: CGFloat = 0
-    /// How much of the Persistent colors covers the theme's.
-    var night: CGFloat = 0
     /// Seconds since each stop was crossed, and where.
     var waves: [(age: CGFloat, x: CGFloat)] = []
 
@@ -27,18 +23,8 @@ struct HelixWinding {
     /// that the button does not have.
     var roomy = true
 
-    private static let night = [Color(nsColor: HelixTone.srgb(0x80B3FF)), Color(nsColor: HelixTone.srgb(0x9E8FFF)),
-                                Color(nsColor: HelixTone.srgb(0xDBA8FF))]
-    /// Persistent on a light button.
-    private static let dusk = [Color(nsColor: HelixTone.srgb(0x3375E6)), Color(nsColor: HelixTone.srgb(0x6652DB)),
-                               Color(nsColor: HelixTone.srgb(0x9957DB))]
-
     static func shading(_ colors: [Color], width: CGFloat) -> GraphicsContext.Shading {
         .linearGradient(Gradient(colors: colors), startPoint: .zero, endPoint: CGPoint(x: width, y: 0))
-    }
-
-    static func colors(night: Bool, dark: Bool) -> [Color] {
-        night ? (dark ? self.night : dusk) : HelixStyle.current.twist
     }
 
     private struct Point {
@@ -120,36 +106,30 @@ struct HelixWinding {
         context.fill(ribbon(points, second: true, front: true), with: shading)
     }
 
-    /// `glow` blends the theme's colors into the night ones.
-    func draw(_ context: GraphicsContext, size: CGSize, rest: Color, night: CGFloat, dark: Bool) {
+    func draw(_ context: GraphicsContext, size: CGSize, dark: Bool) {
         let points = points(size)
         let style = HelixStyle.current
         var slackSide = context
         slackSide.clip(to: Path(CGRect(x: x, y: -40, width: size.width - x + 1, height: size.height + 80)))
-        strands(slackSide, points, .color(rest), rungs: false, far: 0.75)
+        strands(slackSide, points, .color(.helixMuted.opacity(0.5)), rungs: false, far: 0.75)
         guard x > 0 else { return }
 
         var lit = context
         lit.clip(to: Path(CGRect(x: -20, y: -40, width: x + 20, height: size.height + 80)))
-        if night < 1 {
-            // A print offset or a split channel, which speed pulls apart.
-            for echo in style.echo {
-                var ghost = lit
-                ghost.opacity = 0.7 * (1 - night)
-                let pull = 0.7 + energy * 1.8
-                ghost.translateBy(x: echo.x * pull, y: echo.y * pull)
-                strands(ghost, points, .color(echo.color), rungs: false)
-            }
+        // A print offset or a split channel, which speed pulls apart.
+        for echo in style.echo {
+            var ghost = lit
+            ghost.opacity = 0.7
+            let pull = 0.7 + energy * 1.8
+            ghost.translateBy(x: echo.x * pull, y: echo.y * pull)
+            strands(ghost, points, .color(echo.color), rungs: false)
         }
-        for (colors, share) in [(Self.colors(night: false, dark: dark), 1 - night), (Self.colors(night: true, dark: dark), night)] where share > 0 {
-            var layer = lit
-            layer.opacity = share
-            let light = max(style.glow ? 0.5 : 0, dark ? energy * 0.8 : 0, dark ? night * 0.5 : 0)
-            if roomy, light > 0.02 {
-                layer.addFilter(.shadow(color: (colors.last ?? .white).opacity(light), radius: 3 + energy * 4))
-            }
-            layer.drawLayer { strands($0, points, Self.shading(colors, width: size.width), rungs: rungs) }
+        var layer = lit
+        let light = max(style.glow ? 0.5 : 0, dark ? energy * 0.8 : 0)
+        if roomy, light > 0.02 {
+            layer.addFilter(.shadow(color: (style.twist.last ?? .white).opacity(light), radius: 3 + energy * 4))
         }
+        layer.drawLayer { strands($0, points, Self.shading(style.twist, width: size.width), rungs: rungs) }
         // Light runs back along the strands from every stop that was crossed.
         for wave in waves {
             let center = wave.x - wave.age * 330
@@ -157,7 +137,7 @@ struct HelixWinding {
             var flash = lit
             flash.opacity = exp(-wave.age * 2.2)
             flash.clip(to: Path(CGRect(x: center - 26, y: -40, width: 52, height: size.height + 80)))
-            let tint: Color = dark || night > 0.5 ? .white : HelixStyle.current.colors.ink
+            let tint: Color = dark ? .white : style.colors.ink
             strands(flash, points, .linearGradient(Gradient(colors: [tint.opacity(0), tint, tint.opacity(0)]),
                                                    startPoint: CGPoint(x: center - 26, y: 0),
                                                    endPoint: CGPoint(x: center + 26, y: 0)), rungs: false)
@@ -169,11 +149,10 @@ struct HelixWinding {
         let middle = size.height / 2
         let grown = diameter + press * 2
         func disc(_ wide: CGFloat) -> Path {
-            let rect = CGRect(x: x - wide / 2 - stretch * 10, y: middle - wide / 2, width: wide + stretch * 10, height: wide)
+            let rect = CGRect(x: x - wide / 2, y: middle - wide / 2, width: wide, height: wide)
             return HelixStyle.current.corner == .painted ? HelixShape(wide / 2).path(in: rect) : Capsule().path(in: rect)
         }
-        let colors = Self.colors(night: night >= 0.6, dark: true)
-        let shading = Self.shading(colors, width: size.width)
+        let shading = Self.shading(HelixStyle.current.twist, width: size.width)
         var halo = context
         halo.opacity = (focused ? 0.16 : 0) + 0.2 * press + 0.12 * energy
         halo.fill(disc(grown + 8 + energy * 8), with: shading)
@@ -191,15 +170,10 @@ struct HelixWinding {
         }
         var bead = context
         bead.addFilter(.shadow(color: .black.opacity(0.28), radius: 2.5, y: 1))
-        bead.fill(disc(grown), with: Self.shading(Self.colors(night: false, dark: true), width: size.width))
+        bead.fill(disc(grown), with: shading)
         let eye = grown * (0.36 - press * 0.06)
-        let core = Path(ellipseIn: CGRect(x: x - eye / 2 - stretch * 5, y: middle - eye / 2, width: eye, height: eye))
+        let core = Path(ellipseIn: CGRect(x: x - eye / 2, y: middle - eye / 2, width: eye, height: eye))
         context.fill(core, with: .color(.helixPopover))
-        guard night > 0 else { return }
-        var cover = context
-        cover.opacity = night
-        cover.fill(disc(grown), with: Self.shading(Self.colors(night: true, dark: true), width: size.width))
-        cover.fill(core, with: .color(Color(nsColor: HelixTone.srgb(0x141240))))
     }
 }
 
@@ -215,11 +189,11 @@ final class HelixWindingMotion {
     /// Whether nothing would change on the next frame.
     private(set) var settled = true
 
-    func step(_ now: Date, target: CGFloat, width: CGFloat, stop value: String, stretch: CGFloat = 0, night: CGFloat = 0,
-              held: Bool, turning: Bool, still: Bool) -> HelixWinding {
+    func step(_ now: Date, target: CGFloat, width: CGFloat, stop value: String,
+              held: Bool, still: Bool) -> HelixWinding {
         guard var next = coil, !still else {
-            let next = HelixWinding(x: target, press: held ? 1 : 0, stretch: stretch, night: night)
-            (coil, stop, last, speed, spin, settled) = (next, value, still ? nil : now, 0, 0, !turning || still)
+            let next = HelixWinding(x: target, press: held ? 1 : 0)
+            (coil, stop, last, speed, spin, settled) = (next, value, still ? nil : now, 0, 0, true)
             return next
         }
         // After a pause the clock starts again instead of jumping.
@@ -243,27 +217,22 @@ final class HelixWindingMotion {
                     next.x = max(min(-4, before), min(max(width + 4, before), before + speed * dt))
                     speed = (next.x - before) / dt
                 }
-                let drive = max(-16, min(16, speed * 0.055)) + (turning ? 1.4 : 0)
+                let drive = max(-16, min(16, speed * 0.055))
                 spin += (drive - spin) * (1 - exp(-dt * (abs(drive) > abs(spin) ? 20 : 2.4)))
                 next.phase -= spin * dt
                 let force = min(1, abs(speed) / 420)
                 next.energy += (force - next.energy) * (1 - exp(-dt * (force > next.energy ? 18 : 3.2)))
                 next.press += ((held ? 1 : 0) - next.press) * (1 - exp(-dt * 16))
-                next.stretch += (stretch - next.stretch) * (1 - exp(-dt * (held ? 55 : 14)))
-                next.night += (night - next.night) * (1 - exp(-dt * (held ? 30 : 12)))
             }
             next.phase = next.phase.truncatingRemainder(dividingBy: 2 * .pi)
             next.waves = next.waves.map { ($0.age + min(elapsed, 0.05), $0.x) }.filter { $0.age < 1.2 }
         }
-        settled = !held && !turning && next.waves.isEmpty && abs(target - next.x) < 0.05 && abs(speed) < 1
+        settled = !held && next.waves.isEmpty && abs(target - next.x) < 0.05 && abs(speed) < 1
             && abs(spin) < 0.12 && next.energy < 0.01 && next.press < 0.01
-            && abs(stretch - next.stretch) < 0.01 && abs(night - next.night) < 0.01
         if settled {
             next.x = target
             next.energy = 0
             next.press = 0
-            next.stretch = stretch
-            next.night = night
         }
         coil = next
         return next
@@ -279,24 +248,19 @@ struct HelixWindingTrack: View {
     static let bleed: CGFloat = 24
     let x: CGFloat
     let stop: String
-    let stretch: CGFloat
     let held: Bool
     let focused: Bool
     let size: CGSize
     let knob: CGFloat
-    let night: CGFloat
     @State private var motion = HelixWindingMotion()
     @State private var live = false
     @Environment(\.helixWindowVisible) private var windowVisible
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
 
-    private var turning: Bool { stop == "persistent" && !reduceMotion }
-
     var body: some View {
         TimelineView(.animation(paused: !live || !windowVisible)) { timeline in
-            let coil = motion.step(timeline.date, target: x, width: size.width, stop: stop, stretch: stretch, night: night,
-                                   held: held, turning: turning, still: reduceMotion)
+            let coil = motion.step(timeline.date, target: x, width: size.width, stop: stop, held: held, still: reduceMotion)
             Canvas { context, _ in
                 context.translateBy(x: Self.bleed, y: Self.bleed)
                 Self.paint(context, coil, size: size, knob: knob, dark: scheme == .dark, focused: focused)
@@ -309,7 +273,6 @@ struct HelixWindingTrack: View {
         .padding(-Self.bleed)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
-        .onAppear { live = turning }
         .onChange(of: x) { wake() }
         .onChange(of: stop) { wake() }
         .onChange(of: held) { wake() }
@@ -321,7 +284,7 @@ struct HelixWindingTrack: View {
     static func paint(_ context: GraphicsContext, _ coil: HelixWinding, size: CGSize, knob: CGFloat, dark: Bool, focused: Bool) {
         var coil = coil
         coil.line = max(1.6, HelixStyle.current.strand * 1.25)
-        coil.draw(context, size: size, rest: coil.night >= 0.6 ? .white.opacity(0.45) : .helixMuted.opacity(0.5), night: coil.night, dark: dark)
+        coil.draw(context, size: size, dark: dark)
         coil.knob(context, size: size, diameter: knob, focused: focused)
     }
 }
@@ -331,20 +294,18 @@ struct HelixTwistBar: View, Animatable {
     let size: CGSize
     let turn: CGFloat
     var lit: CGFloat
-    /// How much of the Persistent colors covers the theme's.
-    var glow: CGFloat = 0
     @Environment(\.colorScheme) private var scheme
 
-    var animatableData: AnimatablePair<CGFloat, CGFloat> {
-        get { .init(lit, glow) }
-        set { (lit, glow) = (newValue.first, newValue.second) }
+    var animatableData: CGFloat {
+        get { lit }
+        set { lit = newValue }
     }
 
     var body: some View {
         Canvas { context, size in
             let half = size.height / 2 - 1
             HelixWinding(x: lit, period: turn * 2, line: 1.5, reach: half...half, slack: half * 0.55, rungs: false, roomy: false)
-                .draw(context, size: size, rest: .helixMuted.opacity(0.5), night: glow, dark: scheme == .dark)
+                .draw(context, size: size, dark: scheme == .dark)
         }
         .frame(width: size.width, height: size.height)
         .accessibilityHidden(true)
