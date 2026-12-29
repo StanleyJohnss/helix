@@ -654,3 +654,45 @@ async fn an_unsupported_input_does_not_disable_the_socket_or_retry_started_work(
     };
     paired(server, client).await
 }
+
+#[tokio::test]
+async fn plan_input_allowlist_rejects_audio_without_losing_the_warm_prefix() -> Result<()> {
+    let fx = Fixture::open().await?;
+    let refusal = json!({"type":"error","status":400,"error":{
+        "code":"subscription_sharing_unsupported_capability","param":"input",
+        "message":"User subscription sharing supports text, image, and file input. Remove unsupported content or use an API key."
+    }});
+    fx.http.push(400, &refusal);
+    let mut attachment = update();
+    attachment["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"input_audio","audio_url":"data:audio/wav;base64,QQ=="}));
+    let server = async {
+        let mut ws = fx.peer().await?;
+        read(&mut ws).await?;
+        emit(&mut ws, created("a")).await?;
+        emit(&mut ws, completed("a", json!([]))).await?;
+        assert_eq!(read(&mut ws).await?["input"], json!([attachment]));
+        emit(&mut ws, json!({"type":"codex.response.metadata"})).await?;
+        emit(&mut ws, refusal.clone()).await?;
+        let retry = read(&mut ws).await?;
+        assert_eq!(retry["previous_response_id"], "a");
+        assert_eq!(retry["input"], json!([update()]));
+        emit(&mut ws, created("b")).await?;
+        emit(&mut ws, completed("b", json!([]))).await
+    };
+    let client = async {
+        fx.call(json!([initial()]), None).await?;
+        let admission = Attempts::default();
+        let error = fx
+            .tracked(json!([initial(), attachment]), None, admission.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(rejected_media(&error), Some("audio"));
+        assert_eq!(admission.snapshot()["requests"], 1);
+        fx.call(json!([initial(), update()]), None).await?;
+        Ok(())
+    };
+    paired(server, client).await
+}

@@ -167,14 +167,17 @@ impl Failure {
                 };
             }
         }
-        fn modality(value: &str) -> Option<&'static str> {
-            let words = || value.split(|c: char| !c.is_ascii_alphanumeric());
-            match (words().any(|w| w == "audio"), words().any(|w| w == "video")) {
+        fn kind(audio: bool, video: bool) -> Option<&'static str> {
+            match (audio, video) {
                 (true, true) => Some("both"),
                 (true, false) => Some("audio"),
                 (false, true) => Some("video"),
                 _ => None,
             }
+        }
+        fn modality(value: &str) -> Option<&'static str> {
+            let words = || value.split(|c: char| !c.is_ascii_alphanumeric());
+            kind(words().any(|w| w == "audio"), words().any(|w| w == "video"))
         }
         if let Some(kind) = modality(field).or_else(|| modality(&self.code)) {
             return Some(kind);
@@ -183,6 +186,26 @@ impl Failure {
             return None;
         }
         let detail = self.reason.as_deref()?.to_ascii_lowercase();
+        // Some plan refusals enumerate the accepted inputs instead of naming
+        // the rejected ones. Only withdraw recordings actually in this request.
+        if self.code == UNSUPPORTED
+            && field == "input"
+            && detail.starts_with("user subscription sharing supports text, image, and file input.")
+        {
+            let mut audio = false;
+            let mut video = false;
+            for part in body["input"]
+                .as_array()?
+                .iter()
+                .filter(|item| item["role"] == "user")
+                .filter_map(|item| item["content"].as_array())
+                .flatten()
+            {
+                audio |= part["type"] == "input_audio";
+                video |= part["type"] == "input_video_reference";
+            }
+            return kind(audio, video);
+        }
         if detail.contains("web_search") || detail.contains("web search") {
             return None;
         }

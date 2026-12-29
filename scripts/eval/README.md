@@ -101,6 +101,17 @@ The first table compares means per attempt, including uncached input (input minu
 - Automatic compactions count the service’s recovery events once each, including those followed by retries. A model’s explicit compact call is separate.
 - Unprompted memory usage counts attempts to call `memory plan` or `memory edit` in live tasks that did not request that operation. Add any explicitly requested operations to [prompted_memory.json](prompted_memory.json) when writing a task. Labels apply to the whole task and stay outside its version hash. Scripted solutions never count as autonomous behavior.
 
+## Standalone media experiment
+
+[plan_media.py](plan_media.py) tests a separate [Codex app-server](https://developers.openai.com/codex/app-server/) session, not the installed Helix or its sign-in. The test consumes ChatGPT plan usage and requests one generated image. For an Apple silicon Mac, unpack `codex-app-server-package-aarch64-apple-darwin.tar.gz` from the [0.180.0 release](https://github.com/openai/codex/releases/tag/rust-v0.180.0). Keep the package layout, including the Code Mode host. The standalone executable alone was insufficient. Build the [fixture](#test-the-tasks) for `helix-video`. The test also needs `ffmpeg` with libx264 on PATH, only to create the sample.
+
+```sh
+/usr/bin/python3 -B scripts/eval/plan_media.py --live \
+  --server /path/to/package/bin/codex-app-server --output /tmp/helix-circle.png
+```
+
+Choose an unused output path. Sign in through the browser. The script starts with an empty temporary Codex profile, requires ChatGPT authentication and GPT-6.3 Astra, and signs out after the trial. It sends nine decoded frames and a WAV as image and audio parts, checks the color and beep order before requesting an image, then checks recall. Inspect the PNG for six black dots inside a red circle on white. The counters are differences of cumulative thread totals, not prices. See the [trial results and limitations](../../docs/context-benchmark.md#media-and-cache-on-29-december-2026).
+
 ## Add a task
 
 Create a folder in `tasks` with:
