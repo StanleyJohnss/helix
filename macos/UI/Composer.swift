@@ -86,7 +86,6 @@ struct HelixComposer: View {
     }
     private var speeds: [HelixSpeed] { HelixSpeed.offered(by: session.selectedModel) }
     private var speed: HelixSpeed? {
-        guard selectedEffort != "persistent" else { return nil }
         let id = active.map { $0.string("speed") } ?? draft.speed
         return speeds.first { $0.id == id }
     }
@@ -109,7 +108,8 @@ struct HelixComposer: View {
         !draft.sending && draft.pendingPaste == 0 && hasMessage && canAccept
     }
     private var canAccept: Bool {
-        session.current && !session.assigningProject && session.connected && (active != nil || session.canStart)
+        session.current && !session.assigningProject && session.connected
+            && (active != nil || (session.canStart && !draft.needsEffortChoice))
     }
     private var placeholder: String {
         guard let active else { return "Describe a task…" }
@@ -148,6 +148,7 @@ struct HelixComposer: View {
 
     private var accountStatus: String {
         if session.needsModelSelection { return "Choose an available model…" }
+        if active == nil && session.canStart && draft.needsEffortChoice { return "Choose a reasoning effort to continue…" }
         if session.fixture { return "" }
         if !session.provider.flag("connected") { return "Sign in with ChatGPT…" }
         if session.provider.flag("usage_limited") { return "Plan limit reached" }
@@ -191,7 +192,7 @@ struct HelixComposer: View {
                     Button("Review Accounts") { session.openSettings("chatgpt") }.buttonStyle(.link)
                 }
             }
-            if draft.speedReset, speed == nil, selectedEffort != "persistent", !session.otherAccount, session.hasModel {
+            if draft.speedReset, speed == nil, !session.otherAccount, session.hasModel {
                 Text("The selected speed is unavailable. Using Standard.")
                     .font(.callout).foregroundStyle(.secondary)
             }
@@ -211,7 +212,7 @@ struct HelixComposer: View {
             }
             if !accountStatus.isEmpty && !session.otherAccount && !session.provider.flag("usage_limited") {
                 Button(accountStatus) {
-                    if session.needsModelSelection { showModel = true }
+                    if session.needsModelSelection || (session.canStart && draft.needsEffortChoice) { showModel = true }
                     else { session.openSettings("chatgpt") }
                 }
                 .buttonStyle(.link).font(.callout)

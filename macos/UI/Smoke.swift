@@ -133,7 +133,7 @@ import WebKit
                                 HelixSectionStyle(id: HelixSections.shared.all.first?.id ?? "")
                             } else if surface == "effort" {
                                 HelixEffortPicker(model: session.selectedModel, models: session.provider.rows("models"),
-                                                  selection: .constant(step.string("effort", "persistent")),
+                                                  selection: .constant(step.string("effort", "max")),
                                                   speed: .constant(step.string("speed")),
                                                   chooseModel: session.selectModel)
                             } else if surface == "activity" {
@@ -767,7 +767,6 @@ import WebKit
                     draft.text = step.string("text")
                     if let model = step["model"] as? String { session.selectModel(model) }
                     if let effort = step["effort"] as? String { draft.effort = effort }
-                    if step.string("mode") == "persistent" { draft.effort = "persistent" }
                     if step.flag("draft"), step.flag("attach") {
                         draft.attach([root.appendingPathComponent("sample.txt")])
                     }

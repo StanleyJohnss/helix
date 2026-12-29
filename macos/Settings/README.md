@@ -29,7 +29,7 @@ Choose **New Custom Theme…** to edit a base theme with a live preview. **Save 
 
 **Settings → ChatGPT** manages accounts and sign-out. **Plan and usage** shows the limits ChatGPT last reported. The sidebar shows the profile name when ChatGPT supplies one. An older registration can recover its name on the next successful catalog refresh. When the name is missing, type a **Display name** and choose **Save**. Clear the field and choose **Reset** to remove it. This name stays on this Mac, is scoped to that registration and never decides which account to use.
 
-Open the model menu in a chat to choose a model available to your account. GPT-6.3 Astra is the default. Effort levels, Persistent and web search depend on the model. If Astra or one of its features is unavailable, **Check again** reloads the model catalog. When ChatGPT pauses requests, Helix shows its reported reset time if available. **Check again** can clear the pause after a successful catalog refresh. **Resume requests** lets you retry manually.
+Open the model menu in a chat to choose a model available to your account. GPT-6.3 Astra is the default. Effort levels and web search depend on the model. If Astra or one of its features is unavailable, **Check again** reloads the model catalog. When ChatGPT pauses requests, Helix shows its reported reset time if available. **Check again** can clear the pause after a successful catalog refresh. **Resume requests** lets you retry manually.
 
 **Settings → [Browser & Mac](../Browser/README.md)** checks Accessibility and Screen Recording automatically when you return to Helix or focus Settings. Returning from Screen Recording triggers one ScreenCaptureKit check. Choose **Verify Access** to recheck both permissions. The check can trigger a macOS permission prompt. It does not capture a window. If an enabled switch refers to an older build, [locate and authorize the running copy](../Browser/README.md#mac-controls). Helix can use signed-in sites in its own browser. To share a Chrome tab, select it with the extension.
 
@@ -49,6 +49,8 @@ On your Mac, open **Settings → Background → Mobile Remote**. Remote access i
 2. Turn on **Allow remote access**. For Local Network, compare the certificate’s SHA-256 fingerprint with the one in Settings before trusting it. If your phone can’t show the fingerprint, use Tailscale. Keep the service on a private network.
 3. Scan the QR code or choose **Copy One-Time Link** and open it on your device. Keep the link private. It works once and expires after five minutes. Enter a device name and tap **Pair Device**. To pair another device, choose **Pair Device** on the Mac.
 4. In Safari, use **Share → Add to Home Screen** for quick access. If the Home Screen app asks you to pair separately, paste a fresh link there.
+
+New chats use the model’s default effort. If an older chat used a mode that’s no longer available, confirm the default effort before sending or choose an effort on your Mac.
 
 Use **Needs You** to find decisions. **Skip** leaves a question unanswered. Hide the card to write a separate message. **Changes** shows working-copy diffs for the chat’s project.
 

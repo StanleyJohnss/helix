@@ -275,14 +275,14 @@ struct HelixQuickEntryView: View {
     }
 
     private var speedNotice: String? {
-        draft.speedReset && draft.mode == "local" ? "The selected speed is unavailable. Using Standard." : nil
+        draft.speedReset ? "The selected speed is unavailable. Using Standard." : nil
     }
 
     private var modelButton: some View {
         let model = session.quickEntryModel
         let name = HelixFormat.modelName(model.string("display_name", model.string("slug")))
         let effort = draft.effort.isEmpty ? model.string("default_effort") : draft.effort
-        let speed = draft.mode == "local" ? HelixSpeed.offered(by: model).first { $0.id == draft.speed } : nil
+        let speed = HelixSpeed.offered(by: model).first { $0.id == draft.speed }
         let summary = [name, HelixEffortPicker.label(effort), speed?.name].compactMap { $0 }.joined(separator: ", ")
         return Button { state.choosingModel = true } label: {
             HelixEffortLabel(model: name, effort: effort, levels: model.strings("effort_levels"),
