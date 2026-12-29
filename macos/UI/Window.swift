@@ -313,7 +313,9 @@ struct HelixWindow: View {
     }
 
     private func titlebar(_ docked: Bool) -> some View {
-        HStack(spacing: 9) {
+        let thread = session.thread
+        let started = !session.composingNewChat && thread?.flag("empty") == false
+        return HStack(spacing: 9) {
             if !docked {
                 HelixShowSidebar(session: session)
                     .accessibilityHidden(peeking)
@@ -327,8 +329,8 @@ struct HelixWindow: View {
                                     hint: "Closes Settings and returns to the previous page.") { session.closeSettings() }
                     Text("Settings").fontWeight(.semibold)
                 }
-            } else if let thread = session.thread {
-                if session.composingNewChat || thread.flag("empty") {
+            } else if let thread {
+                if !started {
                     Text("New chat").fontWeight(.semibold).helixTitle(14)
                 } else {
                     HelixProjectBar(session: session, draft: session.draft(thread.recordID),
@@ -348,25 +350,25 @@ struct HelixWindow: View {
                     .help("Stop automated input and take control of the window")
             }
             if !docked { HelixUpdateButton(session: session) }
-            if !docked && !session.settingsOpen {
-                HelixIconButton("square.and.pencil", "New Chat", id: "chat.new",
-                                hint: "Opens a standalone draft.") { session.newChat() }
-                    .disabled(!session.connected)
-            }
-            if !browser.isPresented && !session.settingsOpen {
-                HelixIconButton("rectangle.3.group", workspace.fresh.isEmpty ? "Show Workspace (⇧⌘B)" : "Show Workspace, new item (⇧⌘B)", id: "browser.show",
-                                hint: "Opens Workspace beside the chat.",
-                                value: workspace.fresh.isEmpty ? "" : "New item") {
-                    browser.showBrowser()
+            if started && !session.settingsOpen {
+                if !docked {
+                    HelixIconButton("square.and.pencil", "New Chat", id: "chat.new",
+                                    hint: "Opens a standalone draft.") { session.newChat() }
+                        .disabled(!session.connected)
                 }
-                .overlay(alignment: .topTrailing) {
-                    if !workspace.fresh.isEmpty {
-                        Circle().fill(Color.helixMint).frame(width: 6, height: 6).padding(3).accessibilityHidden(true)
+                if !browser.isPresented {
+                    HelixIconButton("rectangle.3.group", workspace.fresh.isEmpty ? "Show Workspace (⇧⌘B)" : "Show Workspace, new item (⇧⌘B)", id: "browser.show",
+                                    hint: "Opens Workspace beside the chat.",
+                                    value: workspace.fresh.isEmpty ? "" : "New item") {
+                        browser.showBrowser()
+                    }
+                    .overlay(alignment: .topTrailing) {
+                        if !workspace.fresh.isEmpty {
+                            Circle().fill(Color.helixMint).frame(width: 6, height: 6).padding(3).accessibilityHidden(true)
+                        }
                     }
                 }
-            }
-            if session.current && !session.settingsOpen {
-                HelixActivityButton(session: session)
+                if session.current { HelixActivityButton(session: session) }
             }
         }
         .padding(.horizontal, 14)
