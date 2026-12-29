@@ -212,7 +212,6 @@ footer { flex: none; border-top: 1px solid var(--line); padding: 6px 14px max(10
     </section>
     <section id="newPage" class="stack padded" hidden>
       <label class="field">Project<select id="project"></select></label>
-      <label class="field">Mode<select id="mode"><option value="local">Local</option><option value="persistent">Persistent</option></select></label>
       <p class="meta" id="newModel"></p>
     </section>
     <section id="chatPage" hidden>
@@ -575,7 +574,6 @@ function navigate(next, replace = false, fromHistory = false) {
     // list filter only for an entirely new draft, never a restored one.
     const selected = draft ? draft.project ?? "" : ui.projectFilter.value;
     ui.project.replaceChildren(new Option("", selected));
-    ui.mode.value = draft?.mode ?? "local";
   }
   ui.message.value = draft?.text ?? "";
   ui.message.style.height = "auto";
@@ -1030,7 +1028,7 @@ function progress(run) {
 }
 // Keep a typed message attached to the account, project and model it
 // was written for. Incoming snapshots cannot make that choice for its owner.
-function destination() {
+function destination({forDraft = false} = {}) {
   const run = root(), provider = snapshot?.provider;
   const account = run?.account ?? provider?.account;
   const project = route.view === "new" ? ui.project.value || null : thread()?.project ?? null;
@@ -1039,7 +1037,8 @@ function destination() {
     account, project, worktree: tree?.id ?? null, model: run?.model ?? provider?.model,
     projectName: [projectName(project), tree?.branch].filter(Boolean).join(" · "),
     owner: account === provider?.account ? provider?.label || "ChatGPT" : "Another ChatGPT account",
-    mode: run?.mode ?? (route.view === "new" ? ui.mode.value : "local"),
+    // Bind new drafts to the previous mode until the owner chooses a new effort.
+    mode: forDraft || active(run) ? run?.mode ?? "local" : "local",
     speed: run?.speed ?? null, effort: run?.effort ?? null, run: run?.id
   };
 }
@@ -1056,6 +1055,10 @@ function checkDraft(running) {
     const label = item => [item.projectName, item.owner, item.model, item.effort, item.speed].filter(Boolean).join(" · ");
     problem = draft.run !== target.run ? "A new task started while you were writing." : "Draft for " + label(draft);
     choice = "Use " + label(target);
+    if (!running && root()?.mode === "persistent") {
+      problem += " The previous reasoning mode is unavailable.";
+      choice += " · default effort";
+    }
   }
   ui.destination.hidden = !problem || ui.composer.hidden || !snapshot;
   write(ui.targetNote, problem);
@@ -1080,7 +1083,7 @@ function controls() {
   ui.decision.disabled = ui.cancel.disabled = ui.wake.disabled = locked;
   ui.message.readOnly = !!pending;
   const available = checkDraft(running);
-  ui.mode.disabled = ui.project.disabled = !!pending;
+  ui.project.disabled = !!pending;
   ui.send.disabled = locked || !ui.message.value.trim() || !available;
   ui.afterTask.hidden = !running || ui.composer.hidden || !ui.message.value.trim();
   ui.afterTask.disabled = ui.send.disabled;
@@ -1136,18 +1139,18 @@ function sizeMessage() {
   ui.message.style.height = "auto";
   ui.message.style.height = ui.message.scrollHeight + "px";
 }
-ui.project.onchange = ui.mode.onchange = () => {
+ui.project.onchange = () => {
   const draft = drafts.get(draftId());
   if (draft) {
-    const {project, projectName, mode} = destination();
-    Object.assign(draft, {project, projectName, mode});
+    const {project, projectName} = destination();
+    Object.assign(draft, {project, projectName});
   }
   controls();
 };
 ui.message.oninput = () => {
   const key = draftId();
   if (!ui.message.value) drafts.delete(key);
-  else drafts.set(key, {...(drafts.get(key) ?? destination()), text: ui.message.value});
+  else drafts.set(key, {...(drafts.get(key) ?? destination({forDraft: true})), text: ui.message.value});
   const pinned = nearEnd();
   sizeMessage();
   controls();
@@ -1166,7 +1169,7 @@ ui.composer.onsubmit = event => {
     }
   };
   if (route.view === "new") {
-    action("chat.start", {thread: uuid(), project: selected.project, text, mode: selected.mode,
+    action("chat.start", {thread: uuid(), project: selected.project, text, mode: "local",
       model: selected.model, account: selected.account}, done);
   } else if (route.view === "chat" && thread()) {
     if (active(run)) {
@@ -1176,7 +1179,7 @@ ui.composer.onsubmit = event => {
       action("followup.queue", {...target(run), text, delivery, ...wait}, done);
     } else action("send", {thread: route.thread, project: selected.project, worktree: selected.worktree,
       last_run: thread().last_run ?? null, text,
-      mode: selected.mode, model: selected.model, account: selected.account,
+      mode: "local", model: selected.model, account: selected.account,
       effort: selected.effort, speed: selected.speed}, done);
   }
 };

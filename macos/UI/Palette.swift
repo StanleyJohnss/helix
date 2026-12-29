@@ -210,5 +210,4 @@ extension Color {
     static var helixPanelLine: Color { helixLine }
     static var helixGuide: Color { helixLine }
     static var helixChip: Color { helixTint }
-    static var helixPersistent: Color { helixIris }
 }

@@ -13,7 +13,7 @@ extension HelixSession {
         let model = quickEntryModel, draft = quick.draft
         return .init(project: quick.project, account: provider.string("account"), model: model.string("slug"),
                      effort: draft.effort.isEmpty ? model.string("default_effort") : draft.effort,
-                     speed: draft.mode == "local" ? draft.speed : "", mailbox: connectedMailbox)
+                     speed: draft.speed, mailbox: connectedMailbox)
     }
 
     /// Why a quick message can’t start now, in words for the panel.
@@ -25,8 +25,7 @@ extension HelixSession {
         let model = quickEntryModel
         if model.flag("unavailable") { return "Choose an available model below." }
         let effort = quick.draft.effort
-        if effort == "persistent" ? model["persistent_available"] as? Bool == false
-            : !effort.isEmpty && !model.strings("effort_levels").contains(effort) {
+        if !effort.isEmpty && !model.strings("effort_levels").contains(effort) {
             return "Choose an available reasoning effort below."
         }
         return nil
@@ -43,7 +42,7 @@ extension HelixSession {
         }
         draft.sending = true
         defer { draft.sending = false }
-        if draft.mode == "local" { dropSpeed(draft, for: quickEntryModel) }
+        dropSpeed(draft, for: quickEntryModel)
         let message = quick.message, target = quickEntryTarget
         if quick.attempted != nil {
             // The reply to the last try was lost. The chat may exist already.
@@ -84,10 +83,10 @@ extension HelixSession {
             return false
         }
         var args: HelixObject = [
-            "thread": quick.thread, "project": target.project as Any? ?? NSNull(), "text": draft.text, "mode": draft.mode,
+            "thread": quick.thread, "project": target.project as Any? ?? NSNull(), "text": draft.text, "mode": "local",
             "model": target.model, "files": draft.files, "auto_title": true
         ]
-        if draft.mode == "local" && !draft.effort.isEmpty { args["effort"] = draft.effort }
+        if !draft.effort.isEmpty { args["effort"] = draft.effort }
         if !target.speed.isEmpty { args["speed"] = target.speed }
         if !target.account.isEmpty { args["account"] = target.account }
         if let mailbox = target.mailbox { args["gmail"] = mailbox }

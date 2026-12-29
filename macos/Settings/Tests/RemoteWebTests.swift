@@ -95,6 +95,18 @@ struct RemoteWebTests {
             render()
             """)
         try await wait("ui.send.disabled && !ui.retarget.hidden && ui.targetNote.textContent.includes('feature')")
+        // A completed legacy chat needs an explicit new effort before sending.
+        try await perform("""
+            ui.message.value = ''; ui.message.dispatchEvent(new Event('input'));
+            root().mode = 'persistent';
+            ui.message.value = 'Continue'; ui.message.dispatchEvent(new Event('input'))
+            """)
+        guard try await web.evaluateJavaScript("ui.send.disabled && !ui.retarget.hidden && ui.retarget.textContent.includes('default effort')") as? Bool == true else {
+            print("A legacy chat reused its previous mode or changed effort without a choice.")
+            exit(1)
+        }
+        try await perform("ui.retarget.click()")
+        try await wait("!ui.send.disabled && ui.message.value === 'Continue' && drafts.get(draftId()).mode === 'local'")
         // A switched profile must not silently inherit a draft that was
         // meant for the previous ChatGPT account, model and project.
         try await perform("navigate({view:'new'})")

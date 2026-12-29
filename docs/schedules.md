@@ -34,7 +34,7 @@ System acceptance of a wake event does not guarantee an on-time run. A wake neit
 
 ## Recovery and verification
 
-The interface lets you create, inspect, edit, pause, resume and cancel tasks. It shows the next run time, selected zone, linked project, wake status, latest result and run history. Creating a schedule from chat requires an explicit request. Preserve the request and its profile. If that profile disconnects, never substitute another account. Continuing an old chat leaves the native Persistent deadline unchanged.
+The interface lets you create, inspect, edit, pause, resume and cancel tasks. It shows the next run time, selected zone, linked project, wake status, latest result and run history. Creating a schedule from chat requires an explicit request. Preserve the request and its profile. If that profile disconnects, never substitute another account. Changing the effort for a follow-up message does not change the schedule.
 
 - **Calendar rules.** The proposed rules store local time and an IANA time zone. When clocks move forward, shift a nonexistent time to the first valid minute. When clocks move back, use the first occurrence. Show the next run with its time zone. Keep the selected zone when the user travels.
 - **Recovery.** Record the range of missed occurrences, advance the next deadline and enqueue work in one transaction. The unique key is `(schedule_id, revision, latest_due_utc)`. A repeated signal or restart picks up the same work. If an external action may already have occurred, check its outcome first.

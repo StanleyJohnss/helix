@@ -145,15 +145,17 @@ struct HelixEffortPicker: View {
         }
     }
 
-    private func meaning(_ value: String) -> String {
-        switch value {
+    private func meaning(_ value: String, on scale: EffortScale) -> String {
+        if canChange && model.flag("unavailable") { return "Choose an available model." }
+        if enabled && !value.isEmpty && !scale.steps.contains(value) { return "Choose an available effort." }
+        return switch value {
         case "none", "minimal", "low": "Quick answers"
         case "medium": "Everyday work"
         case "high": "Harder problems"
         case "xhigh": "Complex, longer tasks"
         case "max": "The most thinking"
         case "": "Set by the model"
-        default: enabled ? "Choose an available effort." : ""
+        default: ""
         }
     }
 
@@ -187,7 +189,7 @@ struct HelixEffortPicker: View {
             HStack(alignment: .firstTextBaseline) {
                 Text(Self.label(point.value)).font(.system(size: 15, weight: .semibold)).foregroundStyle(Color.helixConversation)
                 Spacer(minLength: 0)
-                Text(meaning(point.value)).font(.system(size: 12)).foregroundStyle(Color.helixMuted)
+                Text(meaning(point.value, on: scale)).font(.system(size: 12)).foregroundStyle(Color.helixMuted)
             }
             .contentTransition(.opacity)
             .frame(height: 18)

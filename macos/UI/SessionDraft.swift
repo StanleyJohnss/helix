@@ -62,7 +62,9 @@ import Combine
     @Published var speed = ""
     @Published var speedReset = false
     private(set) var selectionLoaded = false
-    var mode: String { effort == "persistent" ? "persistent" : "local" }
+    // Keep a retired selection across restarts until the owner replaces it.
+    var needsEffortChoice: Bool { effort == "persistent" }
+    var savedMode: String { needsEffortChoice ? "persistent" : "local" }
     var hasMessage: Bool {
         !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !files.isEmpty || !context.isEmpty
     }
@@ -129,8 +131,8 @@ import Combine
         files = item.files
         context = item.context ?? []
         model = item.model ?? ""
-        selectionLoaded = item.model != nil || item.unsent == true || !(item.effort ?? "").isEmpty
-        effort = item.effort ?? (item.mode == "persistent" ? "persistent" : "")
+        effort = item.mode == "persistent" ? "persistent" : item.effort ?? ""
+        selectionLoaded = item.model != nil || item.unsent == true || !effort.isEmpty
         speed = item.speed ?? (item.fast == true ? "priority" : "")
         expanded = item.expanded
         questionID = item.question

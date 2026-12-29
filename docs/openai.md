@@ -77,7 +77,7 @@ If the route specifically refuses WebSocket or steering, the adapter remembers t
 
 ## Continuation and capabilities
 
-Local continuation supports [Astra effort levels](https://developers.openai.com/api/docs/models/gpt-6.3-astra) `low`, `medium`, `high`, `xhigh` and `max`, subject to catalog restrictions. With no explicit selection, Helix keeps the profile setting. Native Persistent requires a separate request. If rejected, continuing in another mode requires an explicit choice.
+Local continuation supports [Astra effort levels](https://developers.openai.com/api/docs/models/gpt-6.3-astra) `low`, `medium`, `high`, `xhigh` and `max`, subject to catalog restrictions. With no explicit selection, Helix keeps the profile setting. The Mac app and Mobile Remote offer only local continuation for new tasks. The service retains the native Persistent protocol. Before restoring the option, repeat the [plan check](../crates/provider/README.md#evidence-and-limits) and verify continuation with the same deadline.
 
 [HTTP limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations) require passing history in `input` without `previous_response_id`. Use `instructions` or the `developer` role. Append [all output items in order](https://developers.openai.com/api/docs/guides/reasoning), including `phase`, timing and encrypted reasoning. Match results by `call_id`. After a failure, check the command’s outcome before retrying. Keep a version history of working memory edits. [Replacing the prefix](https://developers.openai.com/api/docs/guides/keep-prefix-unchanged) can deprive the model of later reasoning. Helix implements background work, Gmail, Mac control and subagents locally.
 

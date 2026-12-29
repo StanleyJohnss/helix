@@ -33,7 +33,7 @@ extension HelixSession {
         // Keep the original selection visible if a catalog refresh removed it.
         // Only the user can switch to another model.
         return ["slug": slug, "display_name": HelixFormat.modelName(slug == "gpt-6.3-astra" ? "GPT-6.3 Astra" : slug),
-                "effort_levels": [String](), "persistent_available": false, "unavailable": true]
+                "effort_levels": [String](), "unavailable": true]
     }
 
     /// The plan decides what the picker offers. Without an answer it keeps the
@@ -58,10 +58,7 @@ extension HelixSession {
     func selectModel(_ slug: String, in draft: HelixDraft) {
         guard !draft.sending, slug != catalogModel(draft.model).string("slug"),
               let model = provider.rows("models").first(where: { $0.string("slug") == slug }) else { return }
-        let supported = draft.mode == "persistent"
-            ? model["persistent_available"] as? Bool != false
-            : model.strings("effort_levels").contains(draft.effort)
-        if !supported { draft.effort = "" }
+        if !model.strings("effort_levels").contains(draft.effort) { draft.effort = "" }
         draft.speedReset = false
         dropSpeed(draft, for: model)
         draft.model = slug
@@ -218,16 +215,20 @@ extension HelixSession {
                 else { openSettings("chatgpt") }
                 return false
             }
+            guard !draft.needsEffortChoice else {
+                failure = "Choose a reasoning effort next to the message field."
+                return false
+            }
             guard let thread else { return false }
             let model = selectedModel.string("slug")
             var args: HelixObject = [
-                "thread": id, "project": thread["project"] ?? NSNull(), "text": text, "mode": draft.mode,
+                "thread": id, "project": thread["project"] ?? NSNull(), "text": text, "mode": "local",
                 "model": model, "files": files
             ]
             if !context.isEmpty { args["context"] = context.map(\.wire) }
-            if draft.mode == "local" && !draft.effort.isEmpty { args["effort"] = draft.effort }
+            if !draft.effort.isEmpty { args["effort"] = draft.effort }
             dropSpeed(draft, for: selectedModel)
-            if draft.mode == "local", !draft.speed.isEmpty { args["speed"] = draft.speed }
+            if !draft.speed.isEmpty { args["speed"] = draft.speed }
             let initial = composingNewChat
             if !thread.string("project").isEmpty { args["worktree"] = worktree?.id as Any? ?? NSNull() }
             if initial || thread.flag("empty") { args["auto_title"] = true }
