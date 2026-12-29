@@ -1,6 +1,8 @@
 //! ChatGPT-plan-only provider. All operations except interactive account
 //! selection are pinned to a local registration and its current session.
 
+#[cfg(feature = "app-server")]
+pub mod app_server;
 mod chat;
 mod limits;
 mod net;

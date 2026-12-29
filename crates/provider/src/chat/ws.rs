@@ -429,6 +429,7 @@ pub(super) struct Turn<'a> {
 
 enum Outcome {
     Reply(Box<Terminal>),
+    MediaRefused(Box<Terminal>),
     Reconnect,
     Http,
 }
@@ -680,6 +681,7 @@ impl Turn<'_> {
                 };
                 // Each run owns its socket. Named streams are optional and some
                 // ChatGPT plan routes reject stream_id.
+                let linked = delta.is_some();
                 let frame = Command::Create {
                     previous_response_id: delta.as_ref().map(|_| connection.previous.as_str()),
                     input: delta.unwrap_or_else(|| input.iter().collect()),
@@ -700,6 +702,15 @@ impl Turn<'_> {
                     Outcome::Reconnect
                 };
                 match outcome {
+                    Outcome::MediaRefused(terminal) => {
+                        // The suffix was never accepted. Keep the last completed
+                        // prefix, not the fingerprint of the refused request.
+                        if linked {
+                            lane.connected = Some(connection);
+                        }
+                        reply = Some(*terminal);
+                        break;
+                    }
                     Outcome::Reply(terminal) => {
                         if terminal.failure.is_none() && !connection.previous.is_empty() {
                             // The server already holds this turn's reminders. Compare the
@@ -765,7 +776,7 @@ impl Turn<'_> {
         // A previous pending steer was omitted from this delta. A late refusal
         // invalidates that optimization and requires the complete local input.
         let pending = connection.pending.take();
-        connection.previous.clear();
+        let mut previous = std::mem::take(&mut connection.previous);
         let socket = &mut connection.socket;
         loop {
             let until = if terminal.is_some() { SHORT } else { IDLE };
@@ -802,6 +813,14 @@ impl Turn<'_> {
                 event.get("stream_id").is_none_or(|s| s == "main"),
                 "Unexpected ChatGPT response stream."
             );
+            // Admission errors can follow transport metadata. Any other event
+            // makes it unsafe to resume the previous response after a refusal.
+            if !matches!(
+                event["type"].as_str(),
+                Some("codex.response.metadata" | "codex.rate_limits" | "rate_limits" | "error")
+            ) {
+                previous.clear();
+            }
             self.account.session.limits.event(&event, &self.model.slug);
             match event["type"].as_str() {
                 Some("response.created") => {
@@ -942,10 +961,15 @@ impl Turn<'_> {
                             // A refusal of a named optional tool, media or cache key
                             // says nothing about WebSocket support. Use the normal
                             // admission path to remember only that feature.
+                            _ if error.before_work && error.media_refusal(body).is_some() => {
+                                done.event = Value::Null;
+                                if !previous.is_empty() && pending.is_none() {
+                                    connection.previous = previous;
+                                    return Ok(Outcome::MediaRefused(Box::new(done)));
+                                }
+                            }
                             UNSUPPORTED
-                                if error.before_work
-                                    && (error.media_refusal(body).is_some()
-                                        || error.optional_refusal(body).is_some()) =>
+                                if error.before_work && error.optional_refusal(body).is_some() =>
                             {
                                 done.event = Value::Null;
                             }

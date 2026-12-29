@@ -42,7 +42,7 @@ incremental = true
 
 [package]
 name = "helix"
-version = "0.3.12"
+version = "0.3.13"
 edition = "2024"
 license.workspace = true
 
@@ -96,7 +96,7 @@ security-framework = { version = "3.7", optional = true }
 fixture = ["helix-provider/fixture"]
 
 # The real provider with separate data, for scripts/eval. Never in the app.
-eval = ["dep:security-framework"]
+eval = ["dep:security-framework", "helix-provider/app-server", "tokio/io-std"]
 
 [[bin]]
 name = "helix-service"

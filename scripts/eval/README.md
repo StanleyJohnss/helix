@@ -101,6 +101,33 @@ The first table compares means per attempt, including uncached input (input minu
 - Automatic compactions count the service’s recovery events once each, including those followed by retries. A model’s explicit compact call is separate.
 - Unprompted memory usage counts attempts to call `memory plan` or `memory edit` in live tasks that did not request that operation. Add any explicitly requested operations to [prompted_memory.json](prompted_memory.json) when writing a task. Labels apply to the whole task and stay outside its version hash. Scripted solutions never count as autonomous behavior.
 
+## Standalone media experiment
+
+[plan_media.py](plan_media.py) tests a separate [Codex app-server](https://developers.openai.com/codex/app-server/) session, not the installed Helix or its sign-in. The test consumes ChatGPT plan usage and requests one generated image. For an Apple silicon Mac, unpack `codex-app-server-package-aarch64-apple-darwin.tar.gz` from the [0.180.0 release](https://github.com/openai/codex/releases/tag/rust-v0.180.0). Keep the package layout, including the Code Mode host. The standalone executable alone was insufficient. Build the [fixture](#test-the-tasks) for `helix-video`. The test also needs `ffmpeg` with libx264 on PATH, only to create the sample.
+
+```sh
+/usr/bin/python3 -B scripts/eval/plan_media.py --live \
+  --server /path/to/package/bin/codex-app-server --output /tmp/helix-circle.png
+```
+
+Choose an unused output path. Sign in through the browser. The script starts with an empty temporary Codex profile, requires ChatGPT authentication and GPT-6.3 Astra, and signs out after the trial. It sends nine decoded frames and a WAV as image and audio parts, checks the color and beep order before requesting an image, then checks recall. Inspect the PNG for six black dots inside a red circle on white. The counters are differences of cumulative thread totals, not prices. See the [trial results and limitations](../../docs/context-benchmark.md#media-and-cache-on-29-december-2026).
+
+## Rust app-server benchmark
+
+This is an experiment in the evaluation service, not an option in the app. It uses a fresh managed ChatGPT login, the full 0.180.0 package and the fixture helpers described [above](#standalone-media-experiment). Build the service as in [Measure Astra](#measure-astra). Use a new output directory outside Helix data for every command. The media trial consumes plan quota, including **two image generations**. The task trials run local commands with normal Mac access.
+
+```sh
+server=/path/to/package/bin/codex-app-server
+/usr/bin/python3 -B scripts/eval/media_bench.py --live --server "$server" --out /tmp/media-layered
+/usr/bin/python3 -B scripts/eval/media_bench.py --live --server "$server" --out /tmp/media-base --replace-base
+/usr/bin/python3 -B scripts/eval/media_bench.py --live --server "$server" --out /tmp/queue --task dispatch-bash
+/usr/bin/python3 -B scripts/eval/media_bench.py --live --server "$server" --out /tmp/trail --task long-trail --replace-base
+```
+
+The default adds Helix developer instructions to app-server. `--replace-base` uses Helix as the base instead, directs project work to `helix.workspace` and reverses the media trial order. Each arm starts separate threads for self-report and performance. The [draft](app_server.rs) is stable within a thread and only mentions generation when advertised. No shared prompt changes. For direct controls, use `eval.py run --live --state ~/helix-eval --model gpt-6.3-astra --effort low --repeat 1 --output direct.json dispatch-bash long-trail` after signing in.
+
+Read `results.jsonl` locally. It contains model replies and local paths. Review perception, not just successful RPCs: expect `LHHLLH` on the WAV, red → blue → yellow with `HLHHLH` on the first clip, red after green with no sound on the second and no invented voice message. Check for extra tools in `items` and `calls`. Inspect both PNGs for an orange lighthouse and two blue moons. The runner requires a generated item, decodes the image, checks a fresh tool call after restart and checks recall. The task variants check written files against the standard fixtures. Keep the output private. See [measurements and limits](../../docs/context-benchmark.md#rust-app-server-trials).
+
 ## Add a task
 
 Create a folder in `tasks` with:

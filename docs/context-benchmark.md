@@ -68,6 +68,58 @@ The full service repeated `dispatch-bash` on builds `9422e26f` and `9837924c` wi
 
 Uncached input on linked turns fell from 2,514 to 2,050 tokens (18.5%). Including the initial request it fell from 5,004 to 4,536 (9.4%). Overall cache share rose from 93.01% to 93.65%. The nine linked requests took 26.42 and 27.52 seconds in total, excluding the first requests that waited for Keychain access. The revised ledger recorded zero writes for all ten requests, with lifetime counts only on the first. This single pair measures neither a general speedup nor the effect on a 500-turn run.
 
+### Media and cache on 29 December 2026
+
+**Direct Helix sign-in.** An isolated service ran GPT-6.3 Astra at low effort. A control text turn, a blue PNG and a question about its color established a warm chat. Before the fix, attaching a WAV led to three refused attempts, then two more on an ordinary text follow-up because the recording was still in the input. The plan named the supported types rather than the rejected one. A separate direct probe with `image_generation` enabled only in the probe received HTTP 400 `unsupported_parameter` for `tools`.
+
+In the repaired seven-message trial the service reported the WAV refusal once, kept the local recording and continued without it. The successful retry reused 6,603 of 6,811 input tokens on the original WebSocket. A build that discarded the socket after response metadata reused only 3,712 of 6,809. After the next text turn, the provider rejected `video_read` on an MP4. The idle connection dropped and the retry used a full request (3,712 of 7,031 cached). The final question about the PNG returned blue (6,911 of 7,059 cached). Neither refusal included usage. No recording was understood on this route.
+
+**Standalone experiment, not a shipped integration.** The [app-server trial](../scripts/eval/README.md#standalone-media-experiment) used ChatGPT Pro, a fresh managed login and the macOS arm64 app-server package 0.180.0. It did not reuse Helix credentials. This does not establish Plus availability or eligibility for distribution under [app-server authentication guidance](https://developers.openai.com/codex/app-server/#auth-endpoints). The [direct plan restrictions](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations) also apply if app-server uses the direct plan token instead.
+
+Two trials used one ephemeral Astra thread each. Helix decoded a 4.5-second MP4 into nine frames and a soundtrack. Native image and audio parts in the user message carried both, not an MP4 reference or a transcript. Both trials returned red, the correct sequence `HHLLLH`, its reverse and a PNG with a red circle and six black dots. The model recalled the original order after generation. In separate standalone WAV trials it added one beep to a six-beep sample and answered a five-beep sample correctly.
+
+| Step | Uncached input, prototype | Uncached input, repeat |
+| --- | ---: | ---: |
+| Warm-up | 3,117 | 2,547 |
+| Clip | 1,030 | 1,031 |
+| Reverse | 36 | 29 |
+| Generate and answer | 2,394 | 2,389 |
+| Recall | 38 | 24 |
+
+In a different ordinary thread, returning those same nine frames and sound as dynamic tool output instead of message parts left 39,904 uncached input tokens on the request after the call. Astra got the color but reported truncated audio. A tool-only ephemeral session without built-ins passed that check, so it is not a representative test for a thread with image generation. Avoid passing data URLs as text. These were separate runs with different tool configurations, not a controlled price comparison.
+
+A separate persistent thread answered four synthetic lookups across a process restart. The first post-resume request reported 11,839 of 11,861 cached. Resume also replayed the prior usage notification. Count changes in cumulative totals, not each notification. A completed turn alone did not prove generation: the binary without the Code Mode host returned text but no image. Check the completed image item and decoded pixels. None of these counters measures image quotas, subscription charges or long-term retention.
+
+### Rust app-server trials
+
+On 29 December 2026 the [evaluation service](../scripts/eval/README.md#rust-app-server-benchmark) ran Astra at low effort on a Pro account with managed ChatGPT sign-in and the complete 0.180.0 package. The ordinary app uses neither this provider nor the experimental instructions. There is no Plus result.
+
+**Does Astra know what it can do?** The layered trial ran the current Helix instructions, then the draft. The replacement-base trial reversed the order. Each self-report used a fresh thread without media. Neither control clearly described both direct audio and sampled video. Both drafts did. All four mentioned image generation and chose code or a chart artifact for exact data. Self-reported sound generation was not tested.
+
+In four separate performance threads, without naming a tool, Astra returned the exact six tones from a WAV and the correct three colors and different six tones from a video. No analysis tool was called. Helix decoded two frames per second and supplied the actual soundtrack, not a transcript or a native video reference. A timestamp legend identified clips with no audio track. All four identified the silent clip and the missing attachment. Each returned one decodable image with an orange lighthouse and two blue moons, verified visually. Two-tone patterns do not establish speech accuracy, continuous video understanding or editing quality.
+
+| Performance thread | Input | Cached | Uncached | Uncached after first request |
+| --- | ---: | ---: | ---: | ---: |
+| Layered, control | 213,995 | 194,229 | 19,766 | 5,404 |
+| Layered, draft | 225,708 | 204,972 | 20,736 | 5,392 |
+| Replacement, draft | 154,646 | 139,038 | 15,608 | 4,701 |
+| Replacement, control | 181,294 | 164,633 | 16,661 | 4,910 |
+
+The independent self-report threads are excluded. After generation, recall cost 37 uncached input tokens, the first answer after restarting app-server 41, and the follow-up after reading a receipt with `helix.workspace` 26 in each trial. Every first WAV request reported zero cached input. No extra warm-up requests were made. Compare absolute misses, not just cache percentages. These counters do not measure image charges or plan limits.
+
+**Ordinary tasks.** One run per variant. The direct service used separate evaluation sign-ins. Both direct first requests reused 3,712 input tokens. App-server first requests with measured breakdowns reused none. Different built-in tools and different call counts mean this is a comparison of working routes, not an isolated prompt-length experiment.
+
+| Task and route | Bash calls via Helix | Input | Cached | Uncached | Uncached after first request | Files |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| dispatch-bash, direct | 9 | 74,773 | 70,128 | 4,645 | 1,806 | Pass |
+| dispatch-bash, layered | 10 | 168,461 | 152,192 | 16,269 | Not recorded | Pass |
+| dispatch-bash, replacement | 10 | 140,759 | 127,999 | 12,760 | 1,939 | Pass |
+| long-trail, direct | 3 | 29,109 | 24,678 | 4,431 | 1,642 | Pass |
+| long-trail, replacement | 0 | 83,428 | 70,177 | 13,251 | 2,476 | Failed to write |
+| long-trail, replacement with workspace guidance | 6 | 80,743 | 68,125 | 12,618 | 1,810 | Pass |
+
+The replacement used `baseInstructions` instead of adding Helix on top of the default instructions. It still used 2.75 times the direct uncached input on dispatch. On the 40-note trail the built-in shell requested write approval from a noninteractive client. It reported the right total but created neither file. The revised replacement prompt points to `helix.workspace`; both files then passed the checker (33 rows, 6,126 credits). This is guidance, not a routing guarantee. The runner now includes it for `--replace-base`. Keep the production path unchanged until startup cost and tool ownership are resolved.
+
 ### Per-step meter
 
 On 28 December 2026 the isolated ChatGPT profile ran three versions of a five-request receipt task twice, reversing the order on the second pass. The adapter at `e0785546` used fixed medium effort, the same GPT-6.3 Astra instructions, table, tool schema and receipt sequence. The model had to return the exact previous reading alongside the next number, or an empty string if absent. Each version started on a fresh connection with 3,854 input tokens. All 24 continuations linked on the first attempt and all 30 decisions were correct.

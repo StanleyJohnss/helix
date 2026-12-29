@@ -60,6 +60,17 @@ pub(super) async fn execute_turn(
     turn: &str,
     cancel: &CancellationToken,
 ) -> Result<bool> {
+    Ok(execute_with_results(app, r, turn, cancel).await?.0)
+}
+
+/// Return only this turn's committed outputs. A client driving the outer loop
+/// must not reconstruct them by replaying the entire editable conversation.
+pub(super) async fn execute_with_results(
+    app: &App,
+    r: &Run,
+    turn: &str,
+    cancel: &CancellationToken,
+) -> Result<(bool, Vec<Value>)> {
     let started = std::time::Instant::now();
     let calls = {
         let db = app.db.lock();
@@ -73,7 +84,7 @@ pub(super) async fn execute_turn(
     };
     for (id, name, args, revision) in calls {
         if cancel.is_cancelled() {
-            return Ok(false);
+            return Ok((false, vec![]));
         }
         let (id, name) = (id.as_str(), name.as_str());
         let parsed: Value = serde_json::from_str(&args).unwrap_or(Value::Null);
@@ -84,7 +95,7 @@ pub(super) async fn execute_turn(
             None
         };
         if cancel.is_cancelled() {
-            return Ok(false);
+            return Ok((false, vec![]));
         }
         let now_ms = chrono::Utc::now().timestamp_millis();
         let active = app.transaction(|db| {
@@ -196,7 +207,7 @@ pub(super) async fn execute_turn(
         }
     }
     if cancel.is_cancelled() {
-        return Ok(false);
+        return Ok((false, vec![]));
     }
     // This run has a single driver. After its last tool has settled, only
     // cancellation or a revision change can invalidate the completed pair.
@@ -249,9 +260,13 @@ pub(super) async fn execute_turn(
     } else {
         None
     };
-    app.transaction(|db| {
+    let TurnResults {
+        results,
+        observed,
+        wait_note,
+    } = turn_data;
+    let proceed = app.transaction(|db| {
         r.check(db)?;
-        let TurnResults { results, observed, wait_note }=turn_data;
         let output = output.as_array().context("Invalid output")?;
         ensure!(db.execute("DELETE FROM turns WHERE id=? AND run=?",params![turn,r.id])? == 1,"Turn changed");
         r.history(db, &app.root).commit_exchange_with_meter(turn,output,&results,Some(prepared),meter.as_deref())?;
@@ -316,7 +331,8 @@ pub(super) async fn execute_turn(
             finish(db, &r.id, "completed", None)?;
         }
         Ok(false)
-    })
+    })?;
+    Ok((proceed, results))
 }
 
 /// Text outside commentary or a refusal ends a task. A message without an
