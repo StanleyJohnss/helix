@@ -289,7 +289,7 @@ struct HelixComposer: View {
                 let parent = session.run(id: question.string("run"))?.string("parent") ?? ""
                 HelixQuestion(session: session, question: question, child: !parent.isEmpty,
                               answerHeight: answerHeight, collapsed: collapsed(question.recordID)) {
-                    controls(answering: true)
+                    if active != nil { mainButton(stops: true) }
                 }
                 .id(question.recordID)
                 .modifier(HelixEntrance(active: settled))
@@ -314,7 +314,7 @@ struct HelixComposer: View {
                         .frame(height: height)
                 }
                 .padding(.horizontal, 4)
-                controls(answering: false)
+                messageControls
             }
         }
         .helixLocalAccent(HelixStyle.current.colors.surfaceAccent)
@@ -421,10 +421,8 @@ struct HelixComposer: View {
         draft.attach(urls, referencing: true)
     }
 
-    private func controls(answering: Bool) -> some View {
-        // An answer has its own Send button. Never offer to send an unseen
-        // draft, even if the user expanded Ask while writing a follow-up.
-        let stopButton = answering || (active != nil && !hasMessage && draft.pendingPaste == 0)
+    private var messageControls: some View {
+        let stopButton = active != nil && !hasMessage && draft.pendingPaste == 0
         let canChange = active == nil && !session.otherAccount
         return HStack(spacing: 0) {
             HelixIconButton("plus", "Attach files or folders", id: "composer.attach",
@@ -439,7 +437,7 @@ struct HelixComposer: View {
                 if panel.runModal() == .OK { attach(panel.urls) }
             }
 
-            if !answering { Spacer(minLength: 4) }
+            Spacer(minLength: 4)
 
             usage
                 .padding(.trailing, 4)
@@ -467,7 +465,7 @@ struct HelixComposer: View {
                 .padding(.trailing, 7)
                 .transition(.opacity)
             }
-            if active != nil || !stopButton { mainButton(stops: stopButton) }
+            mainButton(stops: stopButton)
         }
         .font(type.regular(13))
         .foregroundStyle(Color.helixConversation)

@@ -184,7 +184,6 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         return window
     }
 
-    /// Only the user's Watch Browser command can order this window in.
     func watchBrowser() {
         guard !clearing else { return }
         let window = taskWindow()
@@ -659,12 +658,18 @@ final class HelixBrowserBroker: NSObject, ObservableObject {
         if action == "open" {
             let url = try destination()
             guard agentWindow?.attachedSheet == nil else { throw HelixBrowserError("Finish the browser dialog first.") }
+            let firstTab = !agentTabs.contains { $0.owner == caller }
             let tab = add(nil, owner: caller)
             if owner != caller { owner = caller }
             ownedSurface = "browser"
             guard mounted(tab) else {
                 close(tab)
                 throw HelixBrowserError("The browser couldn’t attach the page.")
+            }
+            // Show the first page without taking keyboard focus. Respect a
+            // hidden or minimized viewer as the run opens more tabs.
+            if firstTab, let window = agentWindow, !window.isMiniaturized {
+                window.orderFront(nil)
             }
             return await load(url, in: tab, active: active)
         }
