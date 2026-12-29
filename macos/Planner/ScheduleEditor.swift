@@ -108,24 +108,19 @@ struct ScheduleEditor: View {
             if let gmail = draft.gmail {
                 LabeledContent("Gmail", value: context.mailLabel(gmail))
             }
-            Picker("Mode", selection: Binding(get: { draft.mode }, set: { mode in
-                if mode == "local" || draft.persistentIssue(in: context) == nil { draft.mode = mode }
-            })) {
-                Text("Local continuation").tag("local")
-                Text("Persistent").tag("persistent").disabled(draft.persistentIssue(in: context) != nil)
+            if draft.source?.mode == "persistent" {
+                Toggle("Switch to Local continuation", isOn: $draft.switchToLocal)
+                    .toggleStyle(.checkbox)
+                    .accessibilityIdentifier("helix.schedule.editor.switchToLocal")
             }
-            .accessibilityIdentifier("helix.schedule.editor.mode")
-            .accessibilityLabel("Mode")
         } footer: {
             if draft.project == PlannerContext.taskFolder {
                 Text("Each run starts a new chat and reuses this task’s files.")
             }
-            if draft.mode == "persistent" {
-                Text("Each run requires native Persistent on this profile. It won’t switch modes automatically.")
-            } else {
-                if !context.fixture { Text("Each scheduled run uses your ChatGPT plan.") }
-                if let reason = draft.persistentIssue(in: context) { Text(reason) }
+            if draft.switchToLocal {
+                Text("After you save, you can’t switch this task back to its previous mode.")
             }
+            if !context.fixture { Text("Each scheduled run uses your ChatGPT plan.") }
         }
     }
 

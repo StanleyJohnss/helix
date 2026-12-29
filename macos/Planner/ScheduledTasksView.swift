@@ -434,7 +434,6 @@ struct ScheduledTasksView: View {
                 }
             }
             field("ChatGPT", context.profileName(task.account))
-            field("Mode", task.mode == "persistent" ? "Persistent" : "Local continuation")
             if let gmail = task.gmail { field("Gmail", context.mailLabel(gmail)) }
             if !task.ended && task.trigger == nil { field("Mac wake", wakeDescription(task)) }
             if task.trigger == nil && (task.nextDue == nil || task.repeat != "once") {

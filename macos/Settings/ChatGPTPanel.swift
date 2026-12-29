@@ -21,7 +21,6 @@ struct PlanStatus: Decodable {
     let account, display_name, model, notice: String?
     let accounts: [Account]
     let models: [Model]?
-    let persistent_available: Bool?
     let capabilities: Capabilities?
     let usage_resets_at: Int64?
 
@@ -40,16 +39,8 @@ struct PlanStatus: Decodable {
             return ("Astra is unavailable", models?.isEmpty == false
                 ? "Choose another model in the chat." : "Check this account’s model access.")
         }
-        switch (persistent_available == false, capabilities?.web_search == "Unavailable") {
-        case (true, true):
-            return ("Astra can’t use Persistent or web search", "Choose a fixed effort to continue without search.")
-        case (true, false):
-            return ("Persistent is unavailable for Astra", "Choose a fixed effort to continue.")
-        case (false, true):
-            return ("Web search is unavailable for Astra", "You can still chat without web search.")
-        default:
-            return nil
-        }
+        guard capabilities?.web_search == "Unavailable" else { return nil }
+        return ("Web search is unavailable for Astra", "You can still chat without web search.")
     }
 
     var modelSummary: String {

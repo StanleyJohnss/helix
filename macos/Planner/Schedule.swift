@@ -235,7 +235,7 @@ struct PlannerDraft: Identifiable {
     var zone: String
     var wake: Bool
     let gmail: String?
-    var mode: String
+    var switchToLocal = false
 
     enum Start: String { case time, mail, folder }
 
@@ -263,7 +263,6 @@ struct PlannerDraft: Identifiable {
         dailyLimit = source?.trigger?.dailyLimit ?? 20
         // Editing a schedule must not silently bind a different mailbox.
         gmail = source == nil ? context.gmail : source?.gmail
-        mode = source?.mode ?? "local"
         let calendar = Self.wallCalendar
         // A trigger has no time of its own to offer when switching to a schedule.
         if let source, source.trigger == nil {
@@ -285,6 +284,7 @@ struct PlannerDraft: Identifiable {
         let components = Self.wallCalendar.dateComponents([.year, .month, .day, .hour, .minute], from: wallTime)
         let date = String(format: "%04d-%02d-%02d", components.year!, components.month!, components.day!)
         let time = String(format: "%02d:%02d", components.hour!, components.minute!)
+        let mode = switchToLocal ? "local" : (source?.mode ?? "local")
         var fields: [String: Any] = [
             "account": account, "project": project,
             "title": title.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -313,40 +313,12 @@ struct PlannerDraft: Identifiable {
         return fields
     }
 
-    func persistentIssue(in context: PlannerContext) -> String? {
-        guard context.account == account else {
-            return "Switch to this task’s ChatGPT profile to check Persistent support."
-        }
-        let selected: PlannerContext.Object
-        if let model {
-            let models = context.provider["models"] as? [PlannerContext.Object] ?? []
-            guard let entry = models.first(where: { $0["slug"] as? String == model }) else {
-                return "This task’s model is unavailable. Refresh the model list in Settings."
-            }
-            selected = entry
-        } else {
-            selected = context.provider
-        }
-        let capabilities = selected["capabilities"] as? PlannerContext.Object
-        let support = capabilities?["persistent"] as? String
-        if support == "Unavailable" || selected["persistent_available"] as? Bool == false {
-            return "Persistent is unavailable for this model."
-        }
-        guard support == "Verified" else {
-            return "Complete a Persistent chat with this model and profile before scheduling one."
-        }
-        return nil
-    }
-
     func issue(in context: PlannerContext) -> String? {
         if source == nil && (context.account != account || !context.connected) {
             return "Your ChatGPT profile changed. Reopen this form to use the current profile."
         }
         if project != PlannerContext.taskFolder && !context.projects.contains(where: { $0["id"] as? String == project }) {
             return "Choose an available project."
-        }
-        if mode == "persistent", source?.mode != "persistent", let issue = persistentIssue(in: context) {
-            return issue
         }
         if start == .mail, gmail == nil {
             return source == nil ? "Connect Gmail in Settings to start on new mail."

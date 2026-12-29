@@ -103,7 +103,7 @@ extension HelixSession {
         var saved: [String: HelixRestartState.Draft] = [:]
         for (id, draft) in drafts {
             saved[id] = HelixRestartState.Draft(
-                text: draft.text, files: draft.files, mode: draft.mode,
+                text: draft.text, files: draft.files, mode: draft.savedMode,
                 row: draft.pinned || passage?.thread == id ? nil : draft.visibleRow, expanded: draft.expanded, question: draft.questionID,
                 effort: draft.effort, unsent: pendingChats[id] != nil, project: pendingChats[id]?["project"] as? String,
                 model: draft.selectionLoaded ? draft.model : nil, speed: draft.speed,
@@ -116,7 +116,7 @@ extension HelixSession {
             // lost may have used this ID already, and that chat has its own draft.
             let taken = drafts[quick.thread] != nil || threads.contains { $0.recordID == quick.thread }
             saved[taken ? UUID().uuidString.lowercased() : quick.thread] = HelixRestartState.Draft(
-                text: quick.draft.text, files: quick.draft.files, mode: quick.draft.mode, row: nil, expanded: [:], question: nil,
+                text: quick.draft.text, files: quick.draft.files, mode: quick.draft.savedMode, row: nil, expanded: [:], question: nil,
                 effort: quick.draft.effort, unsent: true, project: quick.project, model: quick.draft.model,
                 speed: quick.draft.speed, context: nil
             )

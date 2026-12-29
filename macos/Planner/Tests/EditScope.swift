@@ -15,20 +15,21 @@ struct EditScope {
         let task = try plannerDecode(PlannerSchedule.self, fields)
         var snapshot: [String: Any] = [
             "projects": [["id": "personal"], ["id": "work"]],
-            "provider": ["account": "another", "connected": true],
+            "provider": ["account": "another", "connected": true, "persistent_available": true,
+                         "capabilities": ["persistent": "Verified"]],
             "gmail": ["connected": true, "account": "a@example.invalid"]
         ]
         let context = PlannerContext(snapshot)
         let new = PlannerDraft(context: context).arguments
-        guard new["project"] as? String == PlannerContext.taskFolder,
+        guard new["project"] as? String == PlannerContext.taskFolder, new["mode"] as? String == "local",
               new["gmail"] as? String == context.gmail, new["topic"] == nil, new["grants"] == nil else {
-            print("A new task failed to bind its connected account or supplied obsolete tool settings.")
+            print("A new task lost its local defaults, failed to bind its mailbox or supplied obsolete settings.")
             exit(1)
         }
         var draft = PlannerDraft(context: context, source: task)
         draft.title = "Revised briefing"
         let values = draft.arguments
-        guard draft.ready(in: context),
+        guard draft.ready(in: context), values["mode"] as? String == task.mode,
               values["id"] as? String == task.id, values["revision"] as? Int64 == task.revision,
               values["project"] as? String == task.project, values["account"] as? String == task.account,
               values["model"] as? String == task.model, values["effort"] as? String == task.effort,
@@ -44,32 +45,20 @@ struct EditScope {
             print("A mailbox change blocked the edit or replaced the original mailbox.")
             exit(1)
         }
-        snapshot["provider"] = [
-            "account": task.account, "connected": true, "persistent_available": true,
-            "capabilities": ["persistent": "Not tested"]
-        ]
-        let untested = PlannerContext(snapshot)
-        var proposed = PlannerDraft(context: untested)
-        proposed.title = task.title
-        proposed.prompt = task.prompt
-        proposed.mode = "persistent"
-        guard !proposed.ready(in: untested) else {
-            print("A catalog entry alone allowed an unverified Persistent schedule.")
-            exit(1)
-        }
+        snapshot["provider"] = ["account": task.account, "connected": true]
+        let original = PlannerContext(snapshot)
         fields["mode"] = "persistent"
         fields.removeValue(forKey: "effort")
-        let saved = PlannerDraft(context: untested, source: try plannerDecode(PlannerSchedule.self, fields))
-        guard saved.mode == "persistent", saved.ready(in: untested) else {
-            print("An existing Persistent task lost its mode or could no longer be edited.")
+        var saved = PlannerDraft(context: original, source: try plannerDecode(PlannerSchedule.self, fields))
+        saved.title = "Renamed briefing"
+        guard saved.ready(in: original), saved.arguments["mode"] as? String == "persistent",
+              saved.arguments["effort"] is NSNull else {
+            print("Renaming an existing Persistent task changed its mode or blocked the edit.")
             exit(1)
         }
-        snapshot["provider"] = [
-            "account": task.account, "connected": true, "persistent_available": true,
-            "capabilities": ["persistent": "Verified"]
-        ]
-        guard proposed.ready(in: PlannerContext(snapshot)) else {
-            print("A verified profile could not schedule a Persistent task.")
+        saved.switchToLocal = true
+        guard saved.ready(in: original), saved.arguments["mode"] as? String == "local" else {
+            print("An explicit switch to Local continuation failed.")
             exit(1)
         }
         // A trigger replaces the time only when the owner chooses one.
@@ -108,6 +97,6 @@ struct EditScope {
             print("Switching a trigger to a time kept the trigger or offered a past time.")
             exit(1)
         }
-        print("Scheduled tasks kept their identities and required verification for new Persistent runs.")
+        print("New tasks use Local continuation. Edits preserve the original scope and mode unless explicitly changed.")
     }
 }

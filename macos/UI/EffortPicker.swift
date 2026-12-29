@@ -22,20 +22,19 @@ struct HelixEffortLabel: View {
     }
 
     private func label(steps: [String]) -> some View {
-        let persistent = effort == "persistent"
-        let lit = persistent ? steps.count : steps.firstIndex(of: effort).map { $0 + 1 } ?? 0
+        let lit = steps.firstIndex(of: effort).map { $0 + 1 } ?? 0
         return HStack(spacing: 8) {
             Text(verbatim: name).fontWeight(.medium).foregroundStyle(Color.helixConversation)
                 .lineLimit(1).truncationMode(.tail)
             HStack(spacing: 7) {
                 if steps.count > 1 {
                     HelixTwistBar(size: CGSize(width: Self.turn * CGFloat(steps.count), height: 11), turn: Self.turn,
-                                  lit: Self.turn * CGFloat(lit), glow: persistent ? 1 : 0)
+                                  lit: Self.turn * CGFloat(lit))
                 }
                 Text(HelixEffortPicker.label(effort))
-                    .foregroundStyle(persistent ? Color.helixPersistent : .helixOutput)
+                    .foregroundStyle(Color.helixOutput)
                     .contentTransition(.opacity)
-                if let speed, !persistent {
+                if let speed {
                     SpeedBolts(double: speed.ultrafast)
                         .font(.system(size: 10)).foregroundStyle(Color.helixAmber)
                         .padding(.leading, -2)
@@ -128,16 +127,9 @@ struct HelixEffortPicker: View {
     var canChange = true
     var speed: Binding<String> = .constant("")
     let chooseModel: (String) -> Void
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorScheme) private var scheme
     @GestureState private var drag: EffortScale.Point?
-    @State private var returnEffort: String?
-    @State private var motion = HelixSkyMotion()
     @FocusState private var focused: Bool
     @Namespace private var space
-
-    /// The middle of the track, where the night opens.
-    private static let trackY: CGFloat = 89
 
     nonisolated static func label(_ value: String) -> String {
         switch value {
@@ -148,20 +140,22 @@ struct HelixEffortPicker: View {
         case "high": "High"
         case "xhigh": "Extra High"
         case "max": "Max"
-        case "persistent": "Persistent"
-        default: "Default"
+        case "": "Default"
+        default: "Unavailable"
         }
     }
 
-    private static func meaning(_ value: String) -> String {
-        switch value {
+    private func meaning(_ value: String, on scale: EffortScale) -> String {
+        if canChange && model.flag("unavailable") { return "Choose an available model." }
+        if enabled && !value.isEmpty && !scale.steps.contains(value) { return "Choose an available effort." }
+        return switch value {
         case "none", "minimal", "low": "Quick answers"
         case "medium": "Everyday work"
         case "high": "Harder problems"
         case "xhigh": "Complex, longer tasks"
         case "max": "The most thinking"
-        case "persistent": "Keeps going on its own"
-        default: "Set by the model"
+        case "": "Set by the model"
+        default: ""
         }
     }
 
@@ -173,32 +167,18 @@ struct HelixEffortPicker: View {
         return formatted.isEmpty ? "Choose model" : formatted
     }
 
-    private var note: String {
-        if !canChange { return "Model and effort are fixed for this task." }
-        if model.flag("unavailable") { return "Choose an available model." }
-        if scale.unavailable { return "Choose an available effort." }
-        if scale.persistent == false { return scale.persistentHint }
-        return "Up to 24 hours"
-    }
-
     var body: some View {
         let scale = scale
         let point = enabled ? drag ?? scale.rest : scale.rest
-        let persistent = point.value == "persistent" && scale.persistent != false
-        // The sky covers the text before the pull latches.
-        let reveal = persistent ? 1 : point.stretch * 0.85
-        let night = reveal >= 0.6
-        let ink = night ? Color.white : .helixConversation
-        let secondary = night ? Color.white.opacity(0.78) : .helixMuted
 
         VStack(spacing: 0) {
             HStack(spacing: 4) {
-                modelMenu(ink: ink).padding(.leading, -3)
+                modelMenu.padding(.leading, -3)
                 Spacer(minLength: 0)
                 HelixIconButton("arrow.counterclockwise", "Reset to model default", id: "effort.reset",
                                 hint: "Restores the model’s default effort and speed.",
                                 size: 26) { choose(""); speed.wrappedValue = "" }
-                    .foregroundStyle(secondary)
+                    .foregroundStyle(Color.helixMuted)
                     .disabled(!enabled || selection.isEmpty && speed.wrappedValue.isEmpty)
                     .opacity(selection.isEmpty && speed.wrappedValue.isEmpty ? 0 : 1)
                     .accessibilityHidden(selection.isEmpty && speed.wrappedValue.isEmpty)
@@ -207,9 +187,9 @@ struct HelixEffortPicker: View {
             .frame(height: 28)
 
             HStack(alignment: .firstTextBaseline) {
-                Text(Self.label(point.value)).font(.system(size: 15, weight: .semibold)).foregroundStyle(ink)
+                Text(Self.label(point.value)).font(.system(size: 15, weight: .semibold)).foregroundStyle(Color.helixConversation)
                 Spacer(minLength: 0)
-                Text(Self.meaning(point.value)).font(.system(size: 12)).foregroundStyle(secondary)
+                Text(meaning(point.value, on: scale)).font(.system(size: 12)).foregroundStyle(Color.helixMuted)
             }
             .contentTransition(.opacity)
             .frame(height: 18)
@@ -218,98 +198,63 @@ struct HelixEffortPicker: View {
             track(scale, point: point)
                 .padding(.top, 6)
                 .opacity(enabled ? 1 : 0.6)
-            ticks(scale, point: point, persistent: night)
+            ticks(scale, point: point)
 
             let speeds = HelixSpeed.offered(by: model)
-            // A choice that is no longer offered stays in view until it is changed.
-            let offersPersistent = scale.persistent != false || selection == "persistent"
-            if !speeds.isEmpty || offersPersistent {
-                Rectangle().fill(night ? Color.white.opacity(0.14) : .helixLine)
+            if !speeds.isEmpty {
+                Rectangle().fill(Color.helixLine)
                     .frame(height: 1).padding(.top, 10).padding(.bottom, 5)
-            }
-            if !speeds.isEmpty { speedRow(speeds, persistent: persistent, night: night) }
-            if offersPersistent {
-                option("Persistent", icon: "infinity", tint: .helixSwitch, note: note,
-                       isOn: Binding(get: { selection == "persistent" }, set: { on in
-                           haptic()
-                           let previous = returnEffort.flatMap { scale.steps.contains($0) ? $0 : nil }
-                           choose(on ? "persistent" : previous ?? "")
-                       }),
-                       allowed: scale.persistent != false, night: night)
-                    .help(scale.persistentHint)
+                speedRow(speeds)
             }
         }
         .padding(.horizontal, EffortScale.inset)
         .padding(.top, 9).padding(.bottom, 5)
         .frame(width: 304)
-        .background {
-            // The night opens from the knob, so it reads as pulling through Max.
-            ZStack {
-                LinearGradient(colors: [Color(nsColor: HelixTone.srgb(0x0A0F29)), Color(nsColor: HelixTone.srgb(0x141240))],
-                               startPoint: .topLeading, endPoint: .bottomTrailing)
-                if HelixSky.Renderer.pipeline != nil {
-                    HelixSky(motion: motion, active: reveal > 0, still: reduceMotion)
-                }
-            }
-            .mask {
-                RadialGradient(stops: [.init(color: .black, location: 0.86), .init(color: .clear, location: 1)],
-                               center: .center, startRadius: 0, endRadius: 640)
-                    .frame(width: 1280, height: 1280)
-                    .scaleEffect(max(0.001, persistent ? 1 : reveal * 0.75))
-                    .position(x: EffortScale.inset + min(point.x, EffortScale.end), y: Self.trackY)
-            }
-            .opacity(min(1, reveal * 1.6))
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-        }
         .clipped()
-        // Outside the clip, so that it reaches the arrow.
         .helixPopoverSurface()
-        .environment(\.colorScheme, night ? .dark : scheme)
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.32), value: persistent)
-        .animation(reduceMotion || drag != nil ? nil : .easeOut(duration: 0.32), value: point.stretch)
-        .onAppear {
-            focused = enabled
-            motion.origin = CGPoint(x: EffortScale.inset + min(point.x, EffortScale.end), y: Self.trackY)
-        }
-        .onChange(of: point.x) { _, x in motion.origin.x = EffortScale.inset + min(x, EffortScale.end) }
-        .onChange(of: point.stretch) { _, pull in motion.pull = Float(pull) * 0.45 }
-        .onChange(of: selection) { _, value in if value == "persistent" { motion.burst() } }
-        .onChange(of: model.string("slug")) { returnEffort = nil }
+        .onAppear { focused = enabled }
         .onChange(of: point.value) { old, new in
             if drag != nil && old != new { haptic() }
         }
     }
 
     /// One extra speed is a switch. Several need their names side by side.
-    @ViewBuilder private func speedRow(_ speeds: [HelixSpeed], persistent: Bool, night: Bool) -> some View {
-        let chosen = persistent ? nil : speeds.first { $0.id == speed.wrappedValue }
+    @ViewBuilder private func speedRow(_ speeds: [HelixSpeed]) -> some View {
+        let chosen = speeds.first { $0.id == speed.wrappedValue }
         let set = { (id: String) in haptic(); speed.wrappedValue = id }
         let slug = model.string("slug")
-        let note = persistent ? "Off while Persistent is on" : chosen?.detail(model: slug)
         if speeds.count == 1 {
-            option(speeds[0].name, icon: "bolt.fill", tint: .helixAmber, note: note ?? speeds[0].detail(model: slug),
-                   doubleBolt: speeds[0].ultrafast,
-                   isOn: Binding(get: { chosen != nil }, set: { set($0 ? speeds[0].id : "") }),
-                   allowed: !persistent, night: night)
-                .help(speeds[0].hint(model: slug))
+            let tier = speeds[0]
+            let note = tier.detail(model: slug)
+            HStack(spacing: 10) {
+                speedHeading(tier.name, note: note, doubleBolt: tier.ultrafast, on: chosen != nil)
+                    .accessibilityHidden(true)
+                Toggle(tier.name, isOn: Binding(get: { chosen != nil }, set: { set($0 ? tier.id : "") }))
+                    .labelsHidden().toggleStyle(.switch).controlSize(.small).tint(.helixAmber)
+                    .accessibilityIdentifier("helix.effort.\(tier.name.lowercased())")
+                    .accessibilityLabel(tier.name)
+                    .accessibilityHint(note)
+                    .disabled(!enabled)
+            }
+            .frame(height: 40)
+            .help(tier.hint(model: slug))
         } else {
             VStack(spacing: 4) {
-                heading("Speed", icon: "bolt.fill", tint: .helixAmber, note: note ?? "Normal speed and usage",
-                        doubleBolt: chosen?.ultrafast == true, on: chosen != nil, night: night)
+                speedHeading("Speed", note: chosen?.detail(model: slug) ?? "Normal speed and usage",
+                             doubleBolt: chosen?.ultrafast == true, on: chosen != nil)
                     .frame(height: 40)
                 HStack(spacing: 0) {
                     ForEach([HelixSpeed(id: "", name: "Standard", note: "")] + speeds, id: \.id) { item in
                         let on = item.id == chosen?.id ?? ""
                         Button { set(item.id) } label: {
                             Text(verbatim: item.name).font(.system(size: 12, weight: .medium)).lineLimit(1)
-                                .foregroundStyle(night ? .white.opacity(on ? 1 : 0.78) : on ? Color.helixRowSelectionInk : .helixMuted)
+                                .foregroundStyle(on ? Color.helixRowSelectionInk : .helixMuted)
                                 .padding(.horizontal, 4).frame(maxWidth: .infinity).frame(height: 24)
                                 .background {
                                     if on {
                                         HelixShape(7, .continuous)
-                                            .fill(night ? Color.white.opacity(0.18) : HelixStyle.current.inks ? .helixRowSelection : .helixSurface)
-                                            .shadow(color: .black.opacity(night ? 0 : 0.14), radius: 1, y: 0.5)
+                                            .fill(HelixStyle.current.inks ? Color.helixRowSelection : .helixSurface)
+                                            .shadow(color: .black.opacity(0.14), radius: 1, y: 0.5)
                                             .matchedGeometryEffect(id: "speed", in: space)
                                     }
                                 }
@@ -324,61 +269,39 @@ struct HelixEffortPicker: View {
                     }
                 }
                 .padding(2)
-                .background(night ? Color.white.opacity(0.1) : .helixTint, in: HelixShape(9, .continuous))
+                .background(Color.helixTint, in: HelixShape(9, .continuous))
                 .helixMotion(HelixMotion.spring, value: chosen)
-                .disabled(!enabled || persistent)
+                .disabled(!enabled)
                 .padding(.bottom, 4)
             }
-            .opacity(persistent ? 0.55 : 1)
         }
     }
 
-    private func heading(_ title: String, icon: String, tint: Color, note: String, doubleBolt: Bool,
-                         on: Bool, night: Bool) -> some View {
+    private func speedHeading(_ title: String, note: String, doubleBolt: Bool, on: Bool) -> some View {
         HStack(spacing: 10) {
-            Group {
-                if doubleBolt { SpeedBolts(double: true) }
-                else { Image(systemName: icon) }
-            }
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(on ? (night ? Color.white : tint) : night ? .white.opacity(0.8) : .helixOutput)
-            .frame(width: 26, height: 26)
-            .background(night ? Color.white.opacity(0.12) : on ? tint.opacity(0.16) : .helixTint,
-                        in: HelixShape(7, .continuous))
-            .accessibilityHidden(true)
+            SpeedBolts(double: doubleBolt)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(on ? Color.helixAmber : .helixOutput)
+                .frame(width: 26, height: 26)
+                .background(on ? Color.helixAmber.opacity(0.16) : .helixTint, in: HelixShape(7, .continuous))
             VStack(alignment: .leading, spacing: 1) {
-                Text(verbatim: title).font(.system(size: 13, weight: .medium)).foregroundStyle(night ? Color.white : .helixConversation)
-                Text(verbatim: note).font(.system(size: 11)).foregroundStyle(night ? Color.white.opacity(0.78) : .helixMuted)
+                Text(verbatim: title).font(.system(size: 13, weight: .medium)).foregroundStyle(Color.helixConversation)
+                Text(verbatim: note).font(.system(size: 11)).foregroundStyle(Color.helixMuted)
                     .lineLimit(1).truncationMode(.tail)
             }
             Spacer(minLength: 0)
         }
     }
 
-    private func option(_ title: String, icon: String, tint: Color, note: String, doubleBolt: Bool = false,
-                        isOn: Binding<Bool>, allowed: Bool, night: Bool) -> some View {
-        HStack(spacing: 10) {
-            heading(title, icon: icon, tint: tint, note: note, doubleBolt: doubleBolt, on: isOn.wrappedValue, night: night)
-                .accessibilityHidden(true)
-            Toggle(title, isOn: isOn).labelsHidden().toggleStyle(.switch).controlSize(.small).tint(tint)
-                .accessibilityIdentifier("helix.effort.\(title.lowercased())")
-                .accessibilityLabel(title)
-                .accessibilityHint(note)
-                .disabled(!enabled || !allowed)
-        }
-        .frame(height: 40)
-        .opacity(allowed ? 1 : 0.55)
-    }
-
     /// A native menu opens over the popover and leaves its size alone.
-    private func modelMenu(ink: Color) -> some View {
+    private var modelMenu: some View {
         Menu {
             ForEach(models, id: \.slug) { item in
                 let name = HelixFormat.modelName(item.string("display_name").isEmpty ? item.slug : item.string("display_name"))
                 Toggle(name, isOn: Binding(get: { item.slug == model.slug }, set: { _ in chooseModel(item.slug) }))
             }
         } label: {
-            Text(verbatim: modelName).font(.system(size: 13, weight: .medium)).foregroundStyle(ink)
+            Text(verbatim: modelName).font(.system(size: 13, weight: .medium)).foregroundStyle(Color.helixConversation)
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
@@ -392,10 +315,6 @@ struct HelixEffortPicker: View {
 
     private func choose(_ value: String) {
         guard enabled else { return }
-        if value == "persistent" {
-            guard scale.persistent != false else { return }
-            if selection != "persistent" { returnEffort = selection }
-        }
         selection = value
     }
 
@@ -403,7 +322,7 @@ struct HelixEffortPicker: View {
         NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
     }
 
-    private func ticks(_ scale: EffortScale, point: EffortScale.Point, persistent: Bool) -> some View {
+    private func ticks(_ scale: EffortScale, point: EffortScale.Point) -> some View {
         ZStack(alignment: .topLeading) {
             Color.clear
             ForEach(scale.steps.indices, id: \.self) { index in
@@ -411,7 +330,7 @@ struct HelixEffortPicker: View {
                 let current = step == point.value
                 Text(step == "xhigh" ? "Extra" : step.isEmpty ? "Set by the model" : Self.label(step))
                     .font(.system(size: 11, weight: current ? .medium : .regular))
-                    .foregroundStyle(persistent ? Color.white.opacity(0.78) : current ? .helixConversation : .helixMuted)
+                    .foregroundStyle(current ? Color.helixConversation : .helixMuted)
                     .fixedSize()
                     // Edge names stay inside the popover.
                     .alignmentGuide(.leading) { size in
@@ -426,10 +345,9 @@ struct HelixEffortPicker: View {
     }
 
     private func track(_ scale: EffortScale, point: EffortScale.Point) -> some View {
-        HelixWindingTrack(x: point.x - EffortScale.start, stop: point.value, stretch: drag == nil ? 0 : point.stretch,
-                       held: enabled && drag != nil, focused: focused,
-                       size: CGSize(width: EffortScale.span, height: 20), knob: EffortScale.knob,
-                       night: point.value == "persistent" ? 1 : point.stretch)
+        HelixWindingTrack(x: point.x - EffortScale.start, stop: point.value,
+                          held: enabled && drag != nil, focused: focused,
+                          size: CGSize(width: EffortScale.span, height: 20), knob: EffortScale.knob)
         .frame(width: EffortScale.width, height: EffortScale.height, alignment: .center)
         .contentShape(Rectangle())
         .focusable(enabled)
@@ -437,16 +355,16 @@ struct HelixEffortPicker: View {
         .focusEffectDisabled()
         .gesture(DragGesture(minimumDistance: 0)
             .updating($drag) { event, state, _ in
-                state = scale.position(event, stretched: state?.value == "persistent")
+                state = scale.position(event)
             }
             .onEnded { event in
                 guard enabled else { return }
                 focused = true
-                let step = scale.position(event, stretched: drag?.value == "persistent").value
+                let step = scale.position(event).value
                 if step != scale.value { choose(step) }
             })
         .onKeyPress(.home) { choose(scale.steps[0]); return .handled }
-        .onKeyPress(.end) { choose(scale.options[scale.options.count - 1]); return .handled }
+        .onKeyPress(.end) { choose(scale.steps[scale.steps.count - 1]); return .handled }
         .onKeyPress(.pageDown) { choose(scale.adjacent(-1)); return .handled }
         .onKeyPress(.pageUp) { choose(scale.adjacent(1)); return .handled }
         .onMoveCommand { direction in
@@ -458,18 +376,17 @@ struct HelixEffortPicker: View {
         }
         .accessibilityRepresentation {
             Slider(value: Binding(get: { scale.index }, set: { value in
-                if let step = Int(exactly: value), scale.options.indices.contains(step) { choose(scale.options[step]) }
+                if let step = Int(exactly: value), scale.steps.indices.contains(step) { choose(scale.steps[step]) }
             }),
-                   in: 0...Double(max(1, scale.options.count - 1)), step: 1) {
+                   in: 0...Double(max(1, scale.steps.count - 1)), step: 1) {
                 Text("Reasoning effort")
             }
             .accessibilityValue(Self.label(point.value))
             .accessibilityIdentifier("helix.effort.level")
             .accessibilityHint("Use the arrow keys to change effort.")
-            .disabled(!enabled || scale.options.count < 2)
+            .disabled(!enabled || scale.steps.count < 2)
         }
-        .help(scale.persistent == false ? "Drag or use the arrow keys to change effort."
-              : "Drag past the last stop for Persistent. You can also use the arrow keys.")
+        .help("Drag or use the arrow keys to change effort.")
     }
 }
 
@@ -490,38 +407,24 @@ private struct EffortScale {
     static let end = start + span
     let steps: [String]
     let value: String
-    let persistent: Bool?
-    let persistentHint: String
 
     init(model: HelixObject, selection: String) {
         let supported = model.strings("effort_levels")
         let levels = Self.fixedLevels.filter(supported.contains)
         steps = levels.isEmpty ? [""] : levels
         value = selection.isEmpty ? model.string("default_effort") : selection
-        persistent = model["persistent_available"] as? Bool
-        switch persistent {
-        case true:
-            persistentHint = "Use Persistent reasoning"
-        case false:
-            persistentHint = model.string("persistent_reason", "Persistent is unavailable for this model.")
-        case nil:
-            persistentHint = "Try Persistent on your next task. Availability depends on your plan."
-        }
     }
 
-    var options: [String] { persistent == false ? steps : steps + ["persistent"] }
-    var unavailable: Bool { !value.isEmpty && !options.contains(value) }
-    var index: Double { options.firstIndex(of: value).map(Double.init) ?? Double(steps.count - 1) / 2 }
+    var index: Double { steps.firstIndex(of: value).map(Double.init) ?? Double(steps.count - 1) / 2 }
 
     func adjacent(_ delta: Int) -> String {
         let start = Int(delta > 0 ? floor(index) : ceil(index))
-        return options[max(0, min(options.count - 1, start + delta))]
+        return steps[max(0, min(steps.count - 1, start + delta))]
     }
 
     struct Point {
         let x: CGFloat
         let value: String
-        var stretch: CGFloat = 0
     }
 
     func x(of index: Int) -> CGFloat {
@@ -531,28 +434,18 @@ private struct EffortScale {
 
     var rest: Point {
         let center = steps.firstIndex(of: value).map(x) ?? Self.width / 2
-        return Point(x: value == "persistent" ? Self.start + Self.span : center, value: value)
+        return Point(x: center, value: value)
     }
 
-    func position(_ drag: DragGesture.Value, stretched: Bool) -> Point {
-        let end = Self.start + Self.span
+    func position(_ drag: DragGesture.Value) -> Point {
         let base = rest.x
         let offset = drag.startLocation.x - base
         let raw = drag.location.x - (abs(offset) < Self.start ? offset : 0)
-        if abs(raw - base) < 1 && value != "persistent" { return Point(x: base, value: value) }
-        if raw > end, persistent != false {
-            // Resist the pull with elastic rubber-band damping and hysteresis so
-            // slight hand tremor near the edge never chatters between modes.
-            let pull = raw - end
-            let x = end + 18 * pull / (pull + 44)
-            let entered = pull >= (stretched ? 20 : 44)
-            return Point(x: x, value: entered ? "persistent" : steps[steps.count - 1],
-                         stretch: min(1, pull / 44))
-        }
+        if abs(raw - base) < 1, value.isEmpty || steps.contains(value) { return rest }
         guard steps.count > 1 else {
             return Point(x: Self.width / 2, value: steps[0])
         }
-        let x = max(Self.start, min(end, raw))
+        let x = max(Self.start, min(Self.end, raw))
         let index = Int(((x - Self.start) / Self.span * CGFloat(steps.count - 1)).rounded())
         return Point(x: x, value: steps[index])
     }
