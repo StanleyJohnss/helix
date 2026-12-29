@@ -15,7 +15,7 @@
 
 ## Build from source
 
-Helix 0.3.11 ships as source code. You’ll need macOS 14.4+, Xcode 26+ with command line tools, Rust 1.98+ and access to crates.io. Tested on Apple silicon.
+Helix 0.3.12 ships as source code. You’ll need macOS 14.4+, Xcode 26+ with command line tools, Rust 1.98+ and access to crates.io. Tested on Apple silicon.
 
 ```sh
 git clone https://github.com/StanleyJohnss/helix.git
