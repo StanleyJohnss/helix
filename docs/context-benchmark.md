@@ -90,6 +90,36 @@ In a different ordinary thread, returning those same nine frames and sound as dy
 
 A separate persistent thread answered four synthetic lookups across a process restart. The first post-resume request reported 11,839 of 11,861 cached. Resume also replayed the prior usage notification. Count changes in cumulative totals, not each notification. A completed turn alone did not prove generation: the binary without the Code Mode host returned text but no image. Check the completed image item and decoded pixels. None of these counters measures image quotas, subscription charges or long-term retention.
 
+### Rust app-server trials
+
+On 29 December 2026 the [evaluation service](../scripts/eval/README.md#rust-app-server-benchmark) ran Astra at low effort on a Pro account with managed ChatGPT sign-in and the complete 0.180.0 package. The ordinary app uses neither this provider nor the experimental instructions. There is no Plus result.
+
+**Does Astra know what it can do?** The layered trial ran the current Helix instructions, then the draft. The replacement-base trial reversed the order. Each self-report used a fresh thread without media. Neither control clearly described both direct audio and sampled video. Both drafts did. All four mentioned image generation and chose code or a chart artifact for exact data. Self-reported sound generation was not tested.
+
+In four separate performance threads, without naming a tool, Astra returned the exact six tones from a WAV and the correct three colors and different six tones from a video. No analysis tool was called. Helix decoded two frames per second and supplied the actual soundtrack, not a transcript or a native video reference. A timestamp legend identified clips with no audio track. All four identified the silent clip and the missing attachment. Each returned one decodable image with an orange lighthouse and two blue moons, verified visually. Two-tone patterns do not establish speech accuracy, continuous video understanding or editing quality.
+
+| Performance thread | Input | Cached | Uncached | Uncached after first request |
+| --- | ---: | ---: | ---: | ---: |
+| Layered, control | 213,995 | 194,229 | 19,766 | 5,404 |
+| Layered, draft | 225,708 | 204,972 | 20,736 | 5,392 |
+| Replacement, draft | 154,646 | 139,038 | 15,608 | 4,701 |
+| Replacement, control | 181,294 | 164,633 | 16,661 | 4,910 |
+
+The independent self-report threads are excluded. After generation, recall cost 37 uncached input tokens, the first answer after restarting app-server 41, and the follow-up after reading a receipt with `helix.workspace` 26 in each trial. Every first WAV request reported zero cached input. No extra warm-up requests were made. Compare absolute misses, not just cache percentages. These counters do not measure image charges or plan limits.
+
+**Ordinary tasks.** One run per variant. The direct service used separate evaluation sign-ins. Both direct first requests reused 3,712 input tokens. App-server first requests with measured breakdowns reused none. Different built-in tools and different call counts mean this is a comparison of working routes, not an isolated prompt-length experiment.
+
+| Task and route | Bash calls via Helix | Input | Cached | Uncached | Uncached after first request | Files |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| dispatch-bash, direct | 9 | 74,773 | 70,128 | 4,645 | 1,806 | Pass |
+| dispatch-bash, layered | 10 | 168,461 | 152,192 | 16,269 | Not recorded | Pass |
+| dispatch-bash, replacement | 10 | 140,759 | 127,999 | 12,760 | 1,939 | Pass |
+| long-trail, direct | 3 | 29,109 | 24,678 | 4,431 | 1,642 | Pass |
+| long-trail, replacement | 0 | 83,428 | 70,177 | 13,251 | 2,476 | Failed to write |
+| long-trail, replacement with workspace guidance | 6 | 80,743 | 68,125 | 12,618 | 1,810 | Pass |
+
+The replacement used `baseInstructions` instead of adding Helix on top of the default instructions. It still used 2.75 times the direct uncached input on dispatch. On the 40-note trail the built-in shell requested write approval from a noninteractive client. It reported the right total but created neither file. The revised replacement prompt points to `helix.workspace`; both files then passed the checker (33 rows, 6,126 credits). This is guidance, not a routing guarantee. The runner now includes it for `--replace-base`. Keep the production path unchanged until startup cost and tool ownership are resolved.
+
 ### Per-step meter
 
 On 28 December 2026 the isolated ChatGPT profile ran three versions of a five-request receipt task twice, reversing the order on the second pass. The adapter at `e0785546` used fixed medium effort, the same GPT-6.3 Astra instructions, table, tool schema and receipt sequence. The model had to return the exact previous reading alongside the next number, or an empty string if absent. Each version started on a fresh connection with 3,854 input tokens. All 24 continuations linked on the first attempt and all 30 decisions were correct.

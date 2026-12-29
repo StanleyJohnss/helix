@@ -2,6 +2,8 @@
 
 Helix uses [Sign in with ChatGPT for open-source clients](https://developers.openai.com/siwc/token-sharing-open-source) and the public Responses API over HTTPS and WebSocket. The Rust service is the only credential owner. The provider has no API key, alternative billing route, model fallback or dependency on another app's account.
 
+The separate [Rust app-server benchmark](../../scripts/eval/README.md#rust-app-server-benchmark) uses the `app-server` feature in the evaluation service only. It starts a dedicated process with a temporary profile, checks the model and plan, sends media as user inputs and collects generated PNGs from completed items. It never imports another application's login. Its conversation belongs to app-server, not to the production replay loop. A restart in this trial restores the child process while Helix retains the thread ID and cumulative usage baseline. It does not test a Helix crash, complete working-memory edits, asynchronous Ask or subagent recovery.
+
 ## Connect and check
 
 1. In Helix settings choose **Continue with ChatGPT**. Confirm the account, workspace and plan permission in your system browser. The callback is a one-time HTTP listener on IPv4 loopback. Return to Helix to check whether verification succeeded. If plan permission is missing, sign in to the saved account again to request it.
