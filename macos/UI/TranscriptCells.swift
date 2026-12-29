@@ -256,7 +256,6 @@ private struct TranscriptHost: NSViewRepresentable {
         if changed {
             if source.map({ $0.version != next.version || $0.connected != next.connected || $0.expanded != next.expanded }) ?? true {
                 rows = HelixPerf.time("rows") { HelixRow.make(session, expanded: draft.expanded) }
-                view.rail.lanes = HelixRow.lanes(in: rows)
             }
         }
         view.isHidden = rows.isEmpty
